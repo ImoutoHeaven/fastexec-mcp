@@ -1026,6 +1026,212 @@ mod event_notification_tests {
         }
     }
 
+    #[test]
+    fn refused_response_registration_returns_owners_until_the_payload_is_dropped() {
+        use super::super::leases::RequestLeases;
+        use rmcp::model::RequestId;
+        use tokio_util::sync::CancellationToken;
+
+        struct Payload(Arc<lease::BytePool>);
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                assert_eq!(
+                    self.0.used(),
+                    64,
+                    "response owners must outlive the payload"
+                );
+            }
+        }
+        for reason in ["cancelled", "closed", "cancel-notice"] {
+            let pool = lease::BytePool::new(64);
+            let requests = RequestLeases::default();
+            let id = RequestId::Number(1);
+            let cancel = CancellationToken::new();
+            match reason {
+                "cancelled" => cancel.cancel(),
+                "closed" => requests.close(),
+                _ => assert!(requests.on_cancel(&id)),
+            }
+            let payload = Payload(Arc::clone(&pool));
+            let returned = requests
+                .register_response(
+                    id.clone(),
+                    &cancel,
+                    pool.try_acquire(32).unwrap(),
+                    pool.try_acquire(16).unwrap(),
+                    lease::Owner::new(pool.try_acquire(16).unwrap()),
+                )
+                .unwrap_err();
+            assert!(requests.take(&id).is_none());
+            drop(payload);
+            assert_eq!(pool.used(), 64);
+            drop(returned);
+            assert_eq!(pool.used(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_projections_reserve_and_hold_main_pool_bytes_through_stdio_encoding() {
+        use super::super::leases::RequestLeases;
+        use rmcp::model::{GetSkillRequestParams, ReadResourceDirectoryRequestParams, RequestId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "fastexec-skill-projection-{}",
+            id::random_chars(10).unwrap()
+        ));
+        std::fs::create_dir_all(dir.join("demo/docs")).unwrap();
+        std::fs::write(
+            dir.join("demo/SKILL.md"),
+            b"---\nname: demo\ndescription: Documentation examples\nmetadata:\n  labels: [daily, weekly]\n---\n# Demo\n",
+        )
+        .unwrap();
+        for index in 0..260 {
+            std::fs::write(
+                dir.join(format!("demo/docs/guide-{index:03}.md")),
+                b"# Guide\n",
+            )
+            .unwrap();
+        }
+        let catalog_pool = lease::BytePool::new(4 << 20);
+        let catalog = Arc::new(crate::skills::load(&dir, &catalog_pool).unwrap());
+        let pool = lease::BytePool::new(2 << 20);
+        let control = lease::BytePool::new(64 << 10);
+        let launch = Arc::new(
+            LaunchContext::new(dir.clone(), Vec::new())
+                .with_memory(Arc::clone(&pool))
+                .with_control_memory(Arc::clone(&control)),
+        );
+        let tasks = Tasks::new(Limits::OFF).unwrap();
+        let leases = Arc::new(RequestLeases::default());
+        let server = Server::new(
+            Backend::Local {
+                service: Arc::new(Service::new(tasks, false)),
+                session: Arc::new(OnceLock::new()),
+                launch: Arc::clone(&launch),
+                daemon: false,
+            },
+            &launch,
+            None,
+            Tools::default(),
+            None,
+            InstructionsToolMode::Off,
+        )
+        .with_skills(Some(Arc::clone(&catalog)))
+        .with_stdio_leases(Arc::clone(&leases));
+        let (tx, _rx) = mpsc::channel(1);
+        let mut peer = rmcp::service::serve_directly(TestServer, PausedTransport(tx), None);
+        let context = |id| RequestContext::new(RequestId::Number(id), peer.peer().clone());
+        let get_request = || {
+            serde_json::from_value::<GetSkillRequestParams>(
+                serde_json::json!({"uri": "skill://demo/SKILL.md"}),
+            )
+            .unwrap()
+        };
+        let directory_request = || {
+            serde_json::from_value::<ReadResourceDirectoryRequestParams>(
+                serde_json::json!({"uri": "skill://demo/docs"}),
+            )
+            .unwrap()
+        };
+        let check_queued = |id, result_bytes: usize| {
+            let (staging, outbound, owner) = leases.take(&RequestId::Number(id)).unwrap();
+            assert!(staging.bytes() >= result_bytes);
+            assert!(outbound.bytes() > 0);
+            assert_eq!(pool.used(), staging.bytes() + outbound.bytes());
+            assert_eq!(control.used(), 0);
+            (staging, outbound, owner)
+        };
+
+        let listed = server.handle_list_skills(None, context(1)).await.unwrap();
+        assert_eq!(listed.skills.len(), 1);
+        let resources = &catalog.skills()[0].resources;
+        let manifest_bytes = resources.iter().fold(0, |total, entry| {
+            total
+                + std::mem::size_of::<rmcp::model::SkillResource>()
+                + entry.uri.len()
+                + entry.digest.len()
+        });
+        let held = check_queued(1, manifest_bytes);
+        drop(listed);
+        drop(held);
+        assert_eq!(pool.used(), 0);
+
+        let got = server
+            .handle_get_skill(get_request(), context(2))
+            .await
+            .unwrap();
+        let held = check_queued(2, manifest_bytes);
+        drop(got);
+        drop(held);
+        assert_eq!(pool.used(), 0);
+
+        let directory = server
+            .handle_read_resource_directory(directory_request(), context(3))
+            .await
+            .unwrap();
+        assert_eq!(directory.resources.len(), 256);
+        assert_eq!(directory.next_cursor.as_deref(), Some("256"));
+        let directory_bytes = directory.resources.iter().fold(0, |total, entry| {
+            total
+                + std::mem::size_of::<rmcp::model::Resource>()
+                + entry.uri.len()
+                + entry.name.len()
+                + entry.mime_type.as_ref().unwrap().len()
+        });
+        let held = check_queued(3, directory_bytes);
+        drop(directory);
+        drop(held);
+        assert_eq!(pool.used(), 0);
+
+        let full = pool.try_acquire(pool.limit()).unwrap();
+        assert_eq!(
+            server
+                .handle_list_skills(None, context(4))
+                .await
+                .unwrap_err()
+                .code
+                .0,
+            -32603
+        );
+        assert_eq!(
+            server
+                .handle_get_skill(get_request(), context(5))
+                .await
+                .unwrap_err()
+                .code
+                .0,
+            -32603
+        );
+        assert_eq!(
+            server
+                .handle_read_resource_directory(directory_request(), context(6))
+                .await
+                .unwrap_err()
+                .code
+                .0,
+            -32603
+        );
+        assert_eq!(pool.used(), full.bytes());
+        assert_eq!(control.used(), 0);
+        drop(full);
+
+        let cancelled = context(7);
+        cancelled.ct.cancel();
+        assert!(
+            server
+                .handle_get_skill(get_request(), cancelled)
+                .await
+                .is_err()
+        );
+        assert!(leases.take(&RequestId::Number(7)).is_none());
+        assert_eq!(pool.used(), 0);
+        assert_eq!(control.used(), 0);
+        peer.close().await.unwrap();
+        drop((server, catalog));
+        assert_eq!(catalog_pool.used(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn inferred_base_and_transfer_support_http2_authority_and_reject_userinfo_or_duplicate_hosts()
      {

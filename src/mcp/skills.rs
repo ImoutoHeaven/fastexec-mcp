@@ -1,4 +1,4 @@
-use super::leases::HttpResponseLease;
+use super::leases::{HttpResponseLease, reserve_response_content};
 use super::server::Server;
 use crate::lease;
 use crate::skills::{SkillCatalog, SkillContent, SkillEntry, SkillReadError};
@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 
 const SKILLS_PAGE_SIZE: usize = 64;
 const DIR_PAGE_SIZE: usize = 256;
+const RESPONSE_FIXED_BYTES: usize = 256;
 
 pub(crate) fn validate_skill_catalog(catalog: &SkillCatalog) {
     let projected: Vec<Skill> = catalog.skills().iter().map(project_skill).collect();
@@ -37,6 +38,22 @@ fn project_skill(entry: &SkillEntry) -> Skill {
             .collect(),
     );
     Skill::new(entry.uri.clone(), frontmatter, resources)
+}
+
+fn skill_projection_bytes(entry: &SkillEntry) -> usize {
+    entry.resources.iter().fold(
+        std::mem::size_of::<Skill>()
+            .saturating_add(entry.uri.len())
+            .saturating_add(entry.name.len())
+            .saturating_add(entry.description.len())
+            .saturating_add(entry.frontmatter_bytes),
+        |bytes, file| {
+            bytes
+                .saturating_add(std::mem::size_of::<SkillResource>())
+                .saturating_add(file.uri.len())
+                .saturating_add(file.digest.len())
+        },
+    )
 }
 
 fn parse_pagination_cursor(
@@ -109,16 +126,16 @@ impl Server {
             .saturating_add(lease::json_len(&context.id).unwrap_or(usize::MAX))
             .saturating_add(256);
         let Some(target) = staging.bytes().checked_add(outbound_bytes) else {
-            drop(staging);
             drop(result);
+            drop(staging);
             return Err(rmcp::ErrorData::internal_error(
                 "Server active memory budget is full while preparing the response",
                 None,
             ));
         };
         if !staging.try_resize(target) {
-            drop(staging);
             drop(result);
+            drop(staging);
             return Err(rmcp::ErrorData::internal_error(
                 "Server active memory budget is full while preparing the response",
                 None,
@@ -131,7 +148,6 @@ impl Server {
             .get::<::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<HttpResponseLease>())
         {
-            drop(staging);
             if !slot.attach(outbound) {
                 drop(result);
                 return Err(rmcp::ErrorData::internal_error(
@@ -139,11 +155,12 @@ impl Server {
                     None,
                 ));
             }
+            drop(staging);
             return Ok(result);
         }
 
         if let Some(stdio) = self.stdio_leases.as_deref() {
-            if !stdio.register_response(
+            if let Err(held) = stdio.register_response(
                 context.id.clone(),
                 &context.ct,
                 staging,
@@ -151,6 +168,7 @@ impl Server {
                 Default::default(),
             ) {
                 drop(result);
+                drop(held);
                 return Err(rmcp::ErrorData::internal_error(
                     "Cancelled before the response was queued.",
                     None,
@@ -176,9 +194,16 @@ impl Server {
         let cursor = request.and_then(|p| p.cursor);
         let start = parse_pagination_cursor(cursor.as_deref(), entries.len())?;
         let end = start.saturating_add(SKILLS_PAGE_SIZE).min(entries.len());
+        let staging = reserve_response_content(
+            self.pools().0,
+            entries[start..end]
+                .iter()
+                .fold(RESPONSE_FIXED_BYTES, |bytes, entry| {
+                    bytes.saturating_add(skill_projection_bytes(entry))
+                }),
+        )?;
         let skills: Vec<Skill> = entries[start..end].iter().map(project_skill).collect();
         let next_cursor = (end < entries.len()).then(|| end.to_string());
-        let staging = self.pools().0.try_acquire(0).expect("zero-byte lease");
         let result = ListSkillsResult {
             result_type: Some(ResultType::COMPLETE),
             ttl_ms: Some(0),
@@ -199,7 +224,10 @@ impl Server {
         let entry = catalog.get_skill(&request.uri).ok_or_else(|| {
             rmcp::ErrorData::invalid_params(format!("skill not found: {}", request.uri), None)
         })?;
-        let staging = self.pools().0.try_acquire(0).expect("zero-byte lease");
+        let staging = reserve_response_content(
+            self.pools().0,
+            RESPONSE_FIXED_BYTES.saturating_add(skill_projection_bytes(entry)),
+        )?;
         let result = GetSkillResult::new(project_skill(entry))
             .with_ttl_ms(0)
             .with_cache_scope(CacheScope::Public);
@@ -229,16 +257,16 @@ impl Server {
             SkillContent::Blob(bytes) => {
                 let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
                 let Some(peak) = staging.bytes().checked_add(encoded_len) else {
-                    drop(staging);
                     drop(bytes);
+                    drop(staging);
                     return Err(rmcp::ErrorData::internal_error(
                         "Server active memory budget is full while preparing the response",
                         None,
                     ));
                 };
                 if !staging.try_resize(peak) {
-                    drop(staging);
                     drop(bytes);
+                    drop(staging);
                     return Err(rmcp::ErrorData::internal_error(
                         "Server active memory budget is full while preparing the response",
                         None,
@@ -276,6 +304,18 @@ impl Server {
         })?;
         let start = parse_pagination_cursor(request.cursor.as_deref(), children.len())?;
         let end = start.saturating_add(DIR_PAGE_SIZE).min(children.len());
+        let staging = reserve_response_content(
+            self.pools().0,
+            children[start..end]
+                .iter()
+                .fold(RESPONSE_FIXED_BYTES, |bytes, child| {
+                    bytes
+                        .saturating_add(std::mem::size_of::<Resource>())
+                        .saturating_add(child.uri.len())
+                        .saturating_add(child.name.len())
+                        .saturating_add(child.mime_type.len())
+                }),
+        )?;
         let resources: Vec<Resource> = children[start..end]
             .iter()
             .map(|child| {
@@ -288,7 +328,6 @@ impl Server {
             })
             .collect();
         let next_cursor = (end < children.len()).then(|| end.to_string());
-        let staging = self.pools().0.try_acquire(0).expect("zero-byte lease");
         let result = ListResourcesResult {
             result_type: Some(ResultType::COMPLETE),
             ttl_ms: Some(0),

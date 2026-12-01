@@ -331,20 +331,19 @@ impl RequestLeases {
         staging: lease::Lease,
         outbound: lease::Lease,
         payload_owner: lease::Owner,
-    ) -> bool {
+    ) -> Result<(), (lease::Lease, lease::Lease, lease::Owner)> {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed
             || cancel.is_cancelled()
             || state.cancelled.iter().any(|(entry, _)| entry == &id)
         {
             drop(state);
-            drop((staging, outbound, payload_owner));
-            return false;
+            return Err((staging, outbound, payload_owner));
         }
         let replaced = state.entries.insert(id, (staging, outbound, payload_owner));
         drop(state);
         drop(replaced);
-        true
+        Ok(())
     }
 
     pub(crate) fn deliver(
@@ -356,8 +355,9 @@ impl RequestLeases {
         outbound: lease::Lease,
         payload_owner: lease::Owner,
     ) -> CallToolResult {
-        if !self.register_response(id, cancel, staging, outbound, payload_owner) {
+        if let Err(held) = self.register_response(id, cancel, staging, outbound, payload_owner) {
             drop(result);
+            drop(held);
             return CallToolResult::error(vec![ContentBlock::text(
                 "Cancelled before the response was queued.",
             )]);
