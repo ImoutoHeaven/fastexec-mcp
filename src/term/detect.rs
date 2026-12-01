@@ -1,6 +1,6 @@
 //! Automatic output encoding detection and bounded log window re-decoding.
 
-use super::output::{Cleaner, Window, WindowBuilder, WindowSpec};
+use super::output::{Cleaner, Window, WindowBuilder, WindowSpec, incomplete_legacy_suffix_reader};
 use encoding_rs::Encoding;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -33,6 +33,7 @@ pub(crate) struct LogRead<'a> {
     pub spec: WindowSpec,
     pub base_cleaner: &'a Cleaner,
     pub first_line: u64,
+    pub max_lines: u64,
 }
 
 pub(crate) struct AutoReadOutcome {
@@ -49,9 +50,10 @@ fn decode_file_range(
     spec: WindowSpec,
     base_cleaner: &Cleaner,
     first_line: u64,
+    max_lines: u64,
 ) -> std::io::Result<(Window, Cleaner, ScanMeta)> {
     let mut cleaner = base_cleaner.clone();
-    let mut builder = WindowBuilder::new(spec, &mut cleaner, first_line);
+    let mut builder = WindowBuilder::new(spec, &mut cleaner, first_line, max_lines);
     let mut meta = ScanMeta::default();
     if end > start {
         let mut file = std::fs::File::open(log_path)?;
@@ -215,6 +217,7 @@ fn detect_and_redecode(
         cand_spec,
         req.base_cleaner,
         req.first_line,
+        req.max_lines,
     )?;
     if cand_window.is_empty() || cand_window.bad_lines > 0 || cand_meta.saw_nul {
         return Ok(None);
@@ -243,6 +246,7 @@ pub(crate) fn read_log_window(
             spec,
             req.base_cleaner,
             req.first_line,
+            req.max_lines,
         )?;
         return Ok(AutoReadOutcome {
             window,
@@ -262,6 +266,7 @@ pub(crate) fn read_log_window(
             spec,
             req.base_cleaner,
             req.first_line,
+            req.max_lines,
         )?;
         if sticky_window.bad_lines == 0 {
             sticky_window.auto_detected = !sticky_window.is_empty() && meta.saw_non_ascii;
@@ -281,6 +286,7 @@ pub(crate) fn read_log_window(
             spec,
             req.base_cleaner,
             req.first_line,
+            req.max_lines,
         )?;
         if utf8_window.bad_lines == 0 {
             return Ok(AutoReadOutcome {
@@ -323,6 +329,7 @@ pub(crate) fn read_log_window(
         spec,
         req.base_cleaner,
         req.first_line,
+        req.max_lines,
     )?;
     if utf8_window.bad_lines > 0
         && !meta.saw_nul
@@ -343,4 +350,32 @@ pub(crate) fn read_log_window(
         end: end_utf8,
         detected_encoding: None,
     })
+}
+
+/// Length of an unfinished `encoding` character at the end of the log range `start..end`.
+/// Decoding starts after the last byte below 0x30, which no ASCII-compatible encoding uses
+/// inside a multibyte character, or at `start`, where the previous window ended on a
+/// boundary.
+pub(crate) fn legacy_holdback(
+    log_path: &std::path::Path,
+    start: u64,
+    end: u64,
+    encoding: &'static Encoding,
+) -> std::io::Result<u64> {
+    let mut file = std::fs::File::open(log_path)?;
+    let mut buffer = [0_u8; 4096];
+    let mut from = end;
+    while from > start {
+        let chunk_start = start.max(from.saturating_sub(buffer.len() as u64));
+        let chunk = &mut buffer[..(from - chunk_start) as usize];
+        file.seek(SeekFrom::Start(chunk_start))?;
+        file.read_exact(chunk)?;
+        if let Some(boundary) = chunk.iter().rposition(|&byte| byte < 0x30) {
+            from = chunk_start + boundary as u64 + 1;
+            break;
+        }
+        from = chunk_start;
+    }
+    file.seek(SeekFrom::Start(from))?;
+    incomplete_legacy_suffix_reader(file.take(end - from), encoding).map(|held| held as u64)
 }

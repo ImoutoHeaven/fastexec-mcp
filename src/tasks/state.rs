@@ -7,10 +7,9 @@ use crate::lease::{BytePool, Lease};
 use crate::media::MediaKind;
 use crate::platform::members::Member;
 use crate::platform::process::{self, Tree, normalize_members};
-use crate::term::detect::{AutoReadOutcome, LogRead, read_log_window};
+use crate::term::detect::{AutoReadOutcome, LogRead, legacy_holdback, read_log_window};
 use crate::term::output::{
     Cleaner, MATCH_SCAN_BYTES, MatchHit, Matcher, Window, WindowBuilder, WindowSpec,
-    incomplete_legacy_suffix_reader,
 };
 use crate::term::terminal::Live;
 use encoding_rs::Encoding;
@@ -1395,11 +1394,12 @@ impl Task {
         spec: WindowSpec,
         explicit_encoding: Option<&'static Encoding>,
         until: Option<u64>,
+        workspace: &mut Lease,
     ) -> std::io::Result<Window> {
         if lock(&self.out).evicted {
             return Ok(self.read_evicted(state, spec, until));
         }
-        match self.read_stored(state, spec, explicit_encoding, until) {
+        match self.read_stored(state, spec, explicit_encoding, until, workspace) {
             Ok(window) => Ok(window),
             Err(_) if lock(&self.out).evicted => {
                 // Eviction deleted the log between the flags above and the read. The window is
@@ -1417,7 +1417,8 @@ impl Task {
         let end = lock(&self.out).readable;
         let start = state.cursor;
         let end = until.map_or(end, |until| end.min(until));
-        let window = WindowBuilder::new(spec, &mut state.cleaner, state.lines_before + 1).finish();
+        let window =
+            WindowBuilder::new(spec, &mut state.cleaner, state.lines_before + 1, 0).finish();
         state.cursor = end.max(start);
         window
     }
@@ -1428,12 +1429,15 @@ impl Task {
         spec: WindowSpec,
         explicit_encoding: Option<&'static Encoding>,
         until: Option<u64>,
+        workspace: &mut Lease,
     ) -> std::io::Result<Window> {
-        let (readable, written, closed) = {
+        let (readable, written, closed, lines) = {
             let out = lock(&self.out);
-            (out.readable, out.written, out.closed)
+            (out.readable, out.written, out.closed, out.lines)
         };
         let start = state.cursor;
+        let max_lines = lines.saturating_sub(state.lines_before).saturating_add(1);
+        let _line_workspace = WindowBuilder::reserve_lines(spec, max_lines, workspace)?;
         let AutoReadOutcome {
             window,
             cleaner,
@@ -1448,6 +1452,7 @@ impl Task {
                 spec,
                 base_cleaner: &state.cleaner,
                 first_line: state.lines_before + 1,
+                max_lines,
             },
             explicit_encoding,
             state.detected_encoding,
@@ -1457,7 +1462,7 @@ impl Task {
                 } else if encoding == encoding_rs::UTF_8 {
                     readable
                 } else {
-                    written - self.legacy_holdback(start, written, encoding)?
+                    written - legacy_holdback(&self.log_path, start, written, encoding)?
                 };
                 Ok(until.map_or(end, |until| end.min(until)))
             },
@@ -1467,33 +1472,5 @@ impl Task {
         state.cleaner = cleaner;
         state.detected_encoding = detected_encoding;
         Ok(window)
-    }
-
-    /// Length of an unfinished `encoding` character at the end of the log range `start..end`.
-    /// Decoding starts after the last byte below 0x30, which no ASCII-compatible encoding uses
-    /// inside a multibyte character, or at `start`, where the previous window ended on a
-    /// boundary.
-    fn legacy_holdback(
-        &self,
-        start: u64,
-        end: u64,
-        encoding: &'static Encoding,
-    ) -> std::io::Result<u64> {
-        let mut file = File::open(&self.log_path)?;
-        let mut buffer = [0_u8; 4096];
-        let mut from = end;
-        while from > start {
-            let chunk_start = start.max(from.saturating_sub(buffer.len() as u64));
-            let chunk = &mut buffer[..(from - chunk_start) as usize];
-            file.seek(SeekFrom::Start(chunk_start))?;
-            file.read_exact(chunk)?;
-            if let Some(boundary) = chunk.iter().rposition(|&byte| byte < 0x30) {
-                from = chunk_start + boundary as u64 + 1;
-                break;
-            }
-            from = chunk_start;
-        }
-        file.seek(SeekFrom::Start(from))?;
-        incomplete_legacy_suffix_reader(file.take(end - from), encoding).map(|held| held as u64)
     }
 }

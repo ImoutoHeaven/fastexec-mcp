@@ -120,6 +120,18 @@ pub(crate) fn text_workspace_bytes(bytes: usize) -> usize {
         .saturating_add(4 << 10)
 }
 
+pub(crate) fn window_read_error(
+    error: std::io::Error,
+    launch: &LaunchContext,
+    task: &Task,
+) -> ServiceError {
+    if error.kind() == std::io::ErrorKind::OutOfMemory {
+        PreparedSnapshot::overload(launch, task)
+    } else {
+        ServiceError::Io(format!("Cannot read the task log: {error}."))
+    }
+}
+
 pub(crate) fn overload_task_message(limit: usize, meta: &TaskMeta) -> String {
     format!(
         "Server active memory budget ({limit} bytes) is full while encoding the response; the operation ran (taskId: {}, logPath: {}). Do not retry start or resend input; poll taskId without input once in-flight transfers complete.",

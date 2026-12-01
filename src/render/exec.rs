@@ -13,7 +13,7 @@ use crate::media;
 use crate::service::core::{
     PreparedSnapshot, ScriptReport, ServiceError, TaskMeta, encoding_warning, kill_pending_note,
     metadata_members, metadata_workspace_bytes, output_incomplete, overload_task_message,
-    resize_metadata_workspace, task_io_ok, task_warnings,
+    resize_metadata_workspace, task_io_ok, task_warnings, window_read_error,
 };
 use crate::service::schema::{Action, ExecPolicy, Request};
 use crate::service::{
@@ -376,19 +376,34 @@ async fn render_window_agent(
             source: "log",
         };
         let narrow_win;
+        let control = Arc::clone(launch.control_memory());
         (narrow_win, workspace, permit, read) = tokio::task::spawn_blocking(move || {
             let mut staged = StagedRead::new(state_guard);
-            let win = reader_narrow.read_window_with_markers(
+            let mut win = reader_narrow.read_window_with_markers(
                 &mut staged.state,
                 spec,
                 explicit_encoding,
                 None,
+                &mut workspace,
             );
+            if win
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
+            {
+                let mut line_workspace = Lease::empty(&control);
+                win = reader_narrow.read_window_with_markers(
+                    &mut staged.state,
+                    spec,
+                    explicit_encoding,
+                    None,
+                    &mut line_workspace,
+                );
+            }
             (win, workspace, permit, staged)
         })
         .await
         .map_err(|error| format!("Internal failure while narrowing kill output: {error}."))?;
-        window_val = narrow_win.map_err(|error| format!("Cannot read the task log: {error}."))?;
+        window_val = narrow_win.map_err(|error| window_read_error(error, launch, &task))?;
         extra_kill_warnings.push(
             "kill output window narrowed to fit the 8 MiB control reserve; poll taskId or read logPath for remaining output".into(),
         );

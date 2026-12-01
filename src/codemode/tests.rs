@@ -3262,6 +3262,7 @@ mod exec_program_tests {
             },
             &mut cleaner,
             1,
+            u64::MAX,
         );
         builder.push(b"line-1\nline-2\nline-3\n");
         let window = builder.finish();
@@ -3901,6 +3902,7 @@ async fn g13_program_exec_preserves_nul_bytes_defaults_to_head_and_rejects_head_
         },
         &mut cleaner,
         1,
+        u64::MAX,
     );
     prog_builder.push(b"a\x1b[31m\0b\x1b[0m\nc\0d\n");
     assert_eq!(prog_builder.finish().text, "a\0b\nc\0d");

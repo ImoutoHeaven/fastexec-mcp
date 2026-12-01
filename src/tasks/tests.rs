@@ -656,7 +656,13 @@ mod tests {
             source: "log",
         };
         let window = task
-            .read_window_with_markers(&mut state, head_spec, None, None)
+            .read_window_with_markers(
+                &mut state,
+                head_spec,
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .expect("an evicted log is not an I/O error");
         // Empty, with no invented line range: the snapshot reports the eviction.
         assert_eq!(window.text, "");
@@ -664,7 +670,13 @@ mod tests {
         assert_eq!(state.cursor, written, "the cursor moved past the output");
         // A second read has nothing more to move past and stays empty.
         let again = task
-            .read_window_with_markers(&mut state, head_spec, None, None)
+            .read_window_with_markers(
+                &mut state,
+                head_spec,
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(again.text, "");
         assert_eq!(state.cursor, written);
@@ -684,6 +696,7 @@ mod tests {
                 },
                 Some(encoding_rs::BIG5),
                 None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool())
             )
             .is_ok()
         );
@@ -1058,6 +1071,7 @@ mod tests {
                     },
                     None,
                     None,
+                    &mut crate::lease::Lease::empty(crate::lease::process_pool()),
                 )
                 .unwrap();
             window.text
@@ -1128,6 +1142,40 @@ mod auto_encoding_tests {
     }
 
     #[test]
+    fn line_workspace_refusal_preserves_the_read_cursor_and_releases_after_retry() {
+        let (_runtime, tasks, task) = make_finished_task();
+        let bytes = b"\n".repeat(40_000);
+        write_test_log(&task, &bytes, true);
+        let spec = auto_spec(16 << 10, false);
+        let mut state = ReadState::default();
+        let memory = BytePool::new(512 << 10);
+        let mut workspace = crate::lease::Lease::empty(&memory);
+        let error = task
+            .read_window_with_markers(&mut state, spec, None, None, &mut workspace)
+            .err()
+            .expect("line arrays exceed the pool");
+        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!((state.cursor, state.lines_before), (0, 0));
+        assert!(state.detected_encoding.is_none());
+        assert_eq!(memory.used(), 0);
+
+        let memory = BytePool::new(4 << 20);
+        let base = crate::service::core::text_workspace_bytes(spec.budget);
+        let mut workspace = memory.try_acquire(base).unwrap();
+        let window = task
+            .read_window_with_markers(&mut state, spec, None, None, &mut workspace)
+            .unwrap();
+        assert_eq!(state.cursor, bytes.len() as u64);
+        assert_eq!(state.lines_before, 40_000);
+        assert_eq!(window.newlines, 40_000);
+        assert_eq!(memory.used(), base);
+        drop(window);
+        drop(workspace);
+        assert_eq!(memory.used(), 0);
+        tasks.shutdown();
+    }
+
+    #[test]
     fn auto_encoding_detects_gbk_big5_and_shift_jis_and_honors_explicit_overrides() {
         let (_runtime, tasks, task) = make_finished_task();
 
@@ -1156,7 +1204,13 @@ mod auto_encoding_tests {
 
             let mut state = ReadState::default();
             let win = task
-                .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+                .read_window_with_markers(
+                    &mut state,
+                    auto_spec(16384, false),
+                    None,
+                    None,
+                    &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+                )
                 .unwrap();
             assert_eq!(win.encoding, expected_enc);
             assert!(
@@ -1175,6 +1229,7 @@ mod auto_encoding_tests {
                     auto_spec(16384, false),
                     Some(encoding_rs::UTF_8),
                     None,
+                    &mut crate::lease::Lease::empty(crate::lease::process_pool()),
                 )
                 .unwrap();
             assert_eq!(utf8_win.encoding, encoding_rs::UTF_8);
@@ -1190,6 +1245,7 @@ mod auto_encoding_tests {
                     auto_spec(16384, false),
                     Some(expected_enc),
                     None,
+                    &mut crate::lease::Lease::empty(crate::lease::process_pool()),
                 )
                 .unwrap();
             assert_eq!(explicit_win.encoding, expected_enc);
@@ -1214,7 +1270,13 @@ mod auto_encoding_tests {
         write_test_log(&task, &with_nul, true);
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::UTF_8);
         assert!(!win.auto_detected);
@@ -1231,7 +1293,13 @@ mod auto_encoding_tests {
         write_test_log(&task, &corrupted_utf8, true);
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::UTF_8);
         assert!(!win.auto_detected);
@@ -1242,7 +1310,13 @@ mod auto_encoding_tests {
         write_test_log(&task, &[0xFF, b'D', b'A', b'T', b'A', b'\n'], true);
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::UTF_8);
         assert!(!win.auto_detected);
@@ -1264,7 +1338,13 @@ mod auto_encoding_tests {
         write_test_log(&task, &win1252, true);
         let mut clean_state = ReadState::default();
         let clean_win = task
-            .read_window_with_markers(&mut clean_state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut clean_state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(clean_win.encoding, encoding_rs::WINDOWS_1252);
         assert!(clean_win.auto_detected);
@@ -1276,7 +1356,13 @@ mod auto_encoding_tests {
         write_test_log(&task, &with_c0, true);
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::UTF_8);
         assert!(!win.auto_detected);
@@ -1293,7 +1379,13 @@ mod auto_encoding_tests {
         head_spec.truncate = Truncate::Head;
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, head_spec, None, None)
+            .read_window_with_markers(
+                &mut state,
+                head_spec,
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::UTF_8);
         assert!(!win.auto_detected);
@@ -1311,7 +1403,13 @@ mod auto_encoding_tests {
         write_test_log(&task, &long_line, true);
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(120, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(120, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::UTF_8);
         assert!(!win.auto_detected);
@@ -1330,7 +1428,13 @@ mod auto_encoding_tests {
         write_test_log(&task, &cr_long, true);
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::UTF_8);
         assert!(!win.auto_detected);
@@ -1356,7 +1460,13 @@ mod auto_encoding_tests {
 
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::GBK);
         assert!(win.auto_detected);
@@ -1376,7 +1486,13 @@ mod auto_encoding_tests {
 
         let mut state = ReadState::default();
         let win = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(win.encoding, encoding_rs::GBK);
         assert!(win.auto_detected);
@@ -1398,7 +1514,13 @@ mod auto_encoding_tests {
         log.extend_from_slice(&p1);
         write_test_log(&task, &log, false);
         let w1 = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(w1.encoding, encoding_rs::GBK);
         assert!(w1.auto_detected);
@@ -1412,7 +1534,13 @@ mod auto_encoding_tests {
         log.extend_from_slice(&nihao[..3]);
         write_test_log(&task, &log, false);
         let w2 = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(w2.encoding, encoding_rs::GBK);
         assert!(w2.auto_detected);
@@ -1429,7 +1557,13 @@ mod auto_encoding_tests {
         log.push(b'\n');
         write_test_log(&task, &log, false);
         let w3 = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(w3.encoding, encoding_rs::GBK);
         assert!(w3.auto_detected);
@@ -1438,7 +1572,13 @@ mod auto_encoding_tests {
 
         // Poll 4: empty poll (no new bytes) does not spam auto_detected.
         let w4 = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert!(w4.is_empty());
         assert!(!w4.auto_detected);
@@ -1448,7 +1588,13 @@ mod auto_encoding_tests {
         log.extend_from_slice(b"pure ascii status line\n");
         write_test_log(&task, &log, false);
         let w5 = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(w5.text, "pure ascii status line");
         assert!(!w5.auto_detected);
@@ -1460,7 +1606,13 @@ mod auto_encoding_tests {
         log.extend_from_slice(utf8_switch.as_bytes());
         write_test_log(&task, &log, true);
         let w6 = task
-            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
             .unwrap();
         assert_eq!(w6.encoding, encoding_rs::UTF_8);
         assert!(!w6.auto_detected);

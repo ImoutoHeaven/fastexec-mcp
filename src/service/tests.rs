@@ -345,6 +345,7 @@ async fn cancellation_during_blocking_render_keeps_reader_fresh_and_gate_pinned(
             },
             &mut state.cleaner,
             state.lines_before + 1,
+            u64::MAX,
         );
         builder.push(&bytes[state.cursor as usize..]);
         let window = builder.finish();
@@ -529,5 +530,80 @@ async fn prepare_list_charges_main_pool_first_and_falls_back_to_control_when_ful
     assert_eq!(control.used(), required);
     drop(migrated);
     assert_eq!((tight_main.used(), control.used()), (0, 0));
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn window_line_refusal_is_overload_and_kill_retries_the_control_pool() {
+    let (service, tasks, session) = script_fixture();
+    let ((task, entry, _), _) = crate::codemode::spawn_script(
+        &tasks,
+        crate::codemode::ScriptSpawnArgs {
+            code: "text('\\n'.repeat(140000));".into(),
+            launch: Arc::clone(&session.launch),
+            kill_after_ms: None,
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&service),
+            input_owner: Default::default(),
+        },
+        &session,
+        "abcd".into(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task.done().wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    let reader = entry.reader(Some("abcd")).unwrap();
+    let max_bytes = 4 << 20;
+    let base = text_workspace_bytes(max_bytes);
+    let memory = crate::lease::BytePool::new(base + (2 << 20));
+    let control = crate::lease::BytePool::new(crate::lease::CONTROL_LIMIT);
+    let launch = Arc::new(
+        session
+            .launch
+            .for_session()
+            .with_memory(Arc::clone(&memory))
+            .with_control_memory(Arc::clone(&control)),
+    );
+    let mut ctx = script_ctx(&session);
+    ctx.launch = Some(&launch);
+    let request = serde_json::from_value(json!({
+        "action": "poll", "taskId": reader.handle(&task.id),
+        "waitMs": 0, "maxBytes": max_bytes
+    }))
+    .unwrap();
+    let error = service
+        .exec_core(request, ExecPolicy::AGENT, Consumer::Agent, &mut ctx, None)
+        .await
+        .err()
+        .expect("line arrays exceed the remaining main pool");
+    assert!(
+        matches!(error, ServiceError::Overload(_, Some(_))),
+        "{error:?}"
+    );
+    assert_eq!(reader.read_gate().lock_owned().await.cursor, 0);
+    assert_eq!((memory.used(), control.used()), (0, 0));
+
+    let request = serde_json::from_value(json!({
+        "action": "kill", "taskId": reader.handle(&task.id), "maxBytes": max_bytes
+    }))
+    .unwrap();
+    let PreparedExec::Window(prepared) = service
+        .exec_core(request, ExecPolicy::AGENT, Consumer::Agent, &mut ctx, None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a killed task window");
+    };
+    assert_eq!(prepared.requested_max_bytes, max_bytes);
+    assert_eq!(prepared.view.max_bytes, 64 << 10);
+    assert_eq!(prepared.window.newlines, 140_001);
+    assert!(prepared.window.text.len() <= 64 << 10);
+    assert_eq!(control.used(), text_workspace_bytes(64 << 10));
+    drop(prepared);
+    assert_eq!((memory.used(), control.used()), (0, 0));
+    assert_eq!(reader.read_gate().lock_owned().await.cursor, 0);
     tasks.shutdown();
 }

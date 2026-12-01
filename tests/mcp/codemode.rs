@@ -2778,3 +2778,29 @@ fn codemode_nested_list_preserves_outer_notices_and_kept_child_alerts_after_exit
     );
     server.ok(json!({ "action": "kill", "taskId": child_bare }));
 }
+
+#[test]
+fn eight_parallel_small_exec_results_keep_the_default_four_mib_budget() {
+    let mut server = codemode_server();
+    let result = code_result(
+        &mut server,
+        json!({
+            "code": r#"
+            const results = await Promise.all(Array.from({length: 8}, () => tools.exec({
+                action: "start",
+                command: "printf 'one\\ntwo\\nthree\\nfour\\n'; sleep 0.2",
+                loginShell: false
+            })));
+            for (const result of results) {
+                if (result.exitCode !== 0 || result.truncated || result.output !== "one\ntwo\nthree\nfour") {
+                    throw new Error(JSON.stringify(result));
+                }
+            }
+            return results.length;
+        "#,
+            "waitMs": 30000
+        }),
+    );
+    assert!(code_text(&result).contains("[exited 0]"), "{result}");
+    assert_eq!(body_of(code_text(&result)), "8");
+}

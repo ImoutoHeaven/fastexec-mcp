@@ -9,6 +9,7 @@ mod tests;
 use self::core::{
     PreparedSnapshot, RenderSlot, ScriptReport, metadata_members, metadata_workspace_bytes,
     overload_task_message, resize_metadata_workspace, script_report, text_workspace_bytes,
+    window_read_error,
 };
 use self::core::{ServiceError, TaskMeta};
 use self::schema::{
@@ -786,19 +787,43 @@ impl Service {
             source: "log",
         };
         let initial_seen = state.attachments_seen;
+        let control = Arc::clone(launch.control_memory());
         let staged = (workspace, permit, StagedRead::new(state));
         let pending = tokio::task::spawn_blocking(move || {
             let mut held = staged;
             let start = held.2.state.cursor;
-            let window =
-                reader.read_window_with_markers(&mut held.2.state, spec, explicit_encoding, None);
+            let mut spec = spec;
+            let mut window = reader.read_window_with_markers(
+                &mut held.2.state,
+                spec,
+                explicit_encoding,
+                None,
+                &mut held.0,
+            );
+            if action == Action::Kill
+                && window
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
+            {
+                spec.budget = spec.budget.min(64 << 10);
+                held.0 = Lease::empty(&control);
+                if held.0.try_grow(text_workspace_bytes(spec.budget)) {
+                    window = reader.read_window_with_markers(
+                        &mut held.2.state,
+                        spec,
+                        explicit_encoding,
+                        None,
+                        &mut held.0,
+                    );
+                }
+            }
             let had_new_text = held.2.state.cursor > start;
             let unseen = if window.is_ok() {
                 reader.unseen_attachments(initial_seen)
             } else {
                 Vec::new()
             };
-            (window, unseen, had_new_text, held)
+            (window, unseen, had_new_text, held, spec.budget)
         })
         .await
         .map_err(|error| format!("Internal failure while reading output: {error}."))?;
@@ -806,10 +831,11 @@ impl Service {
         let mut metadata = initial_metadata;
         let window = pending
             .0
-            .map_err(|error| format!("Cannot read the task log: {error}."))?;
+            .map_err(|error| window_read_error(error, launch, &task))?;
         metadata.refresh(&task, launch, action)?;
         let script = script_report(&self.tasks, &task, launch, action)?;
-        let (_, unseen, had_new_text, (workspace, permit, read)) = pending;
+        let (_, unseen, had_new_text, (workspace, permit, read), budget) = pending;
+        view.max_bytes = budget;
         Ok(PreparedExec::Window(Box::new(PreparedWindow {
             workspace,
             permit,
@@ -855,9 +881,15 @@ impl Service {
         let ended = ended.expect("screen applies to start and poll");
         let launch = ctx.launch();
         let initial_metadata = PreparedSnapshot::new(&task, launch, action)?;
-        let screen = task
+        let mut screen = task
             .screen(launch.memory())
             .map_err(|error| task_error(error, &task))?;
+        if !screen
+            ._lease
+            .try_grow(text_workspace_bytes(MIN_BODY_BUDGET))
+        {
+            return Err(PreparedSnapshot::overload(launch, &task));
+        }
         let (reader, until) = (Arc::clone(&task), screen.log_end);
         let staged = (screen, permit, StagedRead::new(state));
         let pending = tokio::task::spawn_blocking(move || {
@@ -877,6 +909,7 @@ impl Service {
                 spec,
                 Some(encoding_rs::UTF_8),
                 Some(until),
+                &mut held.0._lease,
             );
             (window, held)
         })
@@ -885,7 +918,7 @@ impl Service {
         let metadata = initial_metadata;
         let window = pending
             .0
-            .map_err(|error| format!("Cannot read the task log: {error}."))?;
+            .map_err(|error| window_read_error(error, launch, &task))?;
         let (_, (screen, permit, read)) = pending;
         Ok(PreparedExec::Screen(Box::new(PreparedScreen {
             workspace: screen._lease,
@@ -946,7 +979,7 @@ impl Service {
                 ServiceError::Overload(overload_task_message(memory.limit(), &meta), Some(meta))
             })?;
         let staged = (workspace, permit, StagedRead::new(state));
-        let pending = tokio::task::spawn_blocking(move || {
+        let mut pending = tokio::task::spawn_blocking(move || {
             let held = staged;
             let transcript = reader.transcript(&tasks, &held.2.state, &memory);
             (transcript, held)
@@ -988,13 +1021,18 @@ impl Service {
             source: "transcript",
         };
         let logged = Arc::clone(&task);
+        let max_lines = total
+            .saturating_sub(first_line.saturating_sub(1))
+            .saturating_add(1);
+        let line_workspace = WindowBuilder::reserve_lines(spec, max_lines, &mut pending.1.0)
+            .map_err(|error| window_read_error(error, launch, &task))?;
         let descriptions = (
             metadata,
             transcript_path,
             transcript_error,
             transcript_warnings,
         );
-        let staged = (transcript, pending.1);
+        let staged = (transcript, line_workspace, pending.1);
         let pending = tokio::task::spawn_blocking(move || {
             let mut held = staged;
             fn read_into(
@@ -1015,19 +1053,23 @@ impl Service {
                 }
                 Ok(())
             }
-            let mut cleaner = Cleaner::default();
-            let mut builder = WindowBuilder::new(spec, &mut cleaner, held.0.first_line);
-            let window = match read_into(&held.0.path, held.0.start, held.0.bytes, &mut builder) {
-                Err(_) if logged.evicted() => Err(EVICTED_TRANSCRIPT.to_string()),
-                Err(error) => Err(format!("Cannot read the transcript file: {error}.")),
-                Ok(()) => {
-                    builder.push(held.0.pending.as_bytes());
-                    held.1.2.state.shown = (held.0.bytes, held.0.lines);
-                    Ok(builder.finish())
+            let window = {
+                let mut cleaner = Cleaner::default();
+                let mut builder =
+                    WindowBuilder::new(spec, &mut cleaner, held.0.first_line, max_lines);
+                match read_into(&held.0.path, held.0.start, held.0.bytes, &mut builder) {
+                    Err(_) if logged.evicted() => Err(EVICTED_TRANSCRIPT.to_string()),
+                    Err(error) => Err(format!("Cannot read the transcript file: {error}.")),
+                    Ok(()) => {
+                        builder.push(held.0.pending.as_bytes());
+                        held.2.2.state.shown = (held.0.bytes, held.0.lines);
+                        Ok(builder.finish())
+                    }
                 }
             };
-            let (transcript, staged) = held;
+            let (transcript, line_workspace, staged) = held;
             drop(transcript);
+            drop(line_workspace);
             (window, staged)
         })
         .await

@@ -528,11 +528,58 @@ pub struct WindowBuilder<'a> {
 }
 
 impl<'a> WindowBuilder<'a> {
-    /// `first_line` is the log line number at which the byte range starts.
-    pub fn new(spec: WindowSpec, cleaner: &'a mut Cleaner, first_line: u64) -> Self {
+    fn line_capacity(spec: WindowSpec, max_lines: u64) -> usize {
+        usize::try_from(max_lines)
+            .unwrap_or(usize::MAX)
+            .min(spec.budget.saturating_add(1))
+    }
+
+    /// Holds both candidate arrays until decoding and assembly finish. Text buffers use the
+    /// caller's separate workspace; the line count comes from the frozen input range.
+    pub fn reserve_lines(
+        spec: WindowSpec,
+        max_lines: u64,
+        workspace: &mut Lease,
+    ) -> std::io::Result<Lease> {
+        let arrays = if spec.truncate == Truncate::Head {
+            1
+        } else {
+            2
+        };
+        let bytes = Self::line_capacity(spec, max_lines)
+            .checked_mul(std::mem::size_of::<Candidate>())
+            .and_then(|bytes| bytes.checked_mul(arrays));
+        let bytes = bytes
+            .filter(|&bytes| workspace.try_grow(bytes))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "output line workspace is full",
+                )
+            })?;
+        Ok(workspace.split_off(bytes))
+    }
+
+    /// `first_line` is the starting log line; `max_lines` bounds lines in the frozen input.
+    pub fn new(
+        spec: WindowSpec,
+        cleaner: &'a mut Cleaner,
+        first_line: u64,
+        max_lines: u64,
+    ) -> Self {
         if !spec.include_markers {
             debug_assert_ne!(spec.truncate, Truncate::HeadTail);
         }
+        let capacity = Self::line_capacity(spec, max_lines);
+        let tail_capacity = if spec.truncate == Truncate::Head {
+            0
+        } else {
+            capacity
+        };
+        let head = Vec::with_capacity(capacity);
+        let tail = VecDeque::with_capacity(tail_capacity);
+        debug_assert_eq!(head.capacity(), capacity);
+        debug_assert_eq!(tail.capacity(), tail_capacity);
         Self {
             spec,
             cleaner,
@@ -545,10 +592,10 @@ impl<'a> WindowBuilder<'a> {
             decoded: None,
             trailing_spaces: 0,
             line_started: false,
-            head: Vec::new(),
+            head,
             head_bytes: 0,
             head_open: true,
-            tail: VecDeque::new(),
+            tail,
             tail_bytes: 0,
             bad_lines: 0,
             has_c1_controls: false,
@@ -688,6 +735,7 @@ impl<'a> WindowBuilder<'a> {
                 let cost = cand.prefix.len().saturating_add(separator);
                 if self.head_bytes.saturating_add(cost) <= total {
                     self.head_bytes += cost;
+                    debug_assert!(self.head.len() < self.head.capacity());
                     self.head.push(cand);
                     return;
                 }
@@ -695,6 +743,7 @@ impl<'a> WindowBuilder<'a> {
             self.head_open = false;
             if self.head.is_empty() {
                 self.head_bytes = cand.prefix.len().saturating_add(separator);
+                debug_assert!(self.head.len() < self.head.capacity());
                 self.head.push(cand);
                 return;
             }
@@ -705,6 +754,7 @@ impl<'a> WindowBuilder<'a> {
         if cand.dropped > 0 {
             self.tail.clear();
             self.tail_bytes = cand.prefix.len().saturating_add(separator);
+            debug_assert!(self.tail.len() < self.tail.capacity());
             self.tail.push_back(cand);
             return;
         }
@@ -713,12 +763,13 @@ impl<'a> WindowBuilder<'a> {
             self.tail_bytes = 0;
         }
         let cost = cand.prefix.len().saturating_add(separator);
-        self.tail_bytes = self.tail_bytes.saturating_add(cost);
-        self.tail.push_back(cand);
-        while self.tail.len() > 1 && self.tail_bytes > total {
-            let dropped = self.tail.pop_front().expect("tail has multiple items");
+        while !self.tail.is_empty() && self.tail_bytes.saturating_add(cost) > total {
+            let dropped = self.tail.pop_front().expect("tail is nonempty");
             self.tail_bytes -= dropped.prefix.len().saturating_add(separator);
         }
+        self.tail_bytes = self.tail_bytes.saturating_add(cost);
+        debug_assert!(self.tail.len() < self.tail.capacity());
+        self.tail.push_back(cand);
     }
 
     pub fn finish(mut self) -> Window {
@@ -760,12 +811,7 @@ impl<'a> WindowBuilder<'a> {
             return (String::new(), 0, None);
         }
         if self.head_open {
-            let text = self
-                .head
-                .iter()
-                .map(|cand| cand.prefix.as_str())
-                .collect::<Vec<_>>()
-                .join(separator);
+            let text = join_lines(self.head.iter().map(|cand| cand.prefix.as_str()), separator);
             return (text, 0, None);
         }
         let first_num = self.head[0].first;
@@ -803,12 +849,7 @@ impl<'a> WindowBuilder<'a> {
                 }
                 return (text, 1, Some((first.last + 1, last_num)));
             }
-            let text = self
-                .head
-                .iter()
-                .map(|cand| cand.prefix.as_str())
-                .collect::<Vec<_>>()
-                .join(separator);
+            let text = join_lines(self.head.iter().map(|cand| cand.prefix.as_str()), separator);
             return (
                 text,
                 0,
@@ -821,15 +862,14 @@ impl<'a> WindowBuilder<'a> {
 
         // Suffix lines after line 0, ordered from the last line backwards.
         let contiguous = self.head.len() as u64 + self.tail.len() as u64 == self.total_lines;
-        let mut suffix_rev: Vec<&Candidate> = self.tail.iter().rev().collect();
-        if contiguous && self.head.len() > 1 {
-            suffix_rev.extend(self.head[1..].iter().rev());
-        }
+        let suffix_head = if contiguous { &self.head[1..] } else { &[] };
+        let suffix_len = self.tail.len() + suffix_head.len();
+        let suffix_rev = self.tail.iter().rev().chain(suffix_head.iter().rev());
 
         if self.spec.truncate == Truncate::Tail {
             let mut tail_used = 0usize;
             let mut t = 0usize;
-            for cand in suffix_rev.iter().copied() {
+            for cand in suffix_rev.clone() {
                 let next_used = tail_used + cand.prefix.len() + separator.len();
                 if cand.dropped > 0 || next_used > budget.saturating_add(separator.len()) {
                     break;
@@ -838,15 +878,18 @@ impl<'a> WindowBuilder<'a> {
                 t += 1;
             }
             if t > 0 {
-                let text = suffix_rev[..t]
-                    .iter()
-                    .rev()
-                    .map(|cand| cand.prefix.as_str())
-                    .collect::<Vec<_>>()
-                    .join(separator);
-                return (text, 0, Some((first_num, suffix_rev[t - 1].first - 1)));
+                let text = join_lines(
+                    suffix_rev
+                        .clone()
+                        .rev()
+                        .skip(suffix_len - t)
+                        .map(|cand| cand.prefix.as_str()),
+                    separator,
+                );
+                let first = suffix_rev.clone().nth(t - 1).expect("selected tail exists");
+                return (text, 0, Some((first_num, first.first - 1)));
             }
-            let last = suffix_rev[0];
+            let last = suffix_rev.clone().next().expect("overflow has a suffix");
             let mut text = last.prefix.clone();
             if self.spec.include_markers {
                 cut_line_to_budget(&mut text, budget, last.dropped);
@@ -875,38 +918,48 @@ impl<'a> WindowBuilder<'a> {
             return fallback_all();
         }
 
-        let mut tail_kept: Vec<String> = Vec::new();
+        let mut tail_count = 0usize;
         let mut tail_used = 0usize;
-        let mut tail_cuts = 0u64;
-        for cand in suffix_rev.iter().copied() {
+        for cand in suffix_rev.clone() {
             if cand.dropped > 0 {
                 break;
             }
             let cost = cand.prefix.len() + 1;
             if tail_used + cost <= tail_budget {
                 tail_used += cost;
-                tail_kept.push(cand.prefix.clone());
+                tail_count += 1;
             } else {
                 break;
             }
         }
-        tail_kept.reverse();
-        if tail_kept.is_empty() {
-            let last_cand = suffix_rev[0];
+        let mut cut_tail = None;
+        if tail_count == 0 {
+            let last_cand = suffix_rev.clone().next().expect("overflow has a suffix");
             let mut last_text = last_cand.prefix.clone();
             cut_line_to_budget(&mut last_text, tail_budget - 1, last_cand.dropped);
             if !last_text.is_empty() {
                 tail_used = last_text.len() + 1;
-                tail_kept.push(last_text);
-                tail_cuts = 1;
+                cut_tail = Some(last_text);
             }
         }
-
-        let first_tail_num = tail_kept
-            .len()
-            .checked_sub(1)
-            .map_or(last_num + 1, |index| suffix_rev[index].first);
-        let before_tail = self.total_lines as usize - tail_kept.len();
+        let tail_cuts = u64::from(cut_tail.is_some());
+        let kept_count = tail_count + usize::from(cut_tail.is_some());
+        let tail_lines = || {
+            suffix_rev
+                .clone()
+                .rev()
+                .skip(suffix_len - tail_count)
+                .map(|cand| cand.prefix.as_str())
+                .chain(cut_tail.iter().map(String::as_str))
+        };
+        let first_tail_num = kept_count.checked_sub(1).map_or(last_num + 1, |index| {
+            suffix_rev
+                .clone()
+                .nth(index)
+                .expect("selected tail exists")
+                .first
+        });
+        let before_tail = self.total_lines as usize - kept_count;
         let mut head_used = 0usize;
         let mut h = 0usize;
         for cand in self.head.iter().take(before_tail) {
@@ -930,38 +983,52 @@ impl<'a> WindowBuilder<'a> {
         }
 
         if h == before_tail {
-            let mut lines: Vec<&str> = self.head[..h].iter().map(|c| c.prefix.as_str()).collect();
-            lines.extend(tail_kept.iter().map(String::as_str));
-            return (lines.join("\n"), tail_cuts, None);
+            return (
+                join_lines(
+                    self.head[..h]
+                        .iter()
+                        .map(|c| c.prefix.as_str())
+                        .chain(tail_lines()),
+                    "\n",
+                ),
+                tail_cuts,
+                None,
+            );
         }
         if h > 0 {
             let omitted = (self.head[h - 1].last + 1, first_tail_num - 1);
             let marker = format_marker(source, omitted.0, omitted.1);
-            let mut lines: Vec<&str> = self.head[..h].iter().map(|c| c.prefix.as_str()).collect();
-            lines.push(&marker);
-            lines.extend(tail_kept.iter().map(String::as_str));
-            return (lines.join("\n"), tail_cuts, Some(omitted));
+            return (
+                join_lines(
+                    self.head[..h]
+                        .iter()
+                        .map(|c| c.prefix.as_str())
+                        .chain(std::iter::once(marker.as_str()))
+                        .chain(tail_lines()),
+                    "\n",
+                ),
+                tail_cuts,
+                Some(omitted),
+            );
         }
 
-        if before_tail == 1 && !tail_kept.is_empty() {
+        if before_tail == 1 && kept_count > 0 {
             let avail = budget.saturating_sub(tail_used);
             if avail > 0 {
                 let mut line0 = self.head[0].prefix.clone();
                 cut_line_to_budget(&mut line0, avail, self.head[0].dropped);
                 if !line0.is_empty() {
-                    let mut lines = Vec::with_capacity(1 + tail_kept.len());
-                    lines.push(line0.as_str());
-                    lines.extend(tail_kept.iter().map(String::as_str));
-                    return (lines.join("\n"), 1 + tail_cuts, None);
+                    return (
+                        join_lines(std::iter::once(line0.as_str()).chain(tail_lines()), "\n"),
+                        1 + tail_cuts,
+                        None,
+                    );
                 }
             }
             let marker = format_marker(source, first_num, self.head[0].last);
             if marker.len() + tail_used <= budget {
-                let mut lines = Vec::with_capacity(1 + tail_kept.len());
-                lines.push(marker.as_str());
-                lines.extend(tail_kept.iter().map(String::as_str));
                 return (
-                    lines.join("\n"),
+                    join_lines(std::iter::once(marker.as_str()).chain(tail_lines()), "\n"),
                     tail_cuts,
                     Some((first_num, self.head[0].last)),
                 );
@@ -976,23 +1043,46 @@ impl<'a> WindowBuilder<'a> {
             let mut line0 = self.head[0].prefix.clone();
             cut_line_to_budget(&mut line0, avail, self.head[0].dropped);
             if !line0.is_empty() {
-                let mut lines = Vec::with_capacity(2 + tail_kept.len());
-                lines.push(line0.as_str());
-                lines.push(marker.as_str());
-                lines.extend(tail_kept.iter().map(String::as_str));
-                return (lines.join("\n"), 1 + tail_cuts, Some(omitted));
+                return (
+                    join_lines(
+                        [line0.as_str(), marker.as_str()]
+                            .into_iter()
+                            .chain(tail_lines()),
+                        "\n",
+                    ),
+                    1 + tail_cuts,
+                    Some(omitted),
+                );
             }
         }
         let omitted_all = (first_num, first_tail_num - 1);
         let marker_all = format_marker(source, omitted_all.0, omitted_all.1);
-        if !tail_kept.is_empty() && marker_all.len() + tail_used <= budget {
-            let mut lines = Vec::with_capacity(1 + tail_kept.len());
-            lines.push(marker_all.as_str());
-            lines.extend(tail_kept.iter().map(String::as_str));
-            return (lines.join("\n"), tail_cuts, Some(omitted_all));
+        if kept_count > 0 && marker_all.len() + tail_used <= budget {
+            return (
+                join_lines(
+                    std::iter::once(marker_all.as_str()).chain(tail_lines()),
+                    "\n",
+                ),
+                tail_cuts,
+                Some(omitted_all),
+            );
         }
         fallback_all()
     }
+}
+
+fn join_lines<'a>(lines: impl Iterator<Item = &'a str> + Clone, separator: &str) -> String {
+    let (bytes, count) = lines.clone().fold((0, 0usize), |(bytes, count), line| {
+        (bytes + line.len(), count + 1)
+    });
+    let mut text = String::with_capacity(bytes + separator.len() * count.saturating_sub(1));
+    for (index, line) in lines.enumerate() {
+        if index > 0 {
+            text.push_str(separator);
+        }
+        text.push_str(line);
+    }
+    text
 }
 
 /// A byte count for a note: `64 KiB`, or `999 bytes` below a kibibyte.
@@ -1232,7 +1322,7 @@ mod tests {
             encoding: encoding_rs::UTF_8,
             source: "log",
         };
-        let mut builder = WindowBuilder::new(spec, &mut cleaner, 1);
+        let mut builder = WindowBuilder::new(spec, &mut cleaner, 1, u64::MAX);
         for chunk in chunks {
             builder.push(chunk);
         }
@@ -1253,7 +1343,7 @@ mod tests {
                 encoding: encoding_rs::UTF_8,
                 source: "log",
             };
-            let mut builder = WindowBuilder::new(spec, &mut cleaner, 1);
+            let mut builder = WindowBuilder::new(spec, &mut cleaner, 1, u64::MAX);
             for line in [
                 format!("x{}\n", " ".repeat(1024)),
                 format!("{}\n", "y".repeat(1024)),
@@ -1302,6 +1392,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn window_line_reservation_covers_fixed_capacities_and_control_budget() {
+        for truncate in [Truncate::Head, Truncate::Tail, Truncate::HeadTail] {
+            let spec = WindowSpec {
+                truncate,
+                budget: 64 << 10,
+                raw: false,
+                clean: true,
+                keep_nul: false,
+                include_markers: true,
+                encoding: encoding_rs::UTF_8,
+                source: "log",
+            };
+            let memory = BytePool::new(crate::lease::CONTROL_LIMIT);
+            let bytes = crate::service::core::text_workspace_bytes(spec.budget);
+            let mut workspace = memory.try_acquire(bytes).unwrap();
+            let lines = 150_000;
+            let slots = WindowBuilder::reserve_lines(spec, lines, &mut workspace).unwrap();
+            let mut cleaner = Cleaner::default();
+            let mut builder = WindowBuilder::new(spec, &mut cleaner, 1, lines);
+            let capacities = (builder.head.capacity(), builder.tail.capacity());
+            assert_eq!(
+                slots.bytes(),
+                (capacities.0 + capacities.1) * std::mem::size_of::<Candidate>()
+            );
+            for _ in 0..lines {
+                builder.push(b"\n");
+            }
+            assert_eq!(
+                (builder.head.capacity(), builder.tail.capacity()),
+                capacities
+            );
+            assert_eq!(builder.total_lines, lines);
+            let window = builder.finish();
+            assert!(window.text.len() <= spec.budget);
+            assert!(window.omitted.is_some());
+            drop(slots);
+            assert_eq!(memory.used(), bytes);
+            drop(window);
+            drop(workspace);
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
+    fn window_line_reservations_preserve_eight_small_default_program_reads() {
+        let memory = BytePool::new(crate::lease::DEFAULT_LIMIT);
+        let spec = WindowSpec {
+            truncate: Truncate::Head,
+            budget: 4 << 20,
+            raw: false,
+            clean: true,
+            keep_nul: true,
+            include_markers: false,
+            encoding: encoding_rs::UTF_8,
+            source: "log",
+        };
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let mut workspace = memory
+                .try_acquire(crate::service::core::text_workspace_bytes(spec.budget))
+                .unwrap();
+            let slots = WindowBuilder::reserve_lines(spec, 5, &mut workspace).unwrap();
+            let mut cleaner = Cleaner::default();
+            let mut builder = WindowBuilder::new(spec, &mut cleaner, 1, 5);
+            assert_eq!(builder.head.capacity(), 5);
+            assert_eq!(builder.tail.capacity(), 0);
+            builder.push(b"one\ntwo\nthree\nfour\n");
+            let window = builder.finish();
+            assert_eq!(window.text, "one\ntwo\nthree\nfour");
+            held.push((window, slots, workspace));
+        }
+        assert!(memory.used() < crate::lease::DEFAULT_LIMIT);
+        drop(held);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
@@ -1370,10 +1537,10 @@ mod tests {
             encoding: encoding_rs::UTF_8,
             source: "log",
         };
-        let mut first = WindowBuilder::new(spec(true), &mut cleaner, 1);
+        let mut first = WindowBuilder::new(spec(true), &mut cleaner, 1, u64::MAX);
         first.push(b"x\x1b[");
         first.finish();
-        let mut second = WindowBuilder::new(spec(false), &mut cleaner, 1);
+        let mut second = WindowBuilder::new(spec(false), &mut cleaner, 1, u64::MAX);
         second.push(b"31mRED\n");
         assert_eq!(second.finish().text, "RED");
     }
@@ -1391,22 +1558,22 @@ mod tests {
             encoding: encoding_rs::UTF_8,
             source: "log",
         };
-        let mut first = WindowBuilder::new(spec(false), &mut cleaner, 1);
+        let mut first = WindowBuilder::new(spec(false), &mut cleaner, 1, u64::MAX);
         first.push(b"first\r");
         assert_eq!(first.finish().text, "first");
-        let mut raw = WindowBuilder::new(spec(true), &mut cleaner, 1);
+        let mut raw = WindowBuilder::new(spec(true), &mut cleaner, 1, u64::MAX);
         raw.push(b"RAW\n");
         assert_eq!(raw.finish().text, "RAW");
-        let mut last = WindowBuilder::new(spec(false), &mut cleaner, 2);
+        let mut last = WindowBuilder::new(spec(false), &mut cleaner, 2, u64::MAX);
         last.push(b"\nnext\n");
         let out = last.finish();
         assert_eq!(out.text, "\nnext");
         assert_eq!(out.newlines, 2);
 
-        let mut raw = WindowBuilder::new(spec(true), &mut cleaner, 4);
+        let mut raw = WindowBuilder::new(spec(true), &mut cleaner, 4, u64::MAX);
         raw.push(b"raw\r");
         assert_eq!(raw.finish().text, "raw\r");
-        let mut last = WindowBuilder::new(spec(false), &mut cleaner, 4);
+        let mut last = WindowBuilder::new(spec(false), &mut cleaner, 4, u64::MAX);
         last.push(b"\nnext\n");
         let out = last.finish();
         assert_eq!(out.text, "next");
@@ -1431,6 +1598,7 @@ mod tests {
                 },
                 &mut cleaner,
                 1,
+                u64::MAX,
             );
             builder.push(sample);
             let out = builder.finish();
@@ -1478,10 +1646,10 @@ mod tests {
             encoding: encoding_rs::UTF_8,
             source: "log",
         };
-        let mut first = WindowBuilder::new(spec(), &mut cleaner, 1);
+        let mut first = WindowBuilder::new(spec(), &mut cleaner, 1, u64::MAX);
         first.push(b"Password:\r");
         assert_eq!(first.finish().text, "Password:");
-        let mut second = WindowBuilder::new(spec(), &mut cleaner, 1);
+        let mut second = WindowBuilder::new(spec(), &mut cleaner, 1, u64::MAX);
         second.push(b"\nnext\n");
         let out = second.finish();
         assert_eq!(out.text, "next");
@@ -1502,10 +1670,10 @@ mod tests {
         };
         let mut cleaner = Cleaner::default();
         for prefix in [b"partial".as_slice(), b"partial\r"] {
-            let mut first = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 1);
+            let mut first = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 1, u64::MAX);
             first.push(prefix);
             assert_eq!(first.finish().text, "partial");
-            let mut second = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 1);
+            let mut second = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 1, u64::MAX);
             second.push(b"\n\n");
             second.push(&[b'x'; 175]);
             second.push(b"\ndropped\n");
@@ -1522,18 +1690,18 @@ mod tests {
             (Truncate::Tail, (1, 4)),
             (Truncate::HeadTail, (2, 4)),
         ] {
-            let mut builder = WindowBuilder::new(spec(truncate), &mut cleaner, 1);
+            let mut builder = WindowBuilder::new(spec(truncate), &mut cleaner, 1, u64::MAX);
             builder.push(body.as_bytes());
             let result = builder.finish();
             assert_eq!(result.newlines, 5);
             assert_eq!(result.omitted, Some(omitted), "{:?}", result.text);
         }
-        let mut inside = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 1);
+        let mut inside = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 1, u64::MAX);
         inside.push(b"\x1b]title\nmore\n");
         let hidden = inside.finish();
         assert!(hidden.is_empty());
         assert_eq!(hidden.newlines, 2);
-        let mut next = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 3);
+        let mut next = WindowBuilder::new(spec(Truncate::Head), &mut cleaner, 3, u64::MAX);
         next.push(b"title\x07A\n");
         next.push(&[b'x'; 200]);
         assert_eq!(next.finish().omitted, Some((4, 4)));
@@ -1804,7 +1972,7 @@ mod tests {
                     encoding: encoding_rs::UTF_8,
                     source: "log",
                 };
-                let mut window = WindowBuilder::new(spec, &mut cleaner, 1);
+                let mut window = WindowBuilder::new(spec, &mut cleaner, 1, u64::MAX);
                 window.push(prefix);
                 assert!(!window.finish().is_empty());
                 let mut matcher = regex_matcher(&[], &[r"^$"], encoding_rs::UTF_8, Some(cleaner));
@@ -2174,6 +2342,7 @@ mod tests {
                 },
                 &mut cleaner,
                 1,
+                u64::MAX,
             );
             window.push(input);
             window.finish()
@@ -2242,6 +2411,7 @@ mod tests {
             },
             &mut cleaner,
             1,
+            u64::MAX,
         );
         small.push(format!("{}🦀\n", "a".repeat(24)).as_bytes());
         let small_out = small.finish();
@@ -2262,7 +2432,7 @@ mod tests {
             encoding: encoding_rs::UTF_8,
             source: "log",
         };
-        let mut builder = WindowBuilder::new(spec, &mut cleaner, 1);
+        let mut builder = WindowBuilder::new(spec, &mut cleaner, 1, u64::MAX);
         builder.push(input);
         builder.finish()
     }
@@ -2402,8 +2572,12 @@ mod tests {
         for mode in [Truncate::Head, Truncate::Tail] {
             for input in &samples {
                 let mut cleaner = Cleaner::default();
-                let mut builder =
-                    WindowBuilder::new(raw_program_spec(mode, input.len()), &mut cleaner, 1);
+                let mut builder = WindowBuilder::new(
+                    raw_program_spec(mode, input.len()),
+                    &mut cleaner,
+                    1,
+                    u64::MAX,
+                );
                 for chunk in input.chunks(7) {
                     builder.push(chunk);
                 }
@@ -2455,7 +2629,7 @@ mod tests {
             ] {
                 let mut cleaner = Cleaner::default();
                 let mut builder =
-                    WindowBuilder::new(raw_program_spec(mode, budget), &mut cleaner, 1);
+                    WindowBuilder::new(raw_program_spec(mode, budget), &mut cleaner, 1, u64::MAX);
                 builder.push(input.as_bytes());
                 let out = builder.finish();
                 assert_eq!(out.text, expected, "{mode:?}, {input:?}, {budget}");
@@ -2491,7 +2665,7 @@ mod tests {
             for &(raw, input, expected) in *sequence {
                 let mut spec = raw_program_spec(Truncate::Head, 100);
                 spec.raw = raw;
-                let mut builder = WindowBuilder::new(spec, &mut cleaner, first_line);
+                let mut builder = WindowBuilder::new(spec, &mut cleaner, first_line, u64::MAX);
                 builder.push(input);
                 let out = builder.finish();
                 assert_eq!(out.text, expected, "raw={raw}, input={input:?}");
