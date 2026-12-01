@@ -270,7 +270,8 @@ Ends the wait early when any condition holds (`waitEndedBy` reports
   limits) matched within unseen lines (64 KiB line cap; unterminated partial
   lines use a zero-allocation `'\0'`/`'a'` 2-probe end-bound check so `$` and
   `\b` never falsely fire across chunk splits while prompts without `\n` match
-  immediately).
+  immediately). A later LF that only terminates an already delivered partial
+  line does not count as a new empty line.
 - `screenContains`, `screenAppears`, `screenAppearsMatches`, `screenGone` (UTF-8
   PTY only): match against the live screen at the task's size (`screenAppears`,
   `screenAppearsMatches`, and `screenGone` compare against the screen captured
@@ -854,11 +855,23 @@ children, and dropped fragments stay unreported. The
 final result owns its payload, and daemon callers reserve only their IPC
 encoding while checking the eventual MCP envelope ceiling.
 
-Text windows reserve their working peak before entering a blocking reader. Retained
-line prefixes release unused capacity after truncation and terminal padding removal;
-legacy encoding boundary checks stream through fixed buffers. The text workspace
-travels with blocking read and attachment workers, including after cancellation.
-The completed result retains a smaller owner for its text payload.
+Text windows reserve their text and decoder workspace before entering a blocking
+reader. Before allocating candidate arrays, each read also reserves line slots from
+its frozen log or transcript line count: `min(L, B + 1) * size_of::<Candidate>()`
+per array, with one array for head-only output and two otherwise. `L` includes a
+possible partial line and `B` is the body budget. Each builder allocates its arrays
+once at that capacity; tail eviction happens before insertion, and assembly borrows retained
+lines without making another vector of line copies. Small outputs therefore do not
+reserve metadata for every line a 4 MiB window could theoretically contain.
+
+Retained line prefixes release unused capacity after truncation and terminal padding
+removal; legacy encoding boundary checks stream through fixed buffers. Temporary
+line leases last until the candidate arrays have been dropped, including read-error
+paths. Text workspace travels with blocking read and attachment workers, including
+after cancellation. Screen diagnostics and transcript reads use the same admission
+rule. A kill retries a window of at most 64 KiB from the control pool when line-slot
+admission in the main pool fails. The completed result retains a smaller owner for
+its text payload.
 
 Output matching reserves its whole application workspace in `wait::mark`, before
 a poll resizes the terminal or sends input. With scan size `C = 64 KiB`, longest
@@ -1859,11 +1872,14 @@ event types, each supporting `delivery: ["push", "poll"]`:
 
 ### Ring buffer, polling, and streaming
 
-Each `Service` owns a bounded in-memory `EventBus` (`src/events.rs`) capped at
-`DEFAULT_MAX_EVENTS = 4096` records and `DEFAULT_MAX_BYTES = 8 MiB`
-(`8,388,608` bytes). Enqueuing a new event evicts the oldest records until both
-bounds hold and removes evicted `(source, eventId)` keys from the deduplication
-map.
+Each `Service` owns an `EventBus` (`src/events.rs`) whose ring is capped at
+`DEFAULT_MAX_EVENTS = 4096` retained records and `DEFAULT_MAX_BYTES = 8 MiB`
+(`8,388,608` bytes) of charged record storage. That charge includes owned JSON
+string capacities, array slots, and object nodes as well as record metadata;
+it is separate from the 64 KiB serialized external-event limit. Enqueuing a
+new event evicts the oldest records until both bounds hold and removes evicted
+`(source, eventId)` keys from the deduplication map. Poll and stream projections
+reserve their owned copies before cloning and keep that budget until release.
 
 - `events/poll`: accepts `{ name, arguments?, cursor?, maxAgeMs?, maxEvents? }`,
   caps returned items at `MAX_POLL_EVENTS = 64`, and returns `{ resultType:
@@ -2036,7 +2052,9 @@ MIME detection reuses `media::detect_path` with minimal `.zip` and `.wasm`
 magic checks. Runtime `resources/read` lookups match only indexed URIs, acquire
 a permit from `read_permits` (`MAX_SKILL_READ_WORKERS = 8`), and run the
 `DirFd` read and raw-byte `sha256:` check in `spawn_blocking`, returning
-`-32603` on size or digest mismatch.
+`-32603` on size or digest mismatch. The resource buffer keeps its cataloged
+length; a one-byte stack probe detects appended content without growing the
+leased buffer.
 
 ### Protocol isolation and response lease backpressure (`src/mcp.rs`, `src/http.rs`, `src/cli/stdio.rs`)
 
@@ -2057,11 +2075,14 @@ entries and asserts `rmcp::model::validate_skills` once at startup in
   `Mcp-Session-Id` is absent and `MCP-Protocol-Version` is missing or
   `< "2026-07-28"`, preserving all native HTTP status codes (`403`, `405`,
   `406`, `404`, `400`, `-32020`).
-- Main-pool response leases: `Server::deliver_skill_response` measures the
-  outbound frame and grows the staging lease exclusively from the `1 GiB` main
-  `BytePool` (returning `-32603` when full without touching the `8 MiB` control
-  reserve). Stdio registers `(staging, outbound)` in `RequestLeases` by request
-  ID. HTTP bridges `HttpResponseLease` across `rmcp`'s `tokio::spawn` via
+- Main-pool response leases: skill listing, lookup, and directory reads reserve
+  the selected entries and their owned metadata before projecting a response.
+  `Server::deliver_skill_response` measures the outbound frame and grows that
+  staging lease exclusively from the `1 GiB` main `BytePool` (returning `-32603`
+  when full without touching the `8 MiB` control reserve). Stdio registers `(staging, outbound)` in `RequestLeases` by request
+  ID and retains the staging budget through encoding. A refused registration
+  returns its owners so the response is dropped before the budget is released.
+  HTTP bridges `HttpResponseLease` across `rmcp`'s `tokio::spawn` via
   `Parts.extensions` into `LeaseBody`, which slices large single-frame bodies
   into `16 KiB` chunks so Hyper holds `daemon.memory` while a slow client
   stalls and releases it immediately in `LeaseBody::drop` (or via
