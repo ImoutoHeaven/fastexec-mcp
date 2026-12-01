@@ -295,7 +295,11 @@ impl Service {
         let state = read_gate(&reader, &ctx.cancel).await?;
         let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
             .map_err(|error| task_error(error, &task))?;
-        let encoding = view.encoding.unwrap_or(task.encoding);
+        let encoding = view
+            .encoding
+            .or(task.encoding)
+            .or(state.detected_encoding)
+            .unwrap_or(encoding_rs::UTF_8);
         let ended = wait::wait(
             &task,
             wait_duration,
@@ -397,7 +401,7 @@ impl Service {
                     keep: flag(request.keep_tree),
                     input: request.input,
                     eof: request.eof,
-                    encoding: view.encoding.unwrap_or(encoding_rs::UTF_8),
+                    encoding: view.encoding,
                     kill_after_ms: request.kill_after_ms,
                     owner: session.label.clone(),
                     started_by: ctx.call_id.map(|id| (session.id.clone(), id)),
@@ -457,7 +461,7 @@ impl Service {
                     )));
                 }
                 if let Some(name) = view.screen.then_some("screen").or(watches_screen)
-                    && task.encoding != encoding_rs::UTF_8
+                    && task.encoding.is_some_and(|e| e != encoding_rs::UTF_8)
                 {
                     return Err(ServiceError::Validation(format!(
                         "{name} needs UTF-8 output; this task was started with an encoding."
@@ -572,7 +576,11 @@ impl Service {
                 let wait = policy
                     .resolve_wait_ms(request.wait_ms, when.is_some(), interacts)
                     .map(Duration::from_millis);
-                let encoding = view.encoding.unwrap_or(task.encoding);
+                let encoding = view
+                    .encoding
+                    .or(task.encoding)
+                    .or(state.detected_encoding)
+                    .unwrap_or(encoding_rs::UTF_8);
                 let ended = wait::wait(
                     &task,
                     wait,
@@ -673,7 +681,7 @@ impl Service {
                             .into(),
                     ));
                 }
-                if task.encoding != encoding_rs::UTF_8 {
+                if task.encoding.is_some_and(|e| e != encoding_rs::UTF_8) {
                     return Err(ServiceError::Validation(
                         "transcript needs UTF-8 output; this task was started with an encoding."
                             .into(),
@@ -764,7 +772,8 @@ impl Service {
                 };
                 ServiceError::Overload(overload_task_message(pool.limit(), &meta), Some(meta))
             })?;
-        let encoding = view.encoding.unwrap_or(task.encoding);
+        let explicit_encoding = view.encoding.or(task.encoding);
+        let encoding = explicit_encoding.unwrap_or(encoding_rs::UTF_8);
         let initial_metadata = PreparedSnapshot::new(&task, launch, action)?;
         let spec = WindowSpec {
             truncate: view.truncate,
@@ -781,7 +790,8 @@ impl Service {
         let pending = tokio::task::spawn_blocking(move || {
             let mut held = staged;
             let start = held.2.state.cursor;
-            let window = reader.read_window_with_markers(&mut held.2.state, spec, None);
+            let window =
+                reader.read_window_with_markers(&mut held.2.state, spec, explicit_encoding, None);
             let had_new_text = held.2.state.cursor > start;
             let unseen = if window.is_ok() {
                 reader.unseen_attachments(initial_seen)
@@ -859,10 +869,15 @@ impl Service {
                 clean: true,
                 keep_nul: false,
                 include_markers: true,
-                encoding: reader.encoding,
+                encoding: encoding_rs::UTF_8,
                 source: "log",
             };
-            let window = reader.read_window_with_markers(&mut held.2.state, spec, Some(until));
+            let window = reader.read_window_with_markers(
+                &mut held.2.state,
+                spec,
+                Some(encoding_rs::UTF_8),
+                Some(until),
+            );
             (window, held)
         })
         .await

@@ -564,3 +564,208 @@ fn p0_1_and_p1_6_windows_and_nul_preservation_hold_direct_and_nested() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn write_encoded_fixture(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn auto_encoding_end_to_end_direct_codemode_pty_and_multi_poll() {
+    let mut server = Server::start();
+    let dir = std::env::temp_dir().join(format!("fastexec-auto-enc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let gbk_text = "中文简体自动编码检测测试，包含常用汉字与标点符号。\n编译成功：共处理十二个源文件，没有发现任何错误。\n";
+    let big5_text = "繁體中文自動編碼偵測測試，包含臺灣常用詞彙與標點符號。\n建置完成：總共處理十二個原始檔案，沒有發現任何錯誤。\n";
+    let sjis_text = "日本語の文字コード自動検出テストです。ひらがなとカタカナと漢字を含みます。\nビルドが完了しました。エラーは検出されませんでした。\n";
+
+    let gbk_path = write_encoded_fixture(&dir, "gbk.bin", &encoding_rs::GBK.encode(gbk_text).0);
+    let big5_path = write_encoded_fixture(&dir, "big5.bin", &encoding_rs::BIG5.encode(big5_text).0);
+    let sjis_path = write_encoded_fixture(
+        &dir,
+        "sjis.bin",
+        &encoding_rs::SHIFT_JIS.encode(sjis_text).0,
+    );
+
+    // 1. Direct MCP: GBK, Big5, Shift-JIS auto-decode with notice.
+    for (path, expected_name, snippet) in [
+        (&gbk_path, "GBK", "中文简体自动编码检测测试"),
+        (&big5_path, "Big5", "繁體中文自動編碼偵測測試"),
+        (&sjis_path, "Shift_JIS", "日本語の文字コード自動検出テスト"),
+    ] {
+        let res = server.exec(json!({
+            "action": "start",
+            "command": format!("cat '{path}'"),
+            "waitMs": 10000
+        }));
+        assert_ne!(res["isError"], true, "{}", text(&res));
+        let rendered = text(&res);
+        assert!(rendered.contains(snippet), "{rendered}");
+        assert!(
+            rendered.contains(&format!(
+                "Warning: output auto-decoded as {expected_name}; pass encoding to override"
+            )),
+            "{rendered}"
+        );
+    }
+
+    // 2. Explicit encoding: "utf-8" disables auto-detection and emits legacy warning.
+    let explicit_utf8 = server.exec(json!({
+        "action": "start",
+        "command": format!("cat '{gbk_path}'"),
+        "encoding": "utf-8",
+        "waitMs": 10000
+    }));
+    assert_encoding_warning(&explicit_utf8);
+    assert!(!text(&explicit_utf8).contains("output auto-decoded as"));
+
+    // 3. Explicit encoding: "big5" decodes cleanly with no auto-detected warning.
+    let explicit_big5 = server.exec(json!({
+        "action": "start",
+        "command": format!("cat '{big5_path}'"),
+        "encoding": "big5",
+        "waitMs": 10000
+    }));
+    let explicit_big5_text = text(&explicit_big5);
+    assert!(
+        explicit_big5_text.contains("繁體中文自動編碼偵測測試"),
+        "{explicit_big5_text}"
+    );
+    assert!(
+        !explicit_big5_text.contains("Warning:"),
+        "{explicit_big5_text}"
+    );
+
+    // 4. Multi-poll sticky + ASCII non-spam + UTF-8 self-healing over a live pipe task.
+    let gbk_part2_path =
+        write_encoded_fixture(&dir, "gbk_part2.bin", &encoding_rs::GBK.encode("你好\n").0);
+    let utf8_heal_path =
+        write_encoded_fixture(&dir, "utf8_heal.bin", "中文恢复正常！\n".as_bytes());
+    let live = server.exec(json!({
+        "action": "start",
+        "eof": false,
+        "command": format!(
+            "while IFS= read -r step; do case \"$step\" in 1) cat '{gbk_path}';; 2) cat '{gbk_part2_path}';; 3) printf 'plain ascii\\n';; 4) cat '{utf8_heal_path}';; esac; done"
+        ),
+        "input": "1\n",
+        "waitMs": 500
+    }));
+    let live_text = text(&live);
+    assert!(
+        live_text.contains("中文简体自动编码检测测试"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("output auto-decoded as GBK; pass encoding to override"),
+        "{live_text}"
+    );
+    let (handle, _) = task_location(&live);
+
+    // Poll 2: short 4-byte GBK fragment decodes cleanly via sticky GBK.
+    let p2 = server.exec(json!({
+        "action": "poll",
+        "taskId": handle,
+        "input": "2\n",
+        "waitMs": 500
+    }));
+    let p2_text = text(&p2);
+    assert!(p2_text.contains("你好"), "{p2_text}");
+    assert!(
+        p2_text.contains("output auto-decoded as GBK; pass encoding to override"),
+        "{p2_text}"
+    );
+
+    // Poll 3: pure-ASCII poll does not spam auto-decoded warning.
+    let p3 = server.exec(json!({
+        "action": "poll",
+        "taskId": handle,
+        "input": "3\n",
+        "waitMs": 500
+    }));
+    let p3_text = text(&p3);
+    assert!(p3_text.contains("plain ascii"), "{p3_text}");
+    assert!(!p3_text.contains("output auto-decoded as"), "{p3_text}");
+
+    // Poll 4: valid UTF-8 with GBK-invalid emoji self-heals to UTF-8 and closes cleanly.
+    let p4 = server.exec(json!({
+        "action": "poll",
+        "taskId": handle,
+        "input": "4\n",
+        "eof": true,
+        "waitMs": 5000
+    }));
+    let p4_text = text(&p4);
+    assert!(p4_text.contains("中文恢复正常！"), "{p4_text}");
+    assert!(!p4_text.contains("Warning:"), "{p4_text}");
+
+    // 5. PTY task with default encoding creates transcript.txt and prepare_screen stays locked to UTF-8.
+    let pty_started = server.exec(json!({
+        "action": "start",
+        "pty": true,
+        "command": "printf 'PTY_OK\\n'; seq 1 200",
+        "maxBytes": 300,
+        "waitMs": 10000
+    }));
+    assert_ne!(pty_started["isError"], true, "{}", text(&pty_started));
+    let (pty_handle, pty_log) = task_location(&pty_started);
+    let pty_bare = pty_handle.split_once('.').unwrap().0;
+    assert!(
+        pty_log.with_extension("transcript.txt").exists(),
+        "default-encoding PTY task must create transcript.txt"
+    );
+    // Replace log prefix with valid GBK bytes (preserving log length) and verify screen: true
+    // stays locked to UTF-8 (never auto-decodes).
+    let mut pty_log_bytes = std::fs::read(&pty_log).unwrap();
+    let gbk_encoded = encoding_rs::GBK.encode(gbk_text).0;
+    assert!(pty_log_bytes.len() >= gbk_encoded.len());
+    pty_log_bytes[..gbk_encoded.len()].copy_from_slice(&gbk_encoded);
+    std::fs::write(&pty_log, &pty_log_bytes).unwrap();
+    let pty_screen = server.exec(json!({
+        "action": "poll",
+        "taskId": pty_bare,
+        "screen": true,
+        "waitMs": 0
+    }));
+    assert_encoding_warning(&pty_screen);
+    assert!(
+        !text(&pty_screen).contains("output auto-decoded as"),
+        "{}",
+        text(&pty_screen)
+    );
+
+    // 6. Codemode exec exposes detectedEncoding and warnings[].
+    let cm = server.codemode(json!({
+        "code": format!(r#"
+            const auto = await tools.exec({{ action: "start", command: "cat '{gbk_path}'" }});
+            const utf8 = await tools.exec({{ action: "start", command: "cat '{gbk_path}'", encoding: "utf-8" }});
+            return {{
+                autoDetected: auto.detectedEncoding ?? null,
+                autoOutputHasCjk: auto.output.includes("中文简体自动编码检测测试"),
+                autoWarnings: auto.warnings ?? [],
+                utf8Detected: utf8.detectedEncoding ?? null,
+                utf8Errors: utf8.encodingErrors ?? 0
+            }};
+        "#)
+    }));
+    assert_ne!(cm["isError"], true, "{}", text(&cm));
+    let cm_text = text(&cm);
+    let (cm_body, _) = split_output(&cm_text);
+    let parsed: Value = serde_json::from_str(cm_body).unwrap();
+    assert_eq!(parsed["autoDetected"], "GBK");
+    assert_eq!(parsed["autoOutputHasCjk"], true);
+    assert!(
+        parsed["autoWarnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str() == Some("output auto-decoded as GBK; pass encoding to override")),
+        "{parsed}"
+    );
+    assert!(parsed["utf8Detected"].is_null(), "{parsed}");
+    assert!(parsed["utf8Errors"].as_u64().unwrap() > 0, "{parsed}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -357,7 +357,7 @@ mod tests {
             keep: false,
             input: None,
             eof: None,
-            encoding: encoding_rs::UTF_8,
+            encoding: None,
             kill_after_ms: None,
             owner: "test-client".into(),
             started_by: None,
@@ -656,7 +656,7 @@ mod tests {
             source: "log",
         };
         let window = task
-            .read_window_with_markers(&mut state, head_spec, None)
+            .read_window_with_markers(&mut state, head_spec, None, None)
             .expect("an evicted log is not an I/O error");
         // Empty, with no invented line range: the snapshot reports the eviction.
         assert_eq!(window.text, "");
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(state.cursor, written, "the cursor moved past the output");
         // A second read has nothing more to move past and stays empty.
         let again = task
-            .read_window_with_markers(&mut state, head_spec, None)
+            .read_window_with_markers(&mut state, head_spec, None, None)
             .unwrap();
         assert_eq!(again.text, "");
         assert_eq!(state.cursor, written);
@@ -682,6 +682,7 @@ mod tests {
                     encoding: encoding_rs::BIG5,
                     source: "log",
                 },
+                Some(encoding_rs::BIG5),
                 None,
             )
             .is_ok()
@@ -1052,6 +1053,7 @@ mod tests {
                         source: "log",
                     },
                     None,
+                    None,
                 )
                 .unwrap();
             window.text
@@ -1070,6 +1072,398 @@ mod tests {
             "",
             "a second read of one session sees nothing new"
         );
+        tasks.shutdown();
+    }
+}
+
+mod auto_encoding_tests {
+    use super::*;
+    use crate::term::output::{Truncate, WindowSpec};
+    use encoding_rs::Encoding;
+
+    fn make_finished_task() -> (tokio::runtime::Runtime, Arc<Tasks>, Arc<Task>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let tasks = {
+            let _entered = runtime.enter();
+            Tasks::new(Limits::OFF).unwrap()
+        };
+        let launch = Arc::new(LaunchContext::new(std::env::temp_dir(), Vec::new()));
+        let session = Session::new("auto-enc".into(), "auto-enc".into(), launch);
+        let (task, _, _) = tasks.test_auto_encoding_task(&session, b"");
+        (runtime, tasks, task)
+    }
+
+    fn write_test_log(task: &Task, bytes: &[u8], closed: bool) {
+        std::fs::write(&task.log_path, bytes).unwrap();
+        let mut out = lock(&task.out);
+        let len = bytes.len() as u64;
+        out.written = len;
+        out.readable = if closed {
+            len
+        } else {
+            len - crate::term::output::incomplete_utf8_suffix(bytes) as u64
+        };
+        out.closed = closed;
+        out.lines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
+    }
+
+    fn auto_spec(budget: usize, raw: bool) -> WindowSpec {
+        WindowSpec {
+            truncate: Truncate::HeadTail,
+            budget,
+            raw,
+            clean: true,
+            keep_nul: false,
+            include_markers: true,
+            encoding: encoding_rs::UTF_8,
+            source: "log",
+        }
+    }
+
+    #[test]
+    fn auto_encoding_detects_gbk_big5_and_shift_jis_and_honors_explicit_overrides() {
+        let (_runtime, tasks, task) = make_finished_task();
+
+        let samples: [(&'static Encoding, &str); 3] = [
+            (
+                encoding_rs::GBK,
+                "中文简体自动编码检测测试，包含常用汉字与标点符号。\n编译成功：共处理十二个源文件，没有发现任何错误。\n",
+            ),
+            (
+                encoding_rs::BIG5,
+                "繁體中文自動編碼偵測測試，包含臺灣常用詞彙與標點符號。\n建置完成：總共處理十二個原始檔案，沒有發現任何錯誤。\n",
+            ),
+            (
+                encoding_rs::SHIFT_JIS,
+                "日本語の文字コード自動検出テストです。ひらがなとカタカナと漢字を含みます。\nビルドが完了しました。エラーは検出されませんでした。\n",
+            ),
+        ];
+
+        for (expected_enc, unicode_text) in samples {
+            let (encoded, _, had_unmapped) = expected_enc.encode(unicode_text);
+            assert!(
+                !had_unmapped,
+                "sample must encode cleanly in {expected_enc:?}"
+            );
+            write_test_log(&task, &encoded, true);
+
+            let mut state = ReadState::default();
+            let win = task
+                .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+                .unwrap();
+            assert_eq!(win.encoding, expected_enc);
+            assert!(
+                win.auto_detected,
+                "expected auto_detected for {expected_enc:?}"
+            );
+            assert_eq!(win.bad_lines, 0);
+            assert_eq!(state.detected_encoding, Some(expected_enc));
+            assert_eq!(win.text, unicode_text.trim_end_matches('\n'));
+
+            // Explicit UTF-8 override disables auto-detection.
+            let mut utf8_state = ReadState::default();
+            let utf8_win = task
+                .read_window_with_markers(
+                    &mut utf8_state,
+                    auto_spec(16384, false),
+                    Some(encoding_rs::UTF_8),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(utf8_win.encoding, encoding_rs::UTF_8);
+            assert!(!utf8_win.auto_detected);
+            assert!(utf8_win.bad_lines > 0);
+            assert_eq!(utf8_state.detected_encoding, None);
+
+            // Explicit target encoding override decodes cleanly without mutating detected_encoding.
+            let mut explicit_state = ReadState::default();
+            let explicit_win = task
+                .read_window_with_markers(
+                    &mut explicit_state,
+                    auto_spec(16384, false),
+                    Some(expected_enc),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(explicit_win.encoding, expected_enc);
+            assert!(!explicit_win.auto_detected);
+            assert_eq!(explicit_win.bad_lines, 0);
+            assert_eq!(explicit_state.detected_encoding, None);
+            assert_eq!(explicit_win.text, unicode_text.trim_end_matches('\n'));
+        }
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn auto_encoding_rejects_binary_nul_corrupted_utf8_and_low_confidence() {
+        let (_runtime, tasks, task) = make_finished_task();
+
+        // 1. NUL byte inside valid GBK payload -> binary guard rejects.
+        let (gbk_bytes, _, _) =
+            encoding_rs::GBK.encode("中文简体自动编码检测测试，包含常用汉字与标点符号。\n");
+        let mut with_nul = gbk_bytes.into_owned();
+        with_nul.push(0x00);
+        write_test_log(&task, &with_nul, true);
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert!(win.bad_lines > 0);
+        assert_eq!(state.detected_encoding, None);
+
+        // 2. Valid UTF-8 CJK + single isolated corrupted byte 0xFF -> allow_utf8=true rejects.
+        let mut corrupted_utf8 =
+            "这是一段正常的UTF-8中文日志内容，包含多行正常文本。\n第二行也是完全合法的UTF-8字符。\n"
+                .as_bytes()
+                .to_vec();
+        corrupted_utf8.push(0xFF);
+        corrupted_utf8.extend_from_slice(b"tail\n");
+        write_test_log(&task, &corrupted_utf8, true);
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert_eq!(win.bad_lines, 1);
+        assert_eq!(state.detected_encoding, None);
+
+        // 3. Short low-confidence fragment -> rejected.
+        write_test_log(&task, &[0xFF, b'D', b'A', b'T', b'A', b'\n'], true);
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert_eq!(win.bad_lines, 1);
+        assert_eq!(state.detected_encoding, None);
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn auto_encoding_rejects_single_byte_with_raw_c0_or_omitted_c1() {
+        let (_runtime, tasks, task) = make_finished_task();
+
+        let french_text = "Bonjour, voici un texte français avec beaucoup d'accents: été, café, naïve, déjà, où, résumé, château, élève, garçon, français.\n".repeat(4);
+        let (win1252, _, had_unmapped) = encoding_rs::WINDOWS_1252.encode(&french_text);
+        assert!(!had_unmapped);
+
+        // Sanity check: clean windows-1252 French text is high-confidence windows-1252.
+        write_test_log(&task, &win1252, true);
+        let mut clean_state = ReadState::default();
+        let clean_win = task
+            .read_window_with_markers(&mut clean_state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(clean_win.encoding, encoding_rs::WINDOWS_1252);
+        assert!(clean_win.auto_detected);
+        assert!(!clean_win.has_c1_controls);
+
+        // 1. Raw C0 control byte (0x07 BEL) in clean mode (raw: false) rejects single-byte candidate.
+        let mut with_c0 = win1252.clone().into_owned();
+        with_c0.push(0x07);
+        write_test_log(&task, &with_c0, true);
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert!(win.bad_lines > 0);
+        assert_eq!(state.detected_encoding, None);
+
+        // 2. C1 control byte (0x81 -> U+0081 in windows-1252) on an omitted line beyond maxBytes.
+        let mut with_omitted_c1 = win1252.clone().into_owned();
+        with_omitted_c1.extend_from_slice(b"omitted line with c1: ");
+        with_omitted_c1.push(0x81);
+        with_omitted_c1.push(b'\n');
+        write_test_log(&task, &with_omitted_c1, true);
+        let mut head_spec = auto_spec(120, false);
+        head_spec.truncate = Truncate::Head;
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, head_spec, None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert!(win.bad_lines > 0);
+        assert_eq!(state.detected_encoding, None);
+
+        // 3. C1 control byte past 8 KiB + budget inside a single long line (DecodedLine::push path).
+        let mut long_line = win1252.clone().into_owned();
+        long_line.retain(|&b| b != b'\n');
+        while long_line.len() < 9000 {
+            long_line.extend_from_slice(b" padding");
+        }
+        long_line.push(0x81);
+        long_line.push(b'\n');
+        write_test_log(&task, &long_line, true);
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(120, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert!(win.bad_lines > 0);
+        assert_eq!(state.detected_encoding, None);
+
+        // 4. C1 control byte in the >8 KiB buffered tail cleared by CR (\r) before clean win1252 text.
+        let mut cr_long = win1252.clone().into_owned();
+        cr_long.retain(|&b| b != b'\n');
+        while cr_long.len() < 9000 {
+            cr_long.extend_from_slice(b" padding");
+        }
+        cr_long.push(0x81);
+        cr_long.push(b'\r');
+        cr_long.extend_from_slice(&win1252);
+        write_test_log(&task, &cr_long, true);
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert!(win.bad_lines > 0);
+        assert_eq!(state.detected_encoding, None);
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn auto_encoding_samples_past_40k_ascii_prefix_and_handles_truncated_32k_sample() {
+        let (_runtime, tasks, task) = make_finished_task();
+
+        // 1. >40 KiB pure ASCII prefix followed by GBK lines.
+        let mut payload = "pure ascii log line 0123456789abcdef\n"
+            .repeat(1200)
+            .into_bytes();
+        assert!(payload.len() > 40 * 1024);
+        let gbk_tail = "中文简体自动编码检测测试，位于四十千字节纯ASCII前缀之后。\n";
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode(gbk_tail);
+        payload.extend_from_slice(&gbk_bytes);
+        write_test_log(&task, &payload, true);
+
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::GBK);
+        assert!(win.auto_detected);
+        assert_eq!(win.bad_lines, 0);
+        assert_eq!(state.detected_encoding, Some(encoding_rs::GBK));
+        assert!(win.text.contains("位于四十千字节纯ASCII前缀之后"));
+
+        // 2. >32 KiB single-line GBK stream truncated mid-character at 32 KiB (last = false).
+        let unit = "中文编码检测超长单行内容测试，";
+        let (unit_gbk, _, _) = encoding_rs::GBK.encode(unit);
+        let mut huge_single_line = Vec::new();
+        while huge_single_line.len() < 40 * 1024 {
+            huge_single_line.extend_from_slice(&unit_gbk);
+        }
+        huge_single_line.push(b'\n');
+        write_test_log(&task, &huge_single_line, true);
+
+        let mut state = ReadState::default();
+        let win = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::GBK);
+        assert!(win.auto_detected);
+        assert_eq!(win.bad_lines, 0);
+        assert_eq!(state.detected_encoding, Some(encoding_rs::GBK));
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn auto_encoding_sticky_multi_poll_holdback_non_spam_and_utf8_self_heal() {
+        let (_runtime, tasks, task) = make_finished_task();
+
+        let mut log = Vec::new();
+        let mut state = ReadState::default();
+
+        // Poll 1: initial GBK chunk latches sticky GBK while task is still open (!closed).
+        let (p1, _, _) = encoding_rs::GBK.encode("中文简体自动编码检测第一段输出内容。\n");
+        log.extend_from_slice(&p1);
+        write_test_log(&task, &log, false);
+        let w1 = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(w1.encoding, encoding_rs::GBK);
+        assert!(w1.auto_detected);
+        assert_eq!(w1.bad_lines, 0);
+        assert_eq!(state.detected_encoding, Some(encoding_rs::GBK));
+        assert_eq!(w1.text, "中文简体自动编码检测第一段输出内容。");
+
+        // Poll 2: 3 bytes of a 4-byte GBK fragment ("你好" = 4 bytes -> feed first 3 bytes).
+        let (nihao, _, _) = encoding_rs::GBK.encode("你好");
+        assert_eq!(nihao.len(), 4);
+        log.extend_from_slice(&nihao[..3]);
+        write_test_log(&task, &log, false);
+        let w2 = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(w2.encoding, encoding_rs::GBK);
+        assert!(w2.auto_detected);
+        assert_eq!(w2.bad_lines, 0);
+        assert_eq!(w2.text, "你");
+        assert_eq!(
+            state.cursor,
+            (log.len() - 1) as u64,
+            "1 trailing lead byte held back"
+        );
+
+        // Poll 3: remaining 1 byte + newline completes "好".
+        log.push(nihao[3]);
+        log.push(b'\n');
+        write_test_log(&task, &log, false);
+        let w3 = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(w3.encoding, encoding_rs::GBK);
+        assert!(w3.auto_detected);
+        assert_eq!(w3.bad_lines, 0);
+        assert_eq!(w3.text, "好");
+
+        // Poll 4: empty poll (no new bytes) does not spam auto_detected.
+        let w4 = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert!(w4.is_empty());
+        assert!(!w4.auto_detected);
+        assert_eq!(state.detected_encoding, Some(encoding_rs::GBK));
+
+        // Poll 5: pure-ASCII poll does not spam auto_detected while keeping sticky GBK.
+        log.extend_from_slice(b"pure ascii status line\n");
+        write_test_log(&task, &log, false);
+        let w5 = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(w5.text, "pure ascii status line");
+        assert!(!w5.auto_detected);
+        assert_eq!(state.detected_encoding, Some(encoding_rs::GBK));
+
+        // Poll 6: stream switches to valid UTF-8 with odd high-byte count before '\n'
+        // (guaranteed invalid in GBK) -> self-heals to UTF-8.
+        let utf8_switch = "中文恢复正常！\n";
+        log.extend_from_slice(utf8_switch.as_bytes());
+        write_test_log(&task, &log, true);
+        let w6 = task
+            .read_window_with_markers(&mut state, auto_spec(16384, false), None, None)
+            .unwrap();
+        assert_eq!(w6.encoding, encoding_rs::UTF_8);
+        assert!(!w6.auto_detected);
+        assert_eq!(w6.bad_lines, 0);
+        assert_eq!(state.detected_encoding, None);
+        assert_eq!(w6.text, "中文恢复正常！");
+
         tasks.shutdown();
     }
 }
@@ -1847,7 +2241,7 @@ mod script_tests {
             command: "pty-sim".into(),
             pty: true,
             log_path,
-            encoding: encoding_rs::UTF_8,
+            encoding: None,
             keep: false,
             owner: "pty-test".into(),
             session_id: None,
@@ -2557,7 +2951,7 @@ mod script_tests {
                 command: "sleep 30".into(),
                 pty: false,
                 log_path,
-                encoding: encoding_rs::UTF_8,
+                encoding: None,
                 keep: false,
                 owner: "test-client".into(),
                 session_id: Some(session.id.clone()),
@@ -2691,7 +3085,7 @@ mod script_tests {
             command: command.into(),
             pty: false,
             log_path,
-            encoding: encoding_rs::UTF_8,
+            encoding: None,
             keep: end.as_ref().is_some_and(|final_state| final_state.kept),
             owner: session.label.clone(),
             session_id: Some(session.id.clone()),

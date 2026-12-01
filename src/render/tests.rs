@@ -2608,3 +2608,58 @@ async fn list_showing_note_uses_kept_count_when_both_limit_and_max_bytes_truncat
 
     tasks.shutdown();
 }
+
+#[tokio::test]
+async fn kill_narrow_window_reread_preserves_auto_detected_encoding() {
+    let tasks = Tasks::new(crate::tasks::Limits::OFF).unwrap();
+    let launch = Arc::new(
+        LaunchContext::new(std::env::temp_dir(), Vec::new()).with_outbound_limit(90 * 1024),
+    );
+    let session = Session::new("kill-enc".into(), "kill-enc".into(), Arc::clone(&launch));
+    let service = Service::new(Arc::clone(&tasks), false);
+
+    // Emit >100 KiB of GBK text so kill narrows the window to <= 64 KiB and re-reads.
+    let gbk_line = "中文自动编码检测输出行，用于测试强制缩窄窗口时保持编码一致。\n";
+    let (gbk_bytes, _, had_unmapped) = encoding_rs::GBK.encode(gbk_line);
+    assert!(!had_unmapped);
+    let mut payload = Vec::new();
+    while payload.len() < 110 * 1024 {
+        payload.extend_from_slice(&gbk_bytes);
+    }
+    let (task, _, _) = tasks.test_auto_encoding_task(&session, &payload);
+
+    // Kill using bare taskId (fresh reader from start of log) with maxBytes > outbound_limit
+    // so render_window_agent triggers the kill narrow-window re-read path.
+    let killed = exec_agent_json(
+        &service,
+        json!({
+            "action": "kill",
+            "taskId": task.id,
+            "maxBytes": 200_000
+        }),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await;
+    assert_ne!(
+        killed.result.is_error,
+        Some(true),
+        "{}",
+        text_of(&killed.result)
+    );
+    let killed_text = text_of(&killed.result);
+    assert!(
+        killed_text.contains("kill output window narrowed to fit the 8 MiB control reserve"),
+        "{killed_text}"
+    );
+    assert!(
+        killed_text.contains("output auto-decoded as GBK; pass encoding to override"),
+        "{killed_text}"
+    );
+    assert!(
+        killed_text.contains("中文自动编码检测输出行"),
+        "{killed_text}"
+    );
+
+    tasks.shutdown();
+}

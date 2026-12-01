@@ -364,6 +364,7 @@ async fn render_window_agent(
         let state_guard = read.into_guard();
         let reader_narrow = Arc::clone(&task);
         let narrow_budget = view.max_bytes.min(64 * 1024);
+        let explicit_encoding = view.encoding.or(task.encoding);
         let spec = WindowSpec {
             truncate: view.truncate,
             budget: narrow_budget,
@@ -371,13 +372,18 @@ async fn render_window_agent(
             clean: !task.is_script(),
             keep_nul: view.keep_nul,
             include_markers: view.inline_markers,
-            encoding: view.encoding.unwrap_or(task.encoding),
+            encoding: explicit_encoding.unwrap_or(encoding_rs::UTF_8),
             source: "log",
         };
         let narrow_win;
         (narrow_win, workspace, permit, read) = tokio::task::spawn_blocking(move || {
             let mut staged = StagedRead::new(state_guard);
-            let win = reader_narrow.read_window_with_markers(&mut staged.state, spec, None);
+            let win = reader_narrow.read_window_with_markers(
+                &mut staged.state,
+                spec,
+                explicit_encoding,
+                None,
+            );
             (win, workspace, permit, staged)
         })
         .await

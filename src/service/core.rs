@@ -113,7 +113,11 @@ impl<'a> RenderSlot<'a> {
 }
 
 pub(crate) fn text_workspace_bytes(bytes: usize) -> usize {
-    bytes.saturating_mul(16).saturating_add(128 << 10)
+    bytes
+        .saturating_mul(16)
+        .saturating_add(128 << 10)
+        .saturating_add(crate::term::output::DETECT_SAMPLE_BYTES)
+        .saturating_add(4 << 10)
 }
 
 pub(crate) fn overload_task_message(limit: usize, meta: &TaskMeta) -> String {
@@ -408,11 +412,18 @@ pub(crate) fn task_warnings(snapshot: &Snapshot) -> Vec<String> {
 }
 
 pub(crate) fn encoding_warning(window: &Window) -> Option<String> {
-    (window.bad_lines > 0).then(|| {
-        format!(
+    if window.bad_lines > 0 {
+        Some(format!(
             "{} lines had bytes invalid in {}; pass encoding on a stream read (e.g. big5, gbk)",
             window.bad_lines,
             window.encoding.name()
-        )
-    })
+        ))
+    } else if window.auto_detected {
+        Some(format!(
+            "output auto-decoded as {}; pass encoding to override",
+            window.encoding.name()
+        ))
+    } else {
+        None
+    }
 }

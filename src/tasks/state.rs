@@ -8,8 +8,8 @@ use crate::media::MediaKind;
 use crate::platform::members::Member;
 use crate::platform::process::{self, Tree, normalize_members};
 use crate::term::output::{
-    Cleaner, MATCH_SCAN_BYTES, Matcher, Window, WindowBuilder, WindowSpec,
-    incomplete_legacy_suffix_reader,
+    AutoReadOutcome, Cleaner, LogRead, MATCH_SCAN_BYTES, Matcher, Window, WindowBuilder,
+    WindowSpec, incomplete_legacy_suffix_reader, read_log_window,
 };
 use crate::term::terminal::Live;
 use encoding_rs::Encoding;
@@ -83,6 +83,8 @@ pub struct ReadState {
     pub cleaner: Cleaner,
     /// Bytes and lines of the final transcript lines a result has shown.
     pub shown: (u64, u64),
+    /// Sticky encoding latched by automatic detection for this reader.
+    pub detected_encoding: Option<&'static Encoding>,
 }
 
 pub(super) struct WriterDone(Mutex<bool>, Condvar);
@@ -274,7 +276,7 @@ pub struct Task {
     pub command: String,
     pub pty: bool,
     pub log_path: PathBuf,
-    pub encoding: &'static Encoding,
+    pub encoding: Option<&'static Encoding>,
     /// `keepTree`: processes the root leaves running stay until kill or session end.
     pub keep: bool,
     /// The session that started the task: its client name and short session ID.
@@ -1389,12 +1391,13 @@ impl Task {
         &self,
         state: &mut ReadState,
         spec: WindowSpec,
+        explicit_encoding: Option<&'static Encoding>,
         until: Option<u64>,
     ) -> std::io::Result<Window> {
         if lock(&self.out).evicted {
             return Ok(self.read_evicted(state, spec, until));
         }
-        match self.read_stored(state, spec, until) {
+        match self.read_stored(state, spec, explicit_encoding, until) {
             Ok(window) => Ok(window),
             Err(_) if lock(&self.out).evicted => {
                 // Eviction deleted the log between the flags above and the read. The window is
@@ -1421,6 +1424,7 @@ impl Task {
         &self,
         state: &mut ReadState,
         spec: WindowSpec,
+        explicit_encoding: Option<&'static Encoding>,
         until: Option<u64>,
     ) -> std::io::Result<Window> {
         let (readable, written, closed) = {
@@ -1428,35 +1432,38 @@ impl Task {
             (out.readable, out.written, out.closed)
         };
         let start = state.cursor;
-        // `readable` holds back an unfinished UTF-8 sequence; other encodings hold back their
-        // own unfinished character here, until the rest arrives or output ends.
-        let end = if spec.encoding == encoding_rs::UTF_8 || closed {
-            readable
-        } else {
-            written - self.legacy_holdback(start, written, spec.encoding)?
-        };
-        let end = until.map_or(end, |until| end.min(until));
-        let first_line = state.lines_before + 1;
-        // A read that fails part way leaves the cleaning state as it was: the fallback starts
-        // from the same bytes, so nothing is half-consumed.
-        let mut cleaner = state.cleaner.clone();
-        let mut builder = WindowBuilder::new(spec, &mut cleaner, first_line);
-        if end > start {
-            let mut file = File::open(&self.log_path)?;
-            file.seek(SeekFrom::Start(start))?;
-            let mut remaining = end - start;
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while remaining > 0 {
-                let want = remaining.min(buffer.len() as u64) as usize;
-                file.read_exact(&mut buffer[..want])?;
-                builder.push(&buffer[..want]);
-                remaining -= want as u64;
-            }
-        }
-        let window = builder.finish();
+        let AutoReadOutcome {
+            window,
+            cleaner,
+            end,
+            detected_encoding,
+        } = read_log_window(
+            LogRead {
+                log_path: &self.log_path,
+                start,
+                written,
+                until,
+                spec,
+                base_cleaner: &state.cleaner,
+                first_line: state.lines_before + 1,
+            },
+            explicit_encoding,
+            state.detected_encoding,
+            |encoding| {
+                let end = if closed {
+                    written
+                } else if encoding == encoding_rs::UTF_8 {
+                    readable
+                } else {
+                    written - self.legacy_holdback(start, written, encoding)?
+                };
+                Ok(until.map_or(end, |until| end.min(until)))
+            },
+        )?;
         state.cursor = end.max(start);
         state.lines_before += window.newlines;
         state.cleaner = cleaner;
+        state.detected_encoding = detected_encoding;
         Ok(window)
     }
 

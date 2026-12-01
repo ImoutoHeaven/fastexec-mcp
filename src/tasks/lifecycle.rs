@@ -67,7 +67,7 @@ pub struct StartArgs {
     pub keep: bool,
     pub input: Option<String>,
     pub eof: Option<bool>,
-    pub encoding: &'static Encoding,
+    pub encoding: Option<&'static Encoding>,
     /// `killAfterMs`: end the task's tree this many ms after launch; 0 or None means no limit.
     pub kill_after_ms: Option<u64>,
     /// The session that starts the task, shown as its owner.
@@ -296,7 +296,7 @@ impl Tasks {
                 pending: 0,
                 stopped: None,
             };
-            if args.encoding == encoding_rs::UTF_8 {
+            if args.encoding.is_none_or(|e| e == encoding_rs::UTF_8) {
                 match private_file(&self.dir.join(format!("{id}.transcript.txt"))) {
                     Ok(file) => initial_transcript_file = Some(file),
                     Err(error) => spool.stopped = Some(format!("it cannot be created: {error}")),
@@ -441,7 +441,7 @@ impl Tasks {
             command: args.command,
             pty: false,
             log_path,
-            encoding: encoding_rs::UTF_8,
+            encoding: Some(encoding_rs::UTF_8),
             keep: false,
             owner: session.label.clone(),
             session_id: Some(session.id.clone()),
@@ -566,5 +566,73 @@ impl Tasks {
             let _ = task.root.kill();
         }
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_auto_encoding_task(
+        self: &Arc<Self>,
+        session: &Session,
+        bytes: &[u8],
+    ) -> Started {
+        let id = self.next_id();
+        let log_path = self.dir.join(format!("{id}.log"));
+        std::fs::write(&log_path, bytes).unwrap();
+        let len = bytes.len() as u64;
+        let script = Arc::new(ScriptControl::new(std::thread::current()));
+        let task = Arc::new(Task {
+            id,
+            command: "test-auto-encoding".into(),
+            pty: false,
+            log_path,
+            encoding: None,
+            keep: false,
+            owner: session.label.clone(),
+            session_id: Some(session.id.clone()),
+            started_by: None,
+            parent_task_id: None,
+            started: Instant::now(),
+            root: Root::Script(script),
+            tree_done: watch::Sender::new(true),
+            tree_ended_at: OnceLock::new(),
+            kill_error: Mutex::new(None),
+            kill_requested: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
+            out: Mutex::new(super::state::Output {
+                written: len,
+                readable: len,
+                lines: bytes.iter().filter(|&&b| b == b'\n').count() as u64,
+                closed: true,
+                ..Default::default()
+            }),
+            end: Mutex::new(Some(Final {
+                exit_code: Some(0),
+                killed: false,
+                expired: false,
+                forced_end: false,
+                elapsed: Duration::from_millis(10),
+                output_open: false,
+                leftovers: Vec::new(),
+                kept: false,
+            })),
+            done: watch::Sender::new(true),
+            activity: watch::Sender::new(()),
+            input: Mutex::new(None),
+            writer_done: WriterDone::new(true),
+            input_warning: Mutex::new(None),
+            input_error: Mutex::new(None),
+            queued: AtomicUsize::new(0),
+            input_gate: tokio::sync::Mutex::new(()),
+            terminal: None,
+            transcript_file: Mutex::new(None),
+            size: Mutex::new((0, 0)),
+            pty_control: Mutex::new(None),
+            size_error: Mutex::new(None),
+        });
+        let mut registry = lock(&self.registry);
+        let entry = session.entry(&task);
+        let reader = entry.start_reader("t001".into());
+        registry.tasks.push(Arc::clone(&task));
+        drop(registry);
+        (task, entry, reader)
     }
 }

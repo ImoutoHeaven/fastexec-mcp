@@ -205,6 +205,8 @@ struct ExecWindowDto<'a> {
     #[serde(skip_serializing_if = "is_zero_u64")]
     encoding_errors: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    detected_encoding: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     capture_error: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_error: Option<&'a str>,
@@ -744,6 +746,10 @@ fn encode_window(
         dropped_bytes: snapshot.dropped,
         log_evicted: snapshot.evicted,
         encoding_errors: prepared.window.bad_lines,
+        detected_encoding: prepared
+            .window
+            .auto_detected
+            .then(|| prepared.window.encoding.name()),
         capture_error: snapshot.capture_error.as_deref(),
         log_error: snapshot.log_error.as_deref(),
         input_warning: snapshot.input_warning.as_deref(),
@@ -1004,6 +1010,7 @@ fn encode_screen(
         dropped_bytes: snapshot.dropped,
         log_evicted: snapshot.evicted,
         encoding_errors: prepared.window.bad_lines,
+        detected_encoding: None,
         capture_error: snapshot.capture_error.as_deref(),
         log_error: snapshot.log_error.as_deref(),
         input_warning: snapshot.input_warning.as_deref(),
@@ -1530,6 +1537,7 @@ mod tests {
             dropped_bytes: 0,
             log_evicted: false,
             encoding_errors: 0,
+            detected_encoding: None,
             capture_error: None,
             log_error: None,
             input_warning: None,
