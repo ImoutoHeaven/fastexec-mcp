@@ -82,9 +82,15 @@ jobs:
         with:
           target: x86_64-unknown-freebsd@14
 
-      - name: libclang for FreeBSD bindgen
+      - name: FreeBSD 15.1 sysroot and libclang
         if: matrix.name == 'freebsd-amd64'
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+        run: |
+          # fastexec uses FreeBSD 15's renameat2(2) and rquickjs bindgen.
+          sudo apt-get update && sudo apt-get install -y libclang-dev
+          sysroot="$(readlink -f /usr/local/x86_64-unknown-freebsd)"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused \
+            "https://download.freebsd.org/ftp/releases/amd64/amd64/15.1-RELEASE/base.txz" \
+            | sudo tar --no-same-owner -xJf - -C "$sysroot" ./lib ./usr/include ./usr/lib ./bin/freebsd-version
 
       - uses: Swatinem/rust-cache@v2
         with:
