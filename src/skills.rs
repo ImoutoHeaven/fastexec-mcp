@@ -841,20 +841,7 @@ fn read_verified_file(
             entry.uri, entry.size
         )));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(entry.size).unwrap_or(0));
-    file.take(entry.size.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| {
-            SkillReadError::Io(format!("cannot read skill resource {}: {err}", entry.uri))
-        })?;
-    if bytes.len() as u64 != entry.size {
-        return Err(SkillReadError::Integrity(format!(
-            "skill resource {} read {} bytes, expected {}",
-            entry.uri,
-            bytes.len(),
-            entry.size
-        )));
-    }
+    let bytes = read_resource_bytes(file, lease.bytes(), &entry.uri)?;
     let actual_digest = sha256_digest(&bytes);
     if actual_digest != entry.digest {
         return Err(SkillReadError::Integrity(format!(
@@ -879,6 +866,45 @@ fn read_verified_file(
         content,
         lease,
     })
+}
+
+fn read_resource_bytes(
+    mut reader: impl Read,
+    expected_size: usize,
+    uri: &str,
+) -> Result<Vec<u8>, SkillReadError> {
+    let mut bytes = vec![0; expected_size];
+    let mut read = 0;
+    // Detect an appended byte without growing the buffer beyond its lease.
+    let mut extra = [0; 1];
+    loop {
+        let target = if read < expected_size {
+            &mut bytes[read..]
+        } else {
+            &mut extra
+        };
+        match reader.read(target) {
+            Ok(0) => break,
+            Ok(count) => {
+                read += count;
+                if read > expected_size {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(SkillReadError::Io(format!(
+                    "cannot read skill resource {uri}: {error}"
+                )));
+            }
+        }
+    }
+    if read != expected_size {
+        return Err(SkillReadError::Integrity(format!(
+            "skill resource {uri} read {read} bytes, expected {expected_size}"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn hash_map_storage_bytes<K, V>(map: &HashMap<K, V>) -> usize {
@@ -1030,6 +1056,47 @@ mod tests {
 
     fn valid_skill_md(name: &str, desc: &str) -> String {
         format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\n")
+    }
+
+    #[test]
+    fn resource_reads_keep_the_cataloged_buffer_size_when_contents_change() {
+        struct AppendingRead {
+            data: std::io::Cursor<Vec<u8>>,
+            requests: Vec<usize>,
+        }
+        impl Read for AppendingRead {
+            fn read(&mut self, target: &mut [u8]) -> std::io::Result<usize> {
+                self.requests.push(target.len());
+                if self.requests.len() == 1 {
+                    self.data.get_mut().push(b'!');
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.data.read(target)
+            }
+        }
+        let uri = "skill://demo/guide.txt";
+        let mut appended = AppendingRead {
+            data: std::io::Cursor::new(b"guide".to_vec()),
+            requests: Vec::new(),
+        };
+        let error = read_resource_bytes(&mut appended, 5, uri).unwrap_err();
+        assert!(
+            matches!(error, SkillReadError::Integrity(ref message) if message.contains("read 6 bytes, expected 5"))
+        );
+        assert_eq!(appended.requests, [5, 5, 1]);
+
+        for expected in [0, 5] {
+            let data = &b"guide"[..expected];
+            let bytes = read_resource_bytes(data, expected, uri).unwrap();
+            assert_eq!(bytes, data);
+            assert_eq!(bytes.capacity(), expected);
+        }
+        let short = read_resource_bytes(&b"guid"[..], 5, uri).unwrap_err();
+        assert!(
+            matches!(short, SkillReadError::Integrity(ref message) if message.contains("read 4 bytes, expected 5"))
+        );
+        let appended_empty = read_resource_bytes(&b"x"[..], 0, uri).unwrap_err();
+        assert!(matches!(appended_empty, SkillReadError::Integrity(_)));
     }
 
     #[test]
