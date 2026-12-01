@@ -60,7 +60,7 @@ jobs:
           FASTEXEC_REQUIRE_ROOT_TEST: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: |
           python3 scripts/ci/run-tests.py --timeout 1200 \
-            --note "src/tasks/tests.rs unit tests (cfg(all(test, windows)): a Unix unit-test binary is not the task host)" \
+            --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows" \
             --note "non-UTF-8 filesystem-name round trip is Linux/FreeBSD-only; native argument byte preservation runs on every Unix host"
 
       - name: test (windows)
@@ -145,7 +145,7 @@ jobs:
           sudo chmod -R o+rX "$GITHUB_WORKSPACE"
           sudo install -d -m 1777 /var/tmp/fx-root
           python3 scripts/ci/run-tests.py --timeout 600 --only mcp --sudo \
-            --note "src/tasks/tests.rs unit tests (cfg(all(test, windows)): a Unix unit-test binary is not the task host)" \
+            --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows" \
             --env FASTEXEC_REQUIRE_ROOT_TEST=1 \
             --env TMPDIR=/var/tmp/fx-root \
             --env HOME=/var/tmp/fx-root \
@@ -183,7 +183,7 @@ jobs:
             rust:1.92.0-alpine3.23 sh -ec '
               apk add --no-cache bash python3 build-base util-linux perl
               python3 scripts/ci/run-tests.py --timeout 1200 \
-                --note "src/tasks/tests.rs unit tests are Windows-only"
+                --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows"
             '
 
       - name: test log
@@ -232,7 +232,7 @@ jobs:
             freebsd-version
             rustc --version
             python3 scripts/ci/run-tests.py --timeout 1200 \
-              --note "src/tasks/tests.rs unit tests are Windows-only"
+              --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows"
             sh scripts/ci/freebsd-acl-tests.sh
             FREEBSD
             # Let the VM synchronize failure logs before the host enforces the test result.
