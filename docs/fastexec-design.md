@@ -265,9 +265,16 @@ Ends the wait early when any condition holds (`waitEndedBy` reports
   without line breaks) matched against unseen output lines: cleaned for bash
   (including text before a carriage return overwrites it), unchanged for
   codemode.
-- `screenContains`, `screenAppears`, `screenGone` (UTF-8 PTY only): match
-  against the live screen at the task's size (`screenAppears` and `screenGone`
-  compare against the screen captured before the call's resize and `input`).
+- `outputMatches`: `1-16` linear-time Rust regexes (`1-4096` bytes each, without
+  line breaks; no lookaround or backreferences; `512 KiB` NFA / `256 KiB` DFA
+  limits) matched within unseen lines (64 KiB line cap; unterminated partial
+  lines use a zero-allocation `'\0'`/`'a'` 2-probe end-bound check so `$` and
+  `\b` never falsely fire across chunk splits while prompts without `\n` match
+  immediately).
+- `screenContains`, `screenAppears`, `screenAppearsMatches`, `screenGone` (UTF-8
+  PTY only): match against the live screen at the task's size (`screenAppears`,
+  `screenAppearsMatches`, and `screenGone` compare against the screen captured
+  before the call's resize and `input`).
 - `quietMs`: `10-60000` ms without output after `input` and `keys` finish.
 
 #### Window and encoding options
@@ -304,7 +311,13 @@ Ends the wait early when any condition holds (`waitEndedBy` reports
   under its normal storage limits.
 - `encoding`: Any ASCII-compatible WHATWG label (such as `"utf-8"`, `"big5"`,
   `"gbk"`; UTF-16 is rejected). On `start`, sets the task default; on `poll`,
-  overrides for that call.
+  overrides the read. When omitted on both `start` and `poll` and UTF-8 decoding
+  produces invalid sequences, `src/term/detect.rs` samples up to 32 KiB of
+  non-ASCII lines via `chardetng`, verifies high confidence, zero bad lines, and
+  raw-C0/full-stream C1 guards for single-byte candidates, latches the detected
+  encoding per reader in `ReadState` (self-healing back to UTF-8 on errors), and
+  emits an auto-decoded notice (`detectedEncoding` in codemode). Explicit
+  `encoding` (including `"utf-8"`) always disables auto-detection.
 - `screen`: Boolean (`false` default, UTF-8 PTY only). Returns the rendered
   screen at the task's size and 1-based cursor `[row, col]`, marking the output
   stream read up to that point. Cannot combine with `truncate`, `raw`, or
@@ -325,7 +338,7 @@ nonempty after trimming and without NUL bytes. Unknown parameters are refused.
 It shares `exec start`'s directory, wait, and output options except `raw`:
 `cwd`, `waitMs`, `killAfterMs`, `truncate` (default `head_tail`, keeping lines
 uncut up to `maxBytes`), `maxBytes` (`100-4194304`, default `16384`), and
-`returnWhen` (`outputContains`, `quietMs`). Schema-decoding,
+`returnWhen` (`outputContains`, `outputMatches`, `quietMs`). Schema-decoding,
 parameter-validation, and admission failures return a text tool error
 (`isError: true`, no `structuredContent`) without creating a task.
 
@@ -849,9 +862,14 @@ The completed result retains a smaller owner for its text payload.
 
 Output matching reserves its whole application workspace in `wait::mark`, before
 a poll resizes the terminal or sends input. With scan size `C = 64 KiB`, longest
-needle length `L`, retained UTF-8 tail `T = L + 3`, and cloned needle bytes plus
-`Vec<String>` slots `N`, the reservation is
-`N + C + G(C) + G(T + D)`, where `G(n) = 4 * (n + 8)` and `D = 3 * (C + 8)`.
+needle length `L`, retained UTF-8 tail `T = L + 3` (or `64 KiB` when
+`outputMatches` is set), compiled regex budget `R` (`768 KiB` per pattern for
+`512 KiB` NFA + `256 KiB` DFA limits, plus pattern strings and `Vec` slots), and
+cloned needle bytes plus `Vec<String>` slots `N`, the reservation is
+`N + R + C + G(C) + G(T + D)`, where `G(n) = 4 * (n + 8)` and `D = 3 * (C + 8)`.
+`screenAppearsMatches` reserves its compiled regex budget in `wait::mark` under
+the same `768 KiB`/pattern ceiling before input. Text-window reads (`text_workspace_bytes`)
+likewise reserve `32 KiB + 4 KiB` for bounded `chardetng` auto-detection.
 All size arithmetic is checked. The `G` terms cover old and replacement
 capacities during Vec/String growth, including concurrent pending bytes and
 decoded text; the separate `C` covers the log reader's buffer. The retained tail
@@ -1352,7 +1370,7 @@ always-present.
   `forcedEnd`, `lifetimeExpired`, `logEvicted`, `logError`, `captureError`,
   `outputIncomplete`, `outputOpen`, `droppedBytes`, `inputWarning`,
   `inputError`, `warnings`, `leftovers` (`[{ pid, name }]`), `held` (`[{ pid,
-  name }]`), `killError`, `encodingErrors`, `omittedLines`, `omittedRange`
+  name }]`), `killError`, `encodingErrors`, `detectedEncoding`, `omittedLines`, `omittedRange`
   (`[first, last]`), `cutLines`, and `newReader`. With `screen: true`, `cols`,
   `rows`, and `cursor` (`[row, col]`) are present and `omittedRows` is included
   when non-zero.

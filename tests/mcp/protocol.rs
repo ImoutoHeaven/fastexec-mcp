@@ -1050,8 +1050,8 @@ fn server_instructions_and_tool_descriptions_stay_within_their_word_budget() {
         0
     };
     for (server, instructions, baseline) in [
-        (&mut disabled, instructions_off, 2300),
-        (&mut enabled, instructions_on, 3100),
+        (&mut disabled, instructions_off, 2600),
+        (&mut enabled, instructions_on, 3500),
     ] {
         let listed = server.request("tools/list", json!({}));
         let mut words = instructions.split_whitespace().count();

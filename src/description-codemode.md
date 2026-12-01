@@ -21,8 +21,9 @@ branching on tool results, or filtering bulky output before returning it to cont
 - Nested exec defaults to truncate "head" (transcript: "tail") and maxBytes 4194304 (4 MiB), keeps
   NUL bytes in clean output, and rejects truncate "head_tail" or list maxBytes/truncate
   (VALIDATION). raw: true preserves ANSI/control sequences and line endings; output is still
-  decoded using encoding (UTF-8 by default). Invalid sequences become replacement characters,
-  and encodingErrors counts affected lines. The task log holds captured bytes.
+  decoded using encoding (UTF-8 by default; legacy encodings auto-detect when encoding is omitted,
+  reporting detectedEncoding, or pass encoding to override). Invalid sequences become replacement
+  characters, and encodingErrors counts affected lines. The task log holds captured bytes.
   truncated, omittedLines, omittedRange, cutLines, and
   omittedRows report overflow (read logPath for the rest). Without waitMs, start and poll wait
   until exit; resize/input/keys waits 2000 ms, and returnWhen waits 30000 ms. Drive a PTY by
@@ -48,7 +49,7 @@ branching on tool results, or filtering bulky output before returning it to cont
   blocks (no structuredContent), pack attachments in index order with Attached: #index in the text
   summary, and leave overflow for inputless poll; reattach with bare taskId and deduplicate by
   index if delivery is uncertain.
-- Waits like exec start (waitMs, returnWhen outputContains/quietMs, killAfterMs, truncate,
+- Waits like exec start (waitMs, returnWhen outputContains/outputMatches/quietMs, killAfterMs, truncate,
   maxBytes) and returns a task handle for poll/kill. Uncaught errors exit 1 with "Script error:".
 - Ending cancels unawaited calls. Killing cancels pending calls: completed calls stand, started
   tasks keep running.
