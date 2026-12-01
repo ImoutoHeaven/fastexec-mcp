@@ -26,10 +26,10 @@ pub const DEFAULT_HEARTBEAT_MS: u64 = 30_000;
 pub const MIN_HEARTBEAT_MS: u64 = 5_000;
 pub const MAX_HEARTBEAT_MS: u64 = 30_000;
 const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
-const ENTRY_FIXED_OVERHEAD: usize = 128;
-const OUTPUT_FIXED_BYTES: usize = 256;
-const CATALOG_WORKSPACE_BYTES: usize = 8 << 10;
-const DEDUP_FIXED_OVERHEAD: usize = 64;
+const ENTRY_FIXED_OVERHEAD: usize = std::mem::size_of::<EventRecord>() + 128;
+const OUTPUT_FIXED_BYTES: usize = lease::json_object_storage_bytes(7) + 512;
+const CATALOG_WORKSPACE_BYTES: usize = 32 << 10;
+const DEDUP_FIXED_OVERHEAD: usize = 128;
 const MAX_SUMMARY_LABEL_CHARS: usize = 48;
 const MAX_SUMMARY_GROUPS: usize = 3;
 
@@ -803,13 +803,11 @@ impl EventBus {
             obj.insert("logPath".to_owned(), Value::String(log_path));
         }
         let data = Value::Object(obj);
-        let data_bytes = lease::json_len(&data)
-            .map_err(|e| EventError::InvalidParams(format!("cannot serialize event: {e}")))?;
         let meta = EventMeta::TaskExited {
             task_id: input.task_id,
             session_id: input.session_id,
         };
-        self.enqueue(EVENT_TASK_EXITED, data, data_bytes, meta, now_ms, None)
+        self.enqueue(EVENT_TASK_EXITED, data, meta, now_ms, None)
     }
 
     pub fn publish_external(&self, input: ExternalEventInput) -> Result<PublishResult, EventError> {
@@ -878,21 +876,13 @@ impl EventBus {
             upstream_name: input.name,
             event_id: input.event_id,
         };
-        self.enqueue(
-            EVENT_EXTERNAL,
-            payload,
-            payload_bytes,
-            meta,
-            now_ms,
-            Some(dedup_key),
-        )
+        self.enqueue(EVENT_EXTERNAL, payload, meta, now_ms, Some(dedup_key))
     }
 
     fn enqueue(
         &self,
         name: &'static str,
-        data: Value,
-        data_bytes: usize,
+        mut data: Value,
         meta: EventMeta,
         now_ms: u64,
         dedup_key: Option<(String, String)>,
@@ -908,7 +898,9 @@ impl EventBus {
             });
         }
 
-        let entry_bytes = estimate_entry_bytes(name, data_bytes, &meta);
+        let data_bytes = lease::json_metadata_bytes(&mut data);
+        let entry_bytes = estimate_entry_bytes(name, data_bytes, &meta)
+            .saturating_add(self.boot_epoch.len().saturating_add(21));
         if entry_bytes > self.max_bytes {
             return Err(EventError::ResourceExhausted {
                 limit: "event_bus_bytes",
@@ -1430,7 +1422,9 @@ fn estimate_entry_bytes(name: &str, data_bytes: usize, meta: &EventMeta) -> usiz
         EventMeta::TaskExited {
             task_id,
             session_id,
-        } => task_id.len() + session_id.as_ref().map_or(0, String::len),
+        } => task_id
+            .capacity()
+            .saturating_add(session_id.as_ref().map_or(0, String::capacity)),
         EventMeta::External {
             source,
             topic,
@@ -1438,11 +1432,14 @@ fn estimate_entry_bytes(name: &str, data_bytes: usize, meta: &EventMeta) -> usiz
             event_id,
         } => {
             // Account for both stored metadata and the dedup index key copy.
-            source.len().saturating_mul(2)
-                + topic.as_ref().map_or(0, String::len)
-                + upstream_name.len()
-                + event_id.len().saturating_mul(2)
-                + DEDUP_FIXED_OVERHEAD
+            source
+                .capacity()
+                .saturating_add(source.len())
+                .saturating_add(topic.as_ref().map_or(0, String::capacity))
+                .saturating_add(upstream_name.capacity())
+                .saturating_add(event_id.capacity())
+                .saturating_add(event_id.len())
+                .saturating_add(DEDUP_FIXED_OVERHEAD)
         }
     };
     ENTRY_FIXED_OVERHEAD
@@ -1538,7 +1535,7 @@ mod tests {
         assert!(Arc::ptr_eq(&default.output_pool, lease::process_pool()));
 
         let records = BytePool::new(4096);
-        let output = BytePool::new(32 << 10);
+        let output = BytePool::new(64 << 10);
         let bus = Arc::new(EventBus::with_config(
             "ep000001".into(),
             16,
@@ -1691,6 +1688,105 @@ mod tests {
         assert_eq!(pool.used(), 0);
     }
 
+    #[tokio::test]
+    async fn ordinary_large_json_collections_fit_and_keep_every_copy_charged() {
+        for shape in [0, 1, 2] {
+            let count = if shape == 0 {
+                32_000
+            } else if shape == 1 {
+                21_000
+            } else {
+                8_100
+            };
+            let data = Value::Array(
+                (0..count)
+                    .map(|_| match shape {
+                        0 => json!(0),
+                        1 => json!({}),
+                        _ => json!({"v": 0}),
+                    })
+                    .collect(),
+            );
+            assert!(lease::json_len(&data).unwrap() >= 60_000);
+            let minimum = count * std::mem::size_of::<Value>();
+            let records = BytePool::new(DEFAULT_MAX_BYTES);
+            let output = BytePool::new(32 << 20);
+            let bus = Arc::new(EventBus::with_config(
+                "ep000001".into(),
+                DEFAULT_MAX_EVENTS,
+                DEFAULT_MAX_BYTES,
+                8,
+                Arc::clone(&records),
+                Arc::clone(&output),
+            ));
+            let cursor = bus.current_cursor();
+            bus.publish_external(ext_input("docs", "collection", "ready", data.clone()))
+                .unwrap();
+            let record_bytes = records.used();
+            let wire_bytes = lease::json_len(&lock(&bus.state).ring[0].data).unwrap();
+            assert!(record_bytes >= minimum, "shape={shape}");
+            assert!(record_bytes <= DEFAULT_MAX_BYTES, "shape={shape}");
+            let mut sub = bus
+                .subscribe(
+                    SubscribeRequest {
+                        name: EVENT_EXTERNAL.into(),
+                        cursor: Some(cursor.clone()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let request = PollRequest {
+                name: EVENT_EXTERNAL.into(),
+                cursor: Some(cursor),
+                ..Default::default()
+            };
+            let full_output = output.try_acquire(output.available()).unwrap();
+            assert_eq!(bus.poll(request.clone(), None).unwrap_err().code(), -32025);
+            assert_eq!(sub.next().await.unwrap_err().code(), -32025);
+            assert_eq!(sub.last_sent_seq, 0);
+            assert_eq!(records.used(), record_bytes);
+            drop(full_output);
+            let current = bus.current_cursor();
+            let full_records = records.try_acquire(records.available()).unwrap();
+            assert_eq!(
+                bus.publish_external(ext_input("docs", "later", "ready", json!({})))
+                    .unwrap_err()
+                    .code(),
+                -32025
+            );
+            assert_eq!(bus.current_cursor(), current);
+            assert_eq!(bus.ring_len(), 1);
+            drop(full_records);
+
+            let poll = bus.poll(request, None).unwrap();
+            let stream = sub.next().await.unwrap().unwrap();
+            assert_eq!(poll.value.events[0].data["data"], data);
+            let StreamItem::Event(event) = &stream.value else {
+                panic!("expected event")
+            };
+            assert_eq!(event.data["data"], data);
+            let poll_bytes = poll.owner.get::<Lease>().unwrap().bytes();
+            let stream_bytes = stream.owner.get::<Lease>().unwrap().bytes();
+            println!(
+                "shape={shape} wire={wire_bytes} record={record_bytes} poll={poll_bytes} stream={stream_bytes}"
+            );
+            let mut poll_json = serde_json::to_value(&poll.value).unwrap();
+            let mut stream_json = serde_json::to_value(event).unwrap();
+            assert!(poll_bytes >= lease::json_metadata_bytes(&mut poll_json));
+            assert!(stream_bytes >= lease::json_metadata_bytes(&mut stream_json));
+            drop((poll_json, stream_json));
+            assert_eq!(output.used(), poll_bytes + stream_bytes);
+            drop((sub, bus));
+            assert_eq!(records.used(), 0);
+            assert_eq!(output.used(), poll_bytes + stream_bytes);
+            drop(poll);
+            assert_eq!(output.used(), stream_bytes);
+            drop(stream);
+            assert_eq!(output.used(), 0);
+        }
+    }
+
     #[test]
     fn metadata_outputs_keep_owners_and_match_wire_serialization() {
         let (bus, pool) = test_bus(16, 64 << 10, 8, 128 << 10);
@@ -1706,8 +1802,16 @@ mod tests {
         let catalog = bus.list_event_types().unwrap();
         let active = sub.initial_active().unwrap();
         let cursor = sub.current_cursor().unwrap();
-        let expected_catalog = serde_json::to_value(&catalog.value).unwrap();
-        let expected_active = serde_json::to_value(&active.value).unwrap();
+        let mut expected_catalog = serde_json::to_value(&catalog.value).unwrap();
+        let mut expected_active = serde_json::to_value(&active.value).unwrap();
+        assert!(
+            catalog.owner.get::<Lease>().unwrap().bytes()
+                >= lease::json_metadata_bytes(&mut expected_catalog)
+        );
+        assert!(
+            active.owner.get::<Lease>().unwrap().bytes()
+                >= lease::json_metadata_bytes(&mut expected_active)
+        );
         assert!(
             lease::json_len(&catalog.value).unwrap()
                 <= catalog.owner.get::<Lease>().unwrap().bytes()
@@ -1854,7 +1958,17 @@ mod tests {
 
     #[test]
     fn ring_byte_limit_evicts_oldest_and_respects_64kib_external_cap() {
-        let (bus, pool) = test_bus(100, 1024, 8, 1 << 20);
+        let (probe, probe_pool) = test_bus(100, 1 << 20, 8, 1 << 20);
+        probe
+            .publish_external_at(
+                ext_input("src", "id-0", "ev", json!({"pad": "a".repeat(200)})),
+                1000,
+            )
+            .unwrap();
+        let budget = probe_pool.used() * 2;
+        drop(probe);
+        assert_eq!(probe_pool.used(), 0);
+        let (bus, pool) = test_bus(100, budget, 8, 1 << 20);
         for i in 0..10 {
             bus.publish_external_at(
                 ext_input(
@@ -1867,7 +1981,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(bus.ring_bytes() <= 1024);
+        assert!(bus.ring_bytes() <= budget);
         assert_eq!(pool.used(), bus.ring_bytes());
         assert!(bus.ring_len() < 10);
 
@@ -2467,8 +2581,30 @@ mod tests {
 
     #[test]
     fn unrecoverable_pool_exhaustion_preserves_ring_and_dedup() {
-        // 1. External lease pins pool space so evicting the ring still cannot satisfy `entry_bytes`.
-        let (bus, pool) = test_bus(16, 1 << 20, 8, 4096);
+        // Leave exactly enough room for two retained records and their ordinary poll result.
+        let (probe, probe_pool) = test_bus(16, 1 << 20, 8, 1 << 20);
+        let probe_start = probe.current_cursor();
+        for (id, n) in [("keep-1", 1), ("keep-2", 2)] {
+            probe
+                .publish_external_at(ext_input("gh", id, "push", json!({"n": n})), 999 + n)
+                .unwrap();
+        }
+        let probe_result = probe
+            .poll(
+                PollRequest {
+                    name: EVENT_EXTERNAL.into(),
+                    cursor: Some(probe_start),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pool_limit = probe_pool.used();
+        drop((probe_result, probe));
+        assert_eq!(probe_pool.used(), 0);
+
+        // An external lease pins all remaining room; eviction cannot admit a larger record.
+        let (bus, pool) = test_bus(16, 1 << 20, 8, pool_limit);
         let start = bus.current_cursor();
         let first = bus
             .publish_external_at(ext_input("gh", "keep-1", "push", json!({"n": 1})), 1000)

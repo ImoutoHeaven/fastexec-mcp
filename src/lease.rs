@@ -105,6 +105,55 @@ pub fn json_len<T: serde::Serialize + ?Sized>(message: &T) -> std::io::Result<us
     Ok(counter.0)
 }
 
+/// Releases retained empty map roots and counts owned JSON buffers for storage or cloning.
+pub fn json_metadata_bytes(value: &mut serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => text.capacity(),
+        serde_json::Value::Array(values) => {
+            let storage = values
+                .capacity()
+                .saturating_mul(std::mem::size_of::<serde_json::Value>());
+            values.iter_mut().fold(storage, |total, value| {
+                total.saturating_add(json_metadata_bytes(value))
+            })
+        }
+        serde_json::Value::Object(map) => object_metadata_bytes(map),
+        _ => 0,
+    }
+}
+
+pub fn object_metadata_bytes(map: &mut serde_json::Map<String, serde_json::Value>) -> usize {
+    if map.is_empty() {
+        *map = serde_json::Map::new();
+        return 0;
+    }
+    let storage = json_object_storage_bytes(map.len());
+    map.iter_mut().fold(storage, |total, (key, value)| {
+        total
+            .saturating_add(key.capacity())
+            .saturating_add(json_metadata_bytes(value))
+    })
+}
+
+pub const fn json_object_storage_bytes(entries: usize) -> usize {
+    // Rust 1.92 B-trees have 11 key/value slots, 12 edges, and a pointer/two-u16 header:
+    // https://github.com/rust-lang/rust/blob/1.92.0/library/alloc/src/collections/btree/node.rs
+    const ALIGN: usize = std::mem::align_of::<(String, serde_json::Value, usize)>();
+    const HEADER: usize =
+        (std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>()).next_multiple_of(ALIGN);
+    const LEAF: usize =
+        (HEADER + 11 * std::mem::size_of::<(String, serde_json::Value)>()).next_multiple_of(ALIGN);
+    const INTERNAL: usize = (LEAF + 12 * std::mem::size_of::<usize>()).next_multiple_of(ALIGN);
+    if entries == 0 {
+        0
+    } else if entries < 11 {
+        LEAF
+    } else {
+        // Every non-root node has at least five entries; a root has at least one.
+        (1 + (entries - 1) / 5).saturating_mul(INTERNAL)
+    }
+}
+
 /// Default per-process active byte budget: 1 GiB.
 pub const DEFAULT_LIMIT: usize = 1 << 30;
 /// Independent control-plane byte budget for `list`, short `kill`, progress, and error receipts.
@@ -285,6 +334,32 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_metadata_accounts_for_capacity_and_releases_empty_map_roots() {
+        use serde_json::{Map, Value};
+        let mut empty = Map::new();
+        empty.insert("old".into(), Value::Bool(true));
+        empty.remove("old");
+        let mut text = String::with_capacity(128);
+        text.push_str("guide");
+        let mut items = Vec::with_capacity(32);
+        items.push(Value::String(text));
+        items.push(Value::Object(empty));
+        let expected = items.capacity() * std::mem::size_of::<Value>() + 128;
+        let mut value = Value::Array(items);
+        let before = serde_json::to_string(&value).unwrap();
+        assert_eq!(json_metadata_bytes(&mut value), expected);
+        assert_eq!(json_metadata_bytes(&mut value), expected);
+        assert_eq!(serde_json::to_string(&value).unwrap(), before);
+        let mut map = Map::new();
+        map.insert("empty".into(), value);
+        assert_eq!(
+            object_metadata_bytes(&mut map),
+            json_object_storage_bytes(1) + "empty".len() + expected
+        );
+        assert!(json_object_storage_bytes(11) > json_object_storage_bytes(10));
+    }
 
     #[tokio::test]
     async fn app_owner_holds_future_payload_until_drop_even_before_poll() {

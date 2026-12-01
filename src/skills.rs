@@ -33,6 +33,7 @@ pub struct SkillEntry {
     pub name: String,
     pub description: String,
     pub frontmatter_extra: Map<String, Value>,
+    pub frontmatter_bytes: usize,
     pub resources: Vec<SkillFileEntry>,
 }
 
@@ -400,7 +401,7 @@ fn scan_skill(
     let mut root_segments = root_prefix.to_vec();
     walk_skill_dir(skill_dir, &mut rel_segments, &mut root_segments, &mut state)?;
 
-    let frontmatter = state
+    let mut frontmatter = state
         .frontmatter
         .ok_or_else(|| format!("skill {mounted_name:?} is missing SKILL.md"))?;
     let mut resources = state.resources;
@@ -410,6 +411,7 @@ fn scan_skill(
         root_uri,
         name: frontmatter.name,
         description: frontmatter.description,
+        frontmatter_bytes: crate::lease::object_metadata_bytes(&mut frontmatter.extra),
         frontmatter_extra: frontmatter.extra,
         resources,
     })
@@ -936,34 +938,6 @@ fn file_metadata_bytes(entry: &SkillFileEntry) -> usize {
     )
 }
 
-fn json_metadata_bytes(value: &Value) -> usize {
-    match value {
-        Value::String(text) => text.capacity(),
-        Value::Array(values) => values.iter().fold(
-            values
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Value>()),
-            |total, value| total.saturating_add(json_metadata_bytes(value)),
-        ),
-        Value::Object(map) => object_metadata_bytes(map),
-        _ => 0,
-    }
-}
-
-fn object_metadata_bytes(map: &Map<String, Value>) -> usize {
-    // Budget a whole B-tree node per entry, including an empty root retained after removals.
-    const NODE_BYTES: usize =
-        16 * (std::mem::size_of::<(String, Value)>() + std::mem::size_of::<usize>());
-    map.iter().fold(
-        map.len().max(1).saturating_mul(NODE_BYTES),
-        |total, (key, value)| {
-            total
-                .saturating_add(key.capacity())
-                .saturating_add(json_metadata_bytes(value))
-        },
-    )
-}
-
 fn estimate_metadata_bytes(scanned: &ScannedCatalog) -> usize {
     let mut total = std::mem::size_of::<SkillCatalog>()
         .saturating_add(std::mem::size_of::<DirFd>())
@@ -985,7 +959,7 @@ fn estimate_metadata_bytes(scanned: &ScannedCatalog) -> usize {
             .saturating_add(skill.root_uri.capacity())
             .saturating_add(skill.name.capacity())
             .saturating_add(skill.description.capacity())
-            .saturating_add(object_metadata_bytes(&skill.frontmatter_extra))
+            .saturating_add(skill.frontmatter_bytes)
             .saturating_add(
                 skill
                     .resources
