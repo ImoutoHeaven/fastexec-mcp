@@ -20,8 +20,9 @@ changes bump the minor version (`0.14.0` to `0.15.0`), and bug-fix releases bump
    points to an ancestor of `origin/main`, builds all seven platform archives (with smoke tests on
    Linux, macOS, and Windows), generates `SHA256SUMS`, and publishes the GitHub Release directly.
 
-Running the `release` workflow manually (`workflow_dispatch` from Actions) builds, smoke-tests, and
-checksums all seven archives on the selected branch without publishing a GitHub Release.
+Running the `release` workflow manually (`workflow_dispatch` from Actions) builds and checksums all
+seven archives on the selected branch, smoke-tests the Linux, macOS, and Windows archives, and does
+not publish a GitHub Release.
 
 ## MCP compatibility gate
 
