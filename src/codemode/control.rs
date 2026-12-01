@@ -33,7 +33,7 @@ pub struct Request {
     #[schemars(range(min = 0, max = 240000))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
-    /// Return when script output matches a condition. Use 1-16 case-sensitive literals of 1-4096 bytes each, without line breaks.
+    /// Return when script output matches a condition. Text conditions take 1-16 case-sensitive literals or Rust regexes, 1-4096 bytes each, without line breaks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub return_when: Option<ReturnWhen>,
     /// Stop the script after this many milliseconds. Zero or omitted disables the deadline. Tasks the script already started keep running.
@@ -53,6 +53,8 @@ pub struct Request {
 pub struct ReturnWhen {
     /// Match a substring within one unseen line of script output.
     pub output_contains: Option<Vec<String>>,
+    /// Match a Rust regex within one unseen line of script output (anchors ^/$ match line start/end; no lookaround or backreferences).
+    pub output_matches: Option<Vec<String>>,
     /// 10-60000 ms of silence since the wait began or the script last produced output, whichever is later.
     #[schemars(range(min = 10, max = 60000))]
     pub quiet_ms: Option<u64>,

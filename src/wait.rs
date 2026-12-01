@@ -6,7 +6,9 @@ use crate::lease::{BytePool, Lease};
 use crate::tasks::TaskError;
 use crate::tasks::session::Reader;
 use crate::tasks::state::{ReadState, Task};
-use crate::term::output::{Cleaner, Matcher};
+use crate::term::output::{
+    Cleaner, MatchHit, Matcher, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, compile_regex,
+};
 use encoding_rs::Encoding;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,10 +31,14 @@ const QUIET_MS: std::ops::RangeInclusive<u64> = 10..=60_000;
 pub struct ReturnWhen {
     /// Match a substring within one unseen line, including text before carriage-return rewrites. Bash lines are cleaned. Codemode lines are unchanged.
     output_contains: Option<Vec<String>>,
+    /// Match a Rust regex within one unseen line (anchors ^/$ match line start/end; no lookaround or backreferences). Bash lines are cleaned; codemode lines are unchanged.
+    output_matches: Option<Vec<String>>,
     /// PTY only: a row of the screen contains one of the texts now.
     screen_contains: Option<Vec<String>>,
     /// PTY only: the screen shows a row containing one of the texts that it did not show before this call's input, such as a TUI's new completion line. Old rows that only scrolled do not count.
     screen_appears: Option<Vec<String>>,
+    /// PTY only: a new screen row (not present at the same count before this call's input) matches one of the Rust regexes.
+    screen_appears_matches: Option<Vec<String>>,
     /// PTY only: one of the texts, on the screen before this call's input or during the wait, no longer is, such as a TUI's busy indicator.
     screen_gone: Option<Vec<String>>,
     /// 10-60000 ms of silence, counted from wait start (after input and keys) or the latest output, whichever is later.
@@ -41,7 +47,7 @@ pub struct ReturnWhen {
 }
 
 impl ReturnWhen {
-    fn texts(&self) -> [(&'static str, Option<&Vec<String>>); 4] {
+    fn literal_texts(&self) -> [(&'static str, Option<&Vec<String>>); 4] {
         [
             ("outputContains", self.output_contains.as_ref()),
             ("screenContains", self.screen_contains.as_ref()),
@@ -50,11 +56,27 @@ impl ReturnWhen {
         ]
     }
 
+    fn regex_patterns(&self) -> [(&'static str, Option<&Vec<String>>); 2] {
+        [
+            ("outputMatches", self.output_matches.as_ref()),
+            ("screenAppearsMatches", self.screen_appears_matches.as_ref()),
+        ]
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        if self.texts().iter().all(|(_, texts)| texts.is_none()) && self.quiet_ms.is_none() {
-            return Err("returnWhen needs outputContains, screenContains, screenAppears, screenGone, or quietMs.".into());
+        if self
+            .literal_texts()
+            .iter()
+            .all(|(_, texts)| texts.is_none())
+            && self
+                .regex_patterns()
+                .iter()
+                .all(|(_, patterns)| patterns.is_none())
+            && self.quiet_ms.is_none()
+        {
+            return Err("returnWhen needs outputContains, outputMatches, screenContains, screenAppears, screenAppearsMatches, screenGone, or quietMs.".into());
         }
-        for (name, texts) in self.texts() {
+        for (name, texts) in self.literal_texts() {
             let Some(texts) = texts else { continue };
             if texts.is_empty() || texts.len() > MAX_TEXTS {
                 return Err(format!("{name} takes 1-{MAX_TEXTS} texts."));
@@ -72,6 +94,25 @@ impl ReturnWhen {
                 ));
             }
         }
+        for (name, patterns) in self.regex_patterns() {
+            let Some(patterns) = patterns else { continue };
+            if patterns.is_empty() || patterns.len() > MAX_TEXTS {
+                return Err(format!("{name} takes 1-{MAX_TEXTS} patterns."));
+            }
+            for pattern in patterns {
+                if pattern.is_empty()
+                    || pattern.len() > MAX_TEXT_BYTES
+                    || pattern.contains(['\n', '\r'])
+                {
+                    return Err(format!(
+                        "Each {name} pattern must be 1-{MAX_TEXT_BYTES} bytes without line breaks."
+                    ));
+                }
+                if let Err(error) = compile_regex(pattern) {
+                    return Err(format!("Invalid {name} regex {pattern:?}: {error}"));
+                }
+            }
+        }
         if let Some(quiet) = self.quiet_ms.filter(|quiet| !QUIET_MS.contains(quiet)) {
             return Err(format!("quietMs {quiet} is out of range 10-60000."));
         }
@@ -80,9 +121,17 @@ impl ReturnWhen {
 
     /// The first condition set that reads the screen.
     pub fn screen_condition(&self) -> Option<&'static str> {
-        self.texts()[1..]
-            .iter()
-            .find_map(|(name, texts)| texts.is_some().then_some(*name))
+        [
+            ("screenContains", self.screen_contains.is_some()),
+            ("screenAppears", self.screen_appears.is_some()),
+            (
+                "screenAppearsMatches",
+                self.screen_appears_matches.is_some(),
+            ),
+            ("screenGone", self.screen_gone.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(name, set)| set.then_some(name))
     }
 }
 
@@ -94,8 +143,10 @@ pub enum WaitEnd {
     /// The processes a task held past its root's exit ended.
     TreeEnded,
     OutputContains(String, Lease),
+    OutputMatches(String, Lease),
     ScreenContains(String),
     ScreenAppears(String),
+    ScreenAppearsMatches(String),
     ScreenGone(String),
     Quiet,
     MaxWait,
@@ -110,8 +161,13 @@ impl WaitEnd {
                 debug_assert_eq!(lease.bytes(), text.capacity());
                 ("output_contains", Some(text))
             }
+            WaitEnd::OutputMatches(pattern, lease) => {
+                debug_assert_eq!(lease.bytes(), pattern.capacity());
+                ("output_matches", Some(pattern))
+            }
             WaitEnd::ScreenContains(text) => ("screen_contains", Some(text)),
             WaitEnd::ScreenAppears(text) => ("screen_appears", Some(text)),
+            WaitEnd::ScreenAppearsMatches(pattern) => ("screen_appears_matches", Some(pattern)),
             WaitEnd::ScreenGone(text) => ("screen_gone", Some(text)),
             WaitEnd::Quiet => ("quiet", None),
             WaitEnd::MaxWait => ("max_wait", None),
@@ -119,8 +175,29 @@ impl WaitEnd {
     }
 }
 
+fn screen_regex_bytes(patterns: &[String]) -> Option<usize> {
+    let slots = patterns
+        .len()
+        .checked_mul(std::mem::size_of::<(String, regex::Regex)>())?;
+    let per_engine = REGEX_SIZE_LIMIT.checked_add(REGEX_DFA_SIZE_LIMIT)?;
+    patterns.iter().try_fold(slots, |sum, pat| {
+        sum.checked_add(pat.len())?.checked_add(per_engine)
+    })
+}
+
+fn compile_patterns(patterns: &[String]) -> Result<Vec<(String, regex::Regex)>, TaskError> {
+    patterns
+        .iter()
+        .map(|pat| {
+            compile_regex(pat)
+                .map(|re| (pat.clone(), re))
+                .map_err(|error| TaskError::Io(format!("Invalid regex {pat:?}: {error}")))
+        })
+        .collect()
+}
+
 /// What a call may observe, taken before it writes input: where its unseen output starts and,
-/// for `screenAppears` and `screenGone`, the screen rows before the input.
+/// for `screenAppears`, `screenAppearsMatches`, and `screenGone`, the screen rows before input.
 pub struct Mark {
     cursor: u64,
     cleaner: Cleaner,
@@ -130,6 +207,9 @@ pub struct Mark {
     memory: Arc<BytePool>,
     _lease: Option<Lease>,
     matcher_lease: Option<Lease>,
+    output_regexes: Vec<(String, regex::Regex)>,
+    screen_appears_regexes: Vec<(String, regex::Regex)>,
+    _screen_regex_lease: Option<Lease>,
 }
 
 pub fn mark(
@@ -139,23 +219,47 @@ pub fn mark(
     when: Option<&ReturnWhen>,
     memory: &Arc<BytePool>,
 ) -> Result<Mark, TaskError> {
-    let matcher_lease = when
+    let overload = |what: &str| {
+        TaskError::Overload(format!(
+            "Server active memory budget ({}) cannot fit {what}; this wait was not started. The task may have run (taskId: {}, logPath: {}). Do not retry start or resend input; poll taskId without input once in-flight transfers complete.",
+            memory.limit(),
+            reader.handle(&task.id),
+            crate::files::path::display_path(&task.log_path)
+        ))
+    };
+    let output_needles = when
         .and_then(|when| when.output_contains.as_deref())
-        .filter(|texts| !texts.is_empty())
-        .map(|texts| {
-            Matcher::reserve(texts, memory).ok_or_else(|| {
-                TaskError::Overload(format!(
-                    "Server active memory budget ({}) cannot fit output matching; this wait was not started. The task may have run (taskId: {}, logPath: {}). Do not retry start or resend input; poll taskId without input once in-flight transfers complete.",
-                    memory.limit(),
-                    reader.handle(&task.id),
-                    crate::files::path::display_path(&task.log_path)
-                ))
-            })
-        })
-        .transpose()?;
+        .unwrap_or_default();
+    let output_patterns = when
+        .and_then(|when| when.output_matches.as_deref())
+        .unwrap_or_default();
+    let (matcher_lease, output_regexes) =
+        if !output_needles.is_empty() || !output_patterns.is_empty() {
+            let lease = Matcher::reserve(output_needles, output_patterns, memory)
+                .ok_or_else(|| overload("output matching"))?;
+            let regexes = compile_patterns(output_patterns)?;
+            (Some(lease), regexes)
+        } else {
+            (None, Vec::new())
+        };
+    let screen_patterns = when
+        .and_then(|when| when.screen_appears_matches.as_deref())
+        .unwrap_or_default();
+    let (screen_regex_lease, screen_appears_regexes) = if !screen_patterns.is_empty() {
+        let lease = screen_regex_bytes(screen_patterns)
+            .and_then(|bytes| memory.try_acquire(bytes))
+            .ok_or_else(|| overload("screen regex matching"))?;
+        let regexes = compile_patterns(screen_patterns)?;
+        (Some(lease), regexes)
+    } else {
+        (None, Vec::new())
+    };
     let (cursor, cleaner) = (state.cursor, state.cleaner.clone());
-    let compares =
-        when.is_some_and(|when| when.screen_appears.is_some() || when.screen_gone.is_some());
+    let compares = when.is_some_and(|when| {
+        when.screen_appears.is_some()
+            || when.screen_appears_matches.is_some()
+            || when.screen_gone.is_some()
+    });
     let (rows, lease) = if compares {
         let screen = task.screen(memory)?;
         (screen.rows, Some(screen._lease))
@@ -170,6 +274,9 @@ pub fn mark(
         memory: Arc::clone(memory),
         _lease: lease,
         matcher_lease,
+        output_regexes,
+        screen_appears_regexes,
+        _screen_regex_lease: screen_regex_lease,
     })
 }
 
@@ -220,19 +327,29 @@ async fn finish(
 struct ScreenWatch<'a> {
     contains: &'a [String],
     appears: &'a [String],
+    appears_matches: Vec<(String, regex::Regex)>,
     gone: &'a [String],
     /// How often each row shows on the screen before the input.
     before: HashMap<String, usize>,
     /// Per `gone` text: the screen has shown it.
     seen: Vec<bool>,
     _lease: Option<Lease>,
+    _regex_lease: Option<Lease>,
 }
 
 impl<'a> ScreenWatch<'a> {
-    fn new(when: &'a ReturnWhen, before: Vec<String>, lease: Option<Lease>) -> Option<Self> {
+    fn new(
+        when: &'a ReturnWhen,
+        before: Vec<String>,
+        appears_matches: Vec<(String, regex::Regex)>,
+        lease: Option<Lease>,
+        regex_lease: Option<Lease>,
+    ) -> Option<Self> {
         if when.screen_condition().is_none() {
             drop(before);
+            drop(appears_matches);
             drop(lease);
+            drop(regex_lease);
             return None;
         }
         let texts = |texts: &'a Option<Vec<String>>| texts.as_deref().unwrap_or_default();
@@ -248,10 +365,12 @@ impl<'a> ScreenWatch<'a> {
         Some(Self {
             contains: texts(&when.screen_contains),
             appears: texts(&when.screen_appears),
+            appears_matches,
             gone,
             before: counts,
             seen,
             _lease: lease,
+            _regex_lease: regex_lease,
         })
     }
 
@@ -283,12 +402,23 @@ impl<'a> ScreenWatch<'a> {
                 }
             }
         }
+        for (pat, re) in &self.appears_matches {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for row in rows.iter().filter(|row| re.is_match(row.as_str())) {
+                let count = counts.entry(row).or_insert(0);
+                *count += 1;
+                if *count > self.before.get(row.as_str()).copied().unwrap_or(0) {
+                    return Some(WaitEnd::ScreenAppearsMatches(pat.clone()));
+                }
+            }
+        }
         gone.map(|text| WaitEnd::ScreenGone(text.clone()))
     }
 }
 
 /// Waits until the task ends, `wait_duration` elapses (when `Some`), a `when` condition holds,
-/// or the call is cancelled, sending progress. `encoding` decodes output for `outputContains`.
+/// or the call is cancelled, sending progress. `encoding` decodes output for `outputContains` and
+/// `outputMatches`.
 pub async fn wait(
     task: &Arc<Task>,
     wait_duration: Option<Duration>,
@@ -315,13 +445,22 @@ pub async fn wait(
     let mut matcher = mark.matcher_lease.map(|lease| {
         Matcher::new(
             output_texts,
+            mark.output_regexes,
             encoding,
             (!task.is_script()).then_some(mark.cleaner),
             lease,
         )
     });
     let mut scanned = mark.cursor;
-    let mut screen = when.and_then(|when| ScreenWatch::new(when, mark.rows, mark._lease));
+    let mut screen = when.and_then(|when| {
+        ScreenWatch::new(
+            when,
+            mark.rows,
+            mark.screen_appears_regexes,
+            mark._lease,
+            mark._screen_regex_lease,
+        )
+    });
     let quiet = when
         .and_then(|when| when.quiet_ms)
         .map(Duration::from_millis);
@@ -375,9 +514,13 @@ pub async fn wait(
                 }
                 .map_err(|error| format!("Internal failure while reading output: {error}."))?;
                 let found = found.map_err(|error| format!("Cannot read the task log: {error}."))?;
-                if let Some(index) = found {
-                    let (text, lease) = searching.into_match(index);
-                    break 'check Some(WaitEnd::OutputContains(text, lease));
+                if let Some(hit) = found {
+                    let (text, lease) = searching.into_match(hit);
+                    let end = match hit {
+                        MatchHit::Literal(_) => WaitEnd::OutputContains(text, lease),
+                        MatchHit::Regex(_) => WaitEnd::OutputMatches(text, lease),
+                    };
+                    break 'check Some(end);
                 }
                 (matcher, scanned) = (Some(searching), from);
             }
@@ -487,12 +630,16 @@ mod tests {
         let memory = BytePool::new(2 << 20);
         let mut matcher = Matcher::new(
             &needles,
+            Vec::new(),
             encoding_rs::UTF_8,
             None,
-            Matcher::reserve(&needles, &memory).unwrap(),
+            Matcher::reserve(&needles, &[], &memory).unwrap(),
         );
-        assert_eq!(matcher.push("ready 世界".as_bytes()), Some(0));
-        let (text, lease) = matcher.into_match(0);
+        assert_eq!(
+            matcher.push("ready 世界".as_bytes()),
+            Some(MatchHit::Literal(0))
+        );
+        let (text, lease) = matcher.into_match(MatchHit::Literal(0));
         let retained = text.capacity();
         let ended = WaitEnd::OutputContains(text, lease);
         assert_eq!(memory.used(), retained);
@@ -509,8 +656,14 @@ mod tests {
             "screenAppears": ["ready"]
         }))
         .unwrap();
-        let mut watch =
-            ScreenWatch::new(&when, vec!["ready".into(), "ready".into()], Some(lease)).unwrap();
+        let mut watch = ScreenWatch::new(
+            &when,
+            vec!["ready".into(), "ready".into()],
+            Vec::new(),
+            Some(lease),
+            None,
+        )
+        .unwrap();
         assert_eq!(memory.used(), 64);
         assert!(watch.check(&["ready".into()]).is_none());
         assert!(matches!(
@@ -520,6 +673,178 @@ mod tests {
         assert_eq!(memory.used(), 64);
         drop(watch);
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn return_when_validates_regex_limits_and_screen_classification() {
+        // Unicode \w prompt pattern fits well within REGEX_SIZE_LIMIT (512 KiB).
+        let ok: ReturnWhen = serde_json::from_value(serde_json::json!({
+            "outputMatches": [r"^\w+@\w+[:~].*[$#] "]
+        }))
+        .unwrap();
+        assert!(ok.validate().is_ok());
+        assert_eq!(ok.screen_condition(), None);
+
+        let screen_ok: ReturnWhen = serde_json::from_value(serde_json::json!({
+            "screenAppearsMatches": [r"Worked for \d+s"]
+        }))
+        .unwrap();
+        assert!(screen_ok.validate().is_ok());
+        assert_eq!(screen_ok.screen_condition(), Some("screenAppearsMatches"));
+
+        // Invalid syntax, lookaround, backreference, oversized NFA, line break, empty.
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"outputMatches": []}),
+            serde_json::json!({"outputMatches": [""]}),
+            serde_json::json!({"outputMatches": ["a\nb"]}),
+            serde_json::json!({"outputMatches": ["["]}),
+            serde_json::json!({"outputMatches": ["(?!foo)"]}),
+            serde_json::json!({"outputMatches": [r"(a)\1"]}),
+            serde_json::json!({"outputMatches": [r"\w{100}"]}),
+            serde_json::json!({"screenAppearsMatches": ["(?!bar)"]}),
+        ] {
+            let rw: ReturnWhen = serde_json::from_value(bad.clone()).unwrap();
+            assert!(
+                rw.validate().is_err(),
+                "expected validation failure for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_watch_appears_matches_ignores_scrolled_rows_and_honors_precedence() {
+        let memory = BytePool::new(2 << 20);
+        let pat = r"Worked for \d+s".to_owned();
+        let regex_lease = memory
+            .try_acquire(screen_regex_bytes(std::slice::from_ref(&pat)).unwrap())
+            .unwrap();
+        let when: ReturnWhen = serde_json::from_value(serde_json::json!({
+            "screenAppears": ["DONE_LIT"],
+            "screenAppearsMatches": [pat],
+            "screenGone": ["Busy"]
+        }))
+        .unwrap();
+        let compiled = compile_patterns(&[r"Worked for \d+s".to_owned()]).unwrap();
+        let mut watch = ScreenWatch::new(
+            &when,
+            vec!["Worked for 3s".into(), "Busy".into()],
+            compiled,
+            None,
+            Some(regex_lease),
+        )
+        .unwrap();
+        // Scrolled pre-input row at same count does not trigger.
+        assert!(
+            watch
+                .check(&["header".into(), "Worked for 3s".into(), "Busy".into()])
+                .is_none()
+        );
+        // New dynamic row triggers ScreenAppearsMatches (beating ScreenGone when both hold).
+        let hit = watch.check(&["Worked for 3s".into(), "Worked for 12s".into()]);
+        assert!(matches!(
+            hit,
+            Some(WaitEnd::ScreenAppearsMatches(ref p)) if p == r"Worked for \d+s"
+        ));
+        assert_eq!(
+            hit.unwrap().parts(),
+            ("screen_appears_matches", Some(r"Worked for \d+s"))
+        );
+        // ScreenAppears beats ScreenAppearsMatches when both hold.
+        let hit2 = watch.check(&[
+            "Worked for 3s".into(),
+            "Worked for 12s".into(),
+            "DONE_LIT".into(),
+        ]);
+        assert!(matches!(hit2, Some(WaitEnd::ScreenAppears(ref t)) if t == "DONE_LIT"));
+        drop(watch);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn mark_admits_regex_output_and_screen_budgets_at_exact_boundaries() {
+        let tasks = Tasks::new(Limits::OFF).unwrap();
+        let launch = Arc::new(LaunchContext::current().unwrap());
+        let session = Session::new(
+            "regex-budget".into(),
+            "regex-budget".into(),
+            Arc::clone(&launch),
+        );
+        let ((task, _, reader), _) = spawn_script(
+            &tasks,
+            ScriptSpawnArgs {
+                code: "await sleep(60000);".into(),
+                launch: Arc::clone(&launch),
+                kill_after_ms: None,
+                transfer: false,
+                call_id: None,
+                service: Arc::new(Service::new(Arc::clone(&tasks), false)),
+                input_owner: Default::default(),
+            },
+            &session,
+            "r001".into(),
+        )
+        .unwrap();
+        let state = ReadState::default();
+
+        // 1. outputMatches BytePool boundary (needed - 1, needed, needed + 1)
+        let when_out: ReturnWhen = serde_json::from_value(serde_json::json!({
+            "outputMatches": [r"^__DONE__$"]
+        }))
+        .unwrap();
+        let admitted = mark(&task, &reader, &state, Some(&when_out), launch.memory()).unwrap();
+        let needed_out = admitted.matcher_lease.as_ref().unwrap().bytes();
+        drop(admitted);
+        for limit in [needed_out - 1, needed_out, needed_out + 1] {
+            let memory = BytePool::new(limit);
+            let result = mark(&task, &reader, &state, Some(&when_out), &memory);
+            assert_eq!(result.is_ok(), limit >= needed_out);
+            if let Err(error) = &result {
+                let TaskError::Overload(message) = error else {
+                    panic!("expected Overload, got: {error}");
+                };
+                assert!(message.contains(&reader.handle(&task.id)));
+                assert!(message.contains(&crate::files::path::display_path(&task.log_path)));
+            } else {
+                assert_eq!(memory.used(), needed_out);
+            }
+            drop(result);
+            assert_eq!(memory.used(), 0);
+        }
+
+        // 2. screenAppearsMatches BytePool boundary (needed - 1, needed, needed + 1)
+        let pat = r"Worked for \d+s".to_owned();
+        let needed_screen_re = screen_regex_bytes(std::slice::from_ref(&pat)).unwrap();
+        let when_screen: ReturnWhen = serde_json::from_value(serde_json::json!({
+            "screenAppearsMatches": [pat]
+        }))
+        .unwrap();
+        for limit in [needed_screen_re - 1, needed_screen_re, needed_screen_re + 1] {
+            let memory = BytePool::new(limit);
+            let err = mark(&task, &reader, &state, Some(&when_screen), &memory)
+                .err()
+                .expect("non-PTY script task cannot snapshot a screen");
+            if limit < needed_screen_re {
+                let TaskError::Overload(message) = err else {
+                    panic!("expected Overload below screen regex budget, got: {err}");
+                };
+                assert!(message.contains(&reader.handle(&task.id)));
+                assert!(message.contains(&crate::files::path::display_path(&task.log_path)));
+            } else {
+                assert!(
+                    !matches!(err, TaskError::Overload(_)),
+                    "screen regex budget {limit} >= {needed_screen_re} must be admitted: {err}"
+                );
+            }
+            assert_eq!(
+                memory.used(),
+                0,
+                "failed mark must release screen regex lease"
+            );
+        }
+
+        task.kill().unwrap();
+        tasks.shutdown();
     }
 
     #[test]

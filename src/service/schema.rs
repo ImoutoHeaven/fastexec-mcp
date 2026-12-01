@@ -141,7 +141,7 @@ pub struct Request {
     #[schemars(range(min = 0, max = 240000))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wait_ms: Option<u64>,
-    /// start, poll: any match returns; the task continues. Text conditions take 1-16 case-sensitive literals, 1-4096 bytes each, without line breaks. waitMs defaults to 30000.
+    /// start, poll: any match returns; the task continues. Text conditions take 1-16 case-sensitive literals or Rust regexes, 1-4096 bytes each, without line breaks. waitMs defaults to 30000.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) return_when: Option<wait::ReturnWhen>,
     /// Window placement for all actions. Default head_tail, tail for transcript, head for nested.

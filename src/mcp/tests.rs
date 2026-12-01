@@ -191,7 +191,7 @@ mod portable_schema_tests {
                 "codemode.{shared} diverged from exec.{shared}"
             );
         }
-        for rw_field in ["outputContains", "quietMs"] {
+        for rw_field in ["outputContains", "outputMatches", "quietMs"] {
             assert_eq!(
                 constraints(&code_s["properties"]["returnWhen"]["properties"][rw_field]),
                 constraints(&exec_s["properties"]["returnWhen"]["properties"][rw_field]),

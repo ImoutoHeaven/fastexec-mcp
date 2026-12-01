@@ -139,6 +139,27 @@ fn wait_note_formats_agent_status_without_changing_match_ownership() {
     assert_eq!(wait_note(&WaitEnd::MaxWait, false), "");
     drop(ended);
     assert_eq!(memory.used(), 0);
+
+    let pat = r"^__DONE__$".to_owned();
+    let re_lease = memory.try_acquire(pat.capacity()).unwrap();
+    let re_ended = WaitEnd::OutputMatches(pat, re_lease);
+    assert_eq!(
+        wait_note(&re_ended, true),
+        r#" · wait: output matched regex "^__DONE__$""#
+    );
+    assert_eq!(re_ended.parts(), ("output_matches", Some(r"^__DONE__$")));
+    drop(re_ended);
+    assert_eq!(memory.used(), 0);
+
+    let scr = WaitEnd::ScreenAppearsMatches(r"Worked for \d+s".into());
+    assert_eq!(
+        wait_note(&scr, true),
+        r#" · wait: screen showed regex "Worked for \\d+s""#
+    );
+    assert_eq!(
+        scr.parts(),
+        ("screen_appears_matches", Some(r"Worked for \d+s"))
+    );
 }
 
 #[tokio::test]

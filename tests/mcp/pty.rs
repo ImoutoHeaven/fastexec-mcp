@@ -1050,3 +1050,88 @@ fn sustained_output_through_resizes_keeps_every_line() {
     );
     let _ = std::fs::remove_file(&done);
 }
+
+#[test]
+fn output_matches_avoids_pty_echo_and_handles_chunk_splits_and_prompts() {
+    let mut server = Server::start();
+    // 1. Anti-echo: interactive shell echoes `echo __DONE__`, then prints `__DONE__` on its own line.
+    server.ok(json!({
+        "action": "start",
+        "command": "PS1='PROMPT$ ' bash --noprofile --norc -i",
+        "pty": true,
+        "waitMs": 20000,
+        "returnWhen": {"outputMatches": ["^.*[$#] "]}
+    }));
+    let text = server.ok(json!({
+        "action": "poll",
+        "taskId": server.id(1),
+        "input": "sleep 0.3; echo __DONE__",
+        "keys": ["Enter"],
+        "waitMs": 20000,
+        "returnWhen": {"outputMatches": ["^__DONE__$"]}
+    }));
+    assert!(
+        text.contains("wait: output matched regex \"^__DONE__$\""),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.trim() == "__DONE__"),
+        "must return only after the actual output line, not the echoed command: {text}"
+    );
+    server.ok(json!({"action": "kill", "taskId": server.id(1)}));
+
+    // 2. Chunk-split immunity: `"DONE"` followed by `"_MORE\n"` must not falsely trigger `^DONE$`.
+    let text = server.ok(json!({
+        "action": "start",
+        "command": "printf 'DONE'; sleep 0.3; printf '_MORE\\n'; sleep 0.2; printf 'DONE\\n'; sleep 10",
+        "waitMs": 20000,
+        "returnWhen": {"outputMatches": ["^DONE$"]}
+    }));
+    assert!(
+        text.contains("wait: output matched regex \"^DONE$\""),
+        "{text}"
+    );
+    assert!(text.contains("DONE_MORE"), "{text}");
+    assert!(text.lines().any(|line| line == "DONE"), "{text}");
+    server.ok(json!({"action": "kill", "taskId": server.id(2)}));
+
+    // 3. Invalid regex / lookaround rejected before spawning.
+    let (err, is_error) = server.call(json!({
+        "action": "start",
+        "command": "echo should-not-run",
+        "returnWhen": {"outputMatches": ["(?!foo)"]}
+    }));
+    assert!(is_error, "expected validation error, got: {err}");
+    assert!(err.contains("Invalid outputMatches regex"), "{err}");
+}
+
+#[test]
+fn screen_appears_matches_ignores_scrolled_rows_and_matches_dynamic_tui_rows() {
+    let mut server = Server::start();
+    let command = concat!(
+        "stty -echo; printf 'Worked for 3s\\r\\n'; read -r x; ",
+        "printf 'scroll line\\r\\n'; sleep 0.3; printf 'Worked for 12s\\r\\n'; read -r x"
+    );
+    server.ok(json!({
+        "action": "start",
+        "command": command,
+        "pty": true,
+        "waitMs": 20000,
+        "returnWhen": {"screenContains": ["Worked for 3s"]}
+    }));
+    let text = server.ok(json!({
+        "action": "poll",
+        "taskId": server.id(1),
+        "keys": ["Enter"],
+        "screen": true,
+        "waitMs": 20000,
+        "returnWhen": {"screenAppearsMatches": [r"Worked for \d+s"]}
+    }));
+    assert!(
+        text.contains(r#"wait: screen showed regex "Worked for \\d+s""#),
+        "{text}"
+    );
+    let body = text.split("\n\n[").next().unwrap();
+    assert!(body.contains("Worked for 12s"), "{text}");
+    server.ok(json!({"action": "kill", "taskId": server.id(1)}));
+}

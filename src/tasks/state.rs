@@ -7,9 +7,10 @@ use crate::lease::{BytePool, Lease};
 use crate::media::MediaKind;
 use crate::platform::members::Member;
 use crate::platform::process::{self, Tree, normalize_members};
+use crate::term::detect::{AutoReadOutcome, LogRead, read_log_window};
 use crate::term::output::{
-    AutoReadOutcome, Cleaner, LogRead, MATCH_SCAN_BYTES, Matcher, Window, WindowBuilder,
-    WindowSpec, incomplete_legacy_suffix_reader, read_log_window,
+    Cleaner, MATCH_SCAN_BYTES, MatchHit, Matcher, Window, WindowBuilder, WindowSpec,
+    incomplete_legacy_suffix_reader,
 };
 use crate::term::terminal::Live;
 use encoding_rs::Encoding;
@@ -768,13 +769,13 @@ impl Task {
     }
 
     /// Feeds `matcher` the stored output from `from` on, advancing `from` past what it read,
-    /// and ends it once output has ended; returns the lowest needle the matcher has found.
+    /// and ends it once output has ended; returns the highest-precedence match found.
     pub fn scan(
         &self,
         matcher: &mut Matcher,
         from: &mut u64,
         cancel: &CancellationToken,
-    ) -> std::io::Result<Option<usize>> {
+    ) -> std::io::Result<Option<MatchHit>> {
         let (written, evicted, closed) = {
             let out = lock(&self.out);
             (out.written, out.evicted, out.closed)
@@ -790,14 +791,14 @@ impl Task {
                 }
                 return Ok(None);
             }
-            if matcher.best() == Some(0) {
-                return Ok(Some(0));
+            if matcher.is_saturated() {
+                return Ok(matcher.best());
             }
         }
         Ok(if closed && *from >= written {
             matcher.finish()
         } else {
-            matcher.best()
+            matcher.flush_partial()
         })
     }
 
@@ -817,7 +818,8 @@ impl Task {
             let want = (written - *from).min(buffer.len() as u64) as usize;
             file.read_exact(&mut buffer[..want])?;
             *from += want as u64;
-            if matcher.push(&buffer[..want]) == Some(0) {
+            matcher.push(&buffer[..want]);
+            if matcher.is_saturated() {
                 break;
             }
         }

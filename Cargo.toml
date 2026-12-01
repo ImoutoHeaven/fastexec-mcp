@@ -19,6 +19,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http2", "service"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+regex = "1"
 rquickjs = "=0.14.0"
 rmcp = { version = "=3.9.0", features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"

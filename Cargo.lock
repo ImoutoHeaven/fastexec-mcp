@@ -447,6 +447,7 @@ dependencies = [
  "hyper-util",
  "image",
  "libc",
+ "regex",
  "rmcp",
  "rquickjs",
  "schemars",

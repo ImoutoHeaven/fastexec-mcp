@@ -394,9 +394,13 @@ pub(super) fn wait_note(ended: &WaitEnd, conditions: bool) -> String {
     };
     match ended {
         WaitEnd::OutputContains(text, _) => format!(" · wait: output matched {}", quote(text)),
+        WaitEnd::OutputMatches(pat, _) => format!(" · wait: output matched regex {}", quote(pat)),
         WaitEnd::ScreenContains(text) => format!(" · wait: screen matched {}", quote(text)),
         WaitEnd::ScreenAppears(text) => {
             format!(" · wait: screen text appeared {}", quote(text))
+        }
+        WaitEnd::ScreenAppearsMatches(pat) => {
+            format!(" · wait: screen showed regex {}", quote(pat))
         }
         WaitEnd::ScreenGone(text) => format!(" · wait: screen text gone {}", quote(text)),
         WaitEnd::Quiet => " · wait: output quiet".into(),

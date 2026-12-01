@@ -116,7 +116,7 @@ pub(crate) fn text_workspace_bytes(bytes: usize) -> usize {
     bytes
         .saturating_mul(16)
         .saturating_add(128 << 10)
-        .saturating_add(crate::term::output::DETECT_SAMPLE_BYTES)
+        .saturating_add(crate::term::detect::DETECT_SAMPLE_BYTES)
         .saturating_add(4 << 10)
 }
 

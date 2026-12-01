@@ -691,9 +691,10 @@ mod tests {
         let needles = ["abc".to_string()];
         let mut matcher = Matcher::new(
             &needles,
+            Vec::new(),
             encoding_rs::UTF_8,
             Some(Cleaner::default()),
-            Matcher::reserve(&needles, crate::lease::process_pool()).unwrap(),
+            Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut from = 0;
         assert_eq!(
@@ -708,9 +709,10 @@ mod tests {
         let needles = ["abc".to_string()];
         let mut matcher = Matcher::new(
             &needles,
+            Vec::new(),
             encoding_rs::UTF_8,
             Some(Cleaner::default()),
-            Matcher::reserve(&needles, crate::lease::process_pool()).unwrap(),
+            Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut from = 0;
         assert!(

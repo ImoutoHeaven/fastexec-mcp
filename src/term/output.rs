@@ -10,11 +10,22 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub(crate) const MATCH_SCAN_BYTES: usize = 64 * 1024;
-/// Maximum non-ASCII sample fed to `chardetng` during automatic encoding detection.
-pub(crate) const DETECT_SAMPLE_BYTES: usize = 32 * 1024;
-/// Minimum non-ASCII bytes required before accepting a single-byte encoding candidate,
-/// preventing short CJK or binary fragments from silently mojibaking into single-byte codepages.
-const MIN_SINGLE_BYTE_NON_ASCII: usize = 12;
+pub(crate) const MATCH_REGEX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const REGEX_SIZE_LIMIT: usize = 512 * 1024;
+pub(crate) const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
+
+pub(crate) fn compile_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .build()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchHit {
+    Literal(usize),
+    Regex(usize),
+}
 
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq,
@@ -113,20 +124,28 @@ impl Cleaner {
     }
 }
 
-/// Finds literal texts in output as windows show it, fed in pieces of any size. With a cleaner,
-/// every state a line passes through counts before carriage-return rewrites and trailing-space
-/// trimming. Without one, only LF ends a line and every other byte is matched unchanged.
+/// Finds literal texts and/or Rust regexes in output as windows show it, fed in pieces of any
+/// size. With a cleaner, every state a line passes through counts before carriage-return rewrites
+/// and trailing-space trimming. Without one, only LF ends a line and every other byte is matched
+/// unchanged.
 pub struct Matcher {
-    /// The texts sought, any of which ends the search.
+    /// The literal texts sought, any of which ends the search.
     needles: Vec<String>,
-    /// The lowest index of a needle found so far.
-    best: Option<usize>,
-    /// The longest needle, in bytes.
+    /// Pre-compiled regex patterns sought, checked after literal needles in precedence.
+    regexes: Vec<(String, regex::Regex)>,
+    /// The lowest index of a literal needle found so far.
+    best_literal: Option<usize>,
+    /// The lowest index of a regex pattern found so far.
+    best_regex: Option<usize>,
+    /// The longest literal needle, in bytes.
     longest: usize,
+    /// True once the current physical line exceeded `MATCH_REGEX_LINE_BYTES`; regex evaluation
+    /// is skipped for the remainder of the line while literal matching continues.
+    regex_overflow: bool,
     encoding: &'static Encoding,
     cleaner: Option<Cleaner>,
     decoder: encoding_rs::Decoder,
-    /// The decoded end of the current line, long enough to hold a match that ends later.
+    /// The decoded current line (or its tail when no regex is active or the line overflowed).
     line: String,
     /// Text bytes of the current line not decoded yet.
     pending: Vec<u8>,
@@ -134,44 +153,69 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// Admits copies and the scan/decode peak before a caller sends input or resizes a task.
-    pub fn reserve(needles: &[String], memory: &Arc<BytePool>) -> Option<Lease> {
-        Self::workspace_bytes(needles).and_then(|bytes| memory.try_acquire(bytes))
+    /// Admits copies, regex engines, and the scan/decode peak before a caller sends input or
+    /// resizes a task.
+    pub fn reserve(
+        needles: &[String],
+        regex_patterns: &[String],
+        memory: &Arc<BytePool>,
+    ) -> Option<Lease> {
+        Self::workspace_bytes(needles, regex_patterns).and_then(|bytes| memory.try_acquire(bytes))
     }
 
-    fn workspace_bytes(needles: &[String]) -> Option<usize> {
-        let slots = needles.len().checked_mul(std::mem::size_of::<String>())?;
-        let copies = needles
+    pub(crate) fn workspace_bytes(needles: &[String], regex_patterns: &[String]) -> Option<usize> {
+        let needle_slots = needles.len().checked_mul(std::mem::size_of::<String>())?;
+        let needle_copies = needles
             .iter()
-            .try_fold(slots, |sum, text| sum.checked_add(text.len()))?;
+            .try_fold(needle_slots, |sum, text| sum.checked_add(text.len()))?;
+        let regex_slots = regex_patterns
+            .len()
+            .checked_mul(std::mem::size_of::<(String, regex::Regex)>())?;
+        let per_regex_engine = REGEX_SIZE_LIMIT.checked_add(REGEX_DFA_SIZE_LIMIT)?;
+        let regex_copies = regex_patterns.iter().try_fold(regex_slots, |sum, pat| {
+            sum.checked_add(pat.len())?.checked_add(per_regex_engine)
+        })?;
         let tail = needles
             .iter()
             .map(String::len)
             .max()
             .unwrap_or(0)
             .checked_add(3)?;
+        let retained = if regex_patterns.is_empty() {
+            tail
+        } else {
+            MATCH_REGEX_LINE_BYTES.max(tail)
+        };
         // encoding_rs 0.8.42 has at most seven pending bytes; all decoders fit 3*(C+8).
         let decoded = MATCH_SCAN_BYTES.checked_add(8)?.checked_mul(3)?;
         // Both the old capacity and its replacement can remain live during doubling.
         let growth = |bytes: usize| bytes.checked_add(8)?.checked_mul(4);
-        copies
+        needle_copies
+            .checked_add(regex_copies)?
             .checked_add(MATCH_SCAN_BYTES)?
             .checked_add(growth(MATCH_SCAN_BYTES)?)?
-            .checked_add(growth(tail.checked_add(decoded)?)?)
+            .checked_add(growth(retained.checked_add(decoded)?)?)
     }
 
     /// Continues the cleaning state where output starts, or matches unchanged bytes with `None`.
     pub fn new(
         needles: &[String],
+        regexes: Vec<(String, regex::Regex)>,
         encoding: &'static Encoding,
         cleaner: Option<Cleaner>,
         lease: Lease,
     ) -> Self {
-        debug_assert!(Self::workspace_bytes(needles).is_some_and(|bytes| lease.bytes() >= bytes));
+        debug_assert!({
+            let pats: Vec<String> = regexes.iter().map(|(pat, _)| pat.clone()).collect();
+            Self::workspace_bytes(needles, &pats).is_some_and(|bytes| lease.bytes() >= bytes)
+        });
         Self {
             needles: needles.to_vec(),
-            best: None,
+            regexes,
+            best_literal: None,
+            best_regex: None,
             longest: needles.iter().map(String::len).max().unwrap_or(0),
+            regex_overflow: false,
             encoding,
             cleaner,
             decoder: encoding.new_decoder_without_bom_handling(),
@@ -181,32 +225,41 @@ impl Matcher {
         }
     }
 
-    /// Moves the winning text into the wait result with its own retained capacity.
-    pub fn into_match(mut self, index: usize) -> (String, Lease) {
-        let lease = self._lease.split_off(self.needles[index].capacity());
-        let text = std::mem::take(&mut self.needles[index]);
+    /// Moves the winning text or pattern into the wait result with its own retained capacity.
+    pub fn into_match(mut self, hit: MatchHit) -> (String, Lease) {
+        let text = match hit {
+            MatchHit::Literal(index) => std::mem::take(&mut self.needles[index]),
+            MatchHit::Regex(index) => std::mem::take(&mut self.regexes[index].0),
+        };
+        let lease = self._lease.split_off(text.capacity());
         drop(self);
         (text, lease)
     }
 
-    /// Feeds the next output bytes; returns the lowest index of a needle the output fed so far
-    /// contains. Reading stops early only at the first needle, which nothing can precede.
-    pub fn push(&mut self, bytes: &[u8]) -> Option<usize> {
-        if self.best == Some(0) {
-            return self.best;
+    /// Returns true once no subsequent output can improve `best()`.
+    pub fn is_saturated(&self) -> bool {
+        self.best_literal == Some(0) || (self.needles.is_empty() && self.best_regex == Some(0))
+    }
+
+    /// Feeds the next output bytes; returns the highest-precedence match found so far.
+    /// Reading stops early only once `is_saturated()` holds.
+    pub fn push(&mut self, bytes: &[u8]) -> Option<MatchHit> {
+        if self.is_saturated() {
+            return self.best();
         }
         for chunk in bytes.chunks(MATCH_SCAN_BYTES) {
-            if self.push_chunk(chunk) == Some(0) {
-                return self.best;
+            self.push_chunk(chunk);
+            if self.is_saturated() {
+                return self.best();
             }
         }
         if bytes.is_empty() {
-            self.found(false);
+            self.found(false, false);
         }
-        self.best
+        self.best()
     }
 
-    fn push_chunk(&mut self, bytes: &[u8]) -> Option<usize> {
+    fn push_chunk(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             let (clear, step) = match &mut self.cleaner {
                 Some(cleaner) => cleaner.step(byte, false),
@@ -220,48 +273,83 @@ impl Matcher {
                 ),
             };
             if clear {
-                self.found(true);
+                self.found(true, false);
                 self.new_line();
             }
             match step {
                 Step::Append => self.pending.push(byte),
                 Step::EndLine => {
-                    self.found(true);
+                    self.found(true, false);
                     self.new_line();
                 }
                 Step::Nothing | Step::Control => {}
             }
-            if self.best == Some(0) {
-                return self.best;
+            if self.is_saturated() {
+                return;
             }
         }
-        self.found(false);
-        self.best
+        self.found(false, false);
     }
 
-    /// The lowest index of a needle the output fed so far contains.
-    pub fn best(&self) -> Option<usize> {
-        self.best
+    /// The highest-precedence match found so far (`outputContains` before `outputMatches`).
+    pub fn best(&self) -> Option<MatchHit> {
+        self.best_literal
+            .map(MatchHit::Literal)
+            .or_else(|| self.best_regex.map(MatchHit::Regex))
     }
 
-    /// Ends the output: an unfinished last line ends as a window shows it. Returns the lowest
-    /// needle found.
-    pub fn finish(&mut self) -> Option<usize> {
-        self.found(true);
+    /// Evaluates regex patterns against an unterminated partial line after draining available
+    /// output. A match is accepted only if it stays within the current line length under both
+    /// `'\0'` and `'a'` sentinel suffixes.
+    pub fn flush_partial(&mut self) -> Option<MatchHit> {
+        if self.line.is_empty()
+            || self.regex_overflow
+            || self.regexes.is_empty()
+            || self.best_literal.is_some()
+            || self.is_saturated()
+        {
+            return self.best();
+        }
+        let orig_len = self.line.len();
+        let before_re = self.best_regex.unwrap_or(self.regexes.len());
+        for (index, (_, re)) in self.regexes[..before_re].iter().enumerate() {
+            self.line.push('\0');
+            let ok_nul = re.find(&self.line).is_some_and(|m| m.end() <= orig_len);
+            self.line.pop();
+            if !ok_nul {
+                continue;
+            }
+            self.line.push('a');
+            let ok_alpha = re.find(&self.line).is_some_and(|m| m.end() <= orig_len);
+            self.line.pop();
+            if ok_alpha {
+                self.best_regex = Some(index);
+                break;
+            }
+        }
+        self.best()
+    }
+
+    /// Ends the output: an unfinished last line ends as a window shows it. Returns the
+    /// highest-precedence match found.
+    pub fn finish(&mut self) -> Option<MatchHit> {
+        self.found(true, true);
         self.new_line();
-        self.best
+        self.best()
     }
 
     fn new_line(&mut self) {
         self.line.clear();
         self.pending.clear();
+        self.regex_overflow = false;
         self.decoder = self.encoding.new_decoder_without_bom_handling();
     }
 
     /// Decodes the pending bytes and searches the line, then keeps only the end of the line
-    /// that a later match could start in. `last` ends the line's text, so an unfinished
-    /// character decodes as the replacement character a window shows.
-    fn found(&mut self, last: bool) {
+    /// that a later match could start in when no regex is active or the line overflowed. `last`
+    /// ends the line's text, so an unfinished character decodes as the replacement character a
+    /// window shows.
+    fn found(&mut self, last: bool, eof: bool) {
         let pending = std::mem::take(&mut self.pending);
         if let Some(room) = self.decoder.max_utf8_buffer_length(pending.len()) {
             self.line.reserve(room);
@@ -269,19 +357,37 @@ impl Matcher {
         let _ = self
             .decoder
             .decode_to_string(&pending, &mut self.line, last);
+        if !self.regexes.is_empty() && self.line.len() > MATCH_REGEX_LINE_BYTES {
+            self.regex_overflow = true;
+        }
         // Only needles before the best one found can improve it.
-        let before = self.best.unwrap_or(self.needles.len());
+        let before = self.best_literal.unwrap_or(self.needles.len());
         if let Some(found) = self.needles[..before]
             .iter()
             .position(|needle| self.line.contains(needle.as_str()))
         {
-            self.best = Some(found);
+            self.best_literal = Some(found);
         }
-        let mut cut = self.line.len().saturating_sub(self.longest);
-        while !self.line.is_char_boundary(cut) {
-            cut -= 1;
+        if last
+            && !self.regex_overflow
+            && self.best_literal.is_none()
+            && (!eof || !self.line.is_empty())
+        {
+            let before_re = self.best_regex.unwrap_or(self.regexes.len());
+            if let Some(found) = self.regexes[..before_re]
+                .iter()
+                .position(|(_, re)| re.is_match(&self.line))
+            {
+                self.best_regex = Some(found);
+            }
         }
-        self.line.drain(..cut);
+        if self.regexes.is_empty() || self.regex_overflow {
+            let mut cut = self.line.len().saturating_sub(self.longest);
+            while !self.line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.line.drain(..cut);
+        }
     }
 }
 
@@ -1059,345 +1165,6 @@ pub fn incomplete_legacy_suffix_reader(
     )
 }
 
-#[derive(Default)]
-struct ScanMeta {
-    saw_nul: bool,
-    saw_raw_c0: bool,
-    saw_non_ascii: bool,
-    first_non_ascii: Option<u64>,
-}
-
-fn is_raw_c0(byte: u8) -> bool {
-    matches!(
-        byte,
-        0x01..=0x08 | 0x0B | 0x0C | 0x0E..=0x1A | 0x1C..=0x1F | 0x7F
-    )
-}
-
-pub(crate) struct LogRead<'a> {
-    pub log_path: &'a std::path::Path,
-    pub start: u64,
-    pub written: u64,
-    pub until: Option<u64>,
-    pub spec: WindowSpec,
-    pub base_cleaner: &'a Cleaner,
-    pub first_line: u64,
-}
-
-pub(crate) struct AutoReadOutcome {
-    pub window: Window,
-    pub cleaner: Cleaner,
-    pub end: u64,
-    pub detected_encoding: Option<&'static Encoding>,
-}
-
-fn decode_file_range(
-    log_path: &std::path::Path,
-    start: u64,
-    end: u64,
-    spec: WindowSpec,
-    base_cleaner: &Cleaner,
-    first_line: u64,
-) -> std::io::Result<(Window, Cleaner, ScanMeta)> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut cleaner = base_cleaner.clone();
-    let mut builder = WindowBuilder::new(spec, &mut cleaner, first_line);
-    let mut meta = ScanMeta::default();
-    if end > start {
-        let mut file = std::fs::File::open(log_path)?;
-        file.seek(SeekFrom::Start(start))?;
-        let mut offset = start;
-        let mut remaining = end - start;
-        let mut buffer = vec![0_u8; 64 * 1024];
-        while remaining > 0 {
-            let want = remaining.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..want])?;
-            let slice = &buffer[..want];
-            for (i, &byte) in slice.iter().enumerate() {
-                if byte == 0x00 {
-                    meta.saw_nul = true;
-                } else if is_raw_c0(byte) {
-                    meta.saw_raw_c0 = true;
-                } else if byte >= 0x80 {
-                    meta.saw_non_ascii = true;
-                    if meta.first_non_ascii.is_none() {
-                        meta.first_non_ascii = Some(offset + i as u64);
-                    }
-                }
-            }
-            builder.push(slice);
-            offset += want as u64;
-            remaining -= want as u64;
-        }
-    }
-    Ok((builder.finish(), cleaner, meta))
-}
-
-fn detect_and_redecode(
-    req: &LogRead<'_>,
-    initial_raw_c0: bool,
-    first_non_ascii: Option<u64>,
-    end_for: &impl Fn(&'static Encoding) -> std::io::Result<u64>,
-) -> std::io::Result<Option<(Window, Cleaner, u64, &'static Encoding)>> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let sample_start = first_non_ascii.unwrap_or(req.start);
-    let sample_end = req.until.map_or(req.written, |u| req.written.min(u));
-    if sample_end <= sample_start {
-        return Ok(None);
-    }
-    let mut saw_raw_c0 = initial_raw_c0;
-    let mut sample = Vec::with_capacity(
-        usize::try_from(sample_end - sample_start)
-            .unwrap_or(DETECT_SAMPLE_BYTES)
-            .min(DETECT_SAMPLE_BYTES),
-    );
-    let mut sample_truncated = false;
-    let mut saved_len = 0usize;
-    let mut line_has_non_ascii = false;
-    let mut line_overflowed = false;
-
-    {
-        let mut file = std::fs::File::open(req.log_path)?;
-        file.seek(SeekFrom::Start(sample_start))?;
-        let mut remaining = sample_end - sample_start;
-        let mut buffer = vec![0_u8; 64 * 1024];
-        'read: while remaining > 0 {
-            let want = remaining.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..want])?;
-            for &byte in &buffer[..want] {
-                if byte == 0x00 {
-                    return Ok(None);
-                }
-                if is_raw_c0(byte) {
-                    saw_raw_c0 = true;
-                }
-                if byte == b'\n' {
-                    if line_has_non_ascii {
-                        if line_overflowed {
-                            if saved_len > 0 {
-                                sample.truncate(saved_len);
-                            }
-                            sample_truncated = true;
-                            break 'read;
-                        }
-                        saved_len = sample.len();
-                    } else {
-                        sample.truncate(saved_len);
-                    }
-                    line_has_non_ascii = false;
-                    line_overflowed = false;
-                } else {
-                    if byte >= 0x80 {
-                        line_has_non_ascii = true;
-                    }
-                    if !line_overflowed {
-                        if sample.len() == saved_len && saved_len > 0 {
-                            if sample.len() + 2 <= DETECT_SAMPLE_BYTES {
-                                sample.push(b'\n');
-                                sample.push(byte);
-                            } else {
-                                line_overflowed = true;
-                            }
-                        } else if sample.len() < DETECT_SAMPLE_BYTES {
-                            sample.push(byte);
-                        } else {
-                            line_overflowed = true;
-                        }
-                    }
-                    if line_overflowed && line_has_non_ascii {
-                        if saved_len > 0 {
-                            sample.truncate(saved_len);
-                        }
-                        sample_truncated = true;
-                        break 'read;
-                    }
-                }
-            }
-            remaining -= want as u64;
-        }
-    }
-    if !sample_truncated {
-        if line_has_non_ascii {
-            if line_overflowed {
-                if saved_len > 0 {
-                    sample.truncate(saved_len);
-                }
-                sample_truncated = true;
-            }
-        } else {
-            sample.truncate(saved_len);
-        }
-    }
-    if sample.is_empty() {
-        return Ok(None);
-    }
-
-    let mut detector = chardetng::EncodingDetector::new();
-    detector.feed(&sample, !sample_truncated);
-    let (cand, high_confidence) = detector.guess_assess(None, true);
-
-    // In chardetng 0.1.17, `guess_assess` returns `(tld_default, true)` even when every
-    // candidate scored <= 0; cross-checking a non-Latin TLD rejects that zero-score fallback.
-    if !high_confidence
-        || (cand == encoding_rs::WINDOWS_1252
-            && detector.guess_assess(Some(b"jp"), true).0 != encoding_rs::WINDOWS_1252)
-    {
-        return Ok(None);
-    }
-    if !cand.is_ascii_compatible() || cand == encoding_rs::UTF_8 {
-        return Ok(None);
-    }
-    if cand.is_single_byte()
-        && (saw_raw_c0 || sample.iter().filter(|&&b| b >= 0x80).count() < MIN_SINGLE_BYTE_NON_ASCII)
-    {
-        return Ok(None);
-    }
-
-    let end_cand = end_for(cand)?;
-    if end_cand <= req.start {
-        return Ok(None);
-    }
-    let mut cand_spec = req.spec;
-    cand_spec.encoding = cand;
-    let (cand_window, cand_cleaner, cand_meta) = decode_file_range(
-        req.log_path,
-        req.start,
-        end_cand,
-        cand_spec,
-        req.base_cleaner,
-        req.first_line,
-    )?;
-    if cand_window.is_empty() || cand_window.bad_lines > 0 || cand_meta.saw_nul {
-        return Ok(None);
-    }
-    if cand.is_single_byte() && (cand_meta.saw_raw_c0 || cand_window.has_c1_controls) {
-        return Ok(None);
-    }
-    Ok(Some((cand_window, cand_cleaner, end_cand, cand)))
-}
-
-pub(crate) fn read_log_window(
-    req: LogRead<'_>,
-    explicit_encoding: Option<&'static Encoding>,
-    sticky_encoding: Option<&'static Encoding>,
-    end_for: impl Fn(&'static Encoding) -> std::io::Result<u64>,
-) -> std::io::Result<AutoReadOutcome> {
-    let mut spec = req.spec;
-
-    if let Some(enc) = explicit_encoding {
-        spec.encoding = enc;
-        let end = end_for(enc)?;
-        let (window, cleaner, _) = decode_file_range(
-            req.log_path,
-            req.start,
-            end,
-            spec,
-            req.base_cleaner,
-            req.first_line,
-        )?;
-        return Ok(AutoReadOutcome {
-            window,
-            cleaner,
-            end,
-            detected_encoding: sticky_encoding,
-        });
-    }
-
-    if let Some(sticky) = sticky_encoding {
-        spec.encoding = sticky;
-        let end_sticky = end_for(sticky)?;
-        let (mut sticky_window, sticky_cleaner, meta) = decode_file_range(
-            req.log_path,
-            req.start,
-            end_sticky,
-            spec,
-            req.base_cleaner,
-            req.first_line,
-        )?;
-        if sticky_window.bad_lines == 0 {
-            sticky_window.auto_detected = !sticky_window.is_empty() && meta.saw_non_ascii;
-            return Ok(AutoReadOutcome {
-                window: sticky_window,
-                cleaner: sticky_cleaner,
-                end: end_sticky,
-                detected_encoding: Some(sticky),
-            });
-        }
-        spec.encoding = encoding_rs::UTF_8;
-        let end_utf8 = end_for(encoding_rs::UTF_8)?;
-        let (utf8_window, utf8_cleaner, utf8_meta) = decode_file_range(
-            req.log_path,
-            req.start,
-            end_utf8,
-            spec,
-            req.base_cleaner,
-            req.first_line,
-        )?;
-        if utf8_window.bad_lines == 0 {
-            return Ok(AutoReadOutcome {
-                window: utf8_window,
-                cleaner: utf8_cleaner,
-                end: end_utf8,
-                detected_encoding: None,
-            });
-        }
-        if !utf8_meta.saw_nul
-            && let Some((mut cand_window, cand_cleaner, end_cand, cand)) = detect_and_redecode(
-                &req,
-                utf8_meta.saw_raw_c0,
-                utf8_meta.first_non_ascii,
-                &end_for,
-            )?
-        {
-            cand_window.auto_detected = true;
-            return Ok(AutoReadOutcome {
-                window: cand_window,
-                cleaner: cand_cleaner,
-                end: end_cand,
-                detected_encoding: Some(cand),
-            });
-        }
-        return Ok(AutoReadOutcome {
-            window: utf8_window,
-            cleaner: utf8_cleaner,
-            end: end_utf8,
-            detected_encoding: None,
-        });
-    }
-
-    spec.encoding = encoding_rs::UTF_8;
-    let end_utf8 = end_for(encoding_rs::UTF_8)?;
-    let (utf8_window, utf8_cleaner, meta) = decode_file_range(
-        req.log_path,
-        req.start,
-        end_utf8,
-        spec,
-        req.base_cleaner,
-        req.first_line,
-    )?;
-    if utf8_window.bad_lines > 0
-        && !meta.saw_nul
-        && let Some((mut cand_window, cand_cleaner, end_cand, cand)) =
-            detect_and_redecode(&req, meta.saw_raw_c0, meta.first_non_ascii, &end_for)?
-    {
-        cand_window.auto_detected = true;
-        return Ok(AutoReadOutcome {
-            window: cand_window,
-            cleaner: cand_cleaner,
-            end: end_cand,
-            detected_encoding: Some(cand),
-        });
-    }
-    Ok(AutoReadOutcome {
-        window: utf8_window,
-        cleaner: utf8_cleaner,
-        end: end_utf8,
-        detected_encoding: None,
-    })
-}
-
 #[cfg(test)]
 fn incomplete_legacy_suffix(line: &[u8], encoding: &'static encoding_rs::Encoding) -> usize {
     incomplete_legacy_suffix_reader(line, encoding).unwrap()
@@ -1414,8 +1181,23 @@ mod tests {
         encoding: &'static Encoding,
         cleaner: Option<Cleaner>,
     ) -> Matcher {
-        let lease = Matcher::reserve(needles, crate::lease::process_pool()).unwrap();
-        Matcher::new(needles, encoding, cleaner, lease)
+        let lease = Matcher::reserve(needles, &[], crate::lease::process_pool()).unwrap();
+        Matcher::new(needles, Vec::new(), encoding, cleaner, lease)
+    }
+
+    fn regex_matcher(
+        needles: &[String],
+        patterns: &[&str],
+        encoding: &'static Encoding,
+        cleaner: Option<Cleaner>,
+    ) -> Matcher {
+        let pat_strings: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+        let compiled: Vec<(String, regex::Regex)> = pat_strings
+            .iter()
+            .map(|p| (p.clone(), compile_regex(p).unwrap()))
+            .collect();
+        let lease = Matcher::reserve(needles, &pat_strings, crate::lease::process_pool()).unwrap();
+        Matcher::new(needles, compiled, encoding, cleaner, lease)
     }
 
     fn window(chunks: &[&[u8]], truncate: Truncate, budget: usize, raw: bool) -> Window {
@@ -1754,7 +1536,7 @@ mod tests {
                 for chunk in chunks {
                     matcher.push(chunk);
                 }
-                assert_eq!(matcher.finish(), Some(0));
+                assert_eq!(matcher.finish(), Some(MatchHit::Literal(0)));
             }
         }
     }
@@ -1762,10 +1544,10 @@ mod tests {
     #[test]
     fn matcher_reserves_the_peak_and_moves_the_winning_text() {
         let needles = ["first".to_owned(), "second 世界".to_owned()];
-        let needed = Matcher::workspace_bytes(&needles).unwrap();
+        let needed = Matcher::workspace_bytes(&needles, &[]).unwrap();
         for limit in [needed - 1, needed, needed + 1] {
             let memory = BytePool::new(limit);
-            let lease = Matcher::reserve(&needles, &memory);
+            let lease = Matcher::reserve(&needles, &[], &memory);
             if limit < needed {
                 assert!(lease.is_none());
                 assert_eq!(memory.used(), 0);
@@ -1773,14 +1555,18 @@ mod tests {
             }
             let mut matcher = Matcher::new(
                 &needles,
+                Vec::new(),
                 encoding_rs::UTF_8,
                 Some(Cleaner::default()),
                 lease.unwrap(),
             );
             let pointer = matcher.needles[1].as_ptr();
             assert_eq!(memory.used(), needed);
-            assert_eq!(matcher.push("second 世界".as_bytes()), Some(1));
-            let (text, lease) = matcher.into_match(1);
+            assert_eq!(
+                matcher.push("second 世界".as_bytes()),
+                Some(MatchHit::Literal(1))
+            );
+            let (text, lease) = matcher.into_match(MatchHit::Literal(1));
             assert_eq!(text, "second 世界");
             assert_eq!(text.as_ptr(), pointer, "the matched text is moved");
             assert_eq!(memory.used(), text.capacity());
@@ -1799,7 +1585,7 @@ mod tests {
             text.push_str("界first\nsecond");
             let bytes = encoding.encode(&text).0;
             let mut matcher = matcher(&needles, encoding, Some(Cleaner::default()));
-            assert_eq!(matcher.push(&bytes), Some(0));
+            assert_eq!(matcher.push(&bytes), Some(MatchHit::Literal(0)));
             assert!(
                 matcher.line.capacity()
                     <= 4 * (needles[0].len() + 3 + 3 * (MATCH_SCAN_BYTES + 8) + 8)
@@ -1811,13 +1597,14 @@ mod tests {
     #[tokio::test]
     async fn a_running_matcher_keeps_its_workspace_after_the_waiter_cancels() {
         let needles = ["ready 世界".to_owned()];
-        let needed = Matcher::workspace_bytes(&needles).unwrap();
+        let needed = Matcher::workspace_bytes(&needles, &[]).unwrap();
         let memory = BytePool::new(needed);
         let mut matcher = Matcher::new(
             &needles,
+            Vec::new(),
             encoding_rs::UTF_8,
             None,
-            Matcher::reserve(&needles, &memory).unwrap(),
+            Matcher::reserve(&needles, &[], &memory).unwrap(),
         );
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
@@ -1825,7 +1612,10 @@ mod tests {
         let worker = tokio::task::spawn_blocking(move || {
             entered.send(()).unwrap();
             held.recv().unwrap();
-            assert_eq!(matcher.push("ready 世界".as_bytes()), Some(0));
+            assert_eq!(
+                matcher.push("ready 世界".as_bytes()),
+                Some(MatchHit::Literal(0))
+            );
             drop(matcher);
             finished.send(()).unwrap();
         });
@@ -1845,32 +1635,42 @@ mod tests {
     #[test]
     fn matcher_finds_text_in_cleaned_output_however_it_is_split() {
         let utf8 = encoding_rs::UTF_8;
-        type Case<'a> = (&'a [u8], &'a [&'a str], &'static Encoding, Option<usize>);
+        type Case<'a> = (&'a [u8], &'a [&'a str], &'static Encoding, Option<MatchHit>);
         let cases: [Case; 9] = [
             (
                 b"\x1b[32mServer\x1b[0m listening\r\n",
                 &["Server listening"],
                 utf8,
-                Some(0),
+                Some(MatchHit::Literal(0)),
             ),
-            (b"10%\r50%\r100%\r\x1b[Kdone", &["100%"], utf8, Some(0)),
-            (b"Password: ", &["Password: "], utf8, Some(0)),
+            (
+                b"10%\r50%\r100%\r\x1b[Kdone",
+                &["100%"],
+                utf8,
+                Some(MatchHit::Literal(0)),
+            ),
+            (
+                b"Password: ",
+                &["Password: "],
+                utf8,
+                Some(MatchHit::Literal(0)),
+            ),
             (b"SERVER READY", &["server ready"], utf8, None),
             (
                 b"boot\nerror: port in use",
                 &["ready", "error: port"],
                 utf8,
-                Some(1),
+                Some(MatchHit::Literal(1)),
             ),
             (
                 b"\xd6\xd0\xce\xc4 ok",
                 &["\u{4e2d}\u{6587} ok"],
                 encoding_rs::GBK,
-                Some(0),
+                Some(MatchHit::Literal(0)),
             ),
             (b"ab\ncd", &["bc"], utf8, None),
-            (b"\xe2\n", &["\u{fffd}"], utf8, Some(0)),
-            (b"\xe2", &["\u{fffd}"], utf8, Some(0)),
+            (b"\xe2\n", &["\u{fffd}"], utf8, Some(MatchHit::Literal(0))),
+            (b"\xe2", &["\u{fffd}"], utf8, Some(MatchHit::Literal(0))),
         ];
         for (output, needles, encoding, expected) in cases {
             let needles: Vec<String> = needles.iter().map(|needle| needle.to_string()).collect();
@@ -1892,15 +1692,23 @@ mod tests {
         }
         let needles = ["first".to_string(), "second".to_string()];
         let mut matcher = matcher(&needles, utf8, Some(Cleaner::default()));
-        assert_eq!(matcher.push(b"second\nfirst\n"), Some(0));
+        assert_eq!(matcher.push(b"second\nfirst\n"), Some(MatchHit::Literal(0)));
     }
 
     #[test]
     fn matcher_preserves_codemode_control_bytes_at_every_chunk_boundary() {
         for (output, needle, expected) in [
-            ("\x1b[31mready\n", "\x1b[31mready", Some(0)),
+            (
+                "\x1b[31mready\n",
+                "\x1b[31mready",
+                Some(MatchHit::Literal(0)),
+            ),
             ("left\x1b[31mright\n", "leftright", None),
-            ("first\rsecond  \n", "first\rsecond  ", Some(0)),
+            (
+                "first\rsecond  \n",
+                "first\rsecond  ",
+                Some(MatchHit::Literal(0)),
+            ),
             ("first\nsecond\n", "firstsecond", None),
         ] {
             let needles = [needle.to_owned()];
@@ -1912,6 +1720,182 @@ mod tests {
                     .or_else(|| matcher.finish());
                 assert_eq!(found, expected, "{needle:?} split at {split}");
             }
+        }
+    }
+
+    #[test]
+    fn regex_matcher_chunk_split_immunity_and_partial_prompt() {
+        // Anchored and word-boundary regexes must never falsely match on partial chunks.
+        for pattern in [r"^DONE$", r"^DONE\s*$", r"(?m)^DONE$", r"^DONE\b"] {
+            let mut m = regex_matcher(
+                &[],
+                &[pattern],
+                encoding_rs::UTF_8,
+                Some(Cleaner::default()),
+            );
+            assert_eq!(m.push(b"DONE"), None, "{pattern}");
+            assert_eq!(m.flush_partial(), None, "{pattern} on partial DONE");
+            assert_eq!(m.push(b"_MORE\n"), None, "{pattern} after _MORE");
+            assert_eq!(m.flush_partial(), None, "{pattern} after newline");
+            assert_eq!(
+                m.push(b"DONE\n"),
+                Some(MatchHit::Regex(0)),
+                "{pattern} on terminated DONE"
+            );
+        }
+
+        // Exact 64 KiB boundary split inside a single line does not fire `$`.
+        let mut m = regex_matcher(
+            &[],
+            &[r"^a+DONE$"],
+            encoding_rs::UTF_8,
+            Some(Cleaner::default()),
+        );
+        let prefix = "a".repeat(MATCH_SCAN_BYTES - 4);
+        let full = format!("{prefix}DONE_EXTRA\n");
+        assert_eq!(m.push(full.as_bytes()), None);
+        assert_eq!(m.finish(), None);
+
+        // Partial interactive prompt without trailing newline matches immediately via flush_partial.
+        let mut m = regex_matcher(
+            &[],
+            &[r"^.*[$#] "],
+            encoding_rs::UTF_8,
+            Some(Cleaner::default()),
+        );
+        assert_eq!(m.push(b"user@host:~$ "), None);
+        assert_eq!(m.flush_partial(), Some(MatchHit::Regex(0)));
+    }
+
+    #[test]
+    fn regex_matcher_empty_line_zero_width_guard() {
+        for pattern in [r"^", r".*", r"^$"] {
+            let mut m = regex_matcher(
+                &[],
+                &[pattern],
+                encoding_rs::UTF_8,
+                Some(Cleaner::default()),
+            );
+            // After a non-matching line? Wait: `^` and `.*` match "hello", so test `^$` on "hello\n".
+            if pattern == r"^$" {
+                assert_eq!(m.push(b"hello\n"), None);
+                assert_eq!(m.flush_partial(), None);
+                assert_eq!(m.finish(), None, "EOF after newline must not match ^$");
+            }
+            // Empty buffer with no bytes pushed must not match in flush_partial.
+            let mut empty = regex_matcher(
+                &[],
+                &[pattern],
+                encoding_rs::UTF_8,
+                Some(Cleaner::default()),
+            );
+            assert_eq!(empty.flush_partial(), None, "{pattern} on empty buffer");
+        }
+        // An actual blank line "\n" DOES match `^$`.
+        let mut blank = regex_matcher(&[], &[r"^$"], encoding_rs::UTF_8, Some(Cleaner::default()));
+        assert_eq!(blank.push(b"hello\n\n"), Some(MatchHit::Regex(0)));
+    }
+
+    #[test]
+    fn regex_matcher_overflow_skips_regex_but_keeps_output_contains_lossless() {
+        let needles = ["TAIL_NEEDLE".to_owned()];
+        let patterns = [r"^a+$".to_owned()];
+        let needed = Matcher::workspace_bytes(&needles, &patterns).unwrap();
+        let memory = BytePool::new(needed);
+        let lease = Matcher::reserve(&needles, &patterns, &memory).unwrap();
+        let compiled = vec![(patterns[0].clone(), compile_regex(&patterns[0]).unwrap())];
+        let mut m = Matcher::new(
+            &needles,
+            compiled,
+            encoding_rs::UTF_8,
+            Some(Cleaner::default()),
+            lease,
+        );
+        // Line > 64 KiB of 'a' followed by TAIL_NEEDLE and 'b': regex must NOT fire at 64 KiB cut,
+        // and literal needle past 64 KiB MUST still be found.
+        let mut line = vec![b'a'; MATCH_REGEX_LINE_BYTES + 1024];
+        line.extend_from_slice(b"TAIL_NEEDLEb\n");
+        assert_eq!(m.push(&line), Some(MatchHit::Literal(0)));
+        assert_eq!(m.best(), Some(MatchHit::Literal(0)));
+        assert!(m.is_saturated());
+
+        // Without the literal needle, a >64 KiB line of all 'a's does not falsely match `^a+$`,
+        // and regex matching resumes cleanly on the next line.
+        let mut m2 = regex_matcher(
+            &[],
+            &[r"^a+$"],
+            encoding_rs::UTF_8,
+            Some(Cleaner::default()),
+        );
+        let mut over = vec![b'a'; MATCH_REGEX_LINE_BYTES + 128];
+        over.push(b'\n');
+        assert_eq!(m2.push(&over), None);
+        assert_eq!(m2.flush_partial(), None);
+        assert_eq!(m2.push(b"aaa\n"), Some(MatchHit::Regex(0)));
+    }
+
+    #[test]
+    fn regex_matcher_precedence_and_is_saturated() {
+        let needles = ["L0".to_owned(), "L1".to_owned()];
+        let mut m = regex_matcher(
+            &needles,
+            &[r"^R0$", r"^R1$"],
+            encoding_rs::UTF_8,
+            Some(Cleaner::default()),
+        );
+        assert_eq!(m.push(b"R0\n"), Some(MatchHit::Regex(0)));
+        assert!(
+            !m.is_saturated(),
+            "Regex(0) must not saturate while outputContains needles are configured"
+        );
+        // A higher-precedence literal later in the same scan overrides Regex(0).
+        assert_eq!(m.push(b"L1\n"), Some(MatchHit::Literal(1)));
+        assert!(!m.is_saturated());
+        assert_eq!(m.push(b"L0\n"), Some(MatchHit::Literal(0)));
+        assert!(m.is_saturated());
+
+        // Without literal needles, Regex(0) DOES saturate.
+        let mut only_re = regex_matcher(
+            &[],
+            &[r"^R0$", r"^R1$"],
+            encoding_rs::UTF_8,
+            Some(Cleaner::default()),
+        );
+        assert_eq!(only_re.push(b"R1\n"), Some(MatchHit::Regex(1)));
+        assert!(!only_re.is_saturated());
+        assert_eq!(only_re.push(b"R0\n"), Some(MatchHit::Regex(0)));
+        assert!(only_re.is_saturated());
+    }
+
+    #[test]
+    fn regex_matcher_reserves_budget_and_splits_lease_on_match() {
+        let patterns = [r"^__DONE__$".to_owned()];
+        let needed = Matcher::workspace_bytes(&[], &patterns).unwrap();
+        for limit in [needed - 1, needed, needed + 1] {
+            let memory = BytePool::new(limit);
+            let lease = Matcher::reserve(&[], &patterns, &memory);
+            if limit < needed {
+                assert!(lease.is_none());
+                assert_eq!(memory.used(), 0);
+                continue;
+            }
+            let compiled = vec![(patterns[0].clone(), compile_regex(&patterns[0]).unwrap())];
+            let mut m = Matcher::new(
+                &[],
+                compiled,
+                encoding_rs::UTF_8,
+                Some(Cleaner::default()),
+                lease.unwrap(),
+            );
+            assert_eq!(memory.used(), needed);
+            assert_eq!(m.push(b"__DONE__\n"), Some(MatchHit::Regex(0)));
+            let (pat, lease) = m.into_match(MatchHit::Regex(0));
+            assert_eq!(pat, r"^__DONE__$");
+            assert_eq!(memory.used(), pat.capacity());
+            assert_eq!(lease.bytes(), pat.capacity());
+            drop(pat);
+            drop(lease);
+            assert_eq!(memory.used(), 0);
         }
     }
 
