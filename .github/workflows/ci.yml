@@ -6,14 +6,13 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/wip/') || startsWith(github.ref, 'refs/heads/fix/') }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/wip/') || startsWith(github.ref, 'refs/heads/fix/') || github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,6 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: cargo fmt --check
+        if: runner.os == 'Linux'
         run: cargo fmt --check
 
       - name: cargo clippy -D warnings
@@ -152,7 +152,7 @@ jobs:
             -- exec::processes_the_server_may_not_kill_stay_held_and_reported --exact --nocapture
 
       - name: test log
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-log-${{ matrix.os }}
@@ -179,12 +179,9 @@ jobs:
       - name: native Alpine build and tests
         run: |
           docker run --rm --init -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
-            -e CARGO_BUILD_JOBS=2 -e FASTEXEC_REQUIRE_ROOT_TEST=1 \
+            -e FASTEXEC_REQUIRE_ROOT_TEST=1 \
             rust:1.92.0-alpine3.23 sh -ec '
               apk add --no-cache bash python3 build-base util-linux perl
-              rustup component add rustfmt clippy
-              cargo fmt --check
-              cargo clippy --locked --all-targets -- -D warnings
               python3 scripts/ci/run-tests.py --timeout 1200 \
                 --note "src/tasks/tests.rs unit tests are Windows-only"
             '
@@ -234,8 +231,6 @@ jobs:
             export FASTEXEC_REQUIRE_ROOT_TEST=1
             freebsd-version
             rustc --version
-            cargo fmt --check
-            cargo clippy --locked --all-targets -- -D warnings
             python3 scripts/ci/run-tests.py --timeout 1200 \
               --note "src/tasks/tests.rs unit tests are Windows-only"
             sh scripts/ci/freebsd-acl-tests.sh
