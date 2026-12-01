@@ -693,7 +693,8 @@ mod tests {
             &needles,
             Vec::new(),
             encoding_rs::UTF_8,
-            Some(Cleaner::default()),
+            Cleaner::default(),
+            true,
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut from = 0;
@@ -711,7 +712,8 @@ mod tests {
             &needles,
             Vec::new(),
             encoding_rs::UTF_8,
-            Some(Cleaner::default()),
+            Cleaner::default(),
+            true,
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut from = 0;

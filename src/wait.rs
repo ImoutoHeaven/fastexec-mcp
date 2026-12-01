@@ -447,7 +447,8 @@ pub async fn wait(
             output_texts,
             mark.output_regexes,
             encoding,
-            (!task.is_script()).then_some(mark.cleaner),
+            mark.cleaner,
+            !task.is_script(),
             lease,
         )
     });
@@ -632,7 +633,8 @@ mod tests {
             &needles,
             Vec::new(),
             encoding_rs::UTF_8,
-            None,
+            Cleaner::default(),
+            false,
             Matcher::reserve(&needles, &[], &memory).unwrap(),
         );
         assert_eq!(

@@ -125,9 +125,8 @@ impl Cleaner {
 }
 
 /// Finds literal texts and/or Rust regexes in output as windows show it, fed in pieces of any
-/// size. With a cleaner, every state a line passes through counts before carriage-return rewrites
-/// and trailing-space trimming. Without one, only LF ends a line and every other byte is matched
-/// unchanged.
+/// size. Cleaned output counts every state before carriage-return rewrites and trailing-space
+/// trimming. Otherwise, only LF ends a line and every other byte is matched unchanged.
 pub struct Matcher {
     /// The literal texts sought, any of which ends the search.
     needles: Vec<String>,
@@ -143,7 +142,8 @@ pub struct Matcher {
     /// is skipped for the remainder of the line while literal matching continues.
     regex_overflow: bool,
     encoding: &'static Encoding,
-    cleaner: Option<Cleaner>,
+    cleaner: Cleaner,
+    clean: bool,
     decoder: encoding_rs::Decoder,
     /// The decoded current line (or its tail when no regex is active or the line overflowed).
     line: String,
@@ -197,12 +197,13 @@ impl Matcher {
             .checked_add(growth(retained.checked_add(decoded)?)?)
     }
 
-    /// Continues the cleaning state where output starts, or matches unchanged bytes with `None`.
+    /// Continues the line state where output starts; `clean` also filters terminal controls.
     pub fn new(
         needles: &[String],
         regexes: Vec<(String, regex::Regex)>,
         encoding: &'static Encoding,
-        cleaner: Option<Cleaner>,
+        cleaner: Cleaner,
+        clean: bool,
         lease: Lease,
     ) -> Self {
         debug_assert!({
@@ -218,6 +219,7 @@ impl Matcher {
             regex_overflow: false,
             encoding,
             cleaner,
+            clean,
             decoder: encoding.new_decoder_without_bom_handling(),
             line: String::new(),
             pending: Vec::new(),
@@ -261,16 +263,17 @@ impl Matcher {
 
     fn push_chunk(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            let (clear, step) = match &mut self.cleaner {
-                Some(cleaner) => cleaner.step(byte, false),
-                None => (
+            let (clear, step) = if self.clean {
+                self.cleaner.step(byte, false)
+            } else {
+                (
                     false,
                     if byte == b'\n' {
                         Step::EndLine
                     } else {
                         Step::Append
                     },
-                ),
+                )
             };
             if clear {
                 self.found(true, false);
@@ -279,7 +282,8 @@ impl Matcher {
             match step {
                 Step::Append => self.pending.push(byte),
                 Step::EndLine => {
-                    self.found(true, false);
+                    self.found(true, !self.cleaner.continued);
+                    self.cleaner.continued = false;
                     self.new_line();
                 }
                 Step::Nothing | Step::Control => {}
@@ -333,7 +337,7 @@ impl Matcher {
     /// Ends the output: an unfinished last line ends as a window shows it. Returns the
     /// highest-precedence match found.
     pub fn finish(&mut self) -> Option<MatchHit> {
-        self.found(true, true);
+        self.found(true, false);
         self.new_line();
         self.best()
     }
@@ -349,7 +353,7 @@ impl Matcher {
     /// that a later match could start in when no regex is active or the line overflowed. `last`
     /// ends the line's text, so an unfinished character decodes as the replacement character a
     /// window shows.
-    fn found(&mut self, last: bool, eof: bool) {
+    fn found(&mut self, last: bool, allow_empty: bool) {
         let pending = std::mem::take(&mut self.pending);
         if let Some(room) = self.decoder.max_utf8_buffer_length(pending.len()) {
             self.line.reserve(room);
@@ -371,7 +375,7 @@ impl Matcher {
         if last
             && !self.regex_overflow
             && self.best_literal.is_none()
-            && (!eof || !self.line.is_empty())
+            && (allow_empty || !self.line.is_empty())
         {
             let before_re = self.best_regex.unwrap_or(self.regexes.len());
             if let Some(found) = self.regexes[..before_re]
@@ -1182,7 +1186,15 @@ mod tests {
         cleaner: Option<Cleaner>,
     ) -> Matcher {
         let lease = Matcher::reserve(needles, &[], crate::lease::process_pool()).unwrap();
-        Matcher::new(needles, Vec::new(), encoding, cleaner, lease)
+        let clean = cleaner.is_some();
+        Matcher::new(
+            needles,
+            Vec::new(),
+            encoding,
+            cleaner.unwrap_or_default(),
+            clean,
+            lease,
+        )
     }
 
     fn regex_matcher(
@@ -1197,7 +1209,15 @@ mod tests {
             .map(|p| (p.clone(), compile_regex(p).unwrap()))
             .collect();
         let lease = Matcher::reserve(needles, &pat_strings, crate::lease::process_pool()).unwrap();
-        Matcher::new(needles, compiled, encoding, cleaner, lease)
+        let clean = cleaner.is_some();
+        Matcher::new(
+            needles,
+            compiled,
+            encoding,
+            cleaner.unwrap_or_default(),
+            clean,
+            lease,
+        )
     }
 
     fn window(chunks: &[&[u8]], truncate: Truncate, budget: usize, raw: bool) -> Window {
@@ -1557,7 +1577,8 @@ mod tests {
                 &needles,
                 Vec::new(),
                 encoding_rs::UTF_8,
-                Some(Cleaner::default()),
+                Cleaner::default(),
+                true,
                 lease.unwrap(),
             );
             let pointer = matcher.needles[1].as_ptr();
@@ -1603,7 +1624,8 @@ mod tests {
             &needles,
             Vec::new(),
             encoding_rs::UTF_8,
-            None,
+            Cleaner::default(),
+            false,
             Matcher::reserve(&needles, &[], &memory).unwrap(),
         );
         let (entered, started) = tokio::sync::oneshot::channel();
@@ -1768,6 +1790,56 @@ mod tests {
     }
 
     #[test]
+    fn regex_matcher_continues_delivered_lines_without_inventing_blank_lines() {
+        for clean in [true, false] {
+            for prefix in [b"working".as_slice(), b"Password:\r"] {
+                let mut cleaner = Cleaner::default();
+                let spec = WindowSpec {
+                    truncate: Truncate::Head,
+                    budget: 100,
+                    raw: false,
+                    clean,
+                    keep_nul: false,
+                    include_markers: true,
+                    encoding: encoding_rs::UTF_8,
+                    source: "log",
+                };
+                let mut window = WindowBuilder::new(spec, &mut cleaner, 1);
+                window.push(prefix);
+                assert!(!window.finish().is_empty());
+                let mut matcher = regex_matcher(&[], &[r"^$"], encoding_rs::UTF_8, Some(cleaner));
+                matcher.clean = clean;
+                assert_eq!(matcher.push(b"\n"), None, "{clean}: {prefix:?}");
+                assert_eq!(matcher.flush_partial(), None);
+                assert_eq!(matcher.push(b"\n"), Some(MatchHit::Regex(0)));
+            }
+        }
+        let inherited = Cleaner {
+            pending_cr: true,
+            continued: true,
+            ..Cleaner::default()
+        };
+        let mut erased = regex_matcher(&[], &[r"^$"], encoding_rs::UTF_8, Some(inherited));
+        assert_eq!(erased.push(b"\x1b[K\n"), None);
+        assert_eq!(erased.push(b"\n"), Some(MatchHit::Regex(0)));
+        let mut rewritten =
+            regex_matcher(&[], &[r"^$"], encoding_rs::UTF_8, Some(Cleaner::default()));
+        assert_eq!(rewritten.push(b"\rready\r\x1b[Kdone\n"), None);
+        assert_eq!(rewritten.flush_partial(), None);
+        assert_eq!(rewritten.finish(), None);
+    }
+
+    #[test]
+    fn regex_matcher_nonempty_continuations_keep_window_fragment_semantics() {
+        let cleaner = Cleaner {
+            continued: true,
+            ..Cleaner::default()
+        };
+        let mut matcher = regex_matcher(&[], &[r"^DONE$"], encoding_rs::UTF_8, Some(cleaner));
+        assert_eq!(matcher.push(b"DONE\n"), Some(MatchHit::Regex(0)));
+    }
+
+    #[test]
     fn regex_matcher_empty_line_zero_width_guard() {
         for pattern in [r"^", r".*", r"^$"] {
             let mut m = regex_matcher(
@@ -1808,7 +1880,8 @@ mod tests {
             &needles,
             compiled,
             encoding_rs::UTF_8,
-            Some(Cleaner::default()),
+            Cleaner::default(),
+            true,
             lease,
         );
         // Line > 64 KiB of 'a' followed by TAIL_NEEDLE and 'b': regex must NOT fire at 64 KiB cut,
@@ -1884,7 +1957,8 @@ mod tests {
                 &[],
                 compiled,
                 encoding_rs::UTF_8,
-                Some(Cleaner::default()),
+                Cleaner::default(),
+                true,
                 lease.unwrap(),
             );
             assert_eq!(memory.used(), needed);

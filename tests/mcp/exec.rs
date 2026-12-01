@@ -2899,6 +2899,36 @@ fn rejected_start_result_preserves_the_login_probe_warning() {
 }
 
 #[test]
+fn output_matches_does_not_treat_a_delivered_line_terminator_as_a_blank_line() {
+    let mut server = Server::start();
+    let started = server.ok(json!({
+        "action": "start",
+        "command": "printf working; while IFS= read -r line; do printf '\\n'; done",
+        "loginShell": false,
+        "eof": false,
+        "waitMs": 10000,
+        "returnWhen": {"outputContains": ["working"]},
+    }));
+    let task = task_id_of(&started).to_owned();
+    assert_eq!(body_of(&started), "working");
+    let ended_line = server.ok(json!({
+        "action": "poll", "taskId": task, "input": "\n",
+        "waitMs": 1000, "returnWhen": {"outputMatches": ["^$"]},
+    }));
+    assert!(ended_line.contains("wait: waitMs elapsed"), "{ended_line}");
+    assert_eq!(body_of(&ended_line), "(no new output)");
+    let blank = server.ok(json!({
+        "action": "poll", "taskId": task, "input": "\n",
+        "waitMs": 10000, "returnWhen": {"outputMatches": ["^$"]},
+    }));
+    server.ok(json!({"action": "kill", "taskId": task}));
+    assert!(
+        blank.contains("wait: output matched regex \"^$\""),
+        "{blank}"
+    );
+}
+
+#[test]
 fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
     let mut server = Server::start_with(|command| {
         command.env("FASTEXEC_DAEMON", "off");
