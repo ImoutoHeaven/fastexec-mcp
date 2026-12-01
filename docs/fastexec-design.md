@@ -1885,9 +1885,10 @@ reserve their owned copies before cloning and keep that budget until release.
   caps returned items at `MAX_POLL_EVENTS = 64`, and returns `{ resultType:
   "complete", events: [{ eventId, name, timestamp, data }], cursor, truncated,
   hasMore, nextPollMs }`. Items in `events[]` omit per-item `cursor`;
-  `nextPollMs` is `2000` ms (`POLL_NEXT_ACTIVE_MS`) when `hasMore` is true and
-  `5000` ms (`POLL_NEXT_IDLE_MS`) when caught up, and `truncated: true` marks
-  evicted history before the caller's `cursor`.
+  `nextPollMs` is `2000` ms (`POLL_NEXT_ACTIVE_MS`) when events are returned or
+  `hasMore` is true, and `5000` ms (`POLL_NEXT_IDLE_MS`) when the result is empty
+  with no more events. `truncated: true` marks evicted history before the caller's
+  `cursor`.
 - `events/stream`: accepts `{ name, arguments?, cursor?, maxAgeMs?,
   heartbeatMs? }`, clamping `heartbeatMs` to `5000..=30000` ms (default `30000`
   ms). Every stream notification and the final `{ resultType: "complete" }`
