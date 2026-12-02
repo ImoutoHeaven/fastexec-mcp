@@ -48,6 +48,7 @@ pub(crate) struct LogRead<'a> {
     pub log_path: &'a std::path::Path,
     pub start: u64,
     pub written: u64,
+    pub closed: bool,
     pub until: Option<u64>,
     pub spec: WindowSpec,
     pub base_cleaner: &'a Cleaner,
@@ -97,6 +98,7 @@ pub(crate) struct CandidateGuess {
     pub encoding: Option<&'static Encoding>,
     pub sample_truncated: bool,
     pub saw_nul: bool,
+    maybe_incomplete: bool,
 }
 
 pub(crate) fn detect_candidate(
@@ -104,6 +106,7 @@ pub(crate) fn detect_candidate(
     sample_start: u64,
     sample_end: u64,
     initial_raw_c0: bool,
+    closed: bool,
     buf: &mut [u8],
     cancel: Option<&CancellationToken>,
 ) -> std::io::Result<CandidateGuess> {
@@ -111,6 +114,7 @@ pub(crate) fn detect_candidate(
         encoding: None,
         sample_truncated: false,
         saw_nul: false,
+        maybe_incomplete: false,
     };
     if sample_end <= sample_start || cancel.is_some_and(CancellationToken::is_cancelled) {
         return Ok(empty());
@@ -142,6 +146,7 @@ pub(crate) fn detect_candidate(
                         encoding: None,
                         sample_truncated: false,
                         saw_nul: true,
+                        maybe_incomplete: false,
                     });
                 }
                 if is_raw_c0(byte) {
@@ -209,12 +214,19 @@ pub(crate) fn detect_candidate(
             encoding: None,
             sample_truncated,
             saw_nul: false,
+            maybe_incomplete: false,
         });
     }
 
     let mut detector = chardetng::EncodingDetector::new();
-    detector.feed(&sample, !sample_truncated);
+    let open_line = !closed && line_has_non_ascii && !sample_truncated;
+    detector.feed(&sample, !sample_truncated && !open_line);
     let (cand, high_confidence) = detector.guess_assess(None, true);
+    let maybe_incomplete = open_line
+        && matches!(
+            sample.as_slice(),
+            [.., 0x81..=0xfe] | [.., 0x81..=0xfe, b'0'..=b'9']
+        );
 
     // In chardetng 0.1.17, `guess_assess` returns `(tld_default, true)` even when every
     // candidate scored <= 0; cross-checking a non-Latin TLD rejects that zero-score fallback.
@@ -226,6 +238,7 @@ pub(crate) fn detect_candidate(
             encoding: None,
             sample_truncated,
             saw_nul: false,
+            maybe_incomplete,
         });
     }
     if !cand.is_ascii_compatible() || cand == encoding_rs::UTF_8 {
@@ -233,6 +246,7 @@ pub(crate) fn detect_candidate(
             encoding: None,
             sample_truncated,
             saw_nul: false,
+            maybe_incomplete,
         });
     }
     if cand.is_single_byte()
@@ -242,12 +256,14 @@ pub(crate) fn detect_candidate(
             encoding: None,
             sample_truncated,
             saw_nul: false,
+            maybe_incomplete,
         });
     }
     Ok(CandidateGuess {
         encoding: Some(cand),
         sample_truncated,
         saw_nul: false,
+        maybe_incomplete,
     })
 }
 
@@ -265,6 +281,7 @@ fn detect_and_redecode(
         sample_start,
         sample_end,
         initial_raw_c0,
+        req.closed && sample_end == req.written,
         &mut buf,
         None,
     )?;
@@ -314,157 +331,132 @@ fn matcher_hit(matcher: &mut Matcher, closed: bool, at_end: bool) -> Option<Matc
     }
 }
 
-fn validate_encoding(
-    target: ScanTarget<'_>,
-    cursor: &ScanCursor,
+struct EncodingValidation {
     encoding: &'static Encoding,
-    strict_candidate: bool,
-    buf: &mut [u8],
-) -> std::io::Result<bool> {
-    let start = cursor.base_cursor;
-    let end = target.written;
-    if target.cancel.is_cancelled() {
-        return Ok(false);
+    decoder: encoding_rs::Decoder,
+    cleaner: Cleaner,
+    from: u64,
+    closed: bool,
+    invalid: bool,
+    line_had_errors: bool,
+    line_decoded_any: bool,
+    decoded_any: bool,
+    strict: bool,
+}
+
+impl EncodingValidation {
+    fn new(encoding: &'static Encoding, cleaner: Cleaner, from: u64, strict: bool) -> Self {
+        Self {
+            encoding,
+            decoder: encoding.new_decoder_without_bom_handling(),
+            cleaner,
+            from,
+            closed: false,
+            invalid: false,
+            line_had_errors: false,
+            line_decoded_any: false,
+            decoded_any: false,
+            strict,
+        }
     }
-    if end <= start {
-        return Ok(!strict_candidate);
-    }
-    let check_c1 = strict_candidate && encoding.is_single_byte();
-    let flush = |decoder: &mut encoding_rs::Decoder,
-                 pending: &[u8],
-                 last: bool,
-                 out_buf: &mut [u8; 4096],
-                 line_had_errors: &mut bool,
-                 line_decoded_any: &mut bool|
-     -> bool {
-        let mut input = pending;
+
+    fn flush(&mut self, mut input: &[u8], last: bool, out: &mut [u8; 4096]) {
         loop {
-            let (state, read, written, errors) = decoder.decode_to_utf8(input, out_buf, last);
-            *line_had_errors |= errors;
-            if written > 0 {
-                *line_decoded_any = true;
-                if check_c1 {
-                    let chunk =
-                        std::str::from_utf8(&out_buf[..written]).expect("decoder emits UTF-8");
-                    if contains_c1_control(chunk) {
-                        return false;
-                    }
-                }
+            let (state, read, written, errors) = self.decoder.decode_to_utf8(input, out, last);
+            self.line_had_errors |= errors;
+            self.line_decoded_any |= written > 0;
+            if self.strict && self.encoding.is_single_byte() && written > 0 {
+                let chunk = std::str::from_utf8(&out[..written]).expect("decoder emits UTF-8");
+                self.invalid |= contains_c1_control(chunk);
             }
             input = &input[read..];
             if state == encoding_rs::CoderResult::InputEmpty {
                 break;
             }
         }
-        true
-    };
+    }
 
-    let mut cleaner = cursor.base_cleaner.clone();
-    let mut decoder = encoding.new_decoder_without_bom_handling();
-    let mut pending = [0_u8; 1024];
-    let mut pending_len = 0usize;
-    let mut out_buf = [0_u8; 4096];
-    let mut line_had_errors = false;
-    let mut line_decoded_any = false;
-    let mut decoded_any = false;
+    fn reset_line(&mut self) {
+        self.line_had_errors = false;
+        self.line_decoded_any = false;
+        self.decoder = self.encoding.new_decoder_without_bom_handling();
+    }
 
-    let mut file = std::fs::File::open(target.log_path)?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut remaining = end - start;
-    while remaining > 0 {
-        if target.cancel.is_cancelled() {
+    fn validate(&mut self, target: ScanTarget<'_>, buf: &mut [u8]) -> std::io::Result<bool> {
+        if self.invalid || target.cancel.is_cancelled() {
             return Ok(false);
         }
-        let want = remaining.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..want])?;
-        for &byte in &buf[..want] {
-            if strict_candidate && (byte == 0x00 || (encoding.is_single_byte() && is_raw_c0(byte)))
-            {
-                return Ok(false);
-            }
-            let (clear, step) = if target.clean {
-                cleaner.step(byte, false)
-            } else {
-                (
-                    false,
-                    if byte == b'\n' {
-                        Step::EndLine
-                    } else {
-                        Step::Append
-                    },
-                )
-            };
-            if clear {
-                if !flush(
-                    &mut decoder,
-                    &pending[..pending_len],
-                    true,
-                    &mut out_buf,
-                    &mut line_had_errors,
-                    &mut line_decoded_any,
-                ) {
+        let mut out = [0_u8; 4096];
+        if target.written > self.from {
+            let mut file = std::fs::File::open(target.log_path)?;
+            file.seek(SeekFrom::Start(self.from))?;
+            while self.from < target.written {
+                if target.cancel.is_cancelled() {
                     return Ok(false);
                 }
-                pending_len = 0;
-                line_had_errors = false;
-                line_decoded_any = false;
-                decoder = encoding.new_decoder_without_bom_handling();
+                let want = (target.written - self.from).min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..want])?;
+                self.push(target.clean, &buf[..want], &mut out);
+                self.from += want as u64;
+                if self.invalid {
+                    return Ok(false);
+                }
+            }
+        }
+        if target.closed && !self.closed {
+            self.flush(&[], true, &mut out);
+            self.closed = true;
+        }
+        Ok(!self.invalid
+            && !self.line_had_errors
+            && (!self.strict || self.line_decoded_any || self.decoded_any))
+    }
+
+    fn push(&mut self, clean: bool, bytes: &[u8], out: &mut [u8; 4096]) {
+        let mut pending = [0_u8; 1024];
+        let mut len = 0;
+        for &byte in bytes {
+            if self.strict && (byte == 0x00 || (self.encoding.is_single_byte() && is_raw_c0(byte)))
+            {
+                self.invalid = true;
+                return;
+            }
+            let (clear, step) = if clean {
+                self.cleaner.step(byte, false)
+            } else if byte == b'\n' {
+                (false, Step::EndLine)
+            } else {
+                (false, Step::Append)
+            };
+            if clear {
+                self.flush(&pending[..len], true, out);
+                len = 0;
+                self.reset_line();
             }
             match step {
                 Step::Append => {
-                    if pending_len == pending.len() {
-                        if !flush(
-                            &mut decoder,
-                            &pending[..pending_len],
-                            false,
-                            &mut out_buf,
-                            &mut line_had_errors,
-                            &mut line_decoded_any,
-                        ) {
-                            return Ok(false);
-                        }
-                        pending_len = 0;
+                    pending[len] = byte;
+                    len += 1;
+                    if len == pending.len() {
+                        self.flush(&pending, false, out);
+                        len = 0;
                     }
-                    pending[pending_len] = byte;
-                    pending_len += 1;
                 }
                 Step::EndLine => {
-                    if !flush(
-                        &mut decoder,
-                        &pending[..pending_len],
-                        true,
-                        &mut out_buf,
-                        &mut line_had_errors,
-                        &mut line_decoded_any,
-                    ) || line_had_errors
-                    {
-                        return Ok(false);
-                    }
-                    pending_len = 0;
-                    decoded_any |= line_decoded_any;
-                    line_had_errors = false;
-                    line_decoded_any = false;
-                    decoder = encoding.new_decoder_without_bom_handling();
+                    self.flush(&pending[..len], true, out);
+                    len = 0;
+                    self.invalid |= self.line_had_errors;
+                    self.decoded_any |= self.line_decoded_any;
+                    self.reset_line();
                 }
                 Step::Nothing | Step::Control => {}
             }
+            if self.invalid {
+                return;
+            }
         }
-        remaining -= want as u64;
+        self.flush(&pending[..len], false, out);
     }
-
-    if !flush(
-        &mut decoder,
-        &pending[..pending_len],
-        target.closed,
-        &mut out_buf,
-        &mut line_had_errors,
-        &mut line_decoded_any,
-    ) || line_had_errors
-    {
-        return Ok(false);
-    }
-    decoded_any |= line_decoded_any;
-    Ok(!strict_candidate || decoded_any)
 }
 
 pub(crate) struct ScanCursor {
@@ -473,10 +465,13 @@ pub(crate) struct ScanCursor {
     base_cleaner: Cleaner,
     auto: bool,
     active: &'static Encoding,
-    from_prior_sticky: bool,
+    preferred: EncodingValidation,
+    utf8: Option<EncodingValidation>,
     meta: ScanMeta,
     last_detect_non_ascii_bytes: Option<u64>,
     last_detect_closed: bool,
+    last_detect_end: u64,
+    retry_suffix_before: u64,
     detect_settled: bool,
 }
 
@@ -491,17 +486,26 @@ impl ScanCursor {
         let active = explicit_encoding
             .or(sticky_encoding)
             .unwrap_or(encoding_rs::UTF_8);
-        let from_prior_sticky = auto && sticky_encoding.is_some_and(|e| e != encoding_rs::UTF_8);
         Self {
             from: base_cursor,
             base_cursor,
+            preferred: EncodingValidation::new(active, base_cleaner.clone(), base_cursor, false),
+            utf8: (auto && active != encoding_rs::UTF_8).then(|| {
+                EncodingValidation::new(
+                    encoding_rs::UTF_8,
+                    base_cleaner.clone(),
+                    base_cursor,
+                    false,
+                )
+            }),
             base_cleaner,
             auto,
             active,
-            from_prior_sticky,
             meta: ScanMeta::default(),
             last_detect_non_ascii_bytes: None,
             last_detect_closed: false,
+            last_detect_end: base_cursor,
+            retry_suffix_before: base_cursor,
             detect_settled: false,
         }
     }
@@ -543,6 +547,7 @@ fn replay(
     if target.closed && cursor.from >= target.written && !matcher.is_saturated() {
         matcher.finish();
     }
+    matcher.take_rewrote_non_ascii();
     Ok(matcher_hit(
         matcher,
         target.closed,
@@ -583,7 +588,9 @@ pub(crate) fn scan_log(
             if !matcher.is_saturated() {
                 matcher.push(slice);
             }
-            if matcher.is_saturated() && (!cursor.auto || cursor.detect_settled) {
+            if matcher.is_saturated()
+                && (!cursor.auto || cursor.detect_settled || cursor.meta.non_ascii_bytes == 0)
+            {
                 break;
             }
         }
@@ -598,27 +605,76 @@ pub(crate) fn scan_log(
         return Ok(matcher_hit(matcher, closed, cursor.from >= written));
     }
 
+    let non_ascii = cursor.meta.non_ascii_bytes;
+    let single_byte_min = MIN_SINGLE_BYTE_NON_ASCII as u64;
+    let new_sample = cursor.last_detect_non_ascii_bytes.is_none_or(|prev| {
+        non_ascii >= prev.saturating_mul(2).max(1)
+            || (prev < single_byte_min && non_ascii >= single_byte_min)
+            || (closed && !cursor.last_detect_closed)
+    });
+    let retry_suffix =
+        written > cursor.last_detect_end && cursor.retry_suffix_before > cursor.last_detect_end;
+    let rewrote_non_ascii = matcher.take_rewrote_non_ascii();
+    let hit = matcher_hit(matcher, closed, cursor.from >= written);
     let mut decode_failed = matcher.had_decode_error();
-    if !decode_failed
-        && matcher.is_saturated()
-        && cursor.meta.non_ascii_bytes > 0
-        && !cursor.detect_settled
-    {
-        let valid = validate_encoding(target, cursor, cursor.active, false, &mut buf)?;
+    let preferred = cursor.preferred.encoding;
+    let fallback = cursor.active != preferred;
+    let reconsider_legacy = fallback
+        && cursor.active != encoding_rs::UTF_8
+        && (hit.is_some() || new_sample || retry_suffix || decode_failed);
+    let reconsider_preferred = fallback
+        && (hit.is_some()
+            || rewrote_non_ascii
+            || reconsider_legacy
+            || (decode_failed && (new_sample || retry_suffix)));
+    if reconsider_preferred {
+        let valid = cursor.preferred.validate(target, &mut buf)?;
         if cancel.is_cancelled() {
             return Ok(None);
         }
         if valid {
-            return Ok(matcher.best());
+            return replay(target, matcher, cursor, preferred, &mut buf);
         }
-        decode_failed = true;
-    }
-    if !decode_failed {
-        return Ok(matcher_hit(matcher, closed, cursor.from >= written));
     }
 
-    if std::mem::take(&mut cursor.from_prior_sticky) {
-        let valid_utf8 = validate_encoding(target, cursor, encoding_rs::UTF_8, false, &mut buf)?;
+    if cursor.active != encoding_rs::UTF_8
+        && !reconsider_legacy
+        && reconsider_preferred
+        && let Some(utf8) = cursor.utf8.as_mut()
+    {
+        let valid = utf8.validate(target, &mut buf)?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if valid {
+            return replay(target, matcher, cursor, encoding_rs::UTF_8, &mut buf);
+        }
+    }
+
+    if !decode_failed && !reconsider_legacy {
+        if matcher.is_saturated()
+            && non_ascii > 0
+            && (!cursor.detect_settled || cursor.active != encoding_rs::UTF_8)
+        {
+            let validator = if !fallback {
+                &mut cursor.preferred
+            } else {
+                cursor.utf8.as_mut().expect("fallback UTF-8 verifier")
+            };
+            decode_failed = !validator.validate(target, &mut buf)?;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+        }
+        if !decode_failed {
+            return Ok(hit);
+        }
+    }
+
+    if cursor.active != encoding_rs::UTF_8
+        && let Some(utf8) = cursor.utf8.as_mut()
+    {
+        let valid_utf8 = utf8.validate(target, &mut buf)?;
         if cancel.is_cancelled() {
             return Ok(None);
         }
@@ -627,17 +683,13 @@ pub(crate) fn scan_log(
         }
     }
 
-    let has_new_evidence = cursor.active != encoding_rs::UTF_8
-        || match cursor.last_detect_non_ascii_bytes {
-            None => true,
-            Some(prev) => {
-                cursor.meta.non_ascii_bytes >= prev.saturating_mul(2)
-                    || (closed && !cursor.last_detect_closed)
-            }
-        };
-    if !cursor.detect_settled && has_new_evidence {
-        cursor.last_detect_non_ascii_bytes = Some(cursor.meta.non_ascii_bytes);
-        cursor.last_detect_closed = closed;
+    let regular_attempt = new_sample || (decode_failed && cursor.active != encoding_rs::UTF_8);
+    if !cursor.detect_settled && (regular_attempt || retry_suffix || reconsider_legacy) {
+        if regular_attempt {
+            cursor.last_detect_non_ascii_bytes = Some(non_ascii);
+            cursor.last_detect_closed = closed;
+        }
+        cursor.last_detect_end = written;
         if cursor.meta.saw_nul {
             cursor.detect_settled = true;
         } else {
@@ -646,25 +698,37 @@ pub(crate) fn scan_log(
                 cursor.meta.first_non_ascii.unwrap_or(cursor.base_cursor),
                 written,
                 cursor.meta.saw_raw_c0,
+                closed,
                 &mut buf,
                 Some(cancel),
             )?;
             if cancel.is_cancelled() {
                 return Ok(None);
             }
+            if regular_attempt {
+                // Allow one retry per possible continuation byte before backing off again.
+                cursor.retry_suffix_before = written + 3 * u64::from(guess.maybe_incomplete);
+            }
             if guess.saw_nul {
                 cursor.detect_settled = true;
             } else if let Some(cand) = guess.encoding {
-                let valid = if cand == cursor.active {
-                    false
-                } else {
-                    validate_encoding(target, cursor, cand, true, &mut buf)?
-                };
+                let valid = (cand != cursor.active || !decode_failed)
+                    && EncodingValidation::new(
+                        cand,
+                        cursor.base_cleaner.clone(),
+                        cursor.base_cursor,
+                        true,
+                    )
+                    .validate(target, &mut buf)?;
                 if cancel.is_cancelled() {
                     return Ok(None);
                 }
                 if valid {
-                    return replay(target, matcher, cursor, cand, &mut buf);
+                    return if cand == cursor.active {
+                        Ok(hit)
+                    } else {
+                        replay(target, matcher, cursor, cand, &mut buf)
+                    };
                 }
                 if guess.sample_truncated || closed {
                     cursor.detect_settled = true;
@@ -831,4 +895,42 @@ pub(crate) fn legacy_holdback(
     }
     file.seek(SeekFrom::Start(from))?;
     incomplete_legacy_suffix_reader(file.take(end - from), encoding).map(|held| held as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_advances_past_rewrites_and_stops_at_a_committed_error() {
+        let bytes = b"long prefix\n\xff\r\xc3\xa9\n\xff\nunused suffix";
+        let path =
+            std::env::temp_dir().join(format!("fastexec-validation-{}.log", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let mut target = ScanTarget {
+            log_path: &path,
+            written: 13,
+            closed: false,
+            clean: true,
+            cancel: &CancellationToken::new(),
+        };
+        let mut validator =
+            EncodingValidation::new(encoding_rs::UTF_8, Cleaner::default(), 0, false);
+        let mut buf = [0; 32];
+        assert!(!validator.validate(target, &mut buf).unwrap());
+        assert_eq!(validator.from, 13);
+        assert!(!validator.invalid);
+
+        target.written = 17;
+        assert!(validator.validate(target, &mut buf).unwrap());
+        assert_eq!(validator.from, 17);
+
+        target.written = 19;
+        assert!(!validator.validate(target, &mut buf).unwrap());
+        assert!(validator.invalid);
+        std::fs::remove_file(&path).unwrap();
+        target.written = bytes.len() as u64;
+        assert!(!validator.validate(target, &mut buf).unwrap());
+        assert_eq!(validator.from, 19);
+    }
 }

@@ -1419,6 +1419,7 @@ impl Task {
                 log_path: &self.log_path,
                 start,
                 written,
+                closed,
                 until,
                 spec,
                 base_cleaner: &state.cleaner,

@@ -1884,6 +1884,180 @@ mod auto_encoding_tests {
     }
 
     #[test]
+    fn return_when_scan_retries_when_a_live_sample_completes() {
+        use crate::term::detect::ScanCursor;
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+        let french = encoding_rs::WINDOWS_1252
+            .encode("voilà déjà déjà était très côté été petit là")
+            .0;
+        for (bytes, split, needle, expected) in [
+            (&b"\xa4@"[..], 1, "一", encoding_rs::BIG5),
+            (&french[..], 35, "petit là", encoding_rs::WINDOWS_1252),
+        ] {
+            write_test_log(&task, &bytes[..split], false);
+            let mut matcher = scan_matcher(&[needle], &[], encoding_rs::UTF_8, true);
+            let mut cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+            assert_eq!(task.scan(&mut matcher, &mut cursor, &cancel).unwrap(), None);
+            assert_eq!(cursor.active(), encoding_rs::UTF_8);
+
+            write_test_log(&task, bytes, false);
+            assert_eq!(
+                task.scan(&mut matcher, &mut cursor, &cancel).unwrap(),
+                Some(MatchHit::Literal(0))
+            );
+            assert_eq!(cursor.active(), expected);
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn return_when_scan_preserves_sticky_encoding_across_rewrites() {
+        use crate::term::detect::{ScanCursor, scan_log};
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+        let scan = |matcher: &mut crate::term::output::Matcher, cursor: &mut ScanCursor| {
+            scan_log(
+                &task.log_path,
+                lock(&task.out).written,
+                false,
+                true,
+                matcher,
+                cursor,
+                &cancel,
+            )
+            .unwrap()
+        };
+        let utf8 = "é".as_bytes();
+        let (gbk_text, errors) = encoding_rs::GBK.decode_without_bom_handling(utf8);
+        assert!(!errors);
+        assert_ne!(gbk_text, "é");
+        let log = [b"\xff\r".as_slice(), utf8, b"\n"].concat();
+        write_test_log(&task, &log, false);
+
+        let mut matcher = scan_matcher(&["missing", &gbk_text], &[], encoding_rs::GBK, true);
+        let mut cursor = ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::GBK));
+        assert_eq!(scan(&mut matcher, &mut cursor), Some(MatchHit::Literal(1)));
+        assert_eq!(cursor.active(), encoding_rs::GBK);
+
+        let mut progress = scan_matcher(&["ready"], &[], encoding_rs::GBK, true);
+        let mut cursor = ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::GBK));
+        write_test_log(&task, b"\xff ready\rnew\n", false);
+        assert_eq!(scan(&mut progress, &mut cursor), Some(MatchHit::Literal(0)));
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn return_when_scan_rechecks_preferred_encoding_after_a_later_rewrite() {
+        use crate::term::detect::{ScanCursor, scan_log};
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+        let scan = |matcher: &mut crate::term::output::Matcher, cursor: &mut ScanCursor| {
+            scan_log(
+                &task.log_path,
+                lock(&task.out).written,
+                false,
+                true,
+                matcher,
+                cursor,
+                &cancel,
+            )
+            .unwrap()
+        };
+        let utf8 = "é";
+        let (gbk, errors) = encoding_rs::GBK.decode_without_bom_handling(utf8.as_bytes());
+        assert!(!errors && gbk != utf8);
+        let legacy = encoding_rs::GBK
+            .encode("中文简体自动编码检测测试，包含常用汉字与标点符号。:")
+            .0;
+
+        for (first, sticky, after_first, needle) in [
+            (legacy.as_ref(), None, encoding_rs::GBK, utf8),
+            (
+                &[0xff; 8][..],
+                Some(encoding_rs::GBK),
+                encoding_rs::UTF_8,
+                gbk.as_ref(),
+            ),
+        ] {
+            let preferred = sticky.unwrap_or(encoding_rs::UTF_8);
+            let mut matcher = scan_matcher(&[needle], &[], preferred, true);
+            let mut cursor = ScanCursor::new(0, Cleaner::default(), None, sticky);
+            write_test_log(&task, first, false);
+            assert_eq!(scan(&mut matcher, &mut cursor), None);
+            assert_eq!(cursor.active(), after_first);
+
+            let bytes = [first, b"\r", utf8.as_bytes(), b"\n"].concat();
+            write_test_log(&task, &bytes, false);
+            assert_eq!(scan(&mut matcher, &mut cursor), Some(MatchHit::Literal(0)));
+            assert_eq!(cursor.active(), preferred);
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn return_when_scan_reclassifies_a_still_valid_provisional_encoding() {
+        use crate::term::detect::ScanCursor;
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+        let prefix = b"\xa4@\n";
+        let tail = encoding_rs::GBK.encode(
+            "中文简体自动编码检测测试，包含常用汉字与标点符号。编译成功：共处理十二个源文件，没有发现任何错误。",
+        ).0;
+        let bytes = [prefix.as_slice(), tail.as_ref()].concat();
+        let (big5_tail, errors) = encoding_rs::BIG5.decode_without_bom_handling(&tail);
+        assert!(!errors);
+        assert!(big5_tail.contains("笢恅潠极"));
+
+        for (needles, index) in [(&["笢恅潠极", "编译成功"][..], 1), (&["编译成功"][..], 0)]
+        {
+            let mut matcher = scan_matcher(needles, &[], encoding_rs::UTF_8, true);
+            let mut cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+            write_test_log(&task, prefix, false);
+            assert_eq!(task.scan(&mut matcher, &mut cursor, &cancel).unwrap(), None);
+            assert_eq!(cursor.active(), encoding_rs::BIG5);
+            write_test_log(&task, &bytes, false);
+            assert_eq!(
+                task.scan(&mut matcher, &mut cursor, &cancel).unwrap(),
+                Some(MatchHit::Literal(index))
+            );
+            assert_eq!(cursor.active(), encoding_rs::GBK);
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn return_when_scan_rejects_a_provisional_legacy_hit_after_nul() {
+        use crate::term::detect::ScanCursor;
+        use crate::term::output::Cleaner;
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+        let prefix = encoding_rs::GBK
+            .encode("中文简体自动编码检测测试，包含常用汉字与标点符号。\n")
+            .0;
+        let mut matcher = scan_matcher(&["编译成功"], &[], encoding_rs::UTF_8, true);
+        let mut cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+        write_test_log(&task, &prefix, false);
+        assert_eq!(task.scan(&mut matcher, &mut cursor, &cancel).unwrap(), None);
+        assert_eq!(cursor.active(), encoding_rs::GBK);
+
+        let tail = encoding_rs::GBK.encode("编译成功").0;
+        write_test_log(&task, &[&prefix[..], b"\0", &tail[..]].concat(), false);
+        assert_eq!(task.scan(&mut matcher, &mut cursor, &cancel).unwrap(), None);
+        assert_eq!(cursor.active(), encoding_rs::UTF_8);
+        tasks.shutdown();
+    }
+
+    #[test]
     fn return_when_scan_handles_offset_zero_corrupt_and_sticky_gbk_with_nul() {
         use crate::term::detect::ScanCursor;
         use crate::term::output::{Cleaner, MatchHit};

@@ -143,8 +143,10 @@ pub struct Matcher {
     /// True once the current physical line exceeded `MATCH_REGEX_LINE_BYTES`; regex evaluation
     /// is skipped for the remainder of the line while literal matching continues.
     regex_overflow: bool,
-    /// True once any decoded chunk reported an invalid byte sequence in `encoding`.
     had_decode_error: bool,
+    line_decode_error: bool,
+    line_has_non_ascii: bool,
+    rewrote_non_ascii: bool,
     encoding: &'static Encoding,
     cleaner: Cleaner,
     clean: bool,
@@ -224,6 +226,9 @@ impl Matcher {
             longest: needles.iter().map(String::len).max().unwrap_or(0),
             regex_overflow: false,
             had_decode_error: false,
+            line_decode_error: false,
+            line_has_non_ascii: false,
+            rewrote_non_ascii: false,
             encoding,
             cleaner,
             clean,
@@ -245,9 +250,13 @@ impl Matcher {
         (text, lease)
     }
 
-    /// Returns true once any decoded chunk reported an invalid byte sequence.
+    /// Returns whether retained output contains an invalid byte sequence.
     pub fn had_decode_error(&self) -> bool {
-        self.had_decode_error
+        self.had_decode_error || self.line_decode_error
+    }
+
+    pub(crate) fn take_rewrote_non_ascii(&mut self) -> bool {
+        std::mem::take(&mut self.rewrote_non_ascii)
     }
 
     /// Resets scan state to replay from `cleaner` under `encoding`, keeping needles, compiled
@@ -260,6 +269,9 @@ impl Matcher {
         self.best_regex = None;
         self.regex_overflow = false;
         self.had_decode_error = false;
+        self.line_decode_error = false;
+        self.line_has_non_ascii = false;
+        self.rewrote_non_ascii = false;
         self.line.clear();
         self.pending.clear();
     }
@@ -302,13 +314,18 @@ impl Matcher {
                 )
             };
             if clear {
+                self.rewrote_non_ascii |= self.line_has_non_ascii;
                 self.found(true, false);
                 self.new_line();
             }
             match step {
-                Step::Append => self.pending.push(byte),
+                Step::Append => {
+                    self.line_has_non_ascii |= byte >= 0x80;
+                    self.pending.push(byte);
+                }
                 Step::EndLine => {
                     self.found(true, !self.cleaner.continued);
+                    self.had_decode_error |= self.line_decode_error;
                     self.cleaner.continued = false;
                     self.new_line();
                 }
@@ -361,11 +378,14 @@ impl Matcher {
     /// highest-precedence match found.
     pub fn finish(&mut self) -> Option<MatchHit> {
         self.found(true, false);
+        self.had_decode_error |= self.line_decode_error;
         self.new_line();
         self.best()
     }
 
     fn new_line(&mut self) {
+        self.line_decode_error = false;
+        self.line_has_non_ascii = false;
         self.line.clear();
         self.pending.clear();
         self.regex_overflow = false;
@@ -384,7 +404,7 @@ impl Matcher {
         let (_, _, had_errors) = self
             .decoder
             .decode_to_string(&pending, &mut self.line, last);
-        self.had_decode_error |= had_errors;
+        self.line_decode_error |= had_errors;
         if !self.regexes.is_empty() && self.line.len() > MATCH_REGEX_LINE_BYTES {
             self.regex_overflow = true;
         }
