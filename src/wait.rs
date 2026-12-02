@@ -419,6 +419,79 @@ impl<'a> ScreenWatch<'a> {
     }
 }
 
+async fn scan_output(
+    task: &Arc<Task>,
+    state: &mut Option<(Matcher, ScanCursor)>,
+    deadline: Option<tokio::time::Instant>,
+    cancel: &CancellationToken,
+) -> Result<Option<WaitEnd>, TaskError> {
+    if past_deadline(deadline) {
+        return Ok(None);
+    }
+    let Some((mut matcher, mut cursor)) = state.take() else {
+        return Ok(None);
+    };
+    let reader = Arc::clone(task);
+    let worker_cancel = cancel.child_token();
+    let _stop_scan = worker_cancel.clone().drop_guard();
+    let mut scan = tokio::task::spawn_blocking(move || {
+        let found = reader.scan(&mut matcher, &mut cursor, &worker_cancel);
+        (matcher, cursor, found, past_deadline(deadline))
+    });
+    let (matcher, cursor, found, late) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            scan.abort();
+            return Err(TaskError::Cancelled(CANCELLED.into()));
+        }
+        result = &mut scan => result,
+        _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+            scan.abort();
+            return Ok(None);
+        }
+    }
+    .map_err(|error| format!("Internal failure while reading output: {error}."))?;
+    if late {
+        return Ok(None);
+    }
+    let found = found.map_err(|error| format!("Cannot read the task log: {error}."))?;
+    let Some(hit) = found else {
+        *state = Some((matcher, cursor));
+        return Ok(None);
+    };
+    let (text, lease) = matcher.into_match(hit);
+    Ok(Some(match hit {
+        MatchHit::Literal(_) => WaitEnd::OutputContains(text, lease),
+        MatchHit::Regex(_) => WaitEnd::OutputMatches(text, lease),
+    }))
+}
+
+fn past_deadline(deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+}
+
+fn quiet_status(
+    task: &Task,
+    quiet: Option<Duration>,
+    started: Instant,
+    deadline: Option<Instant>,
+) -> (Option<WaitEnd>, Option<tokio::time::Instant>) {
+    let Some(quiet) = quiet else {
+        return (None, None);
+    };
+    let now = Instant::now();
+    let (last, sync_pending) = task.last_output();
+    if sync_pending {
+        return (None, None);
+    }
+    let at = last.map_or(started, |last| last.max(started)) + quiet;
+    let bound = deadline.map_or(now, |d| now.min(d));
+    (
+        (at <= bound).then_some(WaitEnd::Quiet),
+        Some(tokio::time::Instant::from_std(at)),
+    )
+}
+
 /// Waits until the task ends, `wait_duration` elapses (when `Some`), a `when` condition holds,
 /// or the call is cancelled, sending progress. `explicit_encoding` and `mark`'s sticky encoding
 /// control decoding for `outputContains` and `outputMatches`.
@@ -433,7 +506,9 @@ pub async fn wait(
 ) -> Result<WaitEnd, TaskError> {
     let started = Instant::now();
     let deadline = wait_duration.and_then(|d| tokio::time::Instant::now().checked_add(d));
-    // Quiet that begins past the deadline does not hold, however late the last check runs.
+    let immediate = wait_duration == Some(Duration::ZERO);
+    // Zero still checks the current conditions once.
+    let condition_deadline = deadline.filter(|_| !immediate);
     let last_quiet = wait_duration.and_then(|d| started.checked_add(d));
     // The caller's forwarder sends the latest message; the loop only replaces it.
     let mut ticks =
@@ -474,70 +549,36 @@ pub async fn wait(
     let quiet = when
         .and_then(|when| when.quiet_ms)
         .map(Duration::from_millis);
-    // Set once the deadline passes: the conditions get one last look at what arrived by then.
-    let mut expired = false;
     loop {
         done.borrow_and_update();
         tree_done.borrow_and_update();
         if let Some(end) = ended(task, root_reported, conditions) {
             return finish(task, end, deadline, cancel).await;
         }
-        let mut quiet_until = None;
-        let met = 'check: {
-            // Conditions are observed in reverse precedence order: each later observation sees
-            // at least the output an earlier one saw, so the condition of higher precedence
-            // wins when the same output satisfies several.
-            //
-            // A synchronized update in progress is not quiet, since its frame has not shown yet.
-            let mut quiet_met = false;
-            if let Some(quiet) = quiet {
-                // The time is taken first: output arriving after it cannot have broken the quiet.
-                let now = Instant::now();
-                let (last, sync_pending) = task.last_output();
-                if !sync_pending {
-                    let at = last.map_or(started, |last| last.max(started)) + quiet;
-                    let bound = last_quiet.map_or(now, |lq| now.min(lq));
-                    quiet_met = at <= bound;
-                    quiet_until = Some(tokio::time::Instant::from_std(at));
+        // Check in reverse precedence so the log scan includes what the screen showed.
+        let (quiet_met, quiet_until) = quiet_status(task, quiet, started, last_quiet);
+        let screen_met = match screen.as_mut() {
+            Some(screen) if !past_deadline(condition_deadline) => {
+                let rows = task.screen(&mark.memory);
+                if past_deadline(condition_deadline) {
+                    None
+                } else {
+                    screen.check(&rows?.rows)
                 }
             }
-            // Capture stores a chunk before it releases the terminal, so the output scan below
-            // reads at least the output this screen shows.
-            let screen_met = match screen.as_mut() {
-                Some(screen) => screen.check(&task.screen(&mark.memory)?.rows),
-                None => None,
-            };
-            if let Some((mut searching, mut cursor)) = scan_state.take() {
-                let reader = Arc::clone(task);
-                let scan_cancel = cancel.clone();
-                let mut scan = tokio::task::spawn_blocking(move || {
-                    let found = reader.scan(&mut searching, &mut cursor, &scan_cancel);
-                    (searching, cursor, found)
-                });
-                let (searching, cursor, found) = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        scan.abort();
-                        return Err(TaskError::Cancelled(CANCELLED.into()));
-                    }
-                    result = &mut scan => result,
-                }
-                .map_err(|error| format!("Internal failure while reading output: {error}."))?;
-                let found = found.map_err(|error| format!("Cannot read the task log: {error}."))?;
-                if let Some(hit) = found {
-                    let (text, lease) = searching.into_match(hit);
-                    let end = match hit {
-                        MatchHit::Literal(_) => WaitEnd::OutputContains(text, lease),
-                        MatchHit::Regex(_) => WaitEnd::OutputMatches(text, lease),
-                    };
-                    break 'check Some(end);
-                }
-                scan_state = Some((searching, cursor));
-            }
-            screen_met.or(quiet_met.then_some(WaitEnd::Quiet))
+            _ => None,
+        };
+        let output_met = scan_output(task, &mut scan_state, condition_deadline, cancel).await?;
+        let expired = past_deadline(condition_deadline);
+        let met = output_met.or(screen_met).or(quiet_met);
+        let met = if met.is_none() && expired {
+            // Quiet can mature while the scan runs. Its timestamp still has to fit the wait.
+            quiet_status(task, quiet, started, last_quiet).0
+        } else {
+            met
         };
         // A task that ended while the conditions were checked takes precedence.
-        if let Some(met) = met.or(expired.then_some(WaitEnd::MaxWait)) {
+        if let Some(met) = met.or((expired || immediate).then_some(WaitEnd::MaxWait)) {
             return match ended(task, root_reported, conditions) {
                 Some(end) => finish(task, end, deadline, cancel).await,
                 None => Ok(met),
@@ -548,7 +589,7 @@ pub async fn wait(
             _ = cancel.cancelled() => return Err(TaskError::Cancelled(CANCELLED.into())),
             _ = done.changed() => {}
             _ = tree_done.changed() => {}
-            _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => expired = true,
+            _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
             _ = activity.changed() => {}
             _ = async { tokio::time::sleep_until(quiet_until.unwrap()).await }, if quiet_until.is_some() => {}
             _ = ticks.tick(), if progress.is_some() => {
@@ -859,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_interrupts_a_queued_log_scan_and_an_open_output_drain() {
+    fn queued_log_scan_stops_at_deadline_or_cancellation() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -872,7 +913,7 @@ mod tests {
             let ((task, _, reader), _) = spawn_script(
                 &tasks,
                 ScriptSpawnArgs {
-                        code: "await sleep(60000);".into(),
+                        code: "text('ready'); await sleep(60000);".into(),
                         launch,
                         kill_after_ms: None,
                         transfer: false,
@@ -885,6 +926,11 @@ mod tests {
                 )
                 .unwrap();
 
+            let mut activity = task.activity();
+            while task.last_output().0.is_none() {
+                activity.changed().await.unwrap();
+            }
+
             // Keep the only blocking worker occupied until the wait has returned.
             let (release, held) = std::sync::mpsc::channel::<()>();
             let (started, busy) = tokio::sync::oneshot::channel();
@@ -893,24 +939,48 @@ mod tests {
                 let _ = held.recv();
             });
             busy.await.unwrap();
+            tokio::time::pause();
             let when = serde_json::from_value(serde_json::json!({
-                "outputContains": ["never printed"]
+                "outputContains": ["ready"]
             }))
             .unwrap();
-            let mark = mark(
-                &task,
-                &reader,
-                &ReadState::default(),
-                Some(&when),
-                crate::lease::process_pool(),
-            )
-            .unwrap();
+            let mark = || {
+                mark(
+                    &task,
+                    &reader,
+                    &ReadState::default(),
+                    Some(&when),
+                    crate::lease::process_pool(),
+                )
+                .unwrap()
+            };
             let cancel = CancellationToken::new();
+            let waker = std::task::Waker::noop();
+            let mut expired = std::pin::pin!(wait(
+                &task,
+                Some(Duration::from_millis(10)),
+                Some(&when),
+                mark(),
+                Some(encoding_rs::UTF_8),
+                &cancel,
+                None
+            ));
+            assert!(expired.as_mut().poll(&mut std::task::Context::from_waker(waker)).is_pending());
+            tokio::time::advance(Duration::from_millis(20)).await;
+            tokio::time::resume();
+            let end = tokio::time::timeout(Duration::from_secs(1), expired.as_mut())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(end, WaitEnd::MaxWait));
+            assert!(!cancel.is_cancelled());
+            assert!(task.root_end().is_none());
+
             let mut scan = std::pin::pin!(wait(
                 &task,
                 None,
                 Some(&when),
-                mark,
+                mark(),
                 Some(encoding_rs::UTF_8),
                 &cancel,
                 None
@@ -927,6 +997,18 @@ mod tests {
             }
             drop(release);
             worker.await.unwrap();
+            let end = wait(
+                &task,
+                Some(Duration::ZERO),
+                Some(&when),
+                mark(),
+                Some(encoding_rs::UTF_8),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(end.parts(), ("output_contains", Some("ready")));
             task.kill().unwrap();
             tasks.shutdown();
         });
