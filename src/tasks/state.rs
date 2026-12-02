@@ -7,14 +7,12 @@ use crate::lease::{BytePool, Lease};
 use crate::media::MediaKind;
 use crate::platform::members::Member;
 use crate::platform::process::{self, Tree, normalize_members};
-use crate::term::detect::{AutoReadOutcome, LogRead, legacy_holdback, read_log_window};
-use crate::term::output::{
-    Cleaner, MATCH_SCAN_BYTES, MatchHit, Matcher, Window, WindowBuilder, WindowSpec,
-};
+use crate::term::detect::{AutoReadOutcome, LogRead, ScanCursor, legacy_holdback, read_log_window};
+use crate::term::output::{Cleaner, MatchHit, Matcher, Window, WindowBuilder, WindowSpec};
 use crate::term::terminal::Live;
 use encoding_rs::Encoding;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
@@ -767,12 +765,12 @@ impl Task {
         (out.last_output, sync_pending)
     }
 
-    /// Feeds `matcher` the stored output from `from` on, advancing `from` past what it read,
-    /// and ends it once output has ended; returns the highest-precedence match found.
-    pub fn scan(
+    /// Feeds `matcher` the stored output from `cursor` on, resolving encoding automatically when
+    /// enabled, and ends it once output has ended; returns the highest-precedence match found.
+    pub(crate) fn scan(
         &self,
         matcher: &mut Matcher,
-        from: &mut u64,
+        cursor: &mut ScanCursor,
         cancel: &CancellationToken,
     ) -> std::io::Result<Option<MatchHit>> {
         let (written, evicted, closed) = {
@@ -782,47 +780,20 @@ impl Task {
         if evicted {
             return Ok(None);
         }
-        if written > *from {
-            if let Err(error) = self.scan_log(matcher, from, written, cancel) {
-                // Eviction can delete the log between the flags above and this read.
-                if !lock(&self.out).evicted {
-                    return Err(error);
-                }
-                return Ok(None);
-            }
-            if matcher.is_saturated() {
-                return Ok(matcher.best());
-            }
+        match crate::term::detect::scan_log(
+            &self.log_path,
+            written,
+            closed,
+            !self.is_script(),
+            matcher,
+            cursor,
+            cancel,
+        ) {
+            Ok(hit) => Ok(hit),
+            // Eviction can delete the log between the flags above and this read.
+            Err(_) if lock(&self.out).evicted => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(if closed && *from >= written {
-            matcher.finish()
-        } else {
-            matcher.flush_partial()
-        })
-    }
-
-    /// Feeds the matcher the stored output from `from` to `written`, advancing `from`; an error
-    /// leaves `from` where the last complete read put it.
-    fn scan_log(
-        &self,
-        matcher: &mut Matcher,
-        from: &mut u64,
-        written: u64,
-        cancel: &CancellationToken,
-    ) -> std::io::Result<()> {
-        let mut file = File::open(&self.log_path)?;
-        file.seek(SeekFrom::Start(*from))?;
-        let mut buffer = vec![0_u8; MATCH_SCAN_BYTES];
-        while *from < written && !cancel.is_cancelled() {
-            let want = (written - *from).min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..want])?;
-            *from += want as u64;
-            matcher.push(&buffer[..want]);
-            if matcher.is_saturated() {
-                break;
-            }
-        }
-        Ok(())
     }
 
     /// How the root ended, once it has: its exit code, and whether the task held processes past

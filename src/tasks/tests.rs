@@ -710,9 +710,14 @@ mod tests {
             true,
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
-        let mut from = 0;
+        let mut cursor = crate::term::detect::ScanCursor::new(
+            0,
+            Cleaner::default(),
+            Some(encoding_rs::UTF_8),
+            None,
+        );
         assert_eq!(
-            task.scan(&mut matcher, &mut from, &CancellationToken::new())
+            task.scan(&mut matcher, &mut cursor, &CancellationToken::new())
                 .unwrap(),
             None
         );
@@ -729,9 +734,14 @@ mod tests {
             true,
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
-        let mut from = 0;
+        let mut cursor = crate::term::detect::ScanCursor::new(
+            0,
+            Cleaner::default(),
+            Some(encoding_rs::UTF_8),
+            None,
+        );
         assert!(
-            live.scan(&mut matcher, &mut from, &CancellationToken::new())
+            live.scan(&mut matcher, &mut cursor, &CancellationToken::new())
                 .is_err(),
             "a missing log of a task that was not evicted is a real error"
         );

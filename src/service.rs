@@ -296,17 +296,19 @@ impl Service {
         let state = read_gate(&reader, &ctx.cancel).await?;
         let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
             .map_err(|error| task_error(error, &task))?;
-        let encoding = view
-            .encoding
-            .or(task.encoding)
-            .or(state.detected_encoding)
-            .unwrap_or(encoding_rs::UTF_8);
+        let explicit_encoding = view
+            .screen
+            .then_some(encoding_rs::UTF_8)
+            .or(view.encoding)
+            .or(task.encoding);
+        let sticky_encoding = state.detected_encoding;
         let ended = wait::wait(
             &task,
             wait_duration,
             when,
             mark,
-            encoding,
+            explicit_encoding,
+            sticky_encoding,
             &ctx.cancel,
             ctx.progress.as_ref(),
         )
@@ -577,17 +579,19 @@ impl Service {
                 let wait = policy
                     .resolve_wait_ms(request.wait_ms, when.is_some(), interacts)
                     .map(Duration::from_millis);
-                let encoding = view
-                    .encoding
-                    .or(task.encoding)
-                    .or(state.detected_encoding)
-                    .unwrap_or(encoding_rs::UTF_8);
+                let explicit_encoding = view
+                    .screen
+                    .then_some(encoding_rs::UTF_8)
+                    .or(view.encoding)
+                    .or(task.encoding);
+                let sticky_encoding = state.detected_encoding;
                 let ended = wait::wait(
                     &task,
                     wait,
                     when,
                     mark,
-                    encoding,
+                    explicit_encoding,
+                    sticky_encoding,
                     &ctx.cancel,
                     ctx.progress.as_ref(),
                 )

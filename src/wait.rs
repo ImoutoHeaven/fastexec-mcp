@@ -6,6 +6,7 @@ use crate::lease::{BytePool, Lease};
 use crate::tasks::TaskError;
 use crate::tasks::session::Reader;
 use crate::tasks::state::{ReadState, Task};
+use crate::term::detect::ScanCursor;
 use crate::term::output::{
     Cleaner, MatchHit, Matcher, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, compile_regex,
 };
@@ -417,14 +418,16 @@ impl<'a> ScreenWatch<'a> {
 }
 
 /// Waits until the task ends, `wait_duration` elapses (when `Some`), a `when` condition holds,
-/// or the call is cancelled, sending progress. `encoding` decodes output for `outputContains` and
-/// `outputMatches`.
+/// or the call is cancelled, sending progress. `explicit_encoding` and `sticky_encoding` control
+/// decoding for `outputContains` and `outputMatches`.
+#[allow(clippy::too_many_arguments)]
 pub async fn wait(
     task: &Arc<Task>,
     wait_duration: Option<Duration>,
     when: Option<&ReturnWhen>,
     mark: Mark,
-    encoding: &'static Encoding,
+    explicit_encoding: Option<&'static Encoding>,
+    sticky_encoding: Option<&'static Encoding>,
     cancel: &CancellationToken,
     progress: Option<&watch::Sender<Option<Progress>>>,
 ) -> Result<WaitEnd, TaskError> {
@@ -442,17 +445,26 @@ pub async fn wait(
     let output_texts = when
         .and_then(|when| when.output_contains.as_deref())
         .unwrap_or_default();
-    let mut matcher = mark.matcher_lease.map(|lease| {
-        Matcher::new(
+    let initial_encoding = explicit_encoding
+        .or(sticky_encoding)
+        .unwrap_or(encoding_rs::UTF_8);
+    let mut scan_state = mark.matcher_lease.map(|lease| {
+        let cursor = ScanCursor::new(
+            mark.cursor,
+            mark.cleaner.clone(),
+            explicit_encoding,
+            sticky_encoding,
+        );
+        let matcher = Matcher::new(
             output_texts,
             mark.output_regexes,
-            encoding,
+            initial_encoding,
             mark.cleaner,
             !task.is_script(),
             lease,
-        )
+        );
+        (matcher, cursor)
     });
-    let mut scanned = mark.cursor;
     let mut screen = when.and_then(|when| {
         ScreenWatch::new(
             when,
@@ -498,14 +510,14 @@ pub async fn wait(
                 Some(screen) => screen.check(&task.screen(&mark.memory)?.rows),
                 None => None,
             };
-            if let Some(mut searching) = matcher.take() {
-                let (reader, mut from) = (Arc::clone(task), scanned);
+            if let Some((mut searching, mut cursor)) = scan_state.take() {
+                let reader = Arc::clone(task);
                 let scan_cancel = cancel.clone();
                 let mut scan = tokio::task::spawn_blocking(move || {
-                    let found = reader.scan(&mut searching, &mut from, &scan_cancel);
-                    (searching, from, found)
+                    let found = reader.scan(&mut searching, &mut cursor, &scan_cancel);
+                    (searching, cursor, found)
                 });
-                let (searching, from, found) = tokio::select! {
+                let (searching, cursor, found) = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
                         scan.abort();
@@ -523,7 +535,7 @@ pub async fn wait(
                     };
                     break 'check Some(end);
                 }
-                (matcher, scanned) = (Some(searching), from);
+                scan_state = Some((searching, cursor));
             }
             screen_met.or(quiet_met.then_some(WaitEnd::Quiet))
         };
@@ -902,7 +914,8 @@ mod tests {
                 None,
                 Some(&when),
                 mark,
-                encoding_rs::UTF_8,
+                Some(encoding_rs::UTF_8),
+                None,
                 &cancel,
                 None
             ));
@@ -954,9 +967,18 @@ mod tests {
         )
         .unwrap();
         let cancel = CancellationToken::new();
-        let end = wait(&task, None, None, m, encoding_rs::UTF_8, &cancel, None)
-            .await
-            .unwrap();
+        let end = wait(
+            &task,
+            None,
+            None,
+            m,
+            Some(encoding_rs::UTF_8),
+            None,
+            &cancel,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(matches!(end, WaitEnd::TaskEnded));
 
         let ((task2, _entry2, reader2), _) = spawn_script(
@@ -993,7 +1015,8 @@ mod tests {
             Some(Duration::MAX),
             None,
             m2,
-            encoding_rs::UTF_8,
+            Some(encoding_rs::UTF_8),
+            None,
             &cancel2,
             None,
         )

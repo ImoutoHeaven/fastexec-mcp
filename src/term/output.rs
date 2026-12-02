@@ -60,7 +60,7 @@ pub struct Cleaner {
 }
 
 /// What one output byte does to the cleaned line, after clearing it when `Cleaner::step` says so.
-enum Step {
+pub(crate) enum Step {
     Nothing,
     /// The byte is text.
     Append,
@@ -87,7 +87,7 @@ impl Cleaner {
     }
 
     /// Cleans one byte: returns whether the line is cleared first, and what the byte does.
-    fn step(&mut self, byte: u8, keep_nul: bool) -> (bool, Step) {
+    pub(crate) fn step(&mut self, byte: u8, keep_nul: bool) -> (bool, Step) {
         let mut clear = false;
         if self.escape == EscState::Csi && matches!(byte, b'K' | b'J') && self.pending_cr {
             // An erase rewrites the line; SGR, OSC and cursor visibility leave its text intact.
@@ -141,6 +141,8 @@ pub struct Matcher {
     /// True once the current physical line exceeded `MATCH_REGEX_LINE_BYTES`; regex evaluation
     /// is skipped for the remainder of the line while literal matching continues.
     regex_overflow: bool,
+    /// True once any decoded chunk reported an invalid byte sequence in `encoding`.
+    had_decode_error: bool,
     encoding: &'static Encoding,
     cleaner: Cleaner,
     clean: bool,
@@ -194,7 +196,9 @@ impl Matcher {
             .checked_add(regex_copies)?
             .checked_add(MATCH_SCAN_BYTES)?
             .checked_add(growth(MATCH_SCAN_BYTES)?)?
-            .checked_add(growth(retained.checked_add(decoded)?)?)
+            .checked_add(growth(retained.checked_add(decoded)?)?)?
+            .checked_add(crate::term::detect::DETECT_SAMPLE_BYTES)?
+            .checked_add(4 * 1024)
     }
 
     /// Continues the line state where output starts; `clean` also filters terminal controls.
@@ -217,6 +221,7 @@ impl Matcher {
             best_regex: None,
             longest: needles.iter().map(String::len).max().unwrap_or(0),
             regex_overflow: false,
+            had_decode_error: false,
             encoding,
             cleaner,
             clean,
@@ -236,6 +241,25 @@ impl Matcher {
         let lease = self._lease.split_off(text.capacity());
         drop(self);
         (text, lease)
+    }
+
+    /// Returns true once any decoded chunk reported an invalid byte sequence.
+    pub fn had_decode_error(&self) -> bool {
+        self.had_decode_error
+    }
+
+    /// Resets scan state to replay from `cleaner` under `encoding`, keeping needles, compiled
+    /// regexes, and the `BytePool` lease intact.
+    pub fn reset(&mut self, encoding: &'static Encoding, cleaner: Cleaner) {
+        self.encoding = encoding;
+        self.cleaner = cleaner;
+        self.decoder = encoding.new_decoder_without_bom_handling();
+        self.best_literal = None;
+        self.best_regex = None;
+        self.regex_overflow = false;
+        self.had_decode_error = false;
+        self.line.clear();
+        self.pending.clear();
     }
 
     /// Returns true once no subsequent output can improve `best()`.
@@ -358,9 +382,10 @@ impl Matcher {
         if let Some(room) = self.decoder.max_utf8_buffer_length(pending.len()) {
             self.line.reserve(room);
         }
-        let _ = self
+        let (_, _, had_errors) = self
             .decoder
             .decode_to_string(&pending, &mut self.line, last);
+        self.had_decode_error |= had_errors;
         if !self.regexes.is_empty() && self.line.len() > MATCH_REGEX_LINE_BYTES {
             self.regex_overflow = true;
         }
@@ -464,7 +489,7 @@ struct DecodedLine {
     has_c1_controls: bool,
 }
 
-fn contains_c1_control(text: &str) -> bool {
+pub(crate) fn contains_c1_control(text: &str) -> bool {
     !text.is_ascii() && text.chars().any(|c| matches!(c, '\u{0080}'..='\u{009F}'))
 }
 
