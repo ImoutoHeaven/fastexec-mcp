@@ -1632,6 +1632,320 @@ mod auto_encoding_tests {
 
         tasks.shutdown();
     }
+
+    fn scan_matcher(
+        needles: &[&str],
+        patterns: &[&str],
+        encoding: &'static Encoding,
+        clean: bool,
+    ) -> crate::term::output::Matcher {
+        let needle_strings: Vec<String> = needles.iter().map(|s| (*s).to_owned()).collect();
+        let pat_strings: Vec<String> = patterns.iter().map(|s| (*s).to_owned()).collect();
+        let compiled: Vec<(String, regex::Regex)> = pat_strings
+            .iter()
+            .map(|p| (p.clone(), crate::term::output::compile_regex(p).unwrap()))
+            .collect();
+        let lease = crate::term::output::Matcher::reserve(
+            &needle_strings,
+            &pat_strings,
+            crate::lease::process_pool(),
+        )
+        .unwrap();
+        crate::term::output::Matcher::new(
+            &needle_strings,
+            compiled,
+            encoding,
+            crate::term::output::Cleaner::default(),
+            clean,
+            lease,
+        )
+    }
+
+    #[test]
+    fn return_when_scan_resolves_cold_start_split_prompt_and_ufffd_anti_example() {
+        use crate::term::detect::ScanCursor;
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+
+        // 1. Cold-start live scan (!closed) for GBK, Big5, and Shift-JIS prompts lacking '\n',
+        //    covering both outputContains and outputMatches.
+        let cases: [(&'static Encoding, &str, &str, &str); 3] = [
+            (
+                encoding_rs::GBK,
+                "中文简体自动编码检测测试，包含常用汉字与标点符号。\n编译成功:",
+                "编译成功:",
+                r"^编译成功:",
+            ),
+            (
+                encoding_rs::BIG5,
+                "繁體中文自動編碼偵測測試，包含臺灣常用詞彙與標點符號。\n建置完成:",
+                "建置完成:",
+                r"^建置完成:",
+            ),
+            (
+                encoding_rs::SHIFT_JIS,
+                "日本語の文字コード自動検出テストです。ひらがなとカタカナと漢字を含みます。\n完了しました:",
+                "完了しました:",
+                r"^完了しました:",
+            ),
+        ];
+
+        for (enc, text, needle, pattern) in cases {
+            let (encoded, _, had_unmapped) = enc.encode(text);
+            assert!(!had_unmapped);
+            write_test_log(&task, &encoded, false);
+
+            let mut lit_matcher = scan_matcher(&[needle], &[], encoding_rs::UTF_8, true);
+            let mut lit_cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+            assert_eq!(
+                task.scan(&mut lit_matcher, &mut lit_cursor, &cancel)
+                    .unwrap(),
+                Some(MatchHit::Literal(0)),
+                "cold-start outputContains failed for {enc:?}"
+            );
+
+            let mut re_matcher = scan_matcher(&[], &[pattern], encoding_rs::UTF_8, true);
+            let mut re_cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+            assert_eq!(
+                task.scan(&mut re_matcher, &mut re_cursor, &cancel).unwrap(),
+                Some(MatchHit::Regex(0)),
+                "cold-start outputMatches failed for {enc:?}"
+            );
+        }
+
+        // 2a. Multibyte character split across two writes after GBK is latched (no trailing '\n').
+        let (gbk_prefix, _, _) =
+            encoding_rs::GBK.encode("中文简体自动编码检测测试，包含常用汉字与标点符号。\n");
+        let (gbk_prompt_tail, _, _) = encoding_rs::GBK.encode("编译成功");
+        let mut gbk_full = gbk_prefix.clone().into_owned();
+        gbk_full.extend_from_slice(&gbk_prompt_tail);
+        let split_at = gbk_full.len() - 1; // splits final 2-byte GBK char '功'
+
+        write_test_log(&task, &gbk_prefix, false);
+        let mut split_matcher = scan_matcher(&["编译成功"], &[], encoding_rs::UTF_8, true);
+        let mut split_cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+        assert_eq!(
+            task.scan(&mut split_matcher, &mut split_cursor, &cancel)
+                .unwrap(),
+            None
+        );
+        write_test_log(&task, &gbk_full[..split_at], false);
+        assert_eq!(
+            task.scan(&mut split_matcher, &mut split_cursor, &cancel)
+                .unwrap(),
+            None
+        );
+        write_test_log(&task, &gbk_full, false);
+        assert_eq!(
+            task.scan(&mut split_matcher, &mut split_cursor, &cancel)
+                .unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        // 2b. Cold-start split on the very first multibyte character (1 byte -> rest of burst).
+        write_test_log(&task, &gbk_full[..1], false);
+        let mut cold_split = scan_matcher(&["编译成功"], &[], encoding_rs::UTF_8, true);
+        let mut cold_cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+        assert_eq!(
+            task.scan(&mut cold_split, &mut cold_cursor, &cancel)
+                .unwrap(),
+            None
+        );
+        write_test_log(&task, &gbk_full, false);
+        assert_eq!(
+            task.scan(&mut cold_split, &mut cold_cursor, &cancel)
+                .unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        // 3. U+FFFD anti-example: auto mode suppresses false U+FFFD hit on identifiable GBK,
+        //    while explicit UTF-8 lock hits immediately.
+        let mut auto_fffd = scan_matcher(&["\u{FFFD}"], &[], encoding_rs::UTF_8, true);
+        let mut auto_cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+        assert_eq!(
+            task.scan(&mut auto_fffd, &mut auto_cursor, &cancel)
+                .unwrap(),
+            None
+        );
+
+        let mut explicit_fffd = scan_matcher(&["\u{FFFD}"], &[], encoding_rs::UTF_8, true);
+        let mut explicit_cursor =
+            ScanCursor::new(0, Cleaner::default(), Some(encoding_rs::UTF_8), None);
+        assert_eq!(
+            task.scan(&mut explicit_fffd, &mut explicit_cursor, &cancel)
+                .unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn return_when_scan_handles_mid_stream_switches_and_in_wait_candidate_correction() {
+        use crate::term::detect::ScanCursor;
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+
+        // 1. Sticky GBK -> UTF-8 switch (!closed): both outputContains and outputMatches hit.
+        let utf8_bytes = "中文恢复正常！\n".as_bytes();
+        assert!(encoding_rs::GBK.decode_without_bom_handling(utf8_bytes).1);
+        write_test_log(&task, utf8_bytes, false);
+
+        let mut lit = scan_matcher(&["中文恢复正常"], &[], encoding_rs::GBK, true);
+        let mut cur = ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::GBK));
+        assert_eq!(
+            task.scan(&mut lit, &mut cur, &cancel).unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        let mut re = scan_matcher(&[], &[r"^中文恢复正常！$"], encoding_rs::GBK, true);
+        let mut cur = ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::GBK));
+        assert_eq!(
+            task.scan(&mut re, &mut cur, &cancel).unwrap(),
+            Some(MatchHit::Regex(0))
+        );
+
+        // 2. Sticky GBK -> Shift_JIS switch (!closed): half-width katakana 'ｱ' (0xB1) is valid
+        //    Shift_JIS and invalid in GBK (every 2-byte Big5 pair is valid in GB18030/GBK).
+        let (sjis_bytes, _, had_unmapped) = encoding_rs::SHIFT_JIS.encode(
+            "日本語の文字コード自動検出テストです。ひらがなとカタカナと漢字を含みます。\n完了しましたｱ\n",
+        );
+        assert!(!had_unmapped);
+        assert!(
+            encoding_rs::GBK.decode_without_bom_handling(&sjis_bytes).1,
+            "Shift_JIS sample with half-width katakana must be invalid in GBK"
+        );
+        write_test_log(&task, &sjis_bytes, false);
+
+        let mut lit = scan_matcher(&["完了しました"], &[], encoding_rs::GBK, true);
+        let mut cur = ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::GBK));
+        assert_eq!(
+            task.scan(&mut lit, &mut cur, &cancel).unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        let mut re = scan_matcher(&[], &[r"^完了しましたｱ$"], encoding_rs::GBK, true);
+        let mut cur = ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::GBK));
+        assert_eq!(
+            task.scan(&mut re, &mut cur, &cancel).unwrap(),
+            Some(MatchHit::Regex(0))
+        );
+
+        // 3. In-wait legacy candidate correction (< 2x non-ASCII follow-up burst):
+        //    Burst 1 is valid in both Big5 and GBK and initially latches Big5; Burst 2 adds
+        //    < 2x non-ASCII bytes that are valid GBK (with GBK-only lead byte 0x81..=0xA0, e.g. '龥'
+        //    or '镕') and invalid in Big5 -> Step B re-detects GBK and matches before closed.
+        let (burst1, _, _) = encoding_rs::BIG5.encode("臺灣繁體中文測試完。\n");
+        assert!(!encoding_rs::BIG5.decode_without_bom_handling(&burst1).1);
+        assert!(
+            !encoding_rs::GBK.decode_without_bom_handling(&burst1).1,
+            "burst 1 must be valid in both Big5 and GBK"
+        );
+        let mut det = chardetng::EncodingDetector::new();
+        det.feed(&burst1, true);
+        assert_eq!(
+            det.guess_assess(None, true),
+            (encoding_rs::BIG5, true),
+            "burst 1 must latch Big5 before burst 2 arrives"
+        );
+        // GBK burst containing '䶮' (lead byte in 0x81..=0xA0, invalid in Big5).
+        let (burst2, _, had_unmapped) = encoding_rs::GBK.encode("这是编译成功䶮\n");
+        assert!(!had_unmapped);
+        let burst1_non_ascii = burst1.iter().filter(|&&b| b >= 0x80).count();
+        let burst2_non_ascii = burst2.iter().filter(|&&b| b >= 0x80).count();
+        assert!(
+            burst2_non_ascii < burst1_non_ascii,
+            "follow-up burst must be strictly < 2x total non-ASCII ({burst2_non_ascii} vs {burst1_non_ascii})"
+        );
+        let mut combined = burst1.into_owned();
+        combined.extend_from_slice(&burst2);
+        assert!(
+            encoding_rs::BIG5.decode_without_bom_handling(&combined).1,
+            "combined must fail Big5 to trigger in-wait re-detection"
+        );
+        assert!(!encoding_rs::GBK.decode_without_bom_handling(&combined).1);
+
+        write_test_log(&task, &combined[..combined.len() - burst2.len()], false);
+        let mut corr = scan_matcher(&["编译成功"], &[], encoding_rs::UTF_8, true);
+        let mut cur = ScanCursor::new(0, Cleaner::default(), None, None);
+        assert_eq!(task.scan(&mut corr, &mut cur, &cancel).unwrap(), None);
+
+        write_test_log(&task, &combined, false);
+        assert_eq!(
+            task.scan(&mut corr, &mut cur, &cancel).unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn return_when_scan_handles_offset_zero_corrupt_and_sticky_gbk_with_nul() {
+        use crate::term::detect::ScanCursor;
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+
+        // 1. Corrupt byte at offset 0 followed by pure ASCII chunks and an ASCII marker.
+        let mut log = vec![0xFF_u8];
+        write_test_log(&task, &log, false);
+        let mut matcher = scan_matcher(&["ASCII_MARKER"], &[], encoding_rs::UTF_8, true);
+        let mut cursor = ScanCursor::new(0, Cleaner::default(), None, None);
+        assert_eq!(task.scan(&mut matcher, &mut cursor, &cancel).unwrap(), None);
+
+        for i in 0..4 {
+            log.extend_from_slice(format!("pure ascii chunk {i}\n").as_bytes());
+            write_test_log(&task, &log, false);
+            assert_eq!(task.scan(&mut matcher, &mut cursor, &cancel).unwrap(), None);
+        }
+
+        log.extend_from_slice(b"done ASCII_MARKER\n");
+        write_test_log(&task, &log, false);
+        assert_eq!(
+            task.scan(&mut matcher, &mut cursor, &cancel).unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        // 2. Sticky GBK output containing a NUL byte ("编译成功\0\n"): strict_candidate = false
+        //    retains GBK and matches "编译成功", matching read_log_window.
+        let mut gbk_nul = encoding_rs::GBK.encode("编译成功").0.into_owned();
+        gbk_nul.push(0x00);
+        gbk_nul.push(b'\n');
+        write_test_log(&task, &gbk_nul, false);
+
+        let mut sticky_matcher = scan_matcher(&["编译成功"], &[], encoding_rs::GBK, true);
+        let mut sticky_cursor =
+            ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::GBK));
+        assert_eq!(
+            task.scan(&mut sticky_matcher, &mut sticky_cursor, &cancel)
+                .unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+
+        let mut state = ReadState {
+            detected_encoding: Some(encoding_rs::GBK),
+            ..ReadState::default()
+        };
+        let win = task
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::GBK);
+        assert_eq!(win.bad_lines, 0);
+        assert_eq!(win.text, "编译成功");
+
+        tasks.shutdown();
+    }
 }
 
 mod script_tests {

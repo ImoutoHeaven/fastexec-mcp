@@ -445,9 +445,6 @@ pub async fn wait(
     let output_texts = when
         .and_then(|when| when.output_contains.as_deref())
         .unwrap_or_default();
-    let initial_encoding = explicit_encoding
-        .or(sticky_encoding)
-        .unwrap_or(encoding_rs::UTF_8);
     let mut scan_state = mark.matcher_lease.map(|lease| {
         let cursor = ScanCursor::new(
             mark.cursor,
@@ -458,7 +455,7 @@ pub async fn wait(
         let matcher = Matcher::new(
             output_texts,
             mark.output_regexes,
-            initial_encoding,
+            cursor.active(),
             mark.cleaner,
             !task.is_script(),
             lease,

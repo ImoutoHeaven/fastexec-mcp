@@ -18,8 +18,25 @@ const MIN_SINGLE_BYTE_NON_ASCII: usize = 12;
 struct ScanMeta {
     saw_nul: bool,
     saw_raw_c0: bool,
-    saw_non_ascii: bool,
+    non_ascii_bytes: u64,
     first_non_ascii: Option<u64>,
+}
+
+impl ScanMeta {
+    fn observe(&mut self, offset: u64, slice: &[u8]) {
+        for (i, &byte) in slice.iter().enumerate() {
+            if byte == 0x00 {
+                self.saw_nul = true;
+            } else if is_raw_c0(byte) {
+                self.saw_raw_c0 = true;
+            } else if byte >= 0x80 {
+                self.non_ascii_bytes += 1;
+                if self.first_non_ascii.is_none() {
+                    self.first_non_ascii = Some(offset + i as u64);
+                }
+            }
+        }
+    }
 }
 
 fn is_raw_c0(byte: u8) -> bool {
@@ -64,23 +81,12 @@ fn decode_file_range(
         file.seek(SeekFrom::Start(start))?;
         let mut offset = start;
         let mut remaining = end - start;
-        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; MATCH_SCAN_BYTES];
         while remaining > 0 {
             let want = remaining.min(buffer.len() as u64) as usize;
             file.read_exact(&mut buffer[..want])?;
             let slice = &buffer[..want];
-            for (i, &byte) in slice.iter().enumerate() {
-                if byte == 0x00 {
-                    meta.saw_nul = true;
-                } else if is_raw_c0(byte) {
-                    meta.saw_raw_c0 = true;
-                } else if byte >= 0x80 {
-                    meta.saw_non_ascii = true;
-                    if meta.first_non_ascii.is_none() {
-                        meta.first_non_ascii = Some(offset + i as u64);
-                    }
-                }
-            }
+            meta.observe(offset, slice);
             builder.push(slice);
             offset += want as u64;
             remaining -= want as u64;
@@ -293,20 +299,33 @@ fn detect_and_redecode(
     Ok(Some((cand_window, cand_cleaner, end_cand, cand)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_encoding(
-    log_path: &std::path::Path,
-    start: u64,
-    end: u64,
+#[derive(Clone, Copy)]
+struct ScanTarget<'a> {
+    log_path: &'a std::path::Path,
+    written: u64,
     closed: bool,
     clean: bool,
-    base_cleaner: &Cleaner,
+    cancel: &'a CancellationToken,
+}
+
+fn matcher_hit(matcher: &mut Matcher, closed: bool, at_end: bool) -> Option<MatchHit> {
+    if matcher.is_saturated() || (closed && at_end) {
+        matcher.best()
+    } else {
+        matcher.flush_partial()
+    }
+}
+
+fn validate_encoding(
+    target: ScanTarget<'_>,
+    cursor: &ScanCursor,
     encoding: &'static Encoding,
     strict_candidate: bool,
     buf: &mut [u8],
-    cancel: &CancellationToken,
 ) -> std::io::Result<bool> {
-    if cancel.is_cancelled() {
+    let start = cursor.base_cursor;
+    let end = target.written;
+    if target.cancel.is_cancelled() {
         return Ok(false);
     }
     if end <= start {
@@ -342,7 +361,7 @@ fn validate_encoding(
         true
     };
 
-    let mut cleaner = base_cleaner.clone();
+    let mut cleaner = cursor.base_cleaner.clone();
     let mut decoder = encoding.new_decoder_without_bom_handling();
     let mut pending = [0_u8; 1024];
     let mut pending_len = 0usize;
@@ -351,11 +370,11 @@ fn validate_encoding(
     let mut line_decoded_any = false;
     let mut decoded_any = false;
 
-    let mut file = std::fs::File::open(log_path)?;
+    let mut file = std::fs::File::open(target.log_path)?;
     file.seek(SeekFrom::Start(start))?;
     let mut remaining = end - start;
     while remaining > 0 {
-        if cancel.is_cancelled() {
+        if target.cancel.is_cancelled() {
             return Ok(false);
         }
         let want = remaining.min(buf.len() as u64) as usize;
@@ -365,7 +384,7 @@ fn validate_encoding(
             {
                 return Ok(false);
             }
-            let (clear, step) = if clean {
+            let (clear, step) = if target.clean {
                 cleaner.step(byte, false)
             } else {
                 (
@@ -438,7 +457,7 @@ fn validate_encoding(
     if !flush(
         &mut decoder,
         &pending[..pending_len],
-        closed,
+        target.closed,
         &mut out_buf,
         &mut line_had_errors,
         &mut line_decoded_any,
@@ -458,7 +477,6 @@ pub(crate) struct ScanCursor {
     active: &'static Encoding,
     from_prior_sticky: bool,
     meta: ScanMeta,
-    non_ascii_bytes: u64,
     last_detect_non_ascii_bytes: Option<u64>,
     last_detect_closed: bool,
     detect_settled: bool,
@@ -484,36 +502,35 @@ impl ScanCursor {
             active,
             from_prior_sticky,
             meta: ScanMeta::default(),
-            non_ascii_bytes: 0,
             last_detect_non_ascii_bytes: None,
             last_detect_closed: false,
             detect_settled: false,
         }
     }
+
+    pub(crate) fn active(&self) -> &'static Encoding {
+        self.active
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn replay(
-    log_path: &std::path::Path,
-    written: u64,
-    closed: bool,
+    target: ScanTarget<'_>,
     matcher: &mut Matcher,
     cursor: &mut ScanCursor,
-    target: &'static Encoding,
+    encoding: &'static Encoding,
     buf: &mut [u8],
-    cancel: &CancellationToken,
 ) -> std::io::Result<Option<MatchHit>> {
-    cursor.active = target;
+    cursor.active = encoding;
     cursor.from = cursor.base_cursor;
-    matcher.reset(target, cursor.base_cleaner.clone());
-    if written > cursor.from {
-        let mut file = std::fs::File::open(log_path)?;
+    matcher.reset(encoding, cursor.base_cleaner.clone());
+    if target.written > cursor.from {
+        let mut file = std::fs::File::open(target.log_path)?;
         file.seek(SeekFrom::Start(cursor.from))?;
-        while cursor.from < written {
-            if cancel.is_cancelled() {
+        while cursor.from < target.written {
+            if target.cancel.is_cancelled() {
                 return Ok(None);
             }
-            let want = (written - cursor.from).min(buf.len() as u64) as usize;
+            let want = (target.written - cursor.from).min(buf.len() as u64) as usize;
             file.read_exact(&mut buf[..want])?;
             cursor.from += want as u64;
             matcher.push(&buf[..want]);
@@ -522,19 +539,17 @@ fn replay(
             }
         }
     }
-    if cancel.is_cancelled() {
+    if target.cancel.is_cancelled() {
         return Ok(None);
     }
-    if closed && cursor.from >= written && !matcher.is_saturated() {
+    if target.closed && cursor.from >= target.written && !matcher.is_saturated() {
         matcher.finish();
     }
-    Ok(
-        if matcher.is_saturated() || (closed && cursor.from >= written) {
-            matcher.best()
-        } else {
-            matcher.flush_partial()
-        },
-    )
+    Ok(matcher_hit(
+        matcher,
+        target.closed,
+        cursor.from >= target.written,
+    ))
 }
 
 pub(crate) fn scan_log(
@@ -546,6 +561,13 @@ pub(crate) fn scan_log(
     cursor: &mut ScanCursor,
     cancel: &CancellationToken,
 ) -> std::io::Result<Option<MatchHit>> {
+    let target = ScanTarget {
+        log_path,
+        written,
+        closed,
+        clean,
+        cancel,
+    };
     let mut buf = vec![0_u8; MATCH_SCAN_BYTES];
     if written > cursor.from {
         let mut file = std::fs::File::open(log_path)?;
@@ -558,19 +580,7 @@ pub(crate) fn scan_log(
             let want = (written - cursor.from).min(buf.len() as u64) as usize;
             file.read_exact(&mut buf[..want])?;
             let slice = &buf[..want];
-            for (i, &byte) in slice.iter().enumerate() {
-                if byte == 0x00 {
-                    cursor.meta.saw_nul = true;
-                } else if is_raw_c0(byte) {
-                    cursor.meta.saw_raw_c0 = true;
-                } else if byte >= 0x80 {
-                    cursor.meta.saw_non_ascii = true;
-                    cursor.non_ascii_bytes += 1;
-                    if cursor.meta.first_non_ascii.is_none() {
-                        cursor.meta.first_non_ascii = Some(offset + i as u64);
-                    }
-                }
-            }
+            cursor.meta.observe(offset, slice);
             cursor.from += want as u64;
             if !matcher.is_saturated() {
                 matcher.push(slice);
@@ -587,33 +597,16 @@ pub(crate) fn scan_log(
         matcher.finish();
     }
     if !cursor.auto {
-        return Ok(
-            if matcher.is_saturated() || (closed && cursor.from >= written) {
-                matcher.best()
-            } else {
-                matcher.flush_partial()
-            },
-        );
+        return Ok(matcher_hit(matcher, closed, cursor.from >= written));
     }
 
     let mut decode_failed = matcher.had_decode_error();
     if !decode_failed
         && matcher.is_saturated()
-        && cursor.non_ascii_bytes > 0
+        && cursor.meta.non_ascii_bytes > 0
         && !cursor.detect_settled
     {
-        let valid = validate_encoding(
-            log_path,
-            cursor.base_cursor,
-            written,
-            closed,
-            clean,
-            &cursor.base_cleaner,
-            cursor.active,
-            false,
-            &mut buf,
-            cancel,
-        )?;
+        let valid = validate_encoding(target, cursor, cursor.active, false, &mut buf)?;
         if cancel.is_cancelled() {
             return Ok(None);
         }
@@ -623,42 +616,16 @@ pub(crate) fn scan_log(
         decode_failed = true;
     }
     if !decode_failed {
-        return Ok(
-            if matcher.is_saturated() || (closed && cursor.from >= written) {
-                matcher.best()
-            } else {
-                matcher.flush_partial()
-            },
-        );
+        return Ok(matcher_hit(matcher, closed, cursor.from >= written));
     }
 
     if std::mem::take(&mut cursor.from_prior_sticky) {
-        let valid_utf8 = validate_encoding(
-            log_path,
-            cursor.base_cursor,
-            written,
-            closed,
-            clean,
-            &cursor.base_cleaner,
-            encoding_rs::UTF_8,
-            false,
-            &mut buf,
-            cancel,
-        )?;
+        let valid_utf8 = validate_encoding(target, cursor, encoding_rs::UTF_8, false, &mut buf)?;
         if cancel.is_cancelled() {
             return Ok(None);
         }
         if valid_utf8 {
-            return replay(
-                log_path,
-                written,
-                closed,
-                matcher,
-                cursor,
-                encoding_rs::UTF_8,
-                &mut buf,
-                cancel,
-            );
+            return replay(target, matcher, cursor, encoding_rs::UTF_8, &mut buf);
         }
     }
 
@@ -666,12 +633,12 @@ pub(crate) fn scan_log(
         || match cursor.last_detect_non_ascii_bytes {
             None => true,
             Some(prev) => {
-                cursor.non_ascii_bytes >= prev.saturating_mul(2)
+                cursor.meta.non_ascii_bytes >= prev.saturating_mul(2)
                     || (closed && !cursor.last_detect_closed)
             }
         };
     if !cursor.detect_settled && has_new_evidence {
-        cursor.last_detect_non_ascii_bytes = Some(cursor.non_ascii_bytes);
+        cursor.last_detect_non_ascii_bytes = Some(cursor.meta.non_ascii_bytes);
         cursor.last_detect_closed = closed;
         if cursor.meta.saw_nul {
             cursor.detect_settled = true;
@@ -693,26 +660,13 @@ pub(crate) fn scan_log(
                 let valid = if cand == cursor.active {
                     false
                 } else {
-                    validate_encoding(
-                        log_path,
-                        cursor.base_cursor,
-                        written,
-                        closed,
-                        clean,
-                        &cursor.base_cleaner,
-                        cand,
-                        true,
-                        &mut buf,
-                        cancel,
-                    )?
+                    validate_encoding(target, cursor, cand, true, &mut buf)?
                 };
                 if cancel.is_cancelled() {
                     return Ok(None);
                 }
                 if valid {
-                    return replay(
-                        log_path, written, closed, matcher, cursor, cand, &mut buf, cancel,
-                    );
+                    return replay(target, matcher, cursor, cand, &mut buf);
                 }
                 if guess.sample_truncated || closed {
                     cursor.detect_settled = true;
@@ -724,27 +678,9 @@ pub(crate) fn scan_log(
     }
 
     if cursor.active != encoding_rs::UTF_8 {
-        return replay(
-            log_path,
-            written,
-            closed,
-            matcher,
-            cursor,
-            encoding_rs::UTF_8,
-            &mut buf,
-            cancel,
-        );
+        return replay(target, matcher, cursor, encoding_rs::UTF_8, &mut buf);
     }
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    Ok(
-        if matcher.is_saturated() || (closed && cursor.from >= written) {
-            matcher.best()
-        } else {
-            matcher.flush_partial()
-        },
-    )
+    Ok(matcher_hit(matcher, closed, cursor.from >= written))
 }
 
 pub(crate) fn read_log_window(
@@ -788,7 +724,7 @@ pub(crate) fn read_log_window(
             req.max_lines,
         )?;
         if sticky_window.bad_lines == 0 {
-            sticky_window.auto_detected = !sticky_window.is_empty() && meta.saw_non_ascii;
+            sticky_window.auto_detected = !sticky_window.is_empty() && meta.non_ascii_bytes > 0;
             return Ok(AutoReadOutcome {
                 window: sticky_window,
                 cleaner: sticky_cleaner,

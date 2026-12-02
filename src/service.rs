@@ -73,6 +73,13 @@ impl<'a> ExecContext<'a> {
     }
 }
 
+fn wait_explicit_encoding(view: &View, task: &Task) -> Option<&'static encoding_rs::Encoding> {
+    view.screen
+        .then_some(encoding_rs::UTF_8)
+        .or(view.encoding)
+        .or(task.encoding)
+}
+
 fn task_error(error: tasks::TaskError, task: &Task) -> ServiceError {
     match error {
         tasks::TaskError::Overload(message) => ServiceError::Overload(
@@ -296,19 +303,13 @@ impl Service {
         let state = read_gate(&reader, &ctx.cancel).await?;
         let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
             .map_err(|error| task_error(error, &task))?;
-        let explicit_encoding = view
-            .screen
-            .then_some(encoding_rs::UTF_8)
-            .or(view.encoding)
-            .or(task.encoding);
-        let sticky_encoding = state.detected_encoding;
         let ended = wait::wait(
             &task,
             wait_duration,
             when,
             mark,
-            explicit_encoding,
-            sticky_encoding,
+            wait_explicit_encoding(&view, &task),
+            state.detected_encoding,
             &ctx.cancel,
             ctx.progress.as_ref(),
         )
@@ -579,19 +580,13 @@ impl Service {
                 let wait = policy
                     .resolve_wait_ms(request.wait_ms, when.is_some(), interacts)
                     .map(Duration::from_millis);
-                let explicit_encoding = view
-                    .screen
-                    .then_some(encoding_rs::UTF_8)
-                    .or(view.encoding)
-                    .or(task.encoding);
-                let sticky_encoding = state.detected_encoding;
                 let ended = wait::wait(
                     &task,
                     wait,
                     when,
                     mark,
-                    explicit_encoding,
-                    sticky_encoding,
+                    wait_explicit_encoding(&view, &task),
+                    state.detected_encoding,
                     &ctx.cancel,
                     ctx.progress.as_ref(),
                 )

@@ -769,3 +769,272 @@ fn auto_encoding_end_to_end_direct_codemode_pty_and_multi_poll() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn return_when_auto_encoding_cold_start_split_prompt_and_ufffd_live() {
+    let mut server = Server::start();
+    let dir = std::env::temp_dir().join(format!("fastexec-rw-enc-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let gbk_text = "中文简体自动编码检测测试，包含常用汉字与标点符号。\n编译成功：共处理十二个源文件，没有发现任何错误。\n";
+    let big5_text = "繁體中文自動編碼偵測測試，包含臺灣常用詞彙與標點符號。\n建置完成：總共處理十二個原始檔案，沒有發現任何錯誤。\n";
+    let sjis_text = "日本語の文字コード自動検出テストです。ひらがなとカタカナと漢字を含みます。\nビルドが完了しました。エラーは検出されませんでした。\n";
+
+    let gbk_bytes = encoding_rs::GBK.encode(gbk_text).0;
+    let big5_bytes = encoding_rs::BIG5.encode(big5_text).0;
+    let sjis_bytes = encoding_rs::SHIFT_JIS.encode(sjis_text).0;
+
+    let gbk_path = write_encoded_fixture(&dir, "gbk.bin", &gbk_bytes);
+    let big5_path = write_encoded_fixture(&dir, "big5.bin", &big5_bytes);
+    let sjis_path = write_encoded_fixture(&dir, "sjis.bin", &sjis_bytes);
+
+    // 1. Cold-start live waits (process blocks on stdin): GBK, Big5, Shift-JIS with both
+    //    outputContains and outputMatches.
+    for (path, expected_name, needle, pattern) in [
+        (&gbk_path, "GBK", "编译成功", r"^编译成功："),
+        (&big5_path, "Big5", "建置完成", r"^建置完成："),
+        (&sjis_path, "Shift_JIS", "完了しました", r"完了しました。"),
+    ] {
+        for (cond_key, cond_val, expected_wait) in [
+            (
+                "outputContains",
+                needle,
+                format!("wait: output matched \"{needle}\""),
+            ),
+            (
+                "outputMatches",
+                pattern,
+                format!("wait: output matched regex \"{pattern}\""),
+            ),
+        ] {
+            let res = server.exec(json!({
+                "action": "start",
+                "eof": false,
+                "command": format!("cat '{path}'; IFS= read -r _"),
+                "returnWhen": { cond_key: [cond_val] },
+                "waitMs": 10000
+            }));
+            assert_ne!(res["isError"], true, "{}", text(&res));
+            let rendered = text(&res);
+            let (body, status) = split_output(&rendered);
+            assert!(
+                status.contains(&expected_wait),
+                "expected {expected_wait} for {expected_name}: {rendered}"
+            );
+            assert!(body.contains(needle), "{rendered}");
+            assert!(!body.contains('\u{FFFD}'), "unexpected U+FFFD: {rendered}");
+            assert!(
+                rendered.contains(&format!(
+                    "output auto-decoded as {expected_name}; pass encoding to override"
+                )),
+                "{rendered}"
+            );
+            let handle = task_handle(&res);
+            let _ = server.exec(json!({"action": "kill", "taskId": handle}));
+        }
+    }
+
+    // 2. Multibyte character split across two writes + prompt lacking a trailing newline.
+    let gbk_prefix = encoding_rs::GBK
+        .encode("中文简体自动编码检测测试，包含常用汉字与标点符号。\n")
+        .0;
+    let gbk_prompt_tail = encoding_rs::GBK.encode("编译成功:").0;
+    // Split right in the middle of the 2-byte GBK char '功' (before ':').
+    let split_at = gbk_prompt_tail.len() - 2;
+    let prefix_path = write_encoded_fixture(&dir, "gbk_prefix.bin", &gbk_prefix);
+    let half1 = write_encoded_fixture(&dir, "gbk_half1.bin", &gbk_prompt_tail[..split_at]);
+    let half2 = write_encoded_fixture(&dir, "gbk_half2.bin", &gbk_prompt_tail[split_at..]);
+    let split_res = server.exec(json!({
+        "action": "start",
+        "eof": false,
+        "command": format!(
+            "cat '{prefix_path}'; sleep 0.15; cat '{half1}'; sleep 0.15; cat '{half2}'; IFS= read -r _"
+        ),
+        "returnWhen": { "outputMatches": [r"^编译成功:"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(split_res["isError"], true, "{}", text(&split_res));
+    let split_rendered = text(&split_res);
+    let (split_body, split_status) = split_output(&split_rendered);
+    assert!(
+        split_status.contains(r#"wait: output matched regex "^编译成功:""#),
+        "{split_rendered}"
+    );
+    assert!(split_body.contains("编译成功:"), "{split_rendered}");
+    assert!(!split_body.contains('\u{FFFD}'), "{split_rendered}");
+    let _ = server.exec(json!({"action": "kill", "taskId": task_handle(&split_res)}));
+
+    // 3. U+FFFD anti-example: auto mode does not falsely trigger on identifiable live GBK,
+    //    while explicit encoding: "utf-8" hits output_contains immediately.
+    //    Pre-start bash before emitting GBK so shell startup time never races waitMs.
+    let auto_ready = server.exec(json!({
+        "action": "start",
+        "eof": false,
+        "command": format!("printf 'READY\\n'; IFS= read -r _; cat '{gbk_path}'; IFS= read -r _"),
+        "returnWhen": { "outputContains": ["READY"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(auto_ready["isError"], true, "{}", text(&auto_ready));
+    let auto_handle = task_handle(&auto_ready);
+    let auto_fffd = server.exec(json!({
+        "action": "poll",
+        "taskId": auto_handle,
+        "input": "go\n",
+        "returnWhen": { "outputContains": ["\u{FFFD}"] },
+        "waitMs": 1200
+    }));
+    assert_ne!(auto_fffd["isError"], true, "{}", text(&auto_fffd));
+    let auto_rendered = text(&auto_fffd);
+    let (auto_body, auto_status) = split_output(&auto_rendered);
+    assert!(
+        !auto_status.contains("wait: output matched"),
+        "{auto_rendered}"
+    );
+    assert!(auto_body.contains("编译成功"), "{auto_rendered}");
+    assert!(!auto_body.contains('\u{FFFD}'), "{auto_rendered}");
+    let _ = server.exec(json!({"action": "kill", "taskId": auto_handle}));
+
+    let utf8_fffd = server.exec(json!({
+        "action": "start",
+        "eof": false,
+        "encoding": "utf-8",
+        "command": format!("cat '{gbk_path}'; IFS= read -r _"),
+        "returnWhen": { "outputContains": ["\u{FFFD}"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(utf8_fffd["isError"], true, "{}", text(&utf8_fffd));
+    let utf8_rendered = text(&utf8_fffd);
+    let (_, utf8_status) = split_output(&utf8_rendered);
+    assert!(
+        utf8_status.contains("wait: output matched \"\u{FFFD}\""),
+        "{utf8_rendered}"
+    );
+    assert_encoding_warning(&utf8_fffd);
+    let _ = server.exec(json!({"action": "kill", "taskId": task_handle(&utf8_fffd)}));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn return_when_auto_encoding_mid_stream_switch_and_screen_utf8_lock() {
+    let mut server = Server::start();
+    let dir = std::env::temp_dir().join(format!("fastexec-rw-enc-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let gbk_text = "中文简体自动编码检测测试，包含常用汉字与标点符号。\n编译成功：共处理十二个源文件，没有发现任何错误。\n";
+    let sjis_text = "日本語の文字コード自動検出テストです。ひらがなとカタカナと漢字を含みます。\n完了しましたｱ\n";
+    let gbk_encoded = encoding_rs::GBK.encode(gbk_text).0;
+    let sjis_encoded = encoding_rs::SHIFT_JIS.encode(sjis_text).0;
+
+    let gbk_path = write_encoded_fixture(&dir, "gbk.bin", &gbk_encoded);
+    let utf8_path = write_encoded_fixture(&dir, "utf8.bin", "中文恢复正常！\n".as_bytes());
+    let sjis_path = write_encoded_fixture(&dir, "sjis.bin", &sjis_encoded);
+
+    // 1. Live multi-poll mid-stream switch: GBK -> UTF-8 -> GBK -> Shift_JIS while process blocks.
+    let p1 = server.exec(json!({
+        "action": "start",
+        "eof": false,
+        "command": format!(
+            "while IFS= read -r step; do case \"$step\" in 1) cat '{gbk_path}';; 2) cat '{utf8_path}';; 3) cat '{sjis_path}';; esac; done"
+        ),
+        "input": "1\n",
+        "returnWhen": { "outputContains": ["编译成功"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(p1["isError"], true, "{}", text(&p1));
+    let p1_text = text(&p1);
+    assert!(
+        status_line(&p1_text).contains("wait: output matched \"编译成功\""),
+        "{p1_text}"
+    );
+    assert!(p1_text.contains("output auto-decoded as GBK"), "{p1_text}");
+    let handle = task_handle(&p1);
+
+    // Poll 2: GBK -> UTF-8 (outputMatches hits immediately).
+    let p2 = server.exec(json!({
+        "action": "poll",
+        "taskId": handle,
+        "input": "2\n",
+        "returnWhen": { "outputMatches": [r"^中文恢复正常！$"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(p2["isError"], true, "{}", text(&p2));
+    let p2_text = text(&p2);
+    assert!(
+        status_line(&p2_text).contains(r#"wait: output matched regex "^中文恢复正常！$""#),
+        "{p2_text}"
+    );
+    assert!(p2_text.contains("中文恢复正常！"), "{p2_text}");
+    assert!(!p2_text.contains("output auto-decoded as"), "{p2_text}");
+
+    // Poll 3: re-latch GBK, then Poll 4: GBK -> Shift_JIS (outputContains hits immediately).
+    let p3 = server.exec(json!({
+        "action": "poll",
+        "taskId": handle,
+        "input": "1\n",
+        "returnWhen": { "outputContains": ["编译成功"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(p3["isError"], true, "{}", text(&p3));
+    assert!(status_line(&text(&p3)).contains("wait: output matched \"编译成功\""));
+
+    let p4 = server.exec(json!({
+        "action": "poll",
+        "taskId": handle,
+        "input": "3\n",
+        "returnWhen": { "outputContains": ["完了しました"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(p4["isError"], true, "{}", text(&p4));
+    let p4_text = text(&p4);
+    assert!(
+        status_line(&p4_text).contains("wait: output matched \"完了しました\""),
+        "{p4_text}"
+    );
+    assert!(p4_text.contains("完了しました"), "{p4_text}");
+    assert!(
+        p4_text.contains("output auto-decoded as Shift_JIS"),
+        "{p4_text}"
+    );
+    let _ = server.exec(json!({"action": "kill", "taskId": handle}));
+
+    // 2. screen: true with outputContains stays locked to UTF-8 (matching prepare_screen).
+    let pty_start = server.exec(json!({
+        "action": "start",
+        "pty": true,
+        "command": "printf '%0100d\\n%0100d_READY\\n' 0 0; IFS= read -r _",
+        "returnWhen": { "outputContains": ["_READY"] },
+        "waitMs": 10000
+    }));
+    assert_ne!(pty_start["isError"], true, "{}", text(&pty_start));
+    let (pty_handle, pty_log) = task_location(&pty_start);
+    let pty_bare = pty_handle.split_once('.').unwrap().0;
+    let mut pty_log_bytes = std::fs::read(&pty_log).unwrap();
+    assert!(pty_log_bytes.len() >= gbk_encoded.len());
+    pty_log_bytes[..gbk_encoded.len()].copy_from_slice(&gbk_encoded);
+    std::fs::write(&pty_log, &pty_log_bytes).unwrap();
+
+    let pty_screen = server.exec(json!({
+        "action": "poll",
+        "taskId": pty_bare,
+        "screen": true,
+        "returnWhen": { "outputContains": ["\u{FFFD}"] },
+        "waitMs": 2000
+    }));
+    assert_ne!(pty_screen["isError"], true, "{}", text(&pty_screen));
+    let pty_screen_text = text(&pty_screen);
+    assert!(
+        status_line(&pty_screen_text).contains("wait: output matched \"\u{FFFD}\""),
+        "screen: true must stay locked to UTF-8 during returnWhen: {pty_screen_text}"
+    );
+    assert_encoding_warning(&pty_screen);
+    assert!(
+        !pty_screen_text.contains("output auto-decoded as"),
+        "{pty_screen_text}"
+    );
+    let _ = server.exec(json!({"action": "kill", "taskId": pty_handle}));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

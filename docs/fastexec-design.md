@@ -879,7 +879,9 @@ needle length `L`, retained UTF-8 tail `T = L + 3` (or `64 KiB` when
 `outputMatches` is set), compiled regex budget `R` (`768 KiB` per pattern for
 `512 KiB` NFA + `256 KiB` DFA limits, plus pattern strings and `Vec` slots), and
 cloned needle bytes plus `Vec<String>` slots `N`, the reservation is
-`N + R + C + G(C) + G(T + D)`, where `G(n) = 4 * (n + 8)` and `D = 3 * (C + 8)`.
+`N + R + C + G(C) + G(T + D) + 32 KiB + 4 KiB`, where `G(n) = 4 * (n + 8)`,
+`D = 3 * (C + 8)`, and `32 KiB + 4 KiB` covers bounded `chardetng` auto-detection
+during waits.
 `screenAppearsMatches` reserves its compiled regex budget in `wait::mark` under
 the same `768 KiB`/pattern ceiling before input. Text-window reads (`text_workspace_bytes`)
 likewise reserve `32 KiB + 4 KiB` for bounded `chardetng` auto-detection.
