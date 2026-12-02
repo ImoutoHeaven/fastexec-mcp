@@ -1083,9 +1083,18 @@ fn retirement_counts_kept_processes_ending_as_finishing() {
     for _ in 0..64 {
         server.ok(json!({"action": "start", "command": "true"}));
     }
-    server.ok(json!({"action": "kill", "taskId": kept}));
-    // The kill ends the tree, so the task is finished now and the cap applies to it: it stays,
-    // and the earliest finisher goes.
+    let kill = server.ok(json!({"action": "kill", "taskId": &kept}));
+    // A kill reply can arrive before the tree ends. Wait for confirmation on this task's row.
+    let status = server.ok(json!({"action": "poll", "taskId": &kept, "waitMs": 30000}));
+    let kept_status = format!("[exited 0] {kept} · ");
+    assert!(
+        status.lines().any(|line| {
+            line.starts_with(&kept_status) && line.contains(" · kept processes ended")
+        }),
+        "the kept task did not finish: kill={kill:?}, poll={status:?}"
+    );
+
+    // The cap now applies to the kept task. It stays and the earliest finisher goes.
     let list = server.ok(json!({"action": "list", "limit": 100}));
     assert_eq!(list.lines().count(), 64, "{list}");
     let listed = |text: &str, id: &str| {
