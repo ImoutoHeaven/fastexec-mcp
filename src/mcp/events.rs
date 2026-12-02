@@ -231,18 +231,14 @@ impl Server {
             .unwrap_or(usize::MAX)
             .saturating_mul(3)
             .saturating_add(2048);
-        let metadata = lease::Owner::new(
-            pool.try_acquire(metadata_bytes)
-                .or_else(|| control.try_acquire(metadata_bytes))
-                .ok_or_else(|| {
-                    ipc::IpcEventError::memory_full(
-                        pool,
-                        control,
-                        "Server active memory budget is full while preparing event subscription",
-                    )
-                    .run(ipc_event_error_to_rmcp)
-                })?,
-        );
+        let metadata = lease::Owner::new(pool.try_acquire(metadata_bytes).ok_or_else(|| {
+            ipc::IpcEventError::memory_full(
+                pool,
+                control,
+                "Server active memory budget is full while preparing event subscription",
+            )
+            .run(ipc_event_error_to_rmcp)
+        })?);
         let sub_id = context.id.clone();
         let terminated = |error| lease::Owned::new(event_error_payload(error), metadata.clone());
         match &self.backend {

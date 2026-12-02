@@ -971,6 +971,21 @@ mod event_notification_tests {
                 .unwrap_err();
             assert_eq!(ev_err.code.0, -32023);
 
+            let stream_err = tokio::select! {
+                reply = server.handle_events_stream(
+                    Some(serde_json::json!({"name": events::EVENT_EXTERNAL})),
+                    ctx("stream-ctrl"),
+                ) => reply.unwrap_err(),
+                _ = queued.recv() => panic!("a stream must not start on control memory"),
+            };
+            assert_eq!(stream_err.code.0, -32025);
+            assert_eq!(
+                stream_err.data,
+                Some(serde_json::json!({"limit": "process_memory", "max": 0}))
+            );
+            assert_eq!(pool.used(), 0);
+            assert_eq!(control.used(), 0);
+
             let mut prog_ctx = ctx("prog-ctrl");
             prog_ctx.meta.set_progress_token(rmcp::model::ProgressToken(
                 rmcp::model::NumberOrString::Number(2),

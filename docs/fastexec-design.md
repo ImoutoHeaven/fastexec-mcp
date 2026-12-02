@@ -1870,8 +1870,11 @@ event types, each supporting `delivery: ["push", "poll"]`:
 
 | Event `name` | `inputSchema` properties (`additionalProperties: false`) | `payloadSchema` properties (`additionalProperties: false`) | Summary |
 | --- | --- | --- | --- |
-| `task.exited` | `taskId?: string`, `scope?: "all" \| "session"` (`"all"` default; `"session"` requires an active session and rejects sessionless calls with `-32602`) | Required: `taskId: string`, `state: string`, `expired: boolean`, `keptProcesses: integer` (`>= 0`), `treeEnded: boolean`; optional: `exitCode: integer`, `logPath: string` | Published when a bash or `codemode` task exits, is killed, or expires via `killAfterMs`. |
+| `task.exited` | `taskId?: string`, `scope?: "all" \| "session"` (`"all"` default; `"session"` filters to the caller's logical session and returns `-32602` if none exists) | Required: `taskId: string`, `state: string`, `expired: boolean`, `keptProcesses: integer` (`>= 0`), `treeEnded: boolean`; optional: `exitCode: integer`, `logPath: string` | Published when a bash or `codemode` task exits, is killed, or expires via `killAfterMs`. |
 | `external.event` | `source?: string`, `topic?: string`, `name?: string` | Required: `source: string`, `name: string`, `eventId: string`, `data: any`; optional: `topic: string`, `timestamp: string` | Published by `fastexec daemon emit` using pure SEP-3415 `eventId` naming (no `upstreamEventId` or `upstreamTruncated`), deduplicated in the ring buffer by `(source, eventId)`. |
+
+Sessionless HTTP requests authenticated with the same token share a principal
+session. For stdio and stateful HTTP, the filter uses the caller's own session.
 
 ### Ring buffer, polling, and streaming
 
@@ -1911,7 +1914,9 @@ reserve their owned copies before cloning and keep that budget until release.
 Active streams are bounded by `MAX_EVENT_STREAMS = 64` per server or daemon
 (`limit: "global_event_streams"`) and `MAX_EVENT_STREAMS_PER_CONN = 16` per
 daemon IPC connection (`limit: "connection_event_streams"`). Exceeding either
-cap rejects the subscription with JSON-RPC `-32025`.
+cap rejects the subscription with JSON-RPC `-32025`. Stream metadata uses the
+main byte pool for the life of the subscription. If it does not fit, the control
+pool can cover the short overload receipt.
 
 On daemon IPC connections, ordinary `EventWireFrame::Event` frames acquire
 memory exclusively from the `1 GiB` main byte pool (`daemon.memory`) and never
