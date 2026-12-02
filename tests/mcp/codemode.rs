@@ -1924,51 +1924,77 @@ fn codemode_list_finished_state_promotes_finished_children_of_running_parent() {
 
 #[test]
 fn codemode_list_sorts_by_active_child_recency_with_stable_total_count() {
-    let mut server = codemode_server();
+    fn stage<T>(server: &mut Server, name: &str, call: impl FnOnce(&mut Server) -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(server))) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("codemode recency failed during {name}");
+                #[cfg(target_os = "macos")]
+                sample_stalled_start(server, name);
+                std::panic::resume_unwind(error);
+            }
+        }
+    }
+
+    let mut server = Server::spawn_bin(
+        std::path::Path::new(env!("CARGO_BIN_EXE_fastexec")),
+        |command| {
+            command.env("FASTEXEC_CODEMODE", "true");
+        },
+    );
+    stage(&mut server, "recency-initialize", Server::initialize);
     let (spawn_gate, spawn_gate_bash) = scratch("codemode-recency-spawn-gate");
 
-    let p_old = code_result(
-        &mut server,
-        json!({
-            "code": format!(
-                r#"
+    let p_old = stage(&mut server, "recency-start-parent", |server| {
+        code_result(
+            server,
+            json!({
+                "code": format!(
+                    r#"
                 text("ready");
                 await tools.exec({{ action: "start", command: "while [ ! -f '{spawn_gate_bash}' ]; do sleep 0.02; done", loginShell: false }});
                 const child = await tools.exec({{ action: "start", command: "sleep 30", waitMs: 0, loginShell: false }});
                 text("spawned=" + child.taskId);
                 await sleep(30000);
                 "#
-            ),
-            "waitMs": 10000,
-            "returnWhen": {"outputContains": ["ready"]},
-        }),
-    );
+                ),
+                "waitMs": 10000,
+                "returnWhen": {"outputContains": ["ready"]},
+            }),
+        )
+    });
     assert!(code_text(&p_old).contains("[running]"), "{p_old}");
     let p_old_handle = task_id_of(code_text(&p_old)).to_owned();
     let p_old_bare = bare_id(&p_old_handle).to_owned();
 
     // Create two newer finished top-level tasks after P_old.
-    let p1 = server.ok(json!({
-        "action": "start",
-        "command": "printf p1",
-        "loginShell": false,
-    }));
+    let p1 = stage(&mut server, "recency-start-p1", |server| {
+        server.ok(json!({
+            "action": "start",
+            "command": "printf p1",
+            "loginShell": false,
+        }))
+    });
     let p1_bare = bare_id(task_id_of(&p1)).to_owned();
-    let p2 = server.ok(json!({
-        "action": "start",
-        "command": "printf p2",
-        "loginShell": false,
-    }));
+    let p2 = stage(&mut server, "recency-start-p2", |server| {
+        server.ok(json!({
+            "action": "start",
+            "command": "printf p2",
+            "loginShell": false,
+        }))
+    });
     let p2_bare = bare_id(task_id_of(&p2)).to_owned();
 
     // Now trigger P_old to spawn fresh active child C_old (newer than P1 and P2).
     std::fs::write(&*spawn_gate, "go").unwrap();
-    let polled_text = server.ok(json!({
-        "action": "poll",
-        "taskId": &p_old_handle,
-        "waitMs": 10000,
-        "returnWhen": {"outputContains": ["spawned="]},
-    }));
+    let polled_text = stage(&mut server, "recency-poll-parent", |server| {
+        server.ok(json!({
+            "action": "poll",
+            "taskId": &p_old_handle,
+            "waitMs": 10000,
+            "returnWhen": {"outputContains": ["spawned="]},
+        }))
+    });
     let c_old_handle = body_of(&polled_text)
         .lines()
         .find_map(|l| l.strip_prefix("spawned="))
@@ -1976,7 +2002,9 @@ fn codemode_list_sorts_by_active_child_recency_with_stable_total_count() {
         .to_owned();
     let c_old_bare = bare_id(&c_old_handle).to_owned();
 
-    let limited_text = server.ok(json!({"action": "list", "limit": 2}));
+    let limited_text = stage(&mut server, "recency-list-limited", |server| {
+        server.ok(json!({"action": "list", "limit": 2}))
+    });
     let lines: Vec<&str> = limited_text.lines().collect();
     assert!(lines[0].starts_with(&p_old_bare), "{limited_text}");
     assert!(
@@ -1989,7 +2017,9 @@ fn codemode_list_sorts_by_active_child_recency_with_stable_total_count() {
         "{limited_text}"
     );
 
-    let full_text = server.ok(json!({"action": "list", "limit": 20}));
+    let full_text = stage(&mut server, "recency-list-full", |server| {
+        server.ok(json!({"action": "list", "limit": 20}))
+    });
     let top_ids: Vec<&str> = full_text
         .lines()
         .filter(|l| {
@@ -2005,8 +2035,12 @@ fn codemode_list_sorts_by_active_child_recency_with_stable_total_count() {
         "{full_text}"
     );
 
-    server.ok(json!({"action": "kill", "taskId": &p_old_handle}));
-    server.ok(json!({"action": "kill", "taskId": &c_old_handle}));
+    stage(&mut server, "recency-kill-parent", |server| {
+        server.ok(json!({"action": "kill", "taskId": &p_old_handle}))
+    });
+    stage(&mut server, "recency-kill-child", |server| {
+        server.ok(json!({"action": "kill", "taskId": &c_old_handle}))
+    });
 }
 
 #[test]

@@ -70,6 +70,15 @@ impl Server {
         executable: &std::path::Path,
         configure: impl FnOnce(&mut Command),
     ) -> Server {
+        let mut server = Self::spawn_bin(executable, configure);
+        server.initialize();
+        server
+    }
+
+    pub(super) fn spawn_bin(
+        executable: &std::path::Path,
+        configure: impl FnOnce(&mut Command),
+    ) -> Server {
         let mut command = Command::new(executable);
         crate::support::scrub_fastexec_env(&mut command);
         configure(&mut command);
@@ -109,20 +118,22 @@ impl Server {
             }
         });
         let stdin = child.stdin.take();
-        let mut server = Server {
+        Server {
             child,
             stdin,
             lines,
             next_id: 0,
             pending_messages: Vec::new(),
             started: Vec::new(),
-        };
-        server.request(
+        }
+    }
+
+    pub(super) fn initialize(&mut self) {
+        self.request(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
         );
-        server.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        server
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     }
 
     /// Like [`Server::start_with`], returning `Err(stderr)` if the process exits before answering
