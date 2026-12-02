@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 pub(crate) const MATCH_SCAN_BYTES: usize = 64 * 1024;
 pub(crate) const MATCH_REGEX_LINE_BYTES: usize = 64 * 1024;
+/// Maximum non-ASCII sample fed to `chardetng` during automatic encoding detection.
+pub(crate) const DETECT_SAMPLE_BYTES: usize = 32 * 1024;
 pub(crate) const REGEX_SIZE_LIMIT: usize = 512 * 1024;
 pub(crate) const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
 
@@ -197,7 +199,7 @@ impl Matcher {
             .checked_add(MATCH_SCAN_BYTES)?
             .checked_add(growth(MATCH_SCAN_BYTES)?)?
             .checked_add(growth(retained.checked_add(decoded)?)?)?
-            .checked_add(crate::term::detect::DETECT_SAMPLE_BYTES)?
+            .checked_add(DETECT_SAMPLE_BYTES)?
             .checked_add(4 * 1024)
     }
 

@@ -202,6 +202,7 @@ fn compile_patterns(patterns: &[String]) -> Result<Vec<(String, regex::Regex)>, 
 pub struct Mark {
     cursor: u64,
     cleaner: Cleaner,
+    sticky_encoding: Option<&'static Encoding>,
     rows: Vec<String>,
     /// A result had shown the root's exit before this call, so the exit is not news to it.
     root_reported: bool,
@@ -270,6 +271,7 @@ pub fn mark(
     Ok(Mark {
         cursor,
         cleaner,
+        sticky_encoding: state.detected_encoding,
         rows,
         root_reported: reader.is_reported(),
         memory: Arc::clone(memory),
@@ -418,16 +420,14 @@ impl<'a> ScreenWatch<'a> {
 }
 
 /// Waits until the task ends, `wait_duration` elapses (when `Some`), a `when` condition holds,
-/// or the call is cancelled, sending progress. `explicit_encoding` and `sticky_encoding` control
-/// decoding for `outputContains` and `outputMatches`.
-#[allow(clippy::too_many_arguments)]
+/// or the call is cancelled, sending progress. `explicit_encoding` and `mark`'s sticky encoding
+/// control decoding for `outputContains` and `outputMatches`.
 pub async fn wait(
     task: &Arc<Task>,
     wait_duration: Option<Duration>,
     when: Option<&ReturnWhen>,
     mark: Mark,
     explicit_encoding: Option<&'static Encoding>,
-    sticky_encoding: Option<&'static Encoding>,
     cancel: &CancellationToken,
     progress: Option<&watch::Sender<Option<Progress>>>,
 ) -> Result<WaitEnd, TaskError> {
@@ -450,7 +450,7 @@ pub async fn wait(
             mark.cursor,
             mark.cleaner.clone(),
             explicit_encoding,
-            sticky_encoding,
+            mark.sticky_encoding,
         );
         let matcher = Matcher::new(
             output_texts,
@@ -912,7 +912,6 @@ mod tests {
                 Some(&when),
                 mark,
                 Some(encoding_rs::UTF_8),
-                None,
                 &cancel,
                 None
             ));
@@ -970,7 +969,6 @@ mod tests {
             None,
             m,
             Some(encoding_rs::UTF_8),
-            None,
             &cancel,
             None,
         )
@@ -1013,7 +1011,6 @@ mod tests {
             None,
             m2,
             Some(encoding_rs::UTF_8),
-            None,
             &cancel2,
             None,
         )

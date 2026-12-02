@@ -1,15 +1,13 @@
 //! Automatic output encoding detection and bounded log window re-decoding.
 
 use super::output::{
-    Cleaner, MATCH_SCAN_BYTES, MatchHit, Matcher, Step, Window, WindowBuilder, WindowSpec,
-    contains_c1_control, incomplete_legacy_suffix_reader,
+    Cleaner, DETECT_SAMPLE_BYTES, MATCH_SCAN_BYTES, MatchHit, Matcher, Step, Window, WindowBuilder,
+    WindowSpec, contains_c1_control, incomplete_legacy_suffix_reader,
 };
 use encoding_rs::Encoding;
 use std::io::{Read, Seek, SeekFrom};
 use tokio_util::sync::CancellationToken;
 
-/// Maximum non-ASCII sample fed to `chardetng` during automatic encoding detection.
-pub(crate) const DETECT_SAMPLE_BYTES: usize = 32 * 1024;
 /// Minimum non-ASCII bytes required before accepting a single-byte encoding candidate,
 /// preventing short CJK or binary fragments from silently mojibaking into single-byte codepages.
 const MIN_SINGLE_BYTE_NON_ASCII: usize = 12;

@@ -309,7 +309,6 @@ impl Service {
             when,
             mark,
             wait_explicit_encoding(&view, &task),
-            state.detected_encoding,
             &ctx.cancel,
             ctx.progress.as_ref(),
         )
@@ -586,7 +585,6 @@ impl Service {
                     when,
                     mark,
                     wait_explicit_encoding(&view, &task),
-                    state.detected_encoding,
                     &ctx.cancel,
                     ctx.progress.as_ref(),
                 )
