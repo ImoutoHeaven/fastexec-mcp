@@ -2047,6 +2047,10 @@ confinement:
   `FILE_OPEN_REPARSE_POINT`, `GetFileType == FILE_TYPE_DISK`, and a
   `GetFinalPathNameByHandleW` prefix check against the phase-1 root).
 
+The catalog accepts up to 4,096 directories across recognized skills. The
+limit includes each skill root and its subdirectories, even when empty.
+Directories outside recognized skills do not count toward this limit.
+
 Path segments must use ASCII `[A-Za-z0-9._-]`, must not end with `.` or space,
 must not collide under ASCII case-folding within the same directory, and must
 pass `files::path::is_windows_reserved_device_name` on all platforms. `SKILL.md`

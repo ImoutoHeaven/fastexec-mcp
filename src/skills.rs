@@ -25,6 +25,7 @@ pub const MAX_SKILL_READ_WORKERS: usize = 8;
 pub const DIRECTORY_MIME_TYPE: &str = "inode/directory";
 
 const DIR_ENUM_LIMIT: usize = 4096;
+const MAX_CATALOG_DIRS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillEntry {
@@ -177,14 +178,14 @@ impl SkillCatalog {
 
 /// Validates a skill root or parent directory without allocating from any `BytePool`.
 pub fn preflight_check(root: &Path) -> Result<(), String> {
-    let _ = scan_root(root)?;
+    let _ = scan_root(root, MAX_CATALOG_DIRS)?;
     Ok(())
 }
 
 /// Anchors `root` with `DirFd`, scans and validates all skills, and leases metadata bytes from
 /// the caller's main `BytePool`.
 pub fn load(root: &Path, memory: &Arc<BytePool>) -> Result<SkillCatalog, String> {
-    let scanned = scan_root(root)?;
+    let scanned = scan_root(root, MAX_CATALOG_DIRS)?;
     let lease_bytes = estimate_metadata_bytes(&scanned);
     let metadata_lease = memory.try_acquire(lease_bytes).ok_or_else(|| {
         format!(
@@ -211,7 +212,26 @@ struct ScannedCatalog {
     dirs_by_uri: HashMap<String, Vec<SkillDirChild>>,
 }
 
-fn scan_root(root: &Path) -> Result<ScannedCatalog, String> {
+struct CatalogBudget {
+    total_bytes: u64,
+    directories: usize,
+    max_directories: usize,
+}
+
+impl CatalogBudget {
+    fn count_directory(&mut self) -> Result<(), String> {
+        if self.directories >= self.max_directories {
+            return Err(format!(
+                "skills catalog exceeds maximum of {} directories",
+                self.max_directories
+            ));
+        }
+        self.directories += 1;
+        Ok(())
+    }
+}
+
+fn scan_root(root: &Path, max_directories: usize) -> Result<ScannedCatalog, String> {
     let root_dirfd = DirFd::open_root(root)
         .map_err(|err| format!("cannot open skill root {}: {err}", root.display()))?;
     let root_entries = read_checked_entries(&root_dirfd, root.display().to_string().as_str())?;
@@ -219,7 +239,11 @@ fn scan_root(root: &Path) -> Result<ScannedCatalog, String> {
     let mut skills = Vec::new();
     let mut files_by_uri = HashMap::new();
     let mut dirs_by_uri = HashMap::new();
-    let mut total_bytes: u64 = 0;
+    let mut budget = CatalogBudget {
+        total_bytes: 0,
+        directories: 0,
+        max_directories,
+    };
 
     if let Some(skill_md) = root_entries.iter().find(|entry| entry.name == "SKILL.md") {
         match skill_md.kind {
@@ -244,7 +268,7 @@ fn scan_root(root: &Path) -> Result<ScannedCatalog, String> {
                     &root_dirfd,
                     dir_name,
                     &[],
-                    &mut total_bytes,
+                    &mut budget,
                     &mut files_by_uri,
                     &mut dirs_by_uri,
                 )?;
@@ -261,7 +285,7 @@ fn scan_root(root: &Path) -> Result<ScannedCatalog, String> {
                     &root_dirfd,
                     root,
                     &root_entries,
-                    &mut total_bytes,
+                    &mut budget,
                     &mut skills,
                     &mut files_by_uri,
                     &mut dirs_by_uri,
@@ -273,7 +297,7 @@ fn scan_root(root: &Path) -> Result<ScannedCatalog, String> {
             &root_dirfd,
             root,
             &root_entries,
-            &mut total_bytes,
+            &mut budget,
             &mut skills,
             &mut files_by_uri,
             &mut dirs_by_uri,
@@ -299,7 +323,7 @@ fn scan_multi_skill_root(
     root_dirfd: &DirFd,
     root_path: &Path,
     root_entries: &[CheckedEntry],
-    total_bytes: &mut u64,
+    budget: &mut CatalogBudget,
     skills: &mut Vec<SkillEntry>,
     files_by_uri: &mut HashMap<String, SkillFileEntry>,
     dirs_by_uri: &mut HashMap<String, Vec<SkillDirChild>>,
@@ -355,7 +379,7 @@ fn scan_multi_skill_root(
             &child_dir,
             &entry.name,
             &prefix,
-            total_bytes,
+            budget,
             files_by_uri,
             dirs_by_uri,
         )?;
@@ -369,7 +393,7 @@ struct SkillScanState<'a> {
     root_uri: &'a str,
     file_count: usize,
     skill_bytes: u64,
-    total_bytes: &'a mut u64,
+    budget: &'a mut CatalogBudget,
     resources: Vec<SkillFileEntry>,
     files_by_uri: &'a mut HashMap<String, SkillFileEntry>,
     dirs_by_uri: &'a mut HashMap<String, Vec<SkillDirChild>>,
@@ -380,17 +404,18 @@ fn scan_skill(
     skill_dir: &DirFd,
     mounted_name: &str,
     root_prefix: &[String],
-    total_bytes: &mut u64,
+    budget: &mut CatalogBudget,
     files_by_uri: &mut HashMap<String, SkillFileEntry>,
     dirs_by_uri: &mut HashMap<String, Vec<SkillDirChild>>,
 ) -> Result<SkillEntry, String> {
+    budget.count_directory()?;
     let root_uri = format!("skill://{mounted_name}");
     let mut state = SkillScanState {
         skill_name: mounted_name,
         root_uri: &root_uri,
         file_count: 0,
         skill_bytes: 0,
-        total_bytes,
+        budget,
         resources: Vec::new(),
         files_by_uri,
         dirs_by_uri,
@@ -455,6 +480,7 @@ fn walk_skill_dir(
                 ));
             }
             EntryKind::Directory => {
+                state.budget.count_directory()?;
                 let sub = dir.open_subdir(&entry.name).map_err(|err| {
                     format!(
                         "cannot open directory {dir_label}/{} in skill {:?}: {err}",
@@ -532,8 +558,8 @@ fn walk_skill_dir(
                         state.skill_name
                     ));
                 }
-                *state.total_bytes = state.total_bytes.saturating_add(actual_size);
-                if *state.total_bytes > MAX_TOTAL_SKILLS_BYTES as u64 {
+                state.budget.total_bytes = state.budget.total_bytes.saturating_add(actual_size);
+                if state.budget.total_bytes > MAX_TOTAL_SKILLS_BYTES as u64 {
                     return Err(format!(
                         "skills catalog exceeds maximum total size of {MAX_TOTAL_SKILLS_BYTES} bytes"
                     ));
@@ -1094,7 +1120,7 @@ mod tests {
             );
         }
 
-        let scanned = scan_root(&skill).unwrap();
+        let scanned = scan_root(&skill, MAX_CATALOG_DIRS).unwrap();
         let strings = |entry: &SkillFileEntry| {
             entry.uri.len()
                 + entry.rel_path.len()
@@ -1131,6 +1157,32 @@ mod tests {
         assert_eq!(memory.used(), catalog.metadata_lease_bytes());
         drop(catalog);
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn directory_limit_is_shared_by_recognized_skills() {
+        let base = TempDir::new("directory-limit");
+        for name in ["alpha", "beta"] {
+            let skill = base.0.join(name);
+            write_file(
+                &skill.join("SKILL.md"),
+                valid_skill_md(name, "A skill").as_bytes(),
+            );
+            std::fs::create_dir(skill.join("empty")).unwrap();
+        }
+        std::fs::create_dir_all(base.0.join("ignored/nested")).unwrap();
+
+        let single = scan_root(&base.0.join("alpha"), 2).unwrap();
+        assert_eq!(single.dirs_by_uri.len(), 2);
+        let catalog = scan_root(&base.0, 4).unwrap();
+        assert_eq!(catalog.dirs_by_uri.len(), 4);
+        assert!(catalog.dirs_by_uri["skill://beta/empty"].is_empty());
+
+        std::fs::create_dir(base.0.join("beta/empty/extra")).unwrap();
+        assert_eq!(
+            scan_root(&base.0, 4).err().as_deref(),
+            Some("skills catalog exceeds maximum of 4 directories")
+        );
     }
 
     #[test]
