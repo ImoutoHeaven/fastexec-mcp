@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "fastexec"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
