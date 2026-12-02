@@ -329,8 +329,8 @@ impl Matcher {
     }
 
     /// Evaluates regex patterns against an unterminated partial line after draining available
-    /// output. A match is accepted only if it stays within the current line length under both
-    /// `'\0'` and `'a'` sentinel suffixes.
+    /// output. A match must stay within the current line under non-word, ASCII word, and
+    /// non-ASCII Unicode word continuations.
     pub fn flush_partial(&mut self) -> Option<MatchHit> {
         if self.line.is_empty()
             || self.regex_overflow
@@ -343,16 +343,13 @@ impl Matcher {
         let orig_len = self.line.len();
         let before_re = self.best_regex.unwrap_or(self.regexes.len());
         for (index, (_, re)) in self.regexes[..before_re].iter().enumerate() {
-            self.line.push('\0');
-            let ok_nul = re.find(&self.line).is_some_and(|m| m.end() <= orig_len);
-            self.line.pop();
-            if !ok_nul {
-                continue;
-            }
-            self.line.push('a');
-            let ok_alpha = re.find(&self.line).is_some_and(|m| m.end() <= orig_len);
-            self.line.pop();
-            if ok_alpha {
+            let stable = ['\0', 'a', 'é'].into_iter().all(|suffix| {
+                self.line.push(suffix);
+                let within_line = re.find(&self.line).is_some_and(|m| m.end() <= orig_len);
+                self.line.pop();
+                within_line
+            });
+            if stable {
                 self.best_regex = Some(index);
                 break;
             }
@@ -1982,6 +1979,20 @@ mod tests {
         );
         assert_eq!(m.push(b"user@host:~$ "), None);
         assert_eq!(m.flush_partial(), Some(MatchHit::Regex(0)));
+    }
+
+    #[test]
+    fn regex_matcher_partial_line_with_mixed_word_boundaries() {
+        let mut matcher = regex_matcher(
+            &[],
+            &[r"^DONE(?:\b|(?-u:\B))"],
+            encoding_rs::UTF_8,
+            Some(Cleaner::default()),
+        );
+        assert_eq!(matcher.push(b"DONE"), None);
+        assert_eq!(matcher.flush_partial(), None);
+        assert_eq!(matcher.push("é\n".as_bytes()), None);
+        assert_eq!(matcher.push(b"DONE\n"), Some(MatchHit::Regex(0)));
     }
 
     #[test]

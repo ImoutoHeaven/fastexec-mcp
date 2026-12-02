@@ -268,10 +268,11 @@ Ends the wait early when any condition holds (`waitEndedBy` reports
 - `outputMatches`: `1-16` linear-time Rust regexes (`1-4096` bytes each, without
   line breaks; no lookaround or backreferences; `512 KiB` NFA / `256 KiB` DFA
   limits) matched within unseen lines (64 KiB line cap; unterminated partial
-  lines use a zero-allocation `'\0'`/`'a'` 2-probe end-bound check so `$` and
-  `\b` never falsely fire across chunk splits while prompts without `\n` match
-  immediately). A later LF that only terminates an already delivered partial
-  line does not count as a new empty line.
+  lines require a match that ends within the current text under three probes:
+  a non-word character, an ASCII word character, and a non-ASCII Unicode word
+  character. This lets prompts match without waiting for a newline and keeps
+  end anchors and word boundaries from relying on a chunk split). A later LF
+  that only terminates an already delivered partial line is not a new empty line.
 - `screenContains`, `screenAppears`, `screenAppearsMatches`, `screenGone` (UTF-8
   PTY only): match against the live screen at the task's size (`screenAppears`,
   `screenAppearsMatches`, and `screenGone` compare against the screen captured
