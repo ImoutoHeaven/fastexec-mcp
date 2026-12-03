@@ -823,6 +823,18 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
     let (code, _, err) = probe.run(&["daemon", "stop"]);
     assert_eq!(code, 0, "stop failed: {err}");
 
+    // The stopped namespace still has lock files under this root. A different scope's
+    // startup sweeps that namespace while the same namespace in the other root is live.
+    let mut sweeper = Fixture::sharing(&runtime, "sweeper");
+    sweeper.tmpdir = probe.tmpdir.clone();
+    let (code, _, err) = sweeper.run(&["daemon", "start"]);
+    assert_eq!(code, 0, "sweeper failed to start: {err}");
+    assert!(other_socket.exists(), "sweep removed another root's socket");
+    let (code, status, err) = other.run(&["daemon", "status"]);
+    assert_eq!(code, 0, "other daemon was no longer reachable: {err}");
+    assert_eq!(Fixture::field(&status, "epoch"), other_epoch, "{status}");
+    drop(sweeper);
+
     #[cfg(target_os = "android")]
     {
         // An overlong TMPDIR must fail cleanly without creating an orphan fallback directory.

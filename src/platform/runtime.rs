@@ -734,8 +734,8 @@ fn endpoint_for(sid: &str, namespace: &str, elevated: bool) -> OsString {
 
 #[cfg(windows)]
 fn endpoint(namespace: &str) -> io::Result<OsString> {
-    // The name carries this user's SID, so another user's daemon cannot be reached by guessing a
-    // namespace: the pipe's DACL is the access rule, and the name keeps them apart.
+    // Account and elevation keep normal listeners apart. The pipe ACL and peer check
+    // enforce access; the name does not authenticate the listener.
     let sid = transport::user_sid()?;
     Ok(endpoint_for(&sid, namespace, transport::is_elevated()?))
 }

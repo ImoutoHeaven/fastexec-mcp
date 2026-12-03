@@ -1735,9 +1735,10 @@ sweeps the payload of every other namespace whose locks it can acquire.
 Windows named pipes reject remote clients. Their names are
 `\\.\pipe\fastexec-<user hash>-<namespace>` and
 `\\.\pipe\fastexec-<user hash>-e-<namespace>` for regular and elevated
-tokens, respectively. The client verifies the server process account and
-elevation before sending IPC. A pipe name held by another process can still
-prevent startup; the client refuses an unverifiable peer.
+tokens, respectively. Each end checks the peer process's primary token for
+the same account SID and elevation before IPC. The DACL and mandatory label
+enforce access to the pipe itself. A pipe name held by another process can
+still prevent startup; the client refuses an unverifiable peer.
 
 Unix uses `ns/<namespace>/sock` when the path fits in 100 bytes. A longer
 path uses a short name derived from the canonical runtime root and namespace,
