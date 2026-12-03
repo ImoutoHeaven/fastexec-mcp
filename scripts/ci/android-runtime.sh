@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-guest=$(adb shell -T 'test "$(id -u)" = 2000 && umask 077 && mktemp -d /data/local/tmp/fastexec.XXXXXXXX' | tr -d '\r')
-[[ "$guest" =~ ^/data/local/tmp/fastexec\.[A-Za-z0-9]+$ ]]
+# Android grants the ADB shell permission to create Unix sockets under /data/local/tests.
+guest=$(adb shell -T 'test "$(id -u)" = 2000 && umask 077 && mktemp -d /data/local/tests/fastexec.XXXXXXXX' | tr -d '\r')
+[[ "$guest" =~ ^/data/local/tests/fastexec\.[A-Za-z0-9]+$ ]]
 trap 'adb shell rm -rf "$guest"' EXIT
 
 adb push "$1" "$guest/fastexec"
