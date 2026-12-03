@@ -97,13 +97,29 @@ fn a_task_host_reports_readiness_after_its_command_exists() {
         let mut ready = [0; 4];
         status.read_exact(&mut ready).unwrap();
         assert_eq!(ready, [0; 4], "the host failed startup");
-        let children =
-            std::fs::read(format!("/proc/{}/task/{}/children", host.id(), host.id())).unwrap();
+        // The optional procfs `children` file is not enabled on every Android kernel.
+        let child_exists = std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .iter()
+                .all(u8::is_ascii_digit)
+            {
+                return false;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                return false;
+            };
+            stat.rsplit_once(") ")
+                .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(1))
+                .and_then(|ppid| ppid.parse().ok())
+                == Some(host.id())
+        });
         // Dropping the lifeline also exercises cleanup before any user-visible task exists.
         drop(lifeline);
         host.wait().unwrap();
         assert!(
-            children.iter().any(|byte| !byte.is_ascii_whitespace()),
+            child_exists,
             "the host reported READY before creating its command"
         );
     }
