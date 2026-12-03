@@ -778,6 +778,15 @@ fn canonical_runtime_root(root: &Path) -> io::Result<PathBuf> {
         match std::fs::canonicalize(ancestor) {
             Ok(prefix) => {
                 let suffix = root.strip_prefix(ancestor).expect("runtime ancestor");
+                if suffix
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the missing part of the runtime path must not contain '..'",
+                    ));
+                }
                 return if suffix.as_os_str().is_empty() {
                     Ok(prefix)
                 } else {
@@ -1709,6 +1718,19 @@ mod tests {
         let err = unix_paths(&root, namespace, Path::new("relative-temp")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("TMPDIR"));
+        assert!(!base.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_parent_component_does_not_create_runtime_state() {
+        let base = std::env::temp_dir().join(format!(
+            "fastexec-runtime-suffix-{}",
+            crate::id::random_chars(12).unwrap()
+        ));
+        let root = base.join("missing").join("..").join("root");
+        let err = unix_paths(&root, "0123456789abcdef", &base).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!base.exists());
     }
 
