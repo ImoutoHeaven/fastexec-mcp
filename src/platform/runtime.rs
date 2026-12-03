@@ -949,12 +949,7 @@ impl Lock {
 /// atomically before returning it.
 pub fn cached_exe(root: &Path, build: &str, deadline: Instant) -> io::Result<PathBuf> {
     let dir = root.join("bin");
-    // The cache needs its own boundary against retained O_SEARCH handles on FreeBSD
-    // and lower-integrity processes on Windows.
-    #[cfg(any(windows, target_os = "freebsd"))]
-    create_private(&dir)?;
-    #[cfg(not(any(windows, target_os = "freebsd")))]
-    std::fs::create_dir_all(&dir)?;
+    prepare_cache_dir(&dir)?;
     // One starter at a time touches the cache: publishing an image, marking it used, and sweeping
     // older ones must not interleave. The lock file stays, so every starter locks one inode.
     let _cache_lock = loop {
@@ -977,6 +972,34 @@ pub fn cached_exe(root: &Path, build: &str, deadline: Instant) -> io::Result<Pat
     #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     sweep_cache(&dir, &target);
     Ok(target)
+}
+
+fn prepare_cache_dir(dir: &Path) -> io::Result<()> {
+    // The cache needs its own boundary against retained O_SEARCH handles on FreeBSD
+    // and lower-integrity processes on Windows.
+    #[cfg(any(windows, target_os = "freebsd"))]
+    {
+        create_private(dir)
+    }
+    #[cfg(not(any(windows, target_os = "freebsd")))]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let meta = std::fs::symlink_metadata(dir)?;
+        // Existing 0755 caches are inside the verified private runtime root.
+        if !meta.is_dir() || meta.uid() != user_id() || meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("unsafe cached image directory {}", dir.display()),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn ensure_cache_image(
@@ -1628,6 +1651,25 @@ mod tests {
         assert!(err.to_string().contains("must have one hard link"), "{err}");
         assert_eq!(std::fs::read(&original).unwrap(), bytes);
         assert_eq!(std::fs::read(&hardlink).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "freebsd")))]
+    #[test]
+    fn cache_directory_refuses_an_existing_link() {
+        let root = std::env::temp_dir().join(format!(
+            "fastexec-cache-dir-{}",
+            crate::id::random_chars(12).unwrap()
+        ));
+        create_private_new(&root).unwrap();
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let link = root.join("bin");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let err = cached_exe(&root, "unused", Instant::now() + START_WAIT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 

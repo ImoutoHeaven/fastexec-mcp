@@ -612,6 +612,11 @@ fn a_start_repairs_a_corrupt_cached_image() {
     std::fs::create_dir(&dir).unwrap();
     #[cfg(unix)]
     create_root(&dir);
+    #[cfg(all(unix, not(target_os = "freebsd")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_fastexec"));
     let build = sha256(&exe);
