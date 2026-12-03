@@ -53,8 +53,38 @@ impl Pinned {
     }
 }
 
+#[cfg(target_os = "android")]
+pub fn require_android_pidfd_api() -> io::Result<()> {
+    let mut value = [0_u8; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: Bionic writes at most PROP_VALUE_MAX bytes, including the trailing NUL.
+    let len = unsafe {
+        libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr().cast())
+    };
+    let sdk = usize::try_from(len)
+        .ok()
+        .and_then(|len| value.get(..len))
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .unwrap_or_default();
+    check_android_pidfd_api(sdk)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn check_android_pidfd_api(sdk: &str) -> io::Result<()> {
+    // Older Android app filters can kill the process on a pidfd syscall.
+    if sdk.parse::<u32>().is_ok_and(|level| level >= 31) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Fastexec tasks require Android 12 (API 31) or newer for pidfd support",
+        ))
+    }
+}
+
 /// Verify both pidfd syscalls before a task can create children that require safe cleanup.
 pub fn acquire() -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    require_android_pidfd_api()?;
     Pinned::open(std::process::id() as i32)?.signal(0)?;
     // SAFETY: this process has not spawned children yet, and the flag is inherited by none of them.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
@@ -341,7 +371,24 @@ mod tests {
     }
 
     #[test]
+    fn android_pidfd_api_rejects_unsupported_or_unknown_versions() {
+        for sdk in ["", "unknown", "30"] {
+            assert_eq!(
+                check_android_pidfd_api(sdk).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        for sdk in ["31", "32"] {
+            assert!(check_android_pidfd_api(sdk).is_ok());
+        }
+    }
+
+    #[test]
     fn a_pidfd_for_a_reaped_process_cannot_signal_a_later_process() {
+        #[cfg(target_os = "android")]
+        if require_android_pidfd_api().is_err() {
+            return;
+        }
         let mut first = std::process::Command::new(crate::platform::TEST_SH)
             .args(["-c", "exit 0"])
             .spawn()
