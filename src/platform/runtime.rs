@@ -924,6 +924,25 @@ impl Lock {
             .write(true)
             .truncate(false)
             .open(path)?;
+        #[cfg(target_os = "android")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // Rust 1.92 does not expose file locking on Android.
+            loop {
+                // SAFETY: file owns this descriptor and outlives the nonblocking flock call.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    return Ok(Some(Lock(file)));
+                }
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return Ok(None),
+                    _ => return Err(error),
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         match file.try_lock() {
             Ok(()) => Ok(Some(Lock(file))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
