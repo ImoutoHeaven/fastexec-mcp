@@ -144,16 +144,6 @@ pub fn identity_with_namespace(
     })
 }
 
-/// The runtime directory of this user, created private.
-fn root() -> io::Result<PathBuf> {
-    let root = match test_root() {
-        Some(dir) => dir,
-        None => platform_root()?,
-    };
-    create_private(&root)?;
-    Ok(root)
-}
-
 /// Tests point the runtime at a directory of their own; a release build never does.
 fn test_root() -> Option<PathBuf> {
     if !cfg!(debug_assertions) {
@@ -185,7 +175,13 @@ fn platform_root() -> io::Result<PathBuf> {
 #[cfg(unix)]
 fn platform_root() -> io::Result<PathBuf> {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => Ok(PathBuf::from(dir).join("fastexec")),
+        Some(dir) => {
+            let root = PathBuf::from(dir);
+            #[cfg(target_os = "android")]
+            return Ok(root.join(format!("fastexec-{}", user_id())));
+            #[cfg(not(target_os = "android"))]
+            Ok(root.join("fastexec"))
+        }
         None => Ok(std::env::temp_dir().join(format!("fastexec-{}", user_id()))),
     }
 }
@@ -662,13 +658,17 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
 }
 
 /// Checks that what is at `dir` is a real directory this user owns with mode 0700.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 pub(crate) fn create_private_unix_check(dir: &Path) -> io::Result<()> {
     #[cfg(target_os = "freebsd")]
     {
         crate::platform::freebsd_fs::check_private_directory(dir)
     }
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(target_os = "macos")]
+    {
+        private_macos::check(dir)
+    }
+    #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
     {
         crate::platform::private_unix::check_metadata(dir, &std::fs::symlink_metadata(dir)?)
     }
@@ -690,10 +690,16 @@ pub fn paths(namespace: &str) -> io::Result<Paths> {
             "{namespace:?} is not a namespace: 16 lowercase hex characters"
         )));
     }
-    let root = root()?;
+    let root = test_root().map_or_else(platform_root, Ok)?;
     let ns = root.join("ns").join(namespace);
-    create_private(&ns)?;
-    let endpoint = endpoint(&ns, namespace)?;
+    #[cfg(windows)]
+    let endpoint = {
+        create_private(&root)?;
+        create_private(&ns)?;
+        endpoint(namespace)?
+    };
+    #[cfg(unix)]
+    let endpoint = unix_endpoint(&root, &ns, namespace, &short_endpoint_dir())?;
     Ok(Paths { root, ns, endpoint })
 }
 
@@ -708,7 +714,7 @@ fn endpoint_for(sid: &str, namespace: &str, elevated: bool) -> OsString {
 }
 
 #[cfg(windows)]
-fn endpoint(_ns: &Path, namespace: &str) -> io::Result<OsString> {
+fn endpoint(namespace: &str) -> io::Result<OsString> {
     // The name carries this user's SID, so another user's daemon cannot be reached by guessing a
     // namespace: the pipe's DACL is the access rule, and the name keeps them apart.
     let sid = transport::user_sid()?;
@@ -728,39 +734,58 @@ fn short_endpoint_dir() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn short_endpoint(dir: &Path, namespace: &str) -> io::Result<OsString> {
+fn short_socket(dir: &Path, key: &str) -> PathBuf {
     #[cfg(target_os = "freebsd")]
-    let candidate = dir.join(namespace).join("sock");
+    return dir.join(key).join("sock");
     #[cfg(not(target_os = "freebsd"))]
-    let candidate = dir.join(format!("{namespace}.sock"));
-    if candidate.as_os_str().len() > 100 {
-        return Err(io::Error::other(format!(
-            "fallback socket path {} exceeds the 100-byte Unix socket limit; set a shorter XDG_RUNTIME_DIR or TMPDIR",
-            candidate.display()
-        )));
-    }
-    create_private(dir)?;
-    #[cfg(target_os = "freebsd")]
-    {
-        // A retained O_SEARCH descriptor can bypass a directory's later permission changes.
-        // This second directory is created only after its parent's inherited ACLs are removed.
-        let private = dir.join(namespace);
-        create_private(&private)?;
-        Ok(private.join("sock").into_os_string())
-    }
-    #[cfg(not(target_os = "freebsd"))]
-    Ok(candidate.into_os_string())
+    dir.join(format!("{key}.sock"))
 }
 
 #[cfg(unix)]
-fn endpoint(ns: &Path, namespace: &str) -> io::Result<OsString> {
+fn short_socket_key(canonical_root: &Path, namespace: &str) -> String {
+    let full = digest(&[
+        canonical_root.as_os_str().as_encoded_bytes(),
+        b"\0",
+        namespace.as_bytes(),
+    ]);
+    full[..16].to_owned()
+}
+
+#[cfg(unix)]
+fn unix_endpoint(
+    root: &Path,
+    ns: &Path,
+    namespace: &str,
+    short_dir: &Path,
+) -> io::Result<OsString> {
     let path = ns.join("sock");
-    // A Unix socket path is limited to about 108 bytes, so a deep runtime directory falls back to
-    // a short one that is private in the same way.
-    if path.as_os_str().len() <= 100 {
+    let use_short = path.as_os_str().len() > 100;
+    if use_short {
+        // The final digest has the same width as the namespace. Check the length before creating
+        // anything, including the runtime root when it is also the fallback directory.
+        let shape = short_socket(short_dir, namespace);
+        if shape.as_os_str().len() > 100 {
+            return Err(io::Error::other(format!(
+                "fallback socket path {} exceeds the 100-byte Unix socket limit; set a shorter XDG_RUNTIME_DIR or TMPDIR",
+                shape.display()
+            )));
+        }
+    }
+    create_private(root)?;
+    create_private(ns)?;
+    if !use_short {
         return Ok(path.into_os_string());
     }
-    short_endpoint(&short_endpoint_dir(), namespace)
+    let key = short_socket_key(&std::fs::canonicalize(root)?, namespace);
+    let path = short_socket(short_dir, &key);
+    create_private(short_dir)?;
+    #[cfg(target_os = "freebsd")]
+    {
+        // A retained O_SEARCH descriptor for the outer directory cannot reach this private leaf.
+        let private = short_dir.join(&key);
+        create_private(&private)?;
+    }
+    Ok(path.into_os_string())
 }
 
 /// A held file lock: dropping it releases the lock, and the file it holds is what keeps it.
@@ -902,6 +927,14 @@ pub fn sweep(root: &Path, own_namespace: &str) {
     let Ok(entries) = std::fs::read_dir(root.join("ns")) else {
         return;
     };
+    #[cfg(unix)]
+    let fallback = {
+        let short_dir = short_endpoint_dir();
+        create_private_unix_check(&short_dir)
+            .and_then(|()| std::fs::canonicalize(root))
+            .ok()
+            .map(|canonical| (short_dir, canonical))
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -927,20 +960,19 @@ pub fn sweep(root: &Path, own_namespace: &str) {
         // A namespace whose endpoint sits in the short fallback directory keeps it outside `ns`,
         // so deleting the namespace's own entries would leave it behind.
         #[cfg(unix)]
-        {
-            let fallback = short_endpoint_dir();
+        if let Some((short_dir, canonical_root)) = &fallback {
+            let key = short_socket_key(canonical_root, name);
+            let path = short_socket(short_dir, &key);
             #[cfg(target_os = "freebsd")]
             {
-                let private = fallback.join(name);
-                if create_private_unix_check(&fallback).is_ok()
-                    && create_private_unix_check(&private).is_ok()
-                {
-                    let _ = std::fs::remove_file(private.join("sock"));
+                let private = short_dir.join(key);
+                if create_private_unix_check(&private).is_ok() {
+                    let _ = std::fs::remove_file(&path);
                     let _ = std::fs::remove_dir(private);
                 }
             }
             #[cfg(not(target_os = "freebsd"))]
-            let _ = std::fs::remove_file(fallback.join(format!("{name}.sock")));
+            let _ = std::fs::remove_file(path);
         }
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
@@ -1583,7 +1615,9 @@ mod tests {
         ));
         let overlong_dir = base.join("a".repeat(110));
         assert!(!overlong_dir.exists());
-        let err = short_endpoint(&overlong_dir, "0123456789abcdef").unwrap_err();
+        let namespace = "0123456789abcdef";
+        let ns = overlong_dir.join("ns").join(namespace);
+        let err = unix_endpoint(&overlong_dir, &ns, namespace, &overlong_dir).unwrap_err();
         assert!(
             err.to_string().contains("100-byte"),
             "unexpected error: {err}"
@@ -1847,14 +1881,9 @@ mod tests {
             let root = TempDirectory::new("search-socket");
             let namespace = namespace_of("search-socket", root.0.as_os_str().as_bytes());
             let outer = Path::new("/tmp").join(format!("fastexec-{}", user_id()));
-            assert!(
-                !outer.join(&namespace).exists(),
-                "fixture namespace already exists"
-            );
-            assert!(!outer.join(format!("{namespace}.sock")).exists());
-            let long = root.0.join("long-runtime-".repeat(12)).join(&namespace);
-            create_private(&long).unwrap();
-            let path = PathBuf::from(endpoint(&long, &namespace).unwrap());
+            let long = root.0.join("long-runtime-".repeat(12));
+            let ns = long.join("ns").join(&namespace);
+            let path = PathBuf::from(unix_endpoint(&long, &ns, &namespace, &outer).unwrap());
             let cleanup = SocketPath {
                 private: path
                     .parent()

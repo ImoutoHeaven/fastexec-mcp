@@ -696,6 +696,28 @@ fn set_modified(path: &Path, when: std::time::SystemTime) {
     }
 }
 
+#[cfg(unix)]
+fn fallback_socket(short: &Path, runtime: &Path, namespace: &str) -> PathBuf {
+    let mut digest = Sha256::new();
+    digest.update(
+        runtime
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    digest.update(b"\0");
+    digest.update(namespace.as_bytes());
+    let key: String = digest.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    #[cfg(target_os = "freebsd")]
+    return short.join(key).join("sock");
+    #[cfg(not(target_os = "freebsd"))]
+    short.join(format!("{key}.sock"))
+}
+
 /// A runtime path longer than a Unix socket path allows still starts a daemon, and a dead
 /// namespace's fallback socket is swept with the rest of its state. On Android, the fallback
 /// lives under `TMPDIR` and an overlong `TMPDIR` fails cleanly without creating an orphan dir.
@@ -738,12 +760,20 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
         .unwrap_or_else(|| panic!("no namespace in {out:?}"))
         .to_string();
     assert_eq!(namespace.len(), 16, "{namespace}");
-    #[cfg(target_os = "freebsd")]
-    let socket = short.join(&namespace).join("sock");
-    #[cfg(not(target_os = "freebsd"))]
-    let socket = short.join(format!("{namespace}.sock"));
+    let socket = fallback_socket(&short, &runtime, &namespace);
 
-    // A namespace that died leaves its state and its fallback socket behind, before this start.
+    // The other runtime has the same scope and short directory, but its sweep owns a different
+    // socket. Starting one daemon must remove its own stale name without touching the other.
+    let other_runtime = runtime.join("other");
+    create_root(&other_runtime);
+    let mut other = Fixture::sharing(&other_runtime, "longscope");
+    other.tmpdir = probe.tmpdir.clone();
+    let (other_code, other_out, other_err) = other.run(&["daemon", "start"]);
+    assert_eq!(other_code, 0, "other daemon failed to start: {other_err}");
+    let other_epoch = other.epoch_of(&other_out);
+    let other_socket = fallback_socket(&short, &other_runtime, &namespace);
+    assert!(other_socket.exists());
+
     let mut random = [0; 8];
     getrandom::fill(&mut random).unwrap();
     let dead_namespace = format!("{:016x}", u64::from_ne_bytes(random));
@@ -751,18 +781,15 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
     std::fs::create_dir_all(&dead).unwrap();
     std::fs::write(dead.join("startup.lock"), b"").unwrap();
     std::fs::write(dead.join("daemon.lock"), b"").unwrap();
+    let dead_socket = fallback_socket(&short, &runtime, &dead_namespace);
     #[cfg(target_os = "freebsd")]
-    let dead_socket = {
+    {
         use std::os::unix::fs::DirBuilderExt;
-        let private = short.join(&dead_namespace);
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(&private)
+            .create(dead_socket.parent().unwrap())
             .unwrap();
-        private.join("sock")
-    };
-    #[cfg(not(target_os = "freebsd"))]
-    let dead_socket = short.join(format!("{dead_namespace}.sock"));
+    }
     std::fs::File::create_new(&dead_socket).unwrap();
     let _ = std::fs::remove_file(&socket);
 
@@ -770,6 +797,10 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
     assert_eq!(code, 0, "start failed: {err}");
     let epoch = probe.epoch_of(&out);
     assert_eq!(epoch.len(), 8, "{out:?}");
+    assert_ne!(epoch, other_epoch, "both runtime roots reached one daemon");
+    let (code, status, err) = other.run(&["daemon", "status"]);
+    assert_eq!(code, 0, "other daemon was no longer reachable: {err}");
+    assert_eq!(Fixture::field(&status, "epoch"), other_epoch, "{status}");
     // The daemon is reachable over the fallback socket under the configured temporary directory.
     let (code, status, err) = probe.run(&["daemon", "status"]);
     assert_eq!(code, 0, "status failed: {err}");
@@ -798,13 +829,19 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
         let overlong_tmp = runtime.join("a-temporary-directory-that-is-also-very-long");
         create_root(&overlong_tmp);
         let expected_orphan = overlong_tmp.join(format!("fastexec-{uid}"));
-        let mut bad_probe = Fixture::sharing(&runtime, "longscope");
-        bad_probe.tmpdir = Some(overlong_tmp);
-        let (code, _, err) = bad_probe.run(&["daemon", "start"]);
+        let output = probe
+            .command(&["daemon", "start"])
+            .env_remove("FASTEXEC_TEST_RUNTIME_DIR")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("TMPDIR", overlong_tmp)
+            .output()
+            .unwrap();
+        let code = output.status.code().unwrap_or(-1);
+        let err = String::from_utf8_lossy(&output.stderr);
         assert_ne!(code, 0, "overlong TMPDIR unexpectedly succeeded");
         assert!(
-            !err.is_empty(),
-            "overlong TMPDIR should explain the socket path length failure"
+            err.contains("100-byte"),
+            "overlong TMPDIR should explain the socket path length failure: {err}"
         );
         assert!(
             !expected_orphan.exists(),
@@ -813,7 +850,7 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
         );
     }
 
-    drop(probe);
+    drop((probe, other));
     let _ = std::fs::remove_dir_all(&runtime);
 }
 
@@ -3558,14 +3595,7 @@ fn older_protocol_hello_is_rejected_by_current_daemon() {
         let fallback = std::env::temp_dir().join(format!("fastexec-{uid}"));
         #[cfg(not(target_os = "android"))]
         let fallback = PathBuf::from(format!("/tmp/fastexec-{uid}"));
-        #[cfg(target_os = "freebsd")]
-        {
-            fallback.join(&namespace).join("sock")
-        }
-        #[cfg(not(target_os = "freebsd"))]
-        {
-            fallback.join(format!("{namespace}.sock"))
-        }
+        fallback_socket(&fallback, &fixture.runtime, &namespace)
     };
 
     for frame in [

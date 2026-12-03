@@ -276,7 +276,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - uses: Swatinem/rust-cache@v2
 
@@ -295,3 +295,15 @@ jobs:
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android29 --sysroot=$toolchain/sysroot"
           cargo clippy --locked --all-targets --target aarch64-linux-android -- -D warnings
           cargo test --locked --no-run --target aarch64-linux-android
+
+      - name: check 32-bit Android code (armv7-linux-androideabi)
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_armv7_linux_androideabi="$toolchain/bin/armv7a-linux-androideabi29-clang"
+          export AR_armv7_linux_androideabi="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$toolchain/bin/armv7a-linux-androideabi29-clang"
+          export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi29 --sysroot=$toolchain/sysroot"
+          cargo check --locked --all-targets --target armv7-linux-androideabi

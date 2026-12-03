@@ -29,10 +29,19 @@ compatibility package. Install GNU bash with `apk add bash` on Alpine or
 `pkg install bash` on FreeBSD. The Linux kernel and process requirements are in
 [process-tree ownership](#5-bash-launch-and-process-tree-ownership).
 
+On Android, build from source and run the CLI in Termux with GNU Bash. Bash
+discovery checks `$PREFIX/bin/bash` before `PATH`; `FASTEXEC_BASH` can point to
+an absolute executable. Task launch requires Android 12 (API 31) or later and
+a kernel and policy that allow both pidfd syscalls. The NDK API 29 build target
+does not establish that tasks can run on Android 10 or 11. Android CI checks
+ARM64 builds and links tests, and checks ARMv7 code without running either on a
+device. Running the native Termux test suite also requires Clang and Perl.
+
 Builds require Rust 1.92 or newer (Rust 2024 edition) and a C compiler.
 Linux musl builds need `musl-tools`. FreeBSD source builds need FreeBSD 15.1 or
 newer, `llvm`, and `LIBCLANG_PATH` set to its library directory, such as
-`/usr/local/llvm21/lib`. The FreeBSD archive is built and tested on 15.1.
+`/usr/local/llvm21/lib`. Source CI runs on FreeBSD 15.1. The release workflow
+cross-builds the archive with a 15.1 sysroot without executing it there.
 Shared runtime directories need atomic no-replace directory renames; UFS and
 ZFS are tested.
 
@@ -582,7 +591,13 @@ Saves `content`, creating missing parent directories of the final
   Content is staged in a private sibling file and synced before it replaces the
   destination, so a failed content write leaves the original intact. The parent directory
   must be writable. Existing owner, permissions, and access-control metadata
-  are preserved; symlinks keep their normal target semantics. Non-regular files
+  are preserved subject to the filesystem's labeling rules; symlinks keep
+  their normal target semantics. Linux and Android leave `security.*` and
+  `trusted.*` attributes to the kernel. macOS does the same for
+  `com.apple.provenance`, `com.apple.macl`, and `com.apple.rootless`. An
+  atomic replacement can therefore lose a custom label rather than copy it to
+  the new inode. Use `exec` for an explicit in-place update when that label
+  must stay. Non-regular files
   and files with multiple hard links are refused: use `exec` for a deliberate
   in-place update of those files. On Windows, a caller unable to retain a
   different owner or group gets an error before replacement. If native file
@@ -1607,13 +1622,15 @@ spawn attempt; if the host dies before readiness, startup cleanup ends its
 reserved process group before reaping the host. Unix PTY descriptors are
 created with `O_CLOEXEC`, so an unrelated spawned command cannot retain them
 across exec. Linux opens the matching slave with `TIOCGPTPEER`, so another
-devpts mount cannot redirect a pathname lookup. FreeBSD and macOS use a
-separate buffer per allocation, with `ptsname_r` and `TIOCPTYGNAME` respectively.
+devpts mount cannot redirect a pathname lookup. Android tries the same ioctl
+and falls back to `ptsname_r` when the kernel or policy refuses it. FreeBSD and
+macOS use separate buffers per allocation with `ptsname_r` and `TIOCPTYGNAME`
+respectively.
 
 - Windows: runs each task inside a Job Object with
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and breakaway disabled, because Git
   Bash starts `&` children with breakaway whenever a Job allows it.
-- Linux: a separate task host leads the session and adopts daemonized
+- Linux and Android: a separate task host leads the session and adopts daemonized
   descendants as a subreaper. Cleanup pins candidate processes with pidfds
   before reading their authoritative ancestry, verifies membership again,
   and signals the pinned processes. An empty scan alone cannot prove that
@@ -1702,19 +1719,34 @@ The build ID is the SHA-256 of the running image. The namespace is the first
 non-empty `FASTEXEC_NAMESPACE`, else the canonical path of the executable, so
 different builds never share a daemon.
 
-The runtime root is `%LOCALAPPDATA%\fastexec` on Windows (created with an
-owner-only DACL) and `$XDG_RUNTIME_DIR/fastexec` or `<temp>/fastexec-<uid>` on
-Unix (mode `0700` and verified). `ns/<namespace>/` holds `startup.lock`,
-`daemon.lock`, `daemon.log`, `logs/`, and the socket; `bin/<build>[.exe]` holds
-the cached copy of the executable a daemon starts from. A daemon start sweeps
-the payload of every namespace whose locks it can acquire.
+On Windows, the runtime root is `%LOCALAPPDATA%\fastexec` for a regular
+token and `%LOCALAPPDATA%\fastexec-elevated` for an elevated token. Both
+use an owner-only DACL. Elevated runtime directories carry an inheritable
+High mandatory label that blocks lower-integrity reads and writes. On Unix
+the root is `$XDG_RUNTIME_DIR/fastexec` or `<temp>/fastexec-<uid>`, verified
+private. Android uses the `fastexec-<uid>` leaf in both cases, so an
+env-preserving `su` can share the parent path without sharing runtime state.
+`ns/<namespace>/` holds the startup and daemon locks, logs, and the default
+socket. `bin/<build>[.exe]` holds the cached daemon image. A daemon start
+sweeps the payload of every other namespace whose locks it can acquire.
 
 ### IPC (`src/ipc.rs`)
 
-Endpoints and `daemon emit` connect over a named pipe
-`\\.\pipe\fastexec-<user hash>-<namespace>` with an owner-only DACL that
-rejects remote clients, or a Unix socket at `ns/<namespace>/sock` when that path
-fits in `100` bytes, else at `/tmp/fastexec-<uid>/<namespace>.sock`. Frames are
+Windows named pipes reject remote clients. Their names are
+`\\.\pipe\fastexec-<user hash>-<namespace>` and
+`\\.\pipe\fastexec-<user hash>-e-<namespace>` for regular and elevated
+tokens, respectively. The client verifies the server process account and
+elevation before sending IPC. A pipe name held by another process can still
+prevent startup; the client refuses an unverifiable peer.
+
+Unix uses `ns/<namespace>/sock` when the path fits in 100 bytes. A longer
+path uses a short name derived from the canonical runtime root and namespace,
+so different roots cannot attach to or sweep each other's sockets. That name
+lives under `/tmp/fastexec-<uid>`, or under
+`<temp>/fastexec-<uid>` on Android. Keep the Android temporary directory
+stable across the daemon and its clients. FreeBSD puts the socket in an
+additional private subdirectory. A fallback path over 100 bytes is rejected
+before any runtime directory is created. Frames are
 length-prefixed JSON speaking protocol version `6` (`ipc::PROTOCOL = 6`). Tool
 calls name their tool (`exec`, `codemode`, `read`, `write`, `edit`, `transfer`),
 while MCP Events and external ingestion use `EventsList`, `EventsPoll`,
