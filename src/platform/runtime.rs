@@ -493,6 +493,61 @@ impl Drop for SecurityData {
 }
 
 #[cfg(windows)]
+unsafe fn windows_ace_bytes(
+    acl: *const windows_sys::Win32::Security::ACL,
+    index: u16,
+    _allocation: &SecurityData,
+) -> io::Result<(windows_sys::Win32::Security::ACE_HEADER, &[u8])> {
+    use windows_sys::Win32::Security::{ACE_HEADER, ACL, GetAce};
+
+    let mut ace = std::ptr::null_mut();
+    // SAFETY: the caller passes an initialized ACL from this GetSecurityInfo allocation.
+    if unsafe { GetAce(acl, u32::from(index), &mut ace) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: this is the initialized ACL header in the live allocation.
+    let acl_size = usize::from(unsafe { (*acl).AclSize });
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "invalid Windows access rule");
+    let remaining = ace
+        .addr()
+        .checked_sub(acl.addr())
+        .filter(|offset| {
+            *offset >= std::mem::size_of::<ACL>()
+                && offset.is_multiple_of(std::mem::align_of::<u32>())
+        })
+        .and_then(|offset| acl_size.checked_sub(offset))
+        .ok_or_else(malformed)?;
+    let header_size = std::mem::size_of::<ACE_HEADER>();
+    if remaining < header_size {
+        return Err(malformed());
+    }
+    // SAFETY: the header fits in the ACL allocation.
+    let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
+    let size = usize::from(header.AceSize);
+    if size < header_size || size > remaining {
+        return Err(malformed());
+    }
+    // SAFETY: this ACE lies entirely within the live allocation borrowed by _allocation.
+    Ok((header, unsafe {
+        std::slice::from_raw_parts(ace.cast(), size)
+    }))
+}
+
+#[cfg(windows)]
+fn windows_ace_sid(bytes: &[u8], offset: usize) -> Option<&[u8]> {
+    use windows_sys::Win32::Security::SID;
+    use windows_sys::Win32::System::SystemServices::{SID_MAX_SUB_AUTHORITIES, SID_REVISION};
+
+    let sid = bytes.get(offset..)?;
+    let header_size = std::mem::offset_of!(SID, SubAuthority);
+    (sid.len() >= header_size
+        && u32::from(sid[0]) == SID_REVISION
+        && u32::from(sid[1]) <= SID_MAX_SUB_AUTHORITIES
+        && sid.len() == header_size + usize::from(sid[1]) * std::mem::size_of::<u32>())
+    .then_some(sid)
+}
+
+#[cfg(windows)]
 fn sid_text(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     let mut text = std::ptr::null_mut();
@@ -522,8 +577,8 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce,
-        LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SYSTEM_MANDATORY_LABEL_ACE,
+        ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, SYSTEM_MANDATORY_LABEL_ACE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -578,7 +633,7 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    let _allocation = SecurityData(descriptor);
+    let allocation = SecurityData(descriptor);
     let user = transport::user_sid()?;
     let privileged = |sid: &str| sid == user || matches!(sid, "S-1-5-18" | "S-1-5-32-544");
     if owner.is_null() || !privileged(&sid_text(owner)?) {
@@ -590,23 +645,18 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     // SAFETY: GetSecurityInfo returned an initialized ACL in the still-live descriptor.
     let count = unsafe { (*dacl).AceCount };
     for index in 0..count {
-        let mut ace = std::ptr::null_mut();
-        // SAFETY: index is within AceCount and ace is a writable pointer.
-        if unsafe { GetAce(dacl, u32::from(index), &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: every ACE starts with an ACE_HEADER; the API returned it from a valid ACL.
-        let kind = unsafe { (*ace.cast::<ACE_HEADER>()).AceType };
-        if u32::from(kind) == ACCESS_DENIED_ACE_TYPE {
+        // SAFETY: GetSecurityInfo returned this non-null DACL in allocation.
+        let (header, ace) = unsafe { windows_ace_bytes(dacl, index, &allocation)? };
+        if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
             continue;
         }
-        if u32::from(kind) != ACCESS_ALLOWED_ACE_TYPE {
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
             return Err(refuse("its DACL contains an unsupported access rule"));
         }
-        let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
-        // SAFETY: this is an ACCESS_ALLOWED_ACE; its trailing SidStart begins its variable SID.
-        let sid = unsafe { std::ptr::addr_of_mut!((*allowed).SidStart).cast() };
-        let sid = sid_text(sid)?;
+        let offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        let sid = windows_ace_sid(ace, offset)
+            .ok_or_else(|| refuse("its DACL contains an invalid SID"))?;
+        let sid = sid_text(sid.as_ptr().cast_mut().cast())?;
         if !privileged(&sid) && !matches!(sid.as_str(), "S-1-3-0" | "S-1-3-4") {
             return Err(refuse("its DACL grants access to another user"));
         }
@@ -619,28 +669,27 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
         let sacl_count = unsafe { (*sacl).AceCount };
         let mut has_high_label = false;
         for index in 0..sacl_count {
-            let mut ace = std::ptr::null_mut();
-            // SAFETY: index is within AceCount and ace is a writable pointer.
-            if unsafe { GetAce(sacl, u32::from(index), &mut ace) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: every ACE starts with an ACE_HEADER; the API returned it from a valid ACL.
-            let header = unsafe { *ace.cast::<ACE_HEADER>() };
+            // SAFETY: GetSecurityInfo returned this non-null SACL in allocation.
+            let (header, ace) = unsafe { windows_ace_bytes(sacl, index, &allocation)? };
             if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8 {
                 continue;
             }
             if has_high_label {
                 return Err(refuse("it has multiple Mandatory Integrity Labels"));
             }
-            let label = ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
-            // SAFETY: header.AceType is SYSTEM_MANDATORY_LABEL_ACE_TYPE; SidStart begins its SID.
-            let (mask, sid) = unsafe {
-                (
-                    (*label).Mask,
-                    std::ptr::addr_of_mut!((*label).SidStart).cast(),
-                )
-            };
-            if !private_windows_label(&sid_text(sid)?, header.AceFlags, mask) {
+            let offset = std::mem::offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+            let sid = windows_ace_sid(ace, offset)
+                .ok_or_else(|| refuse("its Mandatory Integrity Label contains an invalid SID"))?;
+            let mask = u32::from_le_bytes(
+                ace[std::mem::offset_of!(SYSTEM_MANDATORY_LABEL_ACE, Mask)..offset]
+                    .try_into()
+                    .unwrap(),
+            );
+            if !private_windows_label(
+                &sid_text(sid.as_ptr().cast_mut().cast())?,
+                header.AceFlags,
+                mask,
+            ) {
                 return Err(refuse(
                     "its Mandatory Integrity Label does not protect the directory and its children",
                 ));
@@ -1732,6 +1781,24 @@ mod tests {
         let err = unix_paths(&root, "0123456789abcdef", &base).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!base.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_access_rule_sid_must_fit_exactly() {
+        use windows_sys::Win32::Security::SYSTEM_MANDATORY_LABEL_ACE;
+
+        let offset = std::mem::offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+        let mut ace = vec![0; offset];
+        ace.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 16, 0, 48, 0, 0]);
+        assert_eq!(windows_ace_sid(&ace, offset), Some(&ace[offset..]));
+        assert_eq!(windows_ace_sid(&ace[..offset + 7], offset), None);
+        assert_eq!(windows_ace_sid(&ace[..ace.len() - 1], offset), None);
+        ace[offset + 1] = 16;
+        assert_eq!(windows_ace_sid(&ace, offset), None);
+        ace[offset + 1] = 1;
+        ace.push(0);
+        assert_eq!(windows_ace_sid(&ace, offset), None);
     }
 
     #[cfg(windows)]
