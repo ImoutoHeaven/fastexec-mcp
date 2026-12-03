@@ -1305,7 +1305,8 @@ fn waits_on_kept_processes_last_until_they_end_or_a_condition_holds() {
 
 /// A process the server may not signal, as one sudo runs as root, stays held and reported. The
 /// fixture needs root and a C compiler; CI requires both on Linux and FreeBSD.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+/// Termux does not guarantee arbitrary-UID access to its app-private directory.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn processes_the_server_may_not_kill_stay_held_and_reported() {
     use std::os::unix::ffi::OsStrExt;
@@ -1886,7 +1887,11 @@ fn pty_and_pipe_tasks_inherit_the_server_path() {
     let dir = Scratch::new("path");
     std::fs::create_dir_all(&*dir).unwrap();
     let probe = dir.join("fastexec_env_probe");
-    std::fs::write(&probe, "#!/usr/bin/env bash\nprintf 'ENV_PATH_OK\\n'\n").unwrap();
+    #[cfg(unix)]
+    let shebang = crate::support::TEST_SH;
+    #[cfg(windows)]
+    let shebang = "/usr/bin/env bash";
+    std::fs::write(&probe, format!("#!{shebang}\nprintf 'ENV_PATH_OK\\n'\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

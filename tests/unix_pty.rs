@@ -285,14 +285,21 @@ int main(int argc, char **argv) {
 "#,
         )
         .unwrap();
+        let compiler = if cfg!(target_os = "android") {
+            "clang"
+        } else {
+            "cc"
+        };
         assert!(
-            Command::new("cc")
+            Command::new(compiler)
                 .args(["-std=c99", "-Wall", "-Wextra", "-Werror"])
                 .arg(&source)
                 .arg("-o")
                 .arg(&binary)
                 .status()
-                .unwrap()
+                .unwrap_or_else(|error| panic!(
+                    "cannot run the native compiler {compiler}: {error}"
+                ))
                 .success(),
             "compile the ordinary exec probe"
         );
