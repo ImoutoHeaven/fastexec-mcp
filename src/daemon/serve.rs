@@ -861,6 +861,14 @@ async fn serve_daemon(
         eprintln!("fastexec: cannot leave the starting directory: {error}");
         return 1;
     }
+    #[cfg(target_os = "freebsd")]
+    if let Err(error) = paths.prepare_listener(&_daemon_lock) {
+        eprintln!(
+            "fastexec: cannot prepare {}: {error}",
+            std::path::Path::new(&paths.endpoint).display()
+        );
+        return 1;
+    }
     // A socket file left by a daemon that died would block the bind.
     #[cfg(unix)]
     let _ = std::fs::remove_file(&paths.endpoint);

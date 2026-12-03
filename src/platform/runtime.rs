@@ -71,6 +71,21 @@ pub struct Paths {
     pub endpoint: OsString,
 }
 
+#[cfg(target_os = "freebsd")]
+impl Paths {
+    /// Prepares the removable short socket leaf while this namespace's daemon lock is held.
+    pub fn prepare_listener(&self, _daemon_lock: &Lock) -> io::Result<()> {
+        if let Some(leaf) = Path::new(&self.endpoint)
+            .parent()
+            .filter(|parent| *parent != self.ns)
+        {
+            // The private leaf blocks retained search handles for the shared short directory.
+            create_private(leaf)?;
+        }
+        Ok(())
+    }
+}
+
 /// The running image's path: the kernel's own view of it on Linux/Android, so a replaced file on
 /// disk does not change what is hashed.
 pub fn image_path() -> io::Result<PathBuf> {
@@ -893,10 +908,10 @@ fn unix_paths(selected_root: &Path, namespace: &str, short_dir: &Path) -> io::Re
         let path = short_socket(short_dir, &key);
         create_private(short_dir)?;
         #[cfg(target_os = "freebsd")]
-        {
-            // A retained O_SEARCH descriptor for the outer directory cannot reach this private leaf.
-            let private = short_dir.join(&key);
-            create_private(&private)?;
+        match create_private_unix_check(&short_dir.join(&key)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         path
     } else {
@@ -2089,6 +2104,41 @@ mod tests {
         }
 
         #[test]
+        fn freebsd_fallback_leaf_survives_sweep_while_the_daemon_lock_is_held() {
+            let root = TempDirectory::new("fallback-sweep");
+            let namespace = namespace_of("swept", root.0.as_os_str().as_bytes());
+            let sweeper = namespace_of("sweeper", root.0.as_os_str().as_bytes());
+            let outer = short_endpoint_dir();
+            let long = root.0.join("long-runtime-".repeat(12));
+            let paths = unix_paths(&long, &namespace, &outer).unwrap();
+            let socket = Path::new(&paths.endpoint);
+            let leaf = socket.parent().unwrap();
+            assert_eq!(leaf.parent(), Some(outer.as_path()));
+            let _cleanup = SocketPath {
+                private: Some(leaf.to_owned()),
+                path: socket.to_owned(),
+            };
+            assert!(!leaf.exists(), "path lookup created a removable leaf");
+            create_private(leaf).unwrap();
+
+            // A foreground daemon may see a stale leaf before another namespace sweeps it.
+            let paths = unix_paths(&long, &namespace, &outer).unwrap();
+            sweep(&paths.root, &sweeper);
+            assert!(!leaf.exists(), "the stale unlocked leaf was not swept");
+            let lock = Lock::try_lock(&paths.ns.join(DAEMON_LOCK))
+                .unwrap()
+                .unwrap();
+            paths.prepare_listener(&lock).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            sweep(&paths.root, &sweeper);
+            assert!(socket.exists(), "sweep removed the serving endpoint");
+
+            drop((listener, lock));
+            sweep(&paths.root, &sweeper);
+            assert!(!leaf.exists(), "the stopped daemon's leaf was not swept");
+        }
+
+        #[test]
         fn freebsd_short_endpoint_denies_a_retained_outer_search_handle() {
             if !require_root() {
                 return;
@@ -2098,6 +2148,10 @@ mod tests {
             let outer = Path::new("/tmp").join(format!("fastexec-{}", user_id()));
             let long = root.0.join("long-runtime-".repeat(12));
             let paths = unix_paths(&long, &namespace, &outer).unwrap();
+            let lock = Lock::try_lock(&paths.ns.join(DAEMON_LOCK))
+                .unwrap()
+                .unwrap();
+            paths.prepare_listener(&lock).unwrap();
             let path = PathBuf::from(paths.endpoint);
             let cleanup = SocketPath {
                 private: path
