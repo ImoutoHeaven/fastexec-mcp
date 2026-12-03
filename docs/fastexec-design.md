@@ -1740,12 +1740,14 @@ the same account SID and elevation before IPC. The DACL and mandatory label
 enforce access to the pipe itself. A pipe name held by another process can
 still prevent startup; the client refuses an unverifiable peer.
 
-Unix uses `ns/<namespace>/sock` when the path fits in 100 bytes. A longer
-path uses a short name derived from the canonical runtime root and namespace,
+Unix selects `ns/<namespace>/sock` from the canonical runtime root when
+the path fits in 100 bytes. A longer path uses a short name derived from the
+same root and namespace,
 so different roots cannot attach to or sweep each other's sockets. That name
 lives under `/tmp/fastexec-<uid>`, or under
-`<temp>/fastexec-<uid>` on Android. Keep the Android temporary directory
-stable across the daemon and its clients. FreeBSD puts the socket in an
+`<temp>/fastexec-<uid>` on Android. Use absolute runtime and fallback
+paths. Keep the Android temporary directory stable across the daemon and its
+clients. FreeBSD puts the socket in an
 additional private subdirectory. A fallback path over 100 bytes is rejected
 before any runtime directory is created. Frames are
 length-prefixed JSON speaking protocol version `6` (`ipc::PROTOCOL = 6`). Tool

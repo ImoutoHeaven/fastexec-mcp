@@ -718,6 +718,35 @@ fn fallback_socket(short: &Path, runtime: &Path, namespace: &str) -> PathBuf {
     short.join(format!("{key}.sock"))
 }
 
+#[cfg(unix)]
+#[test]
+fn runtime_parent_alias_uses_the_same_daemon_socket() {
+    use std::os::unix::fs::symlink;
+
+    #[cfg(not(target_os = "android"))]
+    let temp = PathBuf::from("/tmp");
+    #[cfg(target_os = "android")]
+    let temp = std::env::temp_dir();
+    let base = temp.join(format!("fx-alias-{}", std::process::id()));
+    let parent = base.join("real");
+    let root = parent.join("root");
+    create_root(&root);
+    let alias = base.join("alias-".repeat(20));
+    symlink(&parent, &alias).unwrap();
+    let alias_root = alias.join("root");
+    let mut real = Fixture::sharing(&root, "alias");
+    real.owns_runtime = true;
+    let alias = Fixture::sharing(&alias_root, "alias");
+    let (code, out, err) = real.run(&["daemon", "start"]);
+    assert_eq!(code, 0, "daemon failed to start: {err}");
+    let epoch = real.epoch_of(&out);
+    let (code, status, err) = alias.run(&["daemon", "status"]);
+    assert_eq!(code, 0, "alias failed to reach daemon: {status}{err}");
+    assert_eq!(Fixture::field(&status, "epoch"), epoch, "{status}");
+    drop((alias, real));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A runtime path longer than a Unix socket path allows still starts a daemon, and a dead
 /// namespace's fallback socket is swept with the rest of its state. On Android, the fallback
 /// lives under `TMPDIR` and an overlong `TMPDIR` fails cleanly without creating an orphan dir.

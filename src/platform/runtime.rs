@@ -710,16 +710,16 @@ pub fn paths(namespace: &str) -> io::Result<Paths> {
         )));
     }
     let root = test_root().map_or_else(platform_root, Ok)?;
-    let ns = root.join("ns").join(namespace);
     #[cfg(windows)]
-    let endpoint = {
+    {
+        let ns = root.join("ns").join(namespace);
         create_private(&root)?;
         create_private(&ns)?;
-        endpoint(namespace)?
-    };
+        let endpoint = endpoint(namespace)?;
+        Ok(Paths { root, ns, endpoint })
+    }
     #[cfg(unix)]
-    let endpoint = unix_endpoint(&root, &ns, namespace, &short_endpoint_dir())?;
-    Ok(Paths { root, ns, endpoint })
+    unix_paths(&root, namespace, &short_endpoint_dir())
 }
 
 #[cfg(any(windows, test))]
@@ -771,17 +771,49 @@ fn short_socket_key(canonical_root: &Path, namespace: &str) -> String {
 }
 
 #[cfg(unix)]
-fn unix_endpoint(
-    root: &Path,
-    ns: &Path,
-    namespace: &str,
-    short_dir: &Path,
-) -> io::Result<OsString> {
-    let path = ns.join("sock");
-    let use_short = path.as_os_str().len() > 100;
+fn canonical_runtime_root(root: &Path) -> io::Result<PathBuf> {
+    // Resolve the existing prefix without making the missing suffix. Both path selection and
+    // socket length validation must finish before an overlong request can create directories.
+    for ancestor in root.ancestors() {
+        match std::fs::canonicalize(ancestor) {
+            Ok(prefix) => {
+                let suffix = root.strip_prefix(ancestor).expect("runtime ancestor");
+                return if suffix.as_os_str().is_empty() {
+                    Ok(prefix)
+                } else {
+                    Ok(prefix.join(suffix))
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no existing runtime path ancestor",
+    ))
+}
+
+#[cfg(unix)]
+fn unix_paths(selected_root: &Path, namespace: &str, short_dir: &Path) -> io::Result<Paths> {
+    if !selected_root.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the runtime path must be absolute; check XDG_RUNTIME_DIR or TMPDIR",
+        ));
+    }
+    let root = canonical_runtime_root(selected_root)?;
+    let ns = root.join("ns").join(namespace);
+    let direct = ns.join("sock");
+    let use_short = direct.as_os_str().len() > 100;
     if use_short {
-        // The final digest has the same width as the namespace. Check the length before creating
-        // anything, including the runtime root when it is also the fallback directory.
+        if !short_dir.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the fallback socket directory must be absolute; check TMPDIR",
+            ));
+        }
+        // The key has the same width as the namespace.
         let shape = short_socket(short_dir, namespace);
         if shape.as_os_str().len() > 100 {
             return Err(io::Error::other(format!(
@@ -790,21 +822,33 @@ fn unix_endpoint(
             )));
         }
     }
-    create_private(root)?;
-    create_private(ns)?;
-    if !use_short {
-        return Ok(path.into_os_string());
+    // Validate the configured leaf before using its canonical name; a leaf symlink stays refused.
+    create_private(selected_root)?;
+    if std::fs::canonicalize(selected_root)? != root {
+        return Err(io::Error::other(
+            "the runtime directory changed while opening it",
+        ));
     }
-    let key = short_socket_key(&std::fs::canonicalize(root)?, namespace);
-    let path = short_socket(short_dir, &key);
-    create_private(short_dir)?;
-    #[cfg(target_os = "freebsd")]
-    {
-        // A retained O_SEARCH descriptor for the outer directory cannot reach this private leaf.
-        let private = short_dir.join(&key);
-        create_private(&private)?;
-    }
-    Ok(path.into_os_string())
+    create_private(&ns)?;
+    let endpoint = if use_short {
+        let key = short_socket_key(&root, namespace);
+        let path = short_socket(short_dir, &key);
+        create_private(short_dir)?;
+        #[cfg(target_os = "freebsd")]
+        {
+            // A retained O_SEARCH descriptor for the outer directory cannot reach this private leaf.
+            let private = short_dir.join(&key);
+            create_private(&private)?;
+        }
+        path
+    } else {
+        direct
+    };
+    Ok(Paths {
+        root,
+        ns,
+        endpoint: endpoint.into_os_string(),
+    })
 }
 
 /// A held file lock: dropping it releases the lock, and the file it holds is what keeps it.
@@ -949,10 +993,8 @@ pub fn sweep(root: &Path, own_namespace: &str) {
     #[cfg(unix)]
     let fallback = {
         let short_dir = short_endpoint_dir();
-        create_private_unix_check(&short_dir)
-            .and_then(|()| std::fs::canonicalize(root))
-            .ok()
-            .map(|canonical| (short_dir, canonical))
+        (short_dir.is_absolute() && create_private_unix_check(&short_dir).is_ok())
+            .then_some(short_dir)
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -979,8 +1021,8 @@ pub fn sweep(root: &Path, own_namespace: &str) {
         // A namespace whose endpoint sits in the short fallback directory keeps it outside `ns`,
         // so deleting the namespace's own entries would leave it behind.
         #[cfg(unix)]
-        if let Some((short_dir, canonical_root)) = &fallback {
-            let key = short_socket_key(canonical_root, name);
+        if let Some(short_dir) = &fallback {
+            let key = short_socket_key(root, name);
             let path = short_socket(short_dir, &key);
             #[cfg(target_os = "freebsd")]
             {
@@ -1635,8 +1677,7 @@ mod tests {
         let overlong_dir = base.join("a".repeat(110));
         assert!(!overlong_dir.exists());
         let namespace = "0123456789abcdef";
-        let ns = overlong_dir.join("ns").join(namespace);
-        let err = unix_endpoint(&overlong_dir, &ns, namespace, &overlong_dir).unwrap_err();
+        let err = unix_paths(&overlong_dir, namespace, &overlong_dir).unwrap_err();
         assert!(
             err.to_string().contains("100-byte"),
             "unexpected error: {err}"
@@ -1651,6 +1692,24 @@ mod tests {
             "parent directory was created at {}",
             base.display()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_socket_configuration_fails_before_creating_runtime_state() {
+        let base = std::env::temp_dir().join(format!(
+            "fastexec-absolute-socket-{}",
+            crate::id::random_chars(12).unwrap()
+        ));
+        let root = base.join("a".repeat(110));
+        let namespace = "0123456789abcdef";
+        let err = unix_paths(Path::new("relative-runtime"), namespace, &base).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("XDG_RUNTIME_DIR"));
+        let err = unix_paths(&root, namespace, Path::new("relative-temp")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("TMPDIR"));
+        assert!(!base.exists());
     }
 
     #[cfg(windows)]
@@ -1949,8 +2008,8 @@ mod tests {
             let namespace = namespace_of("search-socket", root.0.as_os_str().as_bytes());
             let outer = Path::new("/tmp").join(format!("fastexec-{}", user_id()));
             let long = root.0.join("long-runtime-".repeat(12));
-            let ns = long.join("ns").join(&namespace);
-            let path = PathBuf::from(unix_endpoint(&long, &ns, &namespace, &outer).unwrap());
+            let paths = unix_paths(&long, &namespace, &outer).unwrap();
+            let path = PathBuf::from(paths.endpoint);
             let cleanup = SocketPath {
                 private: path
                     .parent()
