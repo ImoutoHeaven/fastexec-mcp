@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Android grants the ADB shell permission to create Unix sockets under /data/local/tests.
+# Stage a checksum-pinned GNU Bash and its Android shared libraries.
 assets=$(mktemp -d)
 trap 'rm -rf -- "$assets"' EXIT
 curl --fail --location --silent --show-error --retry 3 \
@@ -25,6 +25,7 @@ with ZipFile(root / "bootstrap.zip") as archive:
         (root / name).write_bytes(archive.read(source))
 PYTHON
 
+# Android grants the ADB shell permission to create Unix sockets under /data/local/tests.
 guest=$(adb shell -T 'test "$(id -u)" = 2000 && umask 077 && mktemp -d /data/local/tests/fastexec.XXXXXXXX' | tr -d '\r')
 [[ "$guest" =~ ^/data/local/tests/fastexec\.[A-Za-z0-9]+$ ]]
 trap 'adb shell rm -rf "$guest" || true; rm -rf -- "$assets"' EXIT
@@ -46,15 +47,22 @@ export HOME="$PWD/home" TMPDIR="$PWD/tmp" XDG_RUNTIME_DIR="$PWD/runtime"
 export FASTEXEC_NAMESPACE=ci-android-runtime
 
 test_name=platform::runtime::tests::a_lock_is_exclusive_until_it_is_dropped
-report=$(./runtime-tests --exact "$test_name")
+status=0
+report=$(./runtime-tests --exact "$test_name") || status=$?
 printf '%s\n' "$report"
+test "$status" = 0
 printf '%s\n' "$report" | grep -F '1 passed; 0 failed'
 
-# Exercise platform-independent Rust suites on Android; desktop/root fixtures stay in their own jobs.
+# Run portable suites, excluding fixtures that read the build machine's checkout.
+status=0
 report=$(./runtime-tests --test-threads=2 \
   term:: render:: media:: wait:: ipc:: lease:: config:: env:: skills:: events:: \
-  transfer:: id:: http_wire:: codemode:: service::schema:: platform::tree_linux:: platform::unix_pty::)
+  transfer:: id:: http_wire:: codemode:: service::schema:: platform::tree_linux:: platform::unix_pty:: \
+  --skip render::tests::publish_transfer_formats_agent_result_and_retains_input_owner \
+  --skip transfer::transfer_owner_tests::transfer_owner_survives_unpolled_future_and_completed_inspection \
+  --skip transfer::transfer_owner_tests::transfer_path_workspace_retains_success_and_error_until_consumed) || status=$?
 printf '%s\n' "$report"
+test "$status" = 0
 printf '%s\n' "$report" | grep -E '^test result: ok\. [1-9][0-9]{2,} passed; 0 failed;'
 LD_LIBRARY_PATH="$PWD" ./bash --version | grep -F 'GNU bash'
 
@@ -76,7 +84,6 @@ test "$first" = "$second"
 ./fastexec daemon stop
 ./fastexec daemon status | grep -F 'No fastexec daemon'
 ANDROID
-
 
 # Drive the actual stdio MCP binary in the guest with its real GNU Bash.
 timeout 45 python3 scripts/ci/android-task-smoke.py "$guest"

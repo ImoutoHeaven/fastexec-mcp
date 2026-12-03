@@ -48,6 +48,14 @@ with subprocess.Popen(
             assert not result.get("isError"), (pty, result)
             assert "android-bash-works" in result["content"][0]["text"], (pty, result)
             print(f"Android GNU Bash task succeeded (pty={pty})")
+        written = rpc("tools/call", {
+            "name": "write",
+            "arguments": {"path": "smoke.txt", "content": "android-file-works"},
+        }, 4)
+        assert not written.get("isError"), written
+        read = rpc("tools/call", {"name": "read", "arguments": {"path": "smoke.txt"}}, 5)
+        assert not read.get("isError") and "android-file-works" in read["content"][0]["text"], read
+        print("Android new file write and read succeeded")
         process.stdin.close()
         assert process.wait(timeout=8) == 0
     finally:
