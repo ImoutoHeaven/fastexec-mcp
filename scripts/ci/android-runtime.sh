@@ -53,11 +53,13 @@ printf '%s\n' "$report"
 test "$status" = 0
 printf '%s\n' "$report" | grep -F '1 passed; 0 failed'
 
-# Run portable suites, excluding fixtures that read the build machine's checkout.
+# Exclude build-machine checkout paths and FIFO fixtures the ADB shell cannot create.
 status=0
 report=$(./runtime-tests --test-threads=2 \
   term:: render:: media:: wait:: ipc:: lease:: config:: env:: skills:: events:: \
   transfer:: id:: http_wire:: codemode:: service::schema:: platform::tree_linux:: platform::unix_pty:: \
+  --skip config::instructions_file_tests::unix_fifo_fails_without_blocking \
+  --skip render::tests::cancellation_keeps_attachment_worker_memory_and_reader_pinned \
   --skip render::tests::publish_transfer_formats_agent_result_and_retains_input_owner \
   --skip transfer::transfer_owner_tests::transfer_owner_survives_unpolled_future_and_completed_inspection \
   --skip transfer::transfer_owner_tests::transfer_path_workspace_retains_success_and_error_until_consumed) || status=$?
