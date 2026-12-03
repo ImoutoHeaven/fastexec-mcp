@@ -307,3 +307,54 @@ jobs:
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$toolchain/bin/armv7a-linux-androideabi29-clang"
           export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi29 --sysroot=$toolchain/sysroot"
           cargo check --locked --all-targets --target armv7-linux-androideabi
+
+  android-runtime:
+    name: test (android-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.92.0"
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install libclang-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+
+      - name: build Android runtime probes
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_x86_64_linux_android="$toolchain/bin/x86_64-linux-android29-clang"
+          export AR_x86_64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          export BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android="--target=x86_64-linux-android29 --sysroot=$toolchain/sysroot"
+          cargo build --locked --target x86_64-linux-android --bin fastexec
+          artifact=$(cargo test --locked --target x86_64-linux-android --bin fastexec --no-run --message-format=json |
+            jq -ser 'map(select(.reason == "compiler-artifact" and .target.name == "fastexec" and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Fastexec test executable") end')
+          echo "FASTEXEC_ANDROID_TEST_BIN=$artifact" >> "$GITHUB_ENV"
+
+      - name: enable emulator KVM access
+        run: |
+          test -c /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: run file locks and daemon lifecycle on Android
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          disable-linux-hw-accel: false
+          script: bash scripts/ci/android-runtime.sh target/x86_64-linux-android/debug/fastexec "$FASTEXEC_ANDROID_TEST_BIN"
