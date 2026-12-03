@@ -1017,6 +1017,33 @@ fn ensure_cache_image(
                 ));
             }
             #[cfg(unix)]
+            let link_count = {
+                use std::os::unix::fs::MetadataExt;
+                meta.nlink()
+            };
+            #[cfg(windows)]
+            let link_count = {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+                };
+                let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+                // SAFETY: the file handle and the writable output structure are live.
+                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) }
+                    == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: the API succeeded and initialized the handle information.
+                unsafe { info.assume_init() }.nNumberOfLinks
+            };
+            if link_count != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("cached image {} must have one hard link", target.display()),
+                ));
+            }
+            #[cfg(unix)]
             let executable = {
                 use std::os::unix::fs::PermissionsExt;
                 meta.permissions().mode() & 0o100 != 0
@@ -1574,7 +1601,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_refuses_an_existing_nonregular_target() {
+    fn cache_refuses_existing_directories_and_links() {
         let root = std::env::temp_dir().join(format!(
             "fastexec-cache-nonregular-{}",
             crate::id::random_chars(12).unwrap()
@@ -1592,6 +1619,15 @@ mod tests {
             assert!(ensure_cache_image(&link, "unused", source).is_err());
             assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         }
+        let original = root.join("original");
+        let hardlink = root.join("hardlink");
+        let bytes = b"unchanged cache bytes";
+        std::fs::write(&original, bytes).unwrap();
+        std::fs::hard_link(&original, &hardlink).unwrap();
+        let err = ensure_cache_image(&hardlink, &digest(&[bytes]), source).unwrap_err();
+        assert!(err.to_string().contains("must have one hard link"), "{err}");
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        assert_eq!(std::fs::read(&hardlink).unwrap(), bytes);
         std::fs::remove_dir_all(root).unwrap();
     }
 
