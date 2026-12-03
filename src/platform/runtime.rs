@@ -945,14 +945,15 @@ impl Lock {
     }
 }
 
-/// The cached copy of the image a daemon is started from, named by its build. It is written once,
-/// to a temporary name and then renamed, so a half-written copy is never started.
+/// Verifies the cached daemon image for this build, replacing a missing or damaged copy
+/// atomically before returning it.
 pub fn cached_exe(root: &Path, build: &str, deadline: Instant) -> io::Result<PathBuf> {
     let dir = root.join("bin");
-    #[cfg(target_os = "freebsd")]
-    // Protect the cache even from an O_SEARCH handle retained for the outer runtime directory.
+    // The cache needs its own boundary against retained O_SEARCH handles on FreeBSD
+    // and lower-integrity processes on Windows.
+    #[cfg(any(windows, target_os = "freebsd"))]
     create_private(&dir)?;
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(windows, target_os = "freebsd")))]
     std::fs::create_dir_all(&dir)?;
     // One starter at a time touches the cache: publishing an image, marking it used, and sweeping
     // older ones must not interleave. The lock file stays, so every starter locks one inode.
@@ -970,32 +971,81 @@ pub fn cached_exe(root: &Path, build: &str, deadline: Instant) -> io::Result<Pat
         }
     };
     let target = dir.join(format!("{build}{}", std::env::consts::EXE_SUFFIX));
-    if !target.exists() {
-        let image = image_path()?;
-        let temp = dir.join(format!("{}.tmp", std::process::id()));
-        std::fs::copy(&image, &temp)?;
-        if build_id_of(&temp)? != build {
-            let _ = std::fs::remove_file(&temp);
-            return Err(io::Error::other(format!(
-                "{} is not build {build}",
-                image.display()
-            )));
-        }
-        if std::fs::rename(&temp, &target).is_err() {
-            let _ = std::fs::remove_file(&temp);
-            if !target.exists() {
-                return Err(io::Error::other(format!(
-                    "cannot place the cached image at {}",
-                    target.display()
-                )));
-            }
-        }
-    }
+    ensure_cache_image(&target, build, image_path)?;
     // The target is now the newest image in the cache, so another starter's cleanup leaves it.
     touch(&target)?;
     #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     sweep_cache(&dir, &target);
     Ok(target)
+}
+
+fn ensure_cache_image(
+    target: &Path,
+    build: &str,
+    image_path: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<()> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let is_reparse_point = {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse_point = false;
+            if !meta.is_file() || is_reparse_point {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("cached image {} is not a regular file", target.display()),
+                ));
+            }
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o100 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = true;
+            if executable && build_id_of(target)? == build {
+                return Ok(());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let image = image_path()?;
+    let mut source = std::fs::File::open(&image)?;
+    let temp = target.with_file_name(format!(".image-{}.tmp", crate::id::random_chars(24)?));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut staged = options.open(&temp)?;
+    let result = (|| {
+        io::copy(&mut source, &mut staged)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        drop(staged);
+        if build_id_of(&temp)? != build {
+            return Err(io::Error::other(format!(
+                "{} is not build {build}",
+                image.display()
+            )));
+        }
+        std::fs::rename(&temp, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Marks `path` as just used. A daemon may already have the image mapped, and a mapped image
@@ -1484,6 +1534,24 @@ mod tests {
             env.push(("FASTEXEC_NAMESPACE".into(), namespace.into()));
         }
         LaunchContext::new(std::env::temp_dir(), env)
+    }
+
+    #[test]
+    fn cache_does_not_publish_an_image_with_the_wrong_build() {
+        let root = std::env::temp_dir().join(format!(
+            "fastexec-cache-mismatch-{}",
+            crate::id::random_chars(12).unwrap()
+        ));
+        create_private_new(&root).unwrap();
+        let source = root.join("source");
+        let target = root.join("cached");
+        std::fs::write(&source, b"image from the other build").unwrap();
+        std::fs::write(&target, b"damaged cache").unwrap();
+        let build = digest(&[b"expected image"]);
+        assert!(ensure_cache_image(&target, &build, || Ok(source)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"damaged cache");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -605,6 +605,39 @@ fn a_start_caches_the_image_it_runs() {
 }
 
 #[test]
+fn a_start_repairs_a_corrupt_cached_image() {
+    let fixture = Fixture::new("corrupt-cache");
+    let dir = fixture.runtime.join("bin");
+    #[cfg(windows)]
+    std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    create_root(&dir);
+
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_fastexec"));
+    let build = sha256(&exe);
+    let cached = dir.join(format!("{build}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&cached, b"damaged cache").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let (code, _, err) = fixture.run(&["daemon", "start"]);
+    assert_eq!(code, 0, "start failed: {err}");
+    assert_eq!(
+        sha256(&cached),
+        build,
+        "the reconstructed image is not this build"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        2,
+        "staging file left behind"
+    );
+}
+
+#[test]
 fn a_daemon_of_another_build_refuses_to_serve() {
     let fixture = Fixture::new("build");
     let zeros = "0".repeat(64);
