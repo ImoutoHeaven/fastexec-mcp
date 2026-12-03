@@ -522,7 +522,7 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce,
         LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SYSTEM_MANDATORY_LABEL_ACE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
@@ -531,8 +531,7 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     };
 
     use windows_sys::Win32::System::SystemServices::{
-        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_MANDATORY_HIGH_RID,
-        SYSTEM_MANDATORY_LABEL_ACE_TYPE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
     };
 
     let file = std::fs::OpenOptions::new()
@@ -627,34 +626,54 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
             }
             // SAFETY: every ACE starts with an ACE_HEADER; the API returned it from a valid ACL.
             let header = unsafe { *ace.cast::<ACE_HEADER>() };
-            if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8
-                || header.AceFlags & (INHERIT_ONLY_ACE as u8) != 0
-            {
+            if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8 {
                 continue;
+            }
+            if has_high_label {
+                return Err(refuse("it has multiple Mandatory Integrity Labels"));
             }
             let label = ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
             // SAFETY: header.AceType is SYSTEM_MANDATORY_LABEL_ACE_TYPE; SidStart begins its SID.
-            let mask = unsafe { (*label).Mask };
-            if mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP == 0 {
-                continue;
+            let (mask, sid) = unsafe {
+                (
+                    (*label).Mask,
+                    std::ptr::addr_of_mut!((*label).SidStart).cast(),
+                )
+            };
+            if !private_windows_label(&sid_text(sid)?, header.AceFlags, mask) {
+                return Err(refuse(
+                    "its Mandatory Integrity Label does not protect the directory and its children",
+                ));
             }
-            // SAFETY: this is a SYSTEM_MANDATORY_LABEL_ACE; SidStart begins its trailing SID.
-            let sid = unsafe { std::ptr::addr_of_mut!((*label).SidStart).cast() };
-            let sid = sid_text(sid)?;
-            if let Some(rid) = sid
-                .strip_prefix("S-1-16-")
-                .and_then(|value| value.parse::<u32>().ok())
-                && rid >= SECURITY_MANDATORY_HIGH_RID as u32
-            {
-                has_high_label = true;
-                break;
-            }
+            has_high_label = true;
         }
         if !has_high_label {
             return Err(refuse("it lacks a High Mandatory Integrity Label"));
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn private_windows_label(sid: &str, flags: u8, policy: u32) -> bool {
+    use windows_sys::Win32::Security::{
+        CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        SECURITY_MANDATORY_HIGH_RID, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+        SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    };
+
+    let inherited_by_children = (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) as u8;
+    let ineffective = (INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE) as u8;
+    let required = SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+    flags & inherited_by_children == inherited_by_children
+        && flags & ineffective == 0
+        && policy & required == required
+        && sid
+            .strip_prefix("S-1-16-")
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|rid| rid >= SECURITY_MANDATORY_HIGH_RID as u32)
 }
 
 /// Checks that what is at `dir` is a real directory this user owns with mode 0700.
@@ -1636,6 +1655,50 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn mandatory_label_must_protect_the_directory_and_its_descendants() {
+        use windows_sys::Win32::Security::{
+            CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE,
+        };
+        use windows_sys::Win32::System::SystemServices::{
+            SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+        };
+
+        let children = (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) as u8;
+        let read = SYSTEM_MANDATORY_LABEL_NO_READ_UP;
+        let write = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+        let high = "S-1-16-12288";
+        assert!(private_windows_label(high, children, read | write));
+        assert!(!private_windows_label(
+            "S-1-16-8192",
+            children,
+            read | write
+        ));
+        assert!(!private_windows_label(high, children, read));
+        assert!(!private_windows_label(high, children, write));
+        assert!(!private_windows_label(
+            high,
+            CONTAINER_INHERIT_ACE as u8,
+            read | write
+        ));
+        assert!(!private_windows_label(
+            high,
+            OBJECT_INHERIT_ACE as u8,
+            read | write
+        ));
+        assert!(!private_windows_label(
+            high,
+            children | INHERIT_ONLY_ACE as u8,
+            read | write
+        ));
+        assert!(!private_windows_label(
+            high,
+            children | NO_PROPAGATE_INHERIT_ACE as u8,
+            read | write
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn elevated_windows_runtime_directory_requires_high_mandatory_label() {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
@@ -1654,6 +1717,10 @@ mod tests {
             create_private(&with_label).is_ok(),
             "an elevated private directory with a High Mandatory Integrity Label is accepted"
         );
+        let inherited = with_label.join("child");
+        std::fs::create_dir(&inherited).unwrap();
+        create_private_windows_check(&inherited).unwrap();
+        std::fs::remove_dir(&inherited).unwrap();
         std::fs::remove_dir(&with_label).unwrap();
 
         let without_label = std::env::temp_dir().join(format!("fastexec-no-label-{tag}"));

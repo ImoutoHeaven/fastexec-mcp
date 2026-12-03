@@ -32,6 +32,8 @@ pub struct Listener {
     #[cfg(windows)]
     attributes: SecurityAttributes,
     #[cfg(windows)]
+    identity: ProcessIdentity,
+    #[cfg(windows)]
     current: Conn,
     #[cfg(unix)]
     inner: tokio::net::UnixListener,
@@ -43,9 +45,11 @@ impl Listener {
     pub fn bind(name: &OsStr) -> io::Result<Listener> {
         #[cfg(windows)]
         {
-            let attributes = SecurityAttributes::owner_only(false, is_elevated()?)?;
-            // Only the first instance creates the name, so a second listener on a live name
-            // fails instead of joining it.
+            let identity = ProcessIdentity::current()?;
+            let attributes = SecurityAttributes::build(&identity.sid, false, identity.elevated)?;
+            // A second listener cannot join this name.
+            // shortcut: names are public and can be occupied before bind; a private rendezvous
+            // would require a change to endpoint discovery.
             let options = server_options(true);
             let current = attributes.with_raw(|raw| {
                 // SAFETY: `raw` points at valid attributes for the length of this call.
@@ -54,6 +58,7 @@ impl Listener {
             Ok(Listener {
                 name: name.to_os_string(),
                 attributes,
+                identity,
                 current,
             })
         }
@@ -69,6 +74,9 @@ impl Listener {
     pub async fn accept(&mut self) -> io::Result<Conn> {
         #[cfg(windows)]
         {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
             self.current.connect().await?;
             // The next instance exists before the accepted one is handed out: a client that
             // connects the moment this returns finds a pipe to open rather than a busy name.
@@ -77,7 +85,10 @@ impl Listener {
                 // SAFETY: `raw` points at valid attributes for the length of this call.
                 unsafe { options.create_with_security_attributes_raw(&self.name, raw) }
             })?;
-            Ok(std::mem::replace(&mut self.current, next))
+            let conn = std::mem::replace(&mut self.current, next);
+            self.identity
+                .verify_peer(conn.as_raw_handle(), GetNamedPipeClientProcessId)?;
+            Ok(conn)
         }
         #[cfg(unix)]
         {
@@ -91,9 +102,11 @@ impl Listener {
 pub async fn connect(name: &OsStr) -> io::Result<Client> {
     #[cfg(windows)]
     {
+        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
-        let elevated = is_elevated()?;
+        let identity = ProcessIdentity::current()?;
         let deadline = std::time::Instant::now() + CONNECT_WAIT;
         let client = loop {
             let mut options = tokio::net::windows::named_pipe::ClientOptions::new();
@@ -111,9 +124,7 @@ pub async fn connect(name: &OsStr) -> io::Result<Client> {
                 Err(error) => return Err(error),
             }
         };
-        if elevated {
-            verify_elevated_peer(&client)?;
-        }
+        identity.verify_peer(client.as_raw_handle(), GetNamedPipeServerProcessId)?;
         Ok(client)
     }
     #[cfg(unix)]
@@ -149,11 +160,15 @@ impl SecurityAttributes {
     /// needs and a pipe does not. `high_integrity` attaches a High Mandatory Integrity Label so
     /// non-elevated processes of the same user cannot connect to or write into elevated objects.
     pub(crate) fn owner_only(inherit: bool, high_integrity: bool) -> io::Result<Self> {
+        Self::build(&user_sid()?, inherit, high_integrity)
+    }
+
+    fn build(sid: &str, inherit: bool, high_integrity: bool) -> io::Result<Self> {
         let ace = if inherit { "OICI" } else { "" };
         let sddl = if high_integrity {
-            format!("D:P(A;{ace};GA;;;{})S:(ML;{ace};NWNR;;;HI)", user_sid()?)
+            format!("D:P(A;{ace};GA;;;{sid})S:(ML;{ace};NWNR;;;HI)")
         } else {
-            format!("D:P(A;{ace};GA;;;{})", user_sid()?)
+            format!("D:P(A;{ace};GA;;;{sid})")
         };
         let wide = wide(&sddl);
         let mut descriptor = std::ptr::null_mut();
@@ -267,47 +282,82 @@ fn token_is_elevated(token: windows_sys::Win32::Foundation::HANDLE) -> io::Resul
 }
 
 #[cfg(windows)]
-fn verify_elevated_peer(client: &Client) -> io::Result<()> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+#[derive(PartialEq, Eq)]
+struct ProcessIdentity {
+    sid: String,
+    elevated: bool,
+}
 
-    let mut pid = 0u32;
-    // SAFETY: `client` owns a live named pipe handle and `pid` is a writable u32.
-    let got = unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) };
-    if got == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "cannot verify pipe server identity: {}",
-                io::Error::last_os_error()
-            ),
-        ));
+#[cfg(windows)]
+impl ProcessIdentity {
+    fn current() -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+        with_process_token(unsafe { GetCurrentProcess() }, Self::from_token)
     }
-    // SAFETY: `pid` is the pipe server's process ID; the opened handle is wrapped below.
-    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if raw_proc.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "cannot open pipe server process {pid}: {}",
-                io::Error::last_os_error()
-            ),
-        ));
+
+    fn from_token(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Self> {
+        Ok(Self {
+            sid: token_user_sid(token)?,
+            elevated: token_is_elevated(token)?,
+        })
     }
-    // SAFETY: OpenProcess succeeded and returned an owned non-null kernel handle.
-    let proc_handle = unsafe { OwnedHandle::from_raw_handle(raw_proc) };
-    let elevated = with_process_token(proc_handle.as_raw_handle(), token_is_elevated);
-    match elevated {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing connection to non-elevated daemon from elevated client",
-        )),
-        Err(error) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("cannot verify pipe server elevation: {error}"),
-        )),
+
+    // This checks the reported process's primary token. Pipe ACLs and mandatory labels still
+    // enforce access to the pipe itself; a numeric PID is not a borrowed kernel process handle.
+    fn verify_peer(
+        &self,
+        pipe: windows_sys::Win32::Foundation::HANDLE,
+        process_id: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HANDLE,
+            *mut u32,
+        ) -> windows_sys::core::BOOL,
+    ) -> io::Result<()> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        };
+
+        let denied = |message: String| io::Error::new(io::ErrorKind::PermissionDenied, message);
+        let mut pid = 0;
+        // SAFETY: the caller owns a live pipe handle and pid is writable.
+        if unsafe { process_id(pipe, &mut pid) } == 0 {
+            return Err(denied(format!(
+                "cannot query pipe peer process: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: OpenProcess takes a numeric PID; the returned handle is wrapped below.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            return Err(denied(format!(
+                "cannot open pipe peer process {pid}: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: OpenProcess succeeded and returned an owned non-null kernel handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let peer = with_process_token(process.as_raw_handle(), Self::from_token)
+            .map_err(|error| denied(format!("cannot query pipe peer token: {error}")))?;
+        // SAFETY: process is live as a handle and was opened with PROCESS_SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+            return Err(denied("cannot verify pipe peer process is running".into()));
+        }
+        if peer != *self {
+            return Err(denied(
+                "pipe peer has a different account or elevation".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
