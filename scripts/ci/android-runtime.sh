@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-guest=$(adb shell mktemp -d /data/local/tmp/fastexec.XXXXXXXX)
+guest=$(adb shell -T 'test "$(id -u)" = 2000 && umask 077 && mktemp -d /data/local/tmp/fastexec.XXXXXXXX' | tr -d '\r')
 [[ "$guest" =~ ^/data/local/tmp/fastexec\.[A-Za-z0-9]+$ ]]
 trap 'adb shell rm -rf "$guest"' EXIT
 
 adb push "$1" "$guest/fastexec"
 adb push "$2" "$guest/runtime-tests"
-adb shell "FASTEXEC_TEST_DIR='$guest' sh -s" <<'ANDROID'
+adb shell -T "FASTEXEC_TEST_DIR='$guest' sh -s" <<'ANDROID'
 set -eu
 test "$(id -u)" = 2000
 test "$(getprop ro.build.version.sdk)" = 35
@@ -31,6 +31,7 @@ cleanup() {
         find "$XDG_RUNTIME_DIR" -name daemon.log -exec cat {} \; || true
     fi
     ./fastexec daemon stop >/dev/null 2>&1 || true
+    exit "$result"
 }
 trap cleanup EXIT
 ./fastexec daemon status | grep -F 'No fastexec daemon'
