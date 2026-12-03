@@ -984,8 +984,24 @@ fn ensure_cache_image(
     build: &str,
     image_path: impl FnOnce() -> io::Result<PathBuf>,
 ) -> io::Result<()> {
-    match std::fs::symlink_metadata(target) {
-        Ok(meta) => {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    match options.open(target) {
+        Ok(file) => {
+            let meta = file.metadata()?;
             #[cfg(windows)]
             let is_reparse_point = {
                 use std::os::windows::fs::MetadataExt;
@@ -1007,7 +1023,7 @@ fn ensure_cache_image(
             };
             #[cfg(not(unix))]
             let executable = true;
-            if executable && build_id_of(target)? == build {
+            if executable && build_id_from(file)? == build {
                 return Ok(());
             }
         }
@@ -1071,7 +1087,10 @@ fn touch(path: &Path) -> io::Result<()> {
 }
 
 fn build_id_of(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    build_id_from(std::fs::File::open(path)?)
+}
+
+fn build_id_from(mut file: std::fs::File) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; HASH_CHUNK];
     loop {
@@ -1551,6 +1570,28 @@ mod tests {
         assert!(ensure_cache_image(&target, &build, || Ok(source)).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"damaged cache");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_refuses_an_existing_nonregular_target() {
+        let root = std::env::temp_dir().join(format!(
+            "fastexec-cache-nonregular-{}",
+            crate::id::random_chars(12).unwrap()
+        ));
+        create_private_new(&root).unwrap();
+        let target = root.join("cached");
+        std::fs::create_dir(&target).unwrap();
+        let source = || panic!("a nonregular target must fail before staging");
+        assert!(ensure_cache_image(&target, "unused", source).is_err());
+        assert!(target.is_dir());
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(ensure_cache_image(&link, "unused", source).is_err());
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
