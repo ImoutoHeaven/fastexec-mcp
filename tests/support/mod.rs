@@ -6,6 +6,14 @@ mod private_runtime;
 #[allow(unused_imports)]
 pub use private_runtime::create_private_runtime;
 
+#[cfg(unix)]
+#[allow(dead_code)]
+pub const TEST_SH: &str = if cfg!(target_os = "android") {
+    "/system/bin/sh"
+} else {
+    "/bin/sh"
+};
+
 /// Removes inherited `FASTEXEC_*` variables except `FASTEXEC_BASH` so host settings do not leak
 /// into test child processes.
 pub fn scrub_fastexec_env(cmd: &mut std::process::Command) {
@@ -203,7 +211,7 @@ pub mod freebsd {
             std::fs::canonicalize(image(std::process::id()).unwrap()).unwrap(),
             std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
         );
-        let mut child = std::process::Command::new("/bin/sh")
+        let mut child = std::process::Command::new(super::TEST_SH)
             .args(["-c", "exec sleep 60"])
             .spawn()
             .unwrap();

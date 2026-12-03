@@ -266,3 +266,32 @@ jobs:
             ci-*.log
             ci-freebsd-exit-code.txt
           if-no-files-found: ignore
+
+  android:
+    name: check (android-arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install libclang-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+
+      - name: clippy and test build (aarch64-linux-android)
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_aarch64_linux_android="$toolchain/bin/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/bin/aarch64-linux-android29-clang"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android29 --sysroot=$toolchain/sysroot"
+          cargo clippy --locked --all-targets --target aarch64-linux-android -- -D warnings
+          cargo test --locked --no-run --target aarch64-linux-android

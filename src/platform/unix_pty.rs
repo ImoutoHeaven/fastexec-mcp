@@ -4,6 +4,10 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 
+// Linux generic UAPI `_IO('T', 0x41)`, absent from `libc`'s Android bindings.
+#[cfg(target_os = "android")]
+const TIOCGPTPEER: libc::c_int = 0x5441;
+
 /// A matched PTY pair at the requested size, safe from a concurrent fork and exec.
 pub(crate) fn open(cols: u16, rows: u16) -> io::Result<(File, File)> {
     open_observed(cols, rows, |_| {})
@@ -54,45 +58,33 @@ pub(crate) fn open_observed(
         // SAFETY: the successful ioctl returned this descriptor, owned only here.
         unsafe { File::from_raw_fd(slave) }
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "android")]
     let slave = {
-        use std::ffi::{CStr, OsStr};
-        use std::fs::OpenOptions;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        #[cfg(target_os = "macos")]
-        let mut name = [0u8; 128]; // TIOCPTYGNAME encodes a 128-byte output buffer.
-        #[cfg(not(target_os = "macos"))]
-        let mut name = [0u8; libc::PATH_MAX as usize];
-        // SAFETY: name is writable for the native API's output, and master remains open.
-        #[cfg(target_os = "macos")]
-        let named = unsafe {
+        // SAFETY: master is a live PTY; the ioctl returns a new descriptor with these open flags.
+        let slave = unsafe {
             libc::ioctl(
                 master.as_raw_fd(),
-                libc::TIOCPTYGNAME as _,
-                name.as_mut_ptr(),
+                TIOCGPTPEER,
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
             )
         };
-        #[cfg(not(target_os = "macos"))]
-        let named =
-            unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) };
-        if named != 0 {
-            // The native APIs use -1 with errno; also accept a POSIX error number.
-            return Err(if named == -1 {
-                io::Error::last_os_error()
+        if slave != -1 {
+            // SAFETY: the successful ioctl returned this descriptor, owned only here.
+            unsafe { File::from_raw_fd(slave) }
+        } else {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTTY | libc::EINVAL | libc::EACCES)
+            ) {
+                open_slave_by_name(master.as_raw_fd())?
             } else {
-                io::Error::from_raw_os_error(named)
-            });
+                return Err(error);
+            }
         }
-        let name = CStr::from_bytes_until_nul(&name)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
-            .open(OsStr::from_bytes(name.to_bytes()))?
     };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let slave = open_slave_by_name(master.as_raw_fd())?;
     allocated(slave.as_raw_fd());
     let size = libc::winsize {
         ws_row: rows,
@@ -105,6 +97,39 @@ pub(crate) fn open_observed(
         return Err(io::Error::last_os_error());
     }
     Ok((master, slave))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_slave_by_name(master: RawFd) -> io::Result<File> {
+    use std::ffi::{CStr, OsStr};
+    use std::fs::OpenOptions;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(target_os = "macos")]
+    let mut name = [0u8; 128]; // TIOCPTYGNAME encodes a 128-byte output buffer.
+    #[cfg(not(target_os = "macos"))]
+    let mut name = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: name is writable for the native API's output, and master remains open.
+    #[cfg(target_os = "macos")]
+    let named = unsafe { libc::ioctl(master, libc::TIOCPTYGNAME as _, name.as_mut_ptr()) };
+    #[cfg(not(target_os = "macos"))]
+    let named = unsafe { libc::ptsname_r(master, name.as_mut_ptr().cast(), name.len()) };
+    if named != 0 {
+        // The native APIs use -1 with errno; also accept a POSIX error number.
+        return Err(if named == -1 {
+            io::Error::last_os_error()
+        } else {
+            io::Error::from_raw_os_error(named)
+        });
+    }
+    let name = CStr::from_bytes_until_nul(&name)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(OsStr::from_bytes(name.to_bytes()))
 }
 
 /// Darwin can return EREDRIVEOPEN when /dev/ptmx allocation races another opener.

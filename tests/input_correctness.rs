@@ -236,7 +236,7 @@ fn windows_resize_input_risk_stays_explicit_for_short_keys_and_later_input() {
     assert_ne!(ended["isError"], true, "{ended}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn canonical_input_keys_and_cross_poll_lines_always_report_the_risk() {
     let mut server = Server::start();
@@ -293,7 +293,7 @@ fn canonical_input_keys_and_cross_poll_lines_always_report_the_risk() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn noncanonical_pty_delivers_a_full_keys_burst_without_a_canonical_warning() {
     let mut server = Server::start();
@@ -316,7 +316,7 @@ fn noncanonical_pty_delivers_a_full_keys_burst_without_a_canonical_warning() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_blocked_writer_reports_uncertain_delivery_and_warns_against_retry() {
     let mut server = Server::start();

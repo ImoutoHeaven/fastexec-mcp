@@ -120,7 +120,7 @@ fn concurrent_pty_allocations_keep_each_master_with_its_slave() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod inheritance {
     use super::*;
     use std::fs::File;

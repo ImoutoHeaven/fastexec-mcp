@@ -46,7 +46,7 @@ pub const START_WAIT: Duration = Duration::from_secs(10);
 /// How often a waiting start looks again.
 const POLL: Duration = Duration::from_millis(50);
 /// A cached image older than this, and not the one in use, is swept.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
 const CACHE_AGE: Duration = Duration::from_secs(60);
 /// How many bytes of the image are hashed at a time.
 const HASH_CHUNK: usize = 1 << 20;
@@ -71,12 +71,12 @@ pub struct Paths {
     pub endpoint: OsString,
 }
 
-/// The running image's path: the kernel's own view of it on Linux, so a replaced file on disk
-/// does not change what is hashed.
+/// The running image's path: the kernel's own view of it on Linux/Android, so a replaced file on
+/// disk does not change what is hashed.
 pub fn image_path() -> io::Result<PathBuf> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     return Ok(PathBuf::from("/proc/self/exe"));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     std::env::current_exe()
 }
 
@@ -164,12 +164,22 @@ fn test_root() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(any(windows, test))]
+fn platform_root_for(local: &std::ffi::OsStr, elevated: bool) -> PathBuf {
+    let name = if elevated {
+        "fastexec-elevated"
+    } else {
+        "fastexec"
+    };
+    PathBuf::from(local).join(name)
+}
+
 #[cfg(windows)]
 fn platform_root() -> io::Result<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
         io::Error::other("LOCALAPPDATA is not set, so there is no runtime directory to use")
     })?;
-    Ok(PathBuf::from(local).join("fastexec"))
+    Ok(platform_root_for(&local, transport::is_elevated()?))
 }
 
 #[cfg(unix)]
@@ -456,7 +466,8 @@ fn create_private_directory(dir: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let attributes = crate::transport::SecurityAttributes::owner_only(true)?;
+    let attributes =
+        crate::transport::SecurityAttributes::owner_only(true, transport::is_elevated()?)?;
     let created = attributes.with_raw(|raw| {
         // SAFETY: the path is terminated and the attributes live throughout CreateDirectoryW.
         unsafe {
@@ -515,8 +526,8 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce,
-        OWNER_SECURITY_INFORMATION,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
+        LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SYSTEM_MANDATORY_LABEL_ACE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -524,7 +535,8 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     };
 
     use windows_sys::Win32::System::SystemServices::{
-        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_MANDATORY_HIGH_RID,
+        SYSTEM_MANDATORY_LABEL_ACE_TYPE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
     };
 
     let file = std::fs::OpenOptions::new()
@@ -541,20 +553,30 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(refuse("the leaf is not a real directory"));
     }
+    let elevated = transport::is_elevated()?;
+    let mut info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    if elevated {
+        info |= LABEL_SECURITY_INFORMATION;
+    }
     let mut owner = std::ptr::null_mut();
     let mut dacl = std::ptr::null_mut();
+    let mut sacl = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: file owns the handle; output pointers are initialized by GetSecurityInfo, whose
-    // returned allocation keeps both the owner SID and every ACE alive until it is freed.
+    // returned allocation keeps the owner SID, DACL, and SACL alive until it is freed.
     let status = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            info,
             &mut owner,
             std::ptr::null_mut(),
             &mut dacl,
-            std::ptr::null_mut(),
+            if elevated {
+                &mut sacl
+            } else {
+                std::ptr::null_mut()
+            },
             &mut descriptor,
         )
     };
@@ -592,6 +614,48 @@ pub(crate) fn create_private_windows_check(dir: &Path) -> io::Result<()> {
         let sid = sid_text(sid)?;
         if !privileged(&sid) && !matches!(sid.as_str(), "S-1-3-0" | "S-1-3-4") {
             return Err(refuse("its DACL grants access to another user"));
+        }
+    }
+    if elevated {
+        if sacl.is_null() {
+            return Err(refuse("it lacks a High Mandatory Integrity Label"));
+        }
+        // SAFETY: GetSecurityInfo returned an initialized SACL in the still-live descriptor.
+        let sacl_count = unsafe { (*sacl).AceCount };
+        let mut has_high_label = false;
+        for index in 0..sacl_count {
+            let mut ace = std::ptr::null_mut();
+            // SAFETY: index is within AceCount and ace is a writable pointer.
+            if unsafe { GetAce(sacl, u32::from(index), &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: every ACE starts with an ACE_HEADER; the API returned it from a valid ACL.
+            let header = unsafe { *ace.cast::<ACE_HEADER>() };
+            if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8
+                || header.AceFlags & (INHERIT_ONLY_ACE as u8) != 0
+            {
+                continue;
+            }
+            let label = ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
+            // SAFETY: header.AceType is SYSTEM_MANDATORY_LABEL_ACE_TYPE; SidStart begins its SID.
+            let mask = unsafe { (*label).Mask };
+            if mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP == 0 {
+                continue;
+            }
+            // SAFETY: this is a SYSTEM_MANDATORY_LABEL_ACE; SidStart begins its trailing SID.
+            let sid = unsafe { std::ptr::addr_of_mut!((*label).SidStart).cast() };
+            let sid = sid_text(sid)?;
+            if let Some(rid) = sid
+                .strip_prefix("S-1-16-")
+                .and_then(|value| value.parse::<u32>().ok())
+                && rid >= SECURITY_MANDATORY_HIGH_RID as u32
+            {
+                has_high_label = true;
+                break;
+            }
+        }
+        if !has_high_label {
+            return Err(refuse("it lacks a High Mandatory Integrity Label"));
         }
     }
     Ok(())
@@ -633,16 +697,59 @@ pub fn paths(namespace: &str) -> io::Result<Paths> {
     Ok(Paths { root, ns, endpoint })
 }
 
+#[cfg(any(windows, test))]
+fn endpoint_for(sid: &str, namespace: &str, elevated: bool) -> OsString {
+    let user = digest(&[sid.as_bytes()]);
+    if elevated {
+        OsString::from(format!(r"\\.\pipe\fastexec-{}-e-{namespace}", &user[..16]))
+    } else {
+        OsString::from(format!(r"\\.\pipe\fastexec-{}-{namespace}", &user[..16]))
+    }
+}
+
 #[cfg(windows)]
 fn endpoint(_ns: &Path, namespace: &str) -> io::Result<OsString> {
     // The name carries this user's SID, so another user's daemon cannot be reached by guessing a
     // namespace: the pipe's DACL is the access rule, and the name keeps them apart.
     let sid = transport::user_sid()?;
-    let user = digest(&[sid.as_bytes()]);
-    Ok(OsString::from(format!(
-        r"\\.\pipe\fastexec-{}-{namespace}",
-        &user[..16]
-    )))
+    Ok(endpoint_for(&sid, namespace, transport::is_elevated()?))
+}
+
+#[cfg(unix)]
+fn short_endpoint_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        std::env::temp_dir().join(format!("fastexec-{}", user_id()))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Path::new("/tmp").join(format!("fastexec-{}", user_id()))
+    }
+}
+
+#[cfg(unix)]
+fn short_endpoint(dir: &Path, namespace: &str) -> io::Result<OsString> {
+    #[cfg(target_os = "freebsd")]
+    let candidate = dir.join(namespace).join("sock");
+    #[cfg(not(target_os = "freebsd"))]
+    let candidate = dir.join(format!("{namespace}.sock"));
+    if candidate.as_os_str().len() > 100 {
+        return Err(io::Error::other(format!(
+            "fallback socket path {} exceeds the 100-byte Unix socket limit; set a shorter XDG_RUNTIME_DIR or TMPDIR",
+            candidate.display()
+        )));
+    }
+    create_private(dir)?;
+    #[cfg(target_os = "freebsd")]
+    {
+        // A retained O_SEARCH descriptor can bypass a directory's later permission changes.
+        // This second directory is created only after its parent's inherited ACLs are removed.
+        let private = dir.join(namespace);
+        create_private(&private)?;
+        Ok(private.join("sock").into_os_string())
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    Ok(candidate.into_os_string())
 }
 
 #[cfg(unix)]
@@ -653,20 +760,7 @@ fn endpoint(ns: &Path, namespace: &str) -> io::Result<OsString> {
     if path.as_os_str().len() <= 100 {
         return Ok(path.into_os_string());
     }
-    // The literal /tmp, not the temporary directory of the environment: this path exists to be
-    // short, and a long TMPDIR would defeat that.
-    let dir = std::path::Path::new("/tmp").join(format!("fastexec-{}", user_id()));
-    create_private(&dir)?;
-    #[cfg(target_os = "freebsd")]
-    {
-        // A retained O_SEARCH descriptor can bypass a directory's later permission changes.
-        // This second directory is created only after its parent's inherited ACLs are removed.
-        let private = dir.join(namespace);
-        create_private(&private)?;
-        Ok(private.join("sock").into_os_string())
-    }
-    #[cfg(not(target_os = "freebsd"))]
-    Ok(dir.join(format!("{namespace}.sock")).into_os_string())
+    short_endpoint(&short_endpoint_dir(), namespace)
 }
 
 /// A held file lock: dropping it releases the lock, and the file it holds is what keeps it.
@@ -738,7 +832,7 @@ pub fn cached_exe(root: &Path, build: &str, deadline: Instant) -> io::Result<Pat
     }
     // The target is now the newest image in the cache, so another starter's cleanup leaves it.
     touch(&target)?;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     sweep_cache(&dir, &target);
     Ok(target)
 }
@@ -782,7 +876,7 @@ fn build_id_of(path: &Path) -> io::Result<String> {
 /// Deletes images in `dir` that are not `keep` and are old enough that no starter can still be
 /// reading them. macOS keeps every image: there a daemon execs its task host by pathname
 /// (`current_exe`), so unlinking a running old image breaks its later task starts.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
 fn sweep_cache(dir: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -834,7 +928,7 @@ pub fn sweep(root: &Path, own_namespace: &str) {
         // so deleting the namespace's own entries would leave it behind.
         #[cfg(unix)]
         {
-            let fallback = std::path::Path::new("/tmp").join(format!("fastexec-{}", user_id()));
+            let fallback = short_endpoint_dir();
             #[cfg(target_os = "freebsd")]
             {
                 let private = fallback.join(name);
@@ -1449,6 +1543,110 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn windows_elevated_and_non_elevated_roots_and_endpoints_are_distinct() {
+        let local = std::ffi::OsStr::new(r"C:\Users\alice\AppData\Local");
+        let regular_root = platform_root_for(local, false);
+        let elevated_root = platform_root_for(local, true);
+        assert_eq!(regular_root, PathBuf::from(local).join("fastexec"));
+        assert_eq!(
+            elevated_root,
+            PathBuf::from(local).join("fastexec-elevated")
+        );
+        assert_ne!(regular_root, elevated_root);
+
+        let sid = "S-1-5-21-100-200-300-1001";
+        let ns = "0123456789abcdef";
+        let user_prefix = &digest(&[sid.as_bytes()])[..16];
+        let regular_pipe = endpoint_for(sid, ns, false);
+        let elevated_pipe = endpoint_for(sid, ns, true);
+        assert_eq!(
+            regular_pipe,
+            OsString::from(format!(r"\\.\pipe\fastexec-{user_prefix}-{ns}"))
+        );
+        assert_eq!(
+            elevated_pipe,
+            OsString::from(format!(r"\\.\pipe\fastexec-{user_prefix}-e-{ns}"))
+        );
+        assert_ne!(regular_pipe, elevated_pipe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlong_fallback_socket_path_errors_without_creating_an_orphan_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "fastexec-overlong-fallback-{}-{}",
+            std::process::id(),
+            crate::id::random_chars(8).unwrap()
+        ));
+        let overlong_dir = base.join("a".repeat(110));
+        assert!(!overlong_dir.exists());
+        let err = short_endpoint(&overlong_dir, "0123456789abcdef").unwrap_err();
+        assert!(
+            err.to_string().contains("100-byte"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !overlong_dir.exists(),
+            "an orphan directory was created at {}",
+            overlong_dir.display()
+        );
+        assert!(
+            !base.exists(),
+            "parent directory was created at {}",
+            base.display()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_windows_runtime_directory_requires_high_mandatory_label() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        if !transport::is_elevated().unwrap() {
+            return;
+        }
+        let tag = format!(
+            "{}-{}",
+            std::process::id(),
+            crate::id::random_chars(12).unwrap()
+        );
+        let with_label = std::env::temp_dir().join(format!("fastexec-high-label-{tag}"));
+        create_private_new(&with_label).unwrap();
+        assert!(
+            create_private(&with_label).is_ok(),
+            "an elevated private directory with a High Mandatory Integrity Label is accepted"
+        );
+        std::fs::remove_dir(&with_label).unwrap();
+
+        let without_label = std::env::temp_dir().join(format!("fastexec-no-label-{tag}"));
+        let wide: Vec<u16> = without_label.as_os_str().encode_wide().chain([0]).collect();
+        let attrs = transport::SecurityAttributes::owner_only(true, false).unwrap();
+        let created = attrs.with_raw(|raw| {
+            // SAFETY: `wide` is NUL-terminated and `raw` lives through CreateDirectoryW.
+            unsafe {
+                CreateDirectoryW(
+                    wide.as_ptr(),
+                    raw.cast::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                        .cast_const(),
+                )
+            }
+        });
+        assert_ne!(
+            created,
+            0,
+            "CreateDirectoryW failed: {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            create_private(&without_label).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "an elevated check must reject a directory without a High Mandatory Integrity Label"
+        );
+        std::fs::remove_dir(&without_label).unwrap();
     }
 
     #[test]

@@ -137,7 +137,7 @@ impl PtyControl {
                 ws_ypixel: 0,
             };
             // SAFETY: the descriptor is the task's own terminal master, and `size` is a winsize.
-            let set = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+            let set = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
             if set == -1 {
                 return Err(std::io::Error::last_os_error());
             }

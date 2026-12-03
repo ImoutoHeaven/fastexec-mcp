@@ -2040,19 +2040,25 @@ fn an_upload_larger_than_the_call_cap_arrives_whole() {
 }
 
 /// A descriptor the daemon can open as a regular file, for a write the disk refuses.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct MemoryFile(std::os::fd::OwnedFd);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl MemoryFile {
     /// A memory file, sealed against writes when `sealed`: metadata, opening, `set_len` and
     /// `seek` still work, and every write fails with `EPERM`.
     fn new(sealed: bool) -> MemoryFile {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::{AsRawFd, FromRawFd, RawFd};
         let name = std::ffi::CString::new("fastexec-transfer").unwrap();
-        let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING) };
+        let raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr(),
+                libc::MFD_ALLOW_SEALING,
+            )
+        };
         assert!(raw >= 0, "memfd_create failed");
-        let file = MemoryFile(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) });
+        let file = MemoryFile(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as RawFd) });
         if sealed {
             let added =
                 unsafe { libc::fcntl(file.0.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) };
@@ -2068,7 +2074,7 @@ impl MemoryFile {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_refused_disk_write_is_not_acknowledged_as_success() {
     let mut fixture = Fixture::bare("transfer-sealed").with_transfer("true");
@@ -2372,7 +2378,7 @@ fn http_a_long_tool_call_outlives_the_header_deadline() {
     assert!(text.contains("after-header-deadline"), "{result}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn disconnected_uploads_waiting_for_the_same_file_release_their_descriptors() {
     let mut fixture = Fixture::bare("transfer-cancelled-queue").with_transfer("true");

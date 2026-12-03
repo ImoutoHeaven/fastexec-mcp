@@ -43,7 +43,7 @@ impl Listener {
     pub fn bind(name: &OsStr) -> io::Result<Listener> {
         #[cfg(windows)]
         {
-            let attributes = SecurityAttributes::owner_only(false)?;
+            let attributes = SecurityAttributes::owner_only(false, is_elevated()?)?;
             // Only the first instance creates the name, so a second listener on a live name
             // fails instead of joining it.
             let options = server_options(true);
@@ -91,10 +91,15 @@ impl Listener {
 pub async fn connect(name: &OsStr) -> io::Result<Client> {
     #[cfg(windows)]
     {
+        use windows_sys::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+
+        let elevated = is_elevated()?;
         let deadline = std::time::Instant::now() + CONNECT_WAIT;
-        loop {
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(name) {
-                Ok(client) => return Ok(client),
+        let client = loop {
+            let mut options = tokio::net::windows::named_pipe::ClientOptions::new();
+            options.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS);
+            match options.open(name) {
+                Ok(client) => break client,
                 // Every instance is serving someone else: wait for one to come free.
                 Err(error)
                     if error.raw_os_error()
@@ -105,7 +110,11 @@ pub async fn connect(name: &OsStr) -> io::Result<Client> {
                 }
                 Err(error) => return Err(error),
             }
+        };
+        if elevated {
+            verify_elevated_peer(&client)?;
         }
+        Ok(client)
     }
     #[cfg(unix)]
     {
@@ -137,10 +146,15 @@ pub(crate) struct SecurityAttributes {
 #[cfg(windows)]
 impl SecurityAttributes {
     /// The owner-only descriptor. `inherit` also applies the ACE to children, which a directory
-    /// needs and a pipe does not.
-    pub(crate) fn owner_only(inherit: bool) -> io::Result<Self> {
+    /// needs and a pipe does not. `high_integrity` attaches a High Mandatory Integrity Label so
+    /// non-elevated processes of the same user cannot connect to or write into elevated objects.
+    pub(crate) fn owner_only(inherit: bool, high_integrity: bool) -> io::Result<Self> {
         let ace = if inherit { "OICI" } else { "" };
-        let sddl = format!("D:P(A;{ace};GA;;;{})", user_sid()?);
+        let sddl = if high_integrity {
+            format!("D:P(A;{ace};GA;;;{})S:(ML;{ace};NWNR;;;HI)", user_sid()?)
+        } else {
+            format!("D:P(A;{ace};GA;;;{})", user_sid()?)
+        };
         let wide = wide(&sddl);
         let mut descriptor = std::ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated, and the call writes the descriptor it allocates.
@@ -194,20 +208,107 @@ const SDDL_REVISION_1: u32 = 1;
 /// The current user's SID as `S-1-5-...`, which is what the pipe's DACL names.
 #[cfg(windows)]
 pub fn user_sid() -> io::Result<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: the call opens this process's token for query, and the handle is closed below.
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+    with_process_token(unsafe { GetCurrentProcess() }, token_user_sid)
+}
+
+/// Reports whether the current process token is UAC-elevated.
+#[cfg(windows)]
+pub fn is_elevated() -> io::Result<bool> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+    with_process_token(unsafe { GetCurrentProcess() }, token_is_elevated)
+}
+
+#[cfg(windows)]
+fn with_process_token<T>(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    f: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `process` is a valid process handle; the opened token handle is wrapped below.
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) };
     if opened == 0 {
         return Err(io::Error::last_os_error());
     }
-    let sid = token_user_sid(token);
-    // SAFETY: the handle came from OpenProcessToken and is closed once.
-    unsafe { CloseHandle(token) };
-    sid
+    // SAFETY: OpenProcessToken succeeded and returned an owned kernel handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+    f(token.as_raw_handle())
+}
+
+#[cfg(windows)]
+fn token_is_elevated(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<bool> {
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation};
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut needed = 0u32;
+    // SAFETY: `elevation` is a writable TOKEN_ELEVATION matching the passed byte size.
+    let filled = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            std::ptr::addr_of_mut!(elevation).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        )
+    };
+    if filled == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+#[cfg(windows)]
+fn verify_elevated_peer(client: &Client) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut pid = 0u32;
+    // SAFETY: `client` owns a live named pipe handle and `pid` is a writable u32.
+    let got = unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) };
+    if got == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cannot verify pipe server identity: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    // SAFETY: `pid` is the pipe server's process ID; the opened handle is wrapped below.
+    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw_proc.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cannot open pipe server process {pid}: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    // SAFETY: OpenProcess succeeded and returned an owned non-null kernel handle.
+    let proc_handle = unsafe { OwnedHandle::from_raw_handle(raw_proc) };
+    let elevated = with_process_token(proc_handle.as_raw_handle(), token_is_elevated);
+    match elevated {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing connection to non-elevated daemon from elevated client",
+        )),
+        Err(error) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("cannot verify pipe server elevation: {error}"),
+        )),
+    }
 }
 
 #[cfg(windows)]
@@ -241,16 +342,21 @@ fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<S
     // SAFETY: the call filled the buffer with a TOKEN_USER whose SID points inside it.
     let user: &TOKEN_USER = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
     let mut text: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `user.User.Sid` is a valid SID, and the string it returns is freed below.
+    // SAFETY: `user.User.Sid` is a valid SID, and the string it returns is freed on drop.
     let converted = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) };
     if converted == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `text` is a NUL-terminated string the call allocated.
-    let sid = unsafe { wide_to_string(text) };
-    // SAFETY: the string came from ConvertSidToStringSidW and is freed once.
-    unsafe { LocalFree(text as HLOCAL) };
-    Ok(sid)
+    struct LocalFreeGuard(*mut u16);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            // SAFETY: the string came from ConvertSidToStringSidW and is freed once.
+            unsafe { LocalFree(self.0 as HLOCAL) };
+        }
+    }
+    let _guard = LocalFreeGuard(text);
+    // SAFETY: `text` is a NUL-terminated string the call allocated and `_guard` keeps it live.
+    Ok(unsafe { wide_to_string(text) })
 }
 
 #[cfg(windows)]
@@ -408,5 +514,28 @@ mod tests {
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())),
             "{sid}"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn elevation_query_and_loopback_peer_verification_succeed() {
+        timeout(EXCHANGE_WAIT, async {
+            let elevated = is_elevated().unwrap();
+            let _attributes = SecurityAttributes::owner_only(false, elevated).unwrap();
+            let endpoint = Endpoint::new("elevation");
+            let mut listener = Listener::bind(endpoint.name()).unwrap();
+            let name = endpoint.name().to_owned();
+            let client = tokio::spawn(async move {
+                let mut stream = connect(&name).await.unwrap();
+                stream.write_all(b"ping").await.unwrap();
+            });
+            let mut server = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 4];
+            server.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"ping");
+            client.await.unwrap();
+        })
+        .await
+        .expect("elevation check and loopback connect completed");
     }
 }

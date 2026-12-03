@@ -4,7 +4,7 @@ use super::common::{
     wait_for_heartbeat,
 };
 use serde_json::{Value, json};
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use std::io::Write;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -27,8 +27,40 @@ fn wait_for_file(path: &std::path::Path) {
     }
 }
 
+#[cfg(unix)]
+fn system_bash() -> PathBuf {
+    if let Some(path) = std::env::var_os("FASTEXEC_BASH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return path;
+    }
+    if let Some(prefix) = std::env::var_os("PREFIX").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(prefix).join("bin").join("bash");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    for candidate in ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return path;
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("bash");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    panic!("system bash not found");
+}
+
 /// Readiness authorizes an immediate kill, so the host must have completed its only spawn.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_task_host_reports_readiness_after_its_command_exists() {
     use std::os::fd::AsRawFd;
@@ -42,7 +74,7 @@ fn a_task_host_reports_readiness_after_its_command_exists() {
         command
             .arg("--fastexec-task-host")
             .args(descriptors.iter().map(|fd| fd.to_string()))
-            .args(["/bin/sh", "-c", "exec sleep 300"])
+            .args([crate::support::TEST_SH, "-c", "exec sleep 300"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -358,7 +390,14 @@ fn bash_override_must_exit_successfully() {
     let dir = Scratch::new("fake-bash");
     std::fs::create_dir_all(&*dir).unwrap();
     let fake = dir.join("bash");
-    std::fs::write(&fake, "#!/bin/sh\necho 'GNU bash, version 5.2'\nexit 1\n").unwrap();
+    std::fs::write(
+        &fake,
+        format!(
+            "#!{}\necho 'GNU bash, version 5.2'\nexit 1\n",
+            crate::support::TEST_SH
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut server = Server::start_with(|command| {
         command.env("FASTEXEC_BASH", &fake);
@@ -1266,7 +1305,7 @@ fn waits_on_kept_processes_last_until_they_end_or_a_condition_holds() {
 
 /// A process the server may not signal, as one sudo runs as root, stays held and reported. The
 /// fixture needs root and a C compiler; CI requires both on Linux and FreeBSD.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[test]
 fn processes_the_server_may_not_kill_stay_held_and_reported() {
     use std::os::unix::ffi::OsStrExt;
@@ -2166,11 +2205,8 @@ fn bash_discovery_still_works_after_the_session_directory_is_removed() {
 #[cfg(unix)]
 #[test]
 fn bash_version_probes_end_background_children_on_success_error_and_timeout() {
-    let bash = if cfg!(target_os = "freebsd") {
-        "/usr/local/bin/bash"
-    } else {
-        "/bin/bash"
-    };
+    let bash = system_bash();
+    let sh = crate::support::TEST_SH;
     use std::os::unix::fs::PermissionsExt;
     for (name, finish, should_succeed) in [
         ("success", "exit 0", true),
@@ -2185,8 +2221,8 @@ fn bash_version_probes_end_background_children_on_success_error_and_timeout() {
         // A bounded heartbeat keeps stdout open after the version root exits. It is part of
         // the probe's tree even though no user-visible Task exists for a failed discovery.
         std::fs::write(&wrapper, format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n (for i in $(seq 300); do printf x >> '{}'; sleep 0.1; done) &\n while [ ! -s '{}' ]; do sleep 0.01; done\n printf 'GNU bash, version 5.2\\n'\n {finish}\nfi\nexec {bash} \"$@\"\n",
-            beat.display(), beat.display()
+            "#!{sh}\nif [ \"$1\" = --version ]; then\n (for i in $(seq 300); do printf x >> '{}'; sleep 0.1; done) &\n while [ ! -s '{}' ]; do sleep 0.01; done\n printf 'GNU bash, version 5.2\\n'\n {finish}\nfi\nexec '{}' \"$@\"\n",
+            beat.display(), beat.display(), bash.display()
         )).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut server = Server::start_with(|command| {
@@ -2209,22 +2245,19 @@ fn bash_version_probes_end_background_children_on_success_error_and_timeout() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[test]
 fn bash_version_probe_owns_a_child_that_detaches_its_session() {
-    let bash = if cfg!(target_os = "freebsd") {
-        "/usr/local/bin/bash"
-    } else {
-        "/bin/bash"
-    };
+    let bash = system_bash();
+    let sh = crate::support::TEST_SH;
     use std::os::unix::fs::PermissionsExt;
     let dir = Scratch::new("bash-probe-detached");
     std::fs::create_dir(&*dir).unwrap();
     let wrapper = dir.join("bash");
     let beat = dir.join("beat");
     std::fs::write(&wrapper, format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then\n perl -MPOSIX -e 'exit if fork; POSIX::setsid() or die \"setsid: $!\"; exec @ARGV' /bin/sh -c 'for i in $(seq 300); do printf x >> \"{}\"; sleep 0.1; done'\n while [ ! -s '{}' ]; do sleep 0.01; done\n printf 'GNU bash, version 5.2\\n'\n exit 0\nfi\nexec {bash} \"$@\"\n",
-        beat.display(), beat.display()
+        "#!{sh}\nif [ \"$1\" = --version ]; then\n perl -MPOSIX -e 'exit if fork; POSIX::setsid() or die \"setsid: $!\"; exec @ARGV' {sh} -c 'for i in $(seq 300); do printf x >> \"{}\"; sleep 0.1; done'\n while [ ! -s '{}' ]; do sleep 0.01; done\n printf 'GNU bash, version 5.2\\n'\n exit 0\nfi\nexec '{}' \"$@\"\n",
+        beat.display(), beat.display(), bash.display()
     )).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut server = Server::start_with(|command| {
@@ -2551,7 +2584,7 @@ fn pipe_start_stdin_defaults_to_eof_delivers_1mib_and_warns_on_early_close() {
     assert_eq!(parts.join("\n"), "first-line\nsecond-line");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn kill_waits_for_output_closure_and_reports_unconfirmed_capture() {
     let mut server = codemode_server();
@@ -2772,18 +2805,16 @@ fn p1_1_login_environment_snapshot_bash_cache_and_fallbacks() {
         let wrap_dir = Scratch::new("p1-1-bash-wrap");
         let wrap_sub = wrap_dir.join("sub");
         std::fs::create_dir_all(&wrap_sub).unwrap();
-        let real_bash = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .expect("system bash");
+        let real_bash = system_bash();
         let ver_count = wrap_dir.join("version_count");
         let wrapper = wrap_dir.join("bash-wrapper");
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then echo v >> '{}'; fi\nexec '{}' \"$@\"\n",
+                "#!{}\nif [ \"${{1:-}}\" = \"--version\" ]; then echo v >> '{}'; fi\nexec '{}' \"$@\"\n",
+                crate::support::TEST_SH,
                 ver_count.display(),
-                real_bash
+                real_bash.display()
             ),
         )
         .unwrap();

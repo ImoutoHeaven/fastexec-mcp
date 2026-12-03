@@ -120,7 +120,7 @@ impl DirFd {
         if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        if (u64::from(stat.st_mode) & u64::from(libc::S_IFMT)) != u64::from(libc::S_IFREG) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "skill resource is not a regular file",
@@ -233,11 +233,15 @@ impl DirFd {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(match stat.st_mode & libc::S_IFMT {
-            libc::S_IFREG => EntryKind::File,
-            libc::S_IFDIR => EntryKind::Directory,
-            libc::S_IFLNK => EntryKind::Link,
-            _ => EntryKind::Other,
+        let kind = u64::from(stat.st_mode) & u64::from(libc::S_IFMT);
+        Ok(if kind == u64::from(libc::S_IFREG) {
+            EntryKind::File
+        } else if kind == u64::from(libc::S_IFDIR) {
+            EntryKind::Directory
+        } else if kind == u64::from(libc::S_IFLNK) {
+            EntryKind::Link
+        } else {
+            EntryKind::Other
         })
     }
 }
@@ -264,11 +268,18 @@ fn segment_cstring(segment: &str) -> io::Result<std::ffi::CString> {
 
 #[cfg(unix)]
 fn clear_errno() {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location` returns a valid writable pointer to this thread's `errno`.
     unsafe {
         *libc::__errno_location() = 0;
     }
+    #[cfg(target_os = "android")]
+    // SAFETY: `__errno` returns a valid writable pointer to this thread's `errno`.
+    unsafe {
+        *libc::__errno() = 0;
+    }
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "ios"))]
+    // SAFETY: `__error` returns a valid writable pointer to this thread's `errno`.
     unsafe {
         *libc::__error() = 0;
     }

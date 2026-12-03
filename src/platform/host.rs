@@ -51,7 +51,7 @@ pub fn main(args: &[OsString]) -> ! {
     // The server waits for this word before it reports the task as started. A host that cannot
     // become the subreaper would silently leave daemonizing processes outside the tree, so it
     // fails the start instead of running bash.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let startup = match crate::platform::tree_linux::acquire() {
         Ok(()) => 0,
         Err(error) => {
@@ -70,7 +70,7 @@ pub fn main(args: &[OsString]) -> ! {
             std::ptr::null_mut(),
         )
     };
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     let startup = 0;
     if startup == -1 {
         let errno = std::io::Error::last_os_error()

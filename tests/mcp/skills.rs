@@ -312,12 +312,17 @@ fn skills_daemon_on_stdio_full_pipeline() {
     let dir = Scratch::new("skills-daemon-on");
     let skills_root = dir.join("skills");
     let runtime = dir.join("runtime");
-    std::fs::create_dir_all(&runtime).unwrap();
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
+    #[cfg(windows)]
+    crate::support::create_private_runtime(&runtime);
     create_sample_skills(&skills_root);
 
     let ns = format!("skills-on-{}", std::process::id());

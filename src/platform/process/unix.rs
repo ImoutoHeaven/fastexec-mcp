@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 impl Child {
     #[cfg(test)]
     pub(crate) fn failed_host_for_test() -> (Self, std::io::PipeReader) {
-        let host = Command::new("/bin/sh")
+        let host = Command::new(crate::platform::TEST_SH)
             .args(["-c", "exit 1"])
             .spawn()
             .unwrap();
@@ -146,11 +146,16 @@ impl Tree {
             {
                 crate::platform::tree_freebsd::members(self.host, budget).ok()
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 crate::platform::tree_linux::members(self.host, budget).ok()
             }
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "macos"
+            )))]
             {
                 let _ = budget;
                 Some(unix_members(self.host))
@@ -212,7 +217,7 @@ pub(super) fn spawn_host_args(
     #[cfg(not(target_os = "macos"))]
     let passed = vec![status_writer.as_raw_fd(), lifeline_reader.as_raw_fd()];
     // /proc/self/exe stays valid when the server's binary is replaced on disk.
-    let host = if cfg!(target_os = "linux") {
+    let host = if cfg!(any(target_os = "linux", target_os = "android")) {
         "/proc/self/exe".into()
     } else {
         std::env::current_exe()?
@@ -355,7 +360,7 @@ pub fn kill_tree(host: i32) -> std::io::Result<()> {
     ) {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     crate::platform::tree_linux::kill(host)?;
     // SAFETY: plain syscall; the group ID stays reserved while the unreaped host holds it.
     if unsafe { libc::kill(-host, libc::SIGKILL) } == -1 {
@@ -367,7 +372,12 @@ pub fn kill_tree(host: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 fn unix_members(_host: i32) -> Vec<Member> {
     Vec::new()
 }

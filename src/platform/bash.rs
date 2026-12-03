@@ -136,7 +136,24 @@ fn candidates(ctx: &LaunchContext) -> Vec<PathBuf> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "android", all(test, unix)))]
+fn android_candidates(ctx: &LaunchContext) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(prefix) = ctx.var("PREFIX")
+        && !prefix.is_empty()
+    {
+        out.push(PathBuf::from(prefix).join("bin").join("bash"));
+    }
+    out.extend(path_candidates("bash", ctx));
+    out
+}
+
+#[cfg(target_os = "android")]
+fn candidates(ctx: &LaunchContext) -> Vec<PathBuf> {
+    android_candidates(ctx)
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn candidates(ctx: &LaunchContext) -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from("/bin/bash"), PathBuf::from("/usr/bin/bash")];
     #[cfg(target_os = "freebsd")]
@@ -195,11 +212,60 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
+    fn android_candidates_prefer_prefix_bin_bash_and_skip_empty_prefix() {
+        let ctx = LaunchContext::new(
+            PathBuf::from("/"),
+            vec![
+                ("PREFIX".into(), "/custom/prefix".into()),
+                ("PATH".into(), "/opt/bin:/usr/local/bin".into()),
+            ],
+        );
+        assert_eq!(
+            android_candidates(&ctx),
+            vec![
+                PathBuf::from("/custom/prefix/bin/bash"),
+                PathBuf::from("/opt/bin/bash"),
+                PathBuf::from("/usr/local/bin/bash"),
+            ]
+        );
+
+        let empty_prefix = LaunchContext::new(
+            PathBuf::from("/"),
+            vec![
+                ("PREFIX".into(), "".into()),
+                ("PATH".into(), "/opt/bin".into()),
+            ],
+        );
+        assert_eq!(
+            android_candidates(&empty_prefix),
+            vec![PathBuf::from("/opt/bin/bash")]
+        );
+    }
+
+    #[test]
     fn path_discovery_tries_distinct_native_names_with_the_same_lossy_text() {
-        let real_bash = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
-            .into_iter()
+        let real_bash = std::env::var_os(OVERRIDE)
             .map(PathBuf::from)
-            .find(|path| path.is_file())
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                std::env::var_os("PREFIX")
+                    .filter(|prefix| !prefix.is_empty())
+                    .map(|prefix| PathBuf::from(prefix).join("bin").join("bash"))
+                    .filter(|path| path.is_file())
+            })
+            .or_else(|| {
+                ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|path| path.is_file())
+            })
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|dir| dir.join("bash"))
+                        .find(|path| path.is_file())
+                })
+            })
             .expect("system GNU Bash");
         let root = std::env::temp_dir().join(format!(
             "fastexec-bash-native-{}-{}",

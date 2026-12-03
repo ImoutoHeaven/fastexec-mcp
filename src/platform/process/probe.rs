@@ -62,11 +62,11 @@ fn fastexec_image_path() -> Result<OsString, String> {
     {
         return Ok(super::types::bash_path(&bin));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         Ok(format!("/proc/{}/exe", std::process::id()).into())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         std::env::current_exe()
             .map(|exe| super::types::bash_path(&exe))

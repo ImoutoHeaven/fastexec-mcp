@@ -106,6 +106,13 @@ fn parse(pid: i32, bytes: &[u8]) -> io::Result<Entry> {
     })
 }
 
+fn is_skippable_proc_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM)
+    )
+}
+
 fn entry(pid: i32) -> io::Result<Option<Entry>> {
     entry_reserved(pid, &mut MemberBudget::unlimited())
 }
@@ -118,7 +125,7 @@ fn entry_reserved(pid: i32, budget: &mut MemberBudget<'_>) -> io::Result<Option<
     }
     let mut file = match std::fs::File::open(format!("/proc/{pid}/stat")) {
         Ok(file) => file,
-        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+        Err(error) if is_skippable_proc_error(&error) => {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -128,8 +135,9 @@ fn entry_reserved(pid: i32, budget: &mut MemberBudget<'_>) -> io::Result<Option<
     loop {
         let count = match file.read(&mut chunk) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            // A process that exits between open() and read() makes proc_pid_stat return ESRCH.
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+            // A process that exits between open() and read() makes proc_pid_stat return ESRCH;
+            // hidepid, SELinux, or non-root Android can also deny /proc/<pid>/stat.
+            Err(error) if is_skippable_proc_error(&error) => {
                 return Ok(None);
             }
             other => other?,
@@ -288,6 +296,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skippable_proc_errors_accept_gone_and_denied_entries_only() {
+        for code in [libc::ENOENT, libc::ESRCH, libc::EACCES, libc::EPERM] {
+            assert!(is_skippable_proc_error(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::EIO, libc::EINVAL] {
+            assert!(!is_skippable_proc_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+    }
+
+    #[test]
     fn stat_names_may_contain_parentheses_and_non_utf8_bytes() {
         let mut stat = b"27 (a ) \xff name) S 4 5 6 ".to_vec();
         stat.extend_from_slice(format!("{}123 0", "0 ".repeat(15)).as_bytes());
@@ -322,13 +342,13 @@ mod tests {
 
     #[test]
     fn a_pidfd_for_a_reaped_process_cannot_signal_a_later_process() {
-        let mut first = std::process::Command::new("/bin/sh")
+        let mut first = std::process::Command::new(crate::platform::TEST_SH)
             .args(["-c", "exit 0"])
             .spawn()
             .unwrap();
         let pinned = Pinned::open(first.id() as i32).unwrap();
         first.wait().unwrap();
-        let mut second = std::process::Command::new("/bin/sh")
+        let mut second = std::process::Command::new(crate::platform::TEST_SH)
             .args(["-c", "exec sleep 30"])
             .spawn()
             .unwrap();

@@ -820,8 +820,9 @@ fn freebsd_realtime_group_signals_preserve_the_host_and_tree_cleanup() {
     for signal in [65, 126] {
         let (beat, beat_bash) = scratch(&format!("realtime-{signal}"));
         let mut server = Server::start();
+        let sh = crate::support::TEST_SH;
         let command = format!(
-            "trap ':' {signal}; perl -MPOSIX -e 'exit if fork; POSIX::setsid() or die; exec @ARGV' /bin/sh -c 'for i in $(seq 300); do printf x >> \"{beat_bash}\"; sleep 0.1; done'; while [ ! -s '{beat_bash}' ]; do sleep 0.01; done; kill -{signal} 0; printf 'survived\\n'"
+            "trap ':' {signal}; perl -MPOSIX -e 'exit if fork; POSIX::setsid() or die; exec @ARGV' {sh} -c 'for i in $(seq 300); do printf x >> \"{beat_bash}\"; sleep 0.1; done'; while [ ! -s '{beat_bash}' ]; do sleep 0.01; done; kill -{signal} 0; printf 'survived\\n'"
         );
         let text = server.ok(json!({
             "action": "start", "command": command, "waitMs": 10000,

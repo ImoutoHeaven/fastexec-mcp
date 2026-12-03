@@ -697,7 +697,8 @@ fn set_modified(path: &Path, when: std::time::SystemTime) {
 }
 
 /// A runtime path longer than a Unix socket path allows still starts a daemon, and a dead
-/// namespace's fallback socket is swept with the rest of its state.
+/// namespace's fallback socket is swept with the rest of its state. On Android, the fallback
+/// lives under `TMPDIR` and an overlong `TMPDIR` fails cleanly without creating an orphan dir.
 #[cfg(unix)]
 #[test]
 fn a_long_runtime_path_falls_back_to_a_short_socket() {
@@ -708,12 +709,22 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
     ));
     create_root(&runtime);
     let uid = unsafe { libc::geteuid() };
-    let short = PathBuf::from("/tmp").join(format!("fastexec-{uid}"));
-
-    // A long temporary directory of its own, so a fallback built from it could not fit in a
-    // socket path either: only the literal /tmp works.
-    let tmpdir = runtime.join("a-temporary-directory-that-is-also-very-long");
-    create_root(&tmpdir);
+    #[cfg(target_os = "android")]
+    let (short, tmpdir) = {
+        let short_tmp = std::env::temp_dir();
+        (short_tmp.join(format!("fastexec-{uid}")), short_tmp)
+    };
+    #[cfg(not(target_os = "android"))]
+    let (short, tmpdir) = {
+        // A long temporary directory of its own, so a fallback built from it could not fit in a
+        // socket path either: only the literal /tmp works.
+        let tmpdir = runtime.join("a-temporary-directory-that-is-also-very-long");
+        create_root(&tmpdir);
+        (
+            PathBuf::from("/tmp").join(format!("fastexec-{uid}")),
+            tmpdir,
+        )
+    };
     let mut probe = Fixture::sharing(&runtime, "longscope");
     probe.tmpdir = Some(tmpdir);
 
@@ -759,7 +770,7 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
     assert_eq!(code, 0, "start failed: {err}");
     let epoch = probe.epoch_of(&out);
     assert_eq!(epoch.len(), 8, "{out:?}");
-    // The daemon is reachable over the fallback socket, under the same long temporary directory.
+    // The daemon is reachable over the fallback socket under the configured temporary directory.
     let (code, status, err) = probe.run(&["daemon", "status"]);
     assert_eq!(code, 0, "status failed: {err}");
     assert_eq!(Fixture::field(&status, "epoch"), epoch, "{status}");
@@ -780,6 +791,28 @@ fn a_long_runtime_path_falls_back_to_a_short_socket() {
 
     let (code, _, err) = probe.run(&["daemon", "stop"]);
     assert_eq!(code, 0, "stop failed: {err}");
+
+    #[cfg(target_os = "android")]
+    {
+        // An overlong TMPDIR must fail cleanly without creating an orphan fallback directory.
+        let overlong_tmp = runtime.join("a-temporary-directory-that-is-also-very-long");
+        create_root(&overlong_tmp);
+        let expected_orphan = overlong_tmp.join(format!("fastexec-{uid}"));
+        let mut bad_probe = Fixture::sharing(&runtime, "longscope");
+        bad_probe.tmpdir = Some(overlong_tmp);
+        let (code, _, err) = bad_probe.run(&["daemon", "start"]);
+        assert_ne!(code, 0, "overlong TMPDIR unexpectedly succeeded");
+        assert!(
+            !err.is_empty(),
+            "overlong TMPDIR should explain the socket path length failure"
+        );
+        assert!(
+            !expected_orphan.exists(),
+            "overlong TMPDIR created an orphan fallback directory at {}",
+            expected_orphan.display()
+        );
+    }
+
     drop(probe);
     let _ = std::fs::remove_dir_all(&runtime);
 }
@@ -3521,6 +3554,9 @@ fn older_protocol_hello_is_rejected_by_current_daemon() {
         primary
     } else {
         let uid = std::fs::metadata(&ns_dir).unwrap().uid();
+        #[cfg(target_os = "android")]
+        let fallback = std::env::temp_dir().join(format!("fastexec-{uid}"));
+        #[cfg(not(target_os = "android"))]
         let fallback = PathBuf::from(format!("/tmp/fastexec-{uid}"));
         #[cfg(target_os = "freebsd")]
         {
@@ -3541,7 +3577,7 @@ fn older_protocol_hello_is_rejected_by_current_daemon() {
             "session": "0123456789abcdef0123456789",
             "connection": 1,
             "client_name": "proto5-test",
-            "cwd": "/tmp",
+            "cwd": std::env::temp_dir().to_string_lossy().into_owned(),
             "env": []
         }),
         json!({

@@ -2068,7 +2068,7 @@ fn privileged_save_preserves_owner_group_and_mode() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn set_test_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -2090,7 +2090,7 @@ fn set_test_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn test_xattr(path: &Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -2134,7 +2134,7 @@ fn test_acl() -> Vec<u8> {
     acl
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn save_xattrs_hold_both_name_lists_and_current_value() {
     use std::os::fd::AsRawFd;
@@ -3644,7 +3644,7 @@ fn windows_display_and_git_bash_drive_helpers_format_every_form() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn write_accepts_forty_symlinks_and_refuses_the_next() {
     use std::os::unix::fs::symlink;
@@ -4053,7 +4053,7 @@ fn native_path_arguments_preserve_non_utf8_bytes_until_released() {
 
 // The macOS CI filesystem rejects this name with EILSEQ before resolution.
 // Byte preservation there is covered above without requiring a creatable filename.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 #[test]
 fn canonical_and_link_outputs_keep_non_utf8_native_names() {
     use std::os::unix::ffi::OsStringExt;

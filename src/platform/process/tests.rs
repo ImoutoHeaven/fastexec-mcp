@@ -128,7 +128,7 @@ mod startup_tests {
 
     #[test]
     fn a_failed_startup_ends_commands_in_the_reserved_host_group() {
-        let mut command = Command::new("/bin/sh");
+        let mut command = Command::new(crate::platform::TEST_SH);
         command
             .args(["-c", "sleep 10 & printf 'started\\n'; kill -KILL $$"])
             .stdin(Stdio::null())
@@ -180,7 +180,7 @@ mod host_end_tests {
             ("exit 23", 23, false),
             ("kill -TERM $$", 143, false),
         ] {
-            let host = Command::new("/bin/sh")
+            let host = Command::new(crate::platform::TEST_SH)
                 .args(["-c", command])
                 .spawn()
                 .unwrap();

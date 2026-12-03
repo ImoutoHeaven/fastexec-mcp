@@ -1,4 +1,9 @@
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 use super::path::SaveBuffer;
 #[cfg(windows)]
 use super::path::save_memory_error;
@@ -702,7 +707,7 @@ pub(super) fn create_staging_file(path: &Path, private: bool) -> io::Result<File
         return OpenOptions::new().write(true).create_new(true).open(path);
     }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let attributes = crate::transport::SecurityAttributes::owner_only(false)?;
+    let attributes = crate::transport::SecurityAttributes::owner_only(false, false)?;
     let handle = attributes.with_raw(|raw| {
         // SAFETY: the path and owner-only descriptor live through the synchronous call.
         unsafe {
@@ -770,9 +775,23 @@ fn preserve_owner(file: &File, original: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Keeps ACLs and extended attributes on the Unix platforms supported by the server. Linux
-/// file capabilities are deliberately not restored: a content write normally clears them.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn skip_xattr(name: &[u8]) -> bool {
+    name.starts_with(b"security.") || name.starts_with(b"trusted.")
+}
+
+#[cfg(target_os = "macos")]
+fn skip_xattr(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"com.apple.provenance" | b"com.apple.macl" | b"com.apple.rootless"
+    )
+}
+
+/// Preserves user extended attributes and ACLs while skipping kernel/LSM/SIP-managed attributes
+/// (`security.*`/`trusted.*` on Linux/Android; `com.apple.provenance`/`com.apple.macl`/
+/// `com.apple.rootless` on macOS).
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) fn preserve_xattrs(
     original: &File,
     staged: &File,
@@ -782,7 +801,7 @@ pub(super) fn preserve_xattrs(
     use std::os::fd::AsRawFd;
     let (from, to) = (original.as_raw_fd(), staged.as_raw_fd());
     let list = |fd, buffer: *mut libc::c_char, size: usize| {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         // SAFETY: the caller supplies a writable buffer of size bytes, or null for a size query.
         unsafe {
             libc::flistxattr(fd, buffer, size)
@@ -832,7 +851,10 @@ pub(super) fn preserve_xattrs(
             continue;
         }
         let name = CStr::from_bytes_with_nul(name).map_err(io::Error::other)?;
-        #[cfg(target_os = "linux")]
+        if skip_xattr(name.to_bytes()) {
+            continue;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         // SAFETY: the descriptor is live and the attribute name is terminated.
         let removed = unsafe { libc::fremovexattr(to, name.as_ptr()) };
         #[cfg(target_os = "macos")]
@@ -844,12 +866,11 @@ pub(super) fn preserve_xattrs(
     }
     for name in names.data.split_inclusive(|&byte| byte == 0) {
         let name = CStr::from_bytes_with_nul(name).map_err(io::Error::other)?;
-        #[cfg(target_os = "linux")]
-        if name.to_bytes() == b"security.capability" {
+        if skip_xattr(name.to_bytes()) {
             continue;
         }
         let read = |buffer: *mut libc::c_void, size: usize| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             // SAFETY: name is terminated and buffer follows the same query/read contract above.
             unsafe {
                 libc::fgetxattr(from, name.as_ptr(), buffer, size)
@@ -874,7 +895,7 @@ pub(super) fn preserve_xattrs(
                 "an extended attribute changed while it was being copied",
             ));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         // SAFETY: the names and buffers remain valid for the synchronous call.
         let saved = unsafe {
             libc::fsetxattr(
@@ -1194,14 +1215,14 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
         if exists {
             return std::fs::rename(staged, target);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
             let source = CString::new(staged.as_os_str().as_bytes()).map_err(io::Error::other)?;
             let destination =
                 CString::new(target.as_os_str().as_bytes()).map_err(io::Error::other)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             // Use the kernel entry point: the static musl shipped by supported Rust toolchains
             // need not export the newer renameat2 C wrapper.
             // SAFETY: both paths are terminated; the arguments match Linux renameat2's ABI.
@@ -1350,7 +1371,7 @@ pub(super) fn save_target(
     if let Some(metadata) = &metadata {
         preserve_owner(file, metadata)?;
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     if let Some(original) = &original {
         preserve_xattrs(original, file, pool)?;
     }
@@ -1395,4 +1416,38 @@ pub(super) fn save_target(
     }
     drop(staged.file.take());
     publish(&staged.path, target, original.is_some())
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+mod tests {
+    use super::skip_xattr;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn skip_xattr_filters_kernel_and_overlay_namespaces() {
+        assert!(skip_xattr(b"security.capability"));
+        assert!(skip_xattr(b"security.selinux"));
+        assert!(skip_xattr(b"security.ima"));
+        assert!(skip_xattr(b"security.evm"));
+        assert!(skip_xattr(b"security.SMACK64"));
+        assert!(skip_xattr(b"security.apparmor"));
+        assert!(skip_xattr(b"trusted.overlay.opaque"));
+        assert!(!skip_xattr(b"user.fastexec"));
+        assert!(!skip_xattr(b"system.posix_acl_access"));
+        assert!(!skip_xattr(b"system.posix_acl_default"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn skip_xattr_filters_macos_sip_and_tcc_attributes() {
+        assert!(skip_xattr(b"com.apple.provenance"));
+        assert!(skip_xattr(b"com.apple.macl"));
+        assert!(skip_xattr(b"com.apple.rootless"));
+        assert!(!skip_xattr(b"com.apple.quarantine"));
+        assert!(!skip_xattr(b"com.apple.FinderInfo"));
+        assert!(!skip_xattr(b"user.fastexec"));
+    }
 }
