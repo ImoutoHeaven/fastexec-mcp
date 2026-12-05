@@ -314,7 +314,7 @@ where
             let lease_slot = HttpResponseLease::default();
             parts.extensions.insert(Principal(principal));
             parts.extensions.insert(lease_slot.clone());
-            let mut lease_guard = LeaseSlotGuard(Some(lease_slot));
+            let lease_guard = LeaseSlotGuard(lease_slot);
             let request = Request::from_parts(parts, Limited::new(body, LIMIT));
             let answer = HTTP_REQ_LEGACY
                 .scope(is_legacy, async move {
@@ -330,14 +330,13 @@ where
                 HeaderName::from_static("x-accel-buffering"),
                 "no".parse().expect("a header value"),
             );
-            let slot = lease_guard.0.take().expect("lease slot");
             if is_json_content_type(&parts.headers) {
-                slot.release_staging();
+                lease_guard.0.release_staging();
             }
             let leased = LeaseBody {
                 inner: body,
                 pending: None,
-                slot,
+                _lease: lease_guard,
             };
             Ok(Response::from_parts(
                 parts,
@@ -361,13 +360,11 @@ fn is_legacy_http_request(headers: &HeaderMap) -> bool {
     }
 }
 
-struct LeaseSlotGuard(Option<HttpResponseLease>);
+struct LeaseSlotGuard(HttpResponseLease);
 
 impl Drop for LeaseSlotGuard {
     fn drop(&mut self) {
-        if let Some(slot) = self.0.take() {
-            slot.close();
-        }
+        self.0.close();
     }
 }
 
@@ -386,7 +383,8 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
 struct LeaseBody<B> {
     inner: B,
     pending: Option<bytes::Bytes>,
-    slot: HttpResponseLease,
+    // Release the budget after both owning body fields have dropped.
+    _lease: LeaseSlotGuard,
 }
 
 impl<B> LeaseBody<B> {
@@ -397,12 +395,6 @@ impl<B> LeaseBody<B> {
         } else {
             self.pending.take()
         }
-    }
-}
-
-impl<B> Drop for LeaseBody<B> {
-    fn drop(&mut self) {
-        self.slot.close();
     }
 }
 

@@ -1671,12 +1671,12 @@ async fn leased_body_size_hint_tracks_each_response_chunk() {
         .is_ok()
     );
     assert_eq!(memory.used(), length + staging_bytes);
+    slot.release_staging();
     let mut body = LeaseBody {
         inner: Full::new(Bytes::from(vec![b'a'; length])),
         pending: None,
-        slot,
+        _lease: LeaseSlotGuard(slot),
     };
-    body.slot.release_staging();
     assert_eq!(memory.used(), length);
     let mut remaining = length;
     let mut chunks = 0;
@@ -1694,6 +1694,33 @@ async fn leased_body_size_hint_tracks_each_response_chunk() {
     assert_eq!(chunks, 3);
     assert_eq!(remaining, 0);
     drop(body);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
+fn leased_body_drops_inner_before_releasing_budget() {
+    struct DropProbe<'a>(&'a BytePool);
+
+    impl Drop for DropProbe<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.0.used(), 3);
+        }
+    }
+
+    let memory = BytePool::new(3);
+    let slot = HttpResponseLease::default();
+    assert!(
+        slot.attach(
+            memory.try_acquire(1).unwrap(),
+            memory.try_acquire(2).unwrap(),
+        )
+        .is_ok()
+    );
+    drop(LeaseBody {
+        inner: DropProbe(&memory),
+        pending: None,
+        _lease: LeaseSlotGuard(slot),
+    });
     assert_eq!(memory.used(), 0);
 }
 
