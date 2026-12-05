@@ -56,6 +56,17 @@ with subprocess.Popen(
         read = rpc("tools/call", {"name": "read", "arguments": {"path": "smoke.txt"}}, 5)
         assert not read.get("isError") and "android-file-works" in read["content"][0]["text"], read
         print("Android new file write and read succeeded")
+        edited = rpc("tools/call", {
+            "name": "edit",
+            "arguments": {
+                "path": "smoke.txt",
+                "edits": [{"oldText": "works", "newText": "edited"}],
+            },
+        }, 6)
+        assert not edited.get("isError"), edited
+        read = rpc("tools/call", {"name": "read", "arguments": {"path": "smoke.txt"}}, 7)
+        assert not read.get("isError") and "android-file-edited" in read["content"][0]["text"], read
+        print("Android existing file edit and read succeeded")
         process.stdin.close()
         assert process.wait(timeout=8) == 0
     finally:
