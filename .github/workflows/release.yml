@@ -1,6 +1,8 @@
 name: release
 
-# A pushed tag vX.Y.Z builds all seven platform archives (smoke-testing Linux, macOS, and Windows) and publishes the GitHub Release.
+# A pushed tag vX.Y.Z runs CI on the tagged commit, builds all seven platform archives
+# (smoke-testing Linux, macOS, and Windows), and creates a draft GitHub Release.
+# A manual run skips CI, verifies archives and checksums, and does not create a release.
 on:
   push:
     tags: ["v*"]
@@ -42,6 +44,11 @@ jobs:
               exit 1
             fi
           fi
+
+  ci:
+    needs: check
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
 
   build:
     name: build (${{ matrix.name }})
@@ -85,12 +92,20 @@ jobs:
       - name: FreeBSD 15.1 sysroot and libclang
         if: matrix.name == 'freebsd-amd64'
         run: |
+          set -euo pipefail
           # fastexec uses FreeBSD 15's renameat2(2) and rquickjs bindgen.
           sudo apt-get update && sudo apt-get install -y libclang-dev
           sysroot="$(readlink -f /usr/local/x86_64-unknown-freebsd)"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused \
             "https://download.freebsd.org/ftp/releases/amd64/amd64/15.1-RELEASE/base.txz" \
-            | sudo tar --no-same-owner -xJf - -C "$sysroot" ./lib ./usr/include ./usr/lib ./bin/freebsd-version
+            -o "$tmp/base.txz"
+          printf '%s  %s\n' \
+            3768988b151c20f965679062b065c63a977d6bbb9f47fd83695ec2c40790c18f \
+            "$tmp/base.txz" | sha256sum --check
+          sudo tar --no-same-owner -xJf "$tmp/base.txz" -C "$sysroot" \
+            ./lib ./usr/include ./usr/lib ./bin/freebsd-version
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -185,7 +200,13 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [check, build]
+    needs: [check, ci, build]
+    if: >-
+      always() && !cancelled() &&
+      needs.check.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.ci.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && needs.ci.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -212,7 +233,7 @@ jobs:
           sha256sum "${expected[@]}" > SHA256SUMS
           cat SHA256SUMS
 
-      - name: publish release
+      - name: draft release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -223,4 +244,4 @@ jobs:
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "fastexec $VERSION"
+            --draft --verify-tag --generate-notes --title "fastexec $VERSION"

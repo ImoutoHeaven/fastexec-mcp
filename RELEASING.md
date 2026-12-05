@@ -17,12 +17,15 @@ changes bump the minor version (`0.14.0` to `0.15.0`), and bug-fix releases bump
    ```
 
 3. On a pushed tag, `.github/workflows/release.yml` verifies that `vX.Y.Z` matches `Cargo.toml` and
-   points to an ancestor of `origin/main`, builds all seven platform archives (with smoke tests on
-   Linux, macOS, and Windows), generates `SHA256SUMS`, and publishes the GitHub Release directly.
+   points to an ancestor of `origin/main`, runs `.github/workflows/ci.yml` on the tagged commit,
+   builds all seven platform archives (with smoke tests on Linux, macOS, and Windows), generates
+   `SHA256SUMS`, and creates a draft GitHub Release.
+4. Review the draft on the Releases page, verify `SHA256SUMS`, and publish it there or with
+   `gh release edit vX.Y.Z --draft=false`.
 
-Running the `release` workflow manually (`workflow_dispatch` from Actions) builds and checksums all
-seven archives on the selected branch, smoke-tests the Linux, macOS, and Windows archives, and does
-not publish a GitHub Release.
+Running the `release` workflow manually (`workflow_dispatch` from Actions) skips `ci`, builds and
+checksums all seven archives on the selected branch, smoke-tests the Linux, macOS, and Windows
+archives, and does not create a draft release.
 
 ## MCP compatibility gate
 
@@ -35,8 +38,17 @@ restricting the list to a single protocol revision.
 
 ## Failed release
 
-Use "Re-run failed jobs" on the same workflow run when a transient runner failure occurs. Never move
-a published tag; ship fixes in the next patch release.
+Use "Re-run failed jobs" on the same workflow run when a transient runner failure occurs. For a
+defect caught before publishing, delete the draft release and tag, land the fix on `main`, and tag
+again:
+
+```bash
+gh release delete vX.Y.Z --yes
+git push --delete origin vX.Y.Z
+git tag -d vX.Y.Z
+```
+
+Never move a published tag; ship fixes in the next patch release.
 
 ## Platforms
 
