@@ -1,9 +1,9 @@
 # Releasing
 
 `fastexec` follows [Semantic Versioning](https://semver.org). The `version` in `Cargo.toml` sets the
-release version, and the annotated tag `vX.Y.Z` publishes it. Before `1.0`, additions or breaking
-changes bump the minor version (`0.14.0` to `0.15.0`), and bug-fix releases bump the patch version
-(`0.14.0` to `0.14.1`).
+release version. Push the annotated tag `vX.Y.Z` to start the release workflow. Before `1.0`,
+additions or breaking changes bump the minor version (`0.14.0` to `0.15.0`), and bug-fix releases
+bump the patch version (`0.14.0` to `0.14.1`).
 
 ## Release
 
@@ -19,13 +19,24 @@ changes bump the minor version (`0.14.0` to `0.15.0`), and bug-fix releases bump
 3. On a pushed tag, `.github/workflows/release.yml` verifies that `vX.Y.Z` matches `Cargo.toml` and
    points to an ancestor of `origin/main`, runs `.github/workflows/ci.yml` on the tagged commit,
    builds all seven platform archives (with smoke tests on Linux, macOS, and Windows), generates
-   `SHA256SUMS`, and creates a draft GitHub Release.
-4. Review the draft on the Releases page, verify `SHA256SUMS`, and publish it there or with
-   `gh release edit vX.Y.Z --draft=false`.
+   `SHA256SUMS`, and records the tested commit in the draft GitHub Release notes.
+4. Download the seven draft archives and `SHA256SUMS`. Run `sha256sum --check SHA256SUMS` in the
+   download directory. Immediately before publishing, check that the release is still a draft and
+   compare its "Built and tested commit" with the commit behind the live annotated tag:
 
-Running the `release` workflow manually (`workflow_dispatch` from Actions) skips `ci`, builds and
-checksums all seven archives on the selected branch, smoke-tests the Linux, macOS, and Windows
-archives, and does not create a draft release.
+   ```bash
+   gh release view vX.Y.Z --json isDraft,body
+   git ls-remote --exit-code origin 'refs/tags/vX.Y.Z^{}'
+   ```
+
+   Publish with `gh release edit vX.Y.Z --verify-tag --draft=false` only if the checksums pass and
+   the commit hashes match. If the draft, tag, or tested commit is missing, or the hashes differ,
+   stop and start over with the failed release procedure below.
+
+Running the `release` workflow manually (`workflow_dispatch` from Actions) skips `ci` and builds
+the seven archives on the selected ref. It smoke-tests the Linux, macOS, and Windows archives,
+checks the archive set, and uploads `SHA256SUMS` as the `manual-release-checksums` Actions
+artifact. It does not create a draft release.
 
 ## MCP compatibility gate
 
@@ -39,8 +50,9 @@ restricting the list to a single protocol revision.
 ## Failed release
 
 Use "Re-run failed jobs" on the same workflow run when a transient runner failure occurs. For a
-defect caught before publishing, delete the draft release and tag, land the fix on `main`, and tag
-again:
+defect caught before publishing, first check `gh release view vX.Y.Z --json isDraft`. Proceed only
+if it reports a draft or you have confirmed that no release exists. Delete the draft if present,
+then delete the tag where it exists. Land the fix on `main` and tag again.
 
 ```bash
 gh release delete vX.Y.Z --yes
@@ -48,7 +60,7 @@ git push --delete origin vX.Y.Z
 git tag -d vX.Y.Z
 ```
 
-Never move a published tag; ship fixes in the next patch release.
+Never delete a published release or move its tag. Ship fixes in the next patch release.
 
 ## Platforms
 

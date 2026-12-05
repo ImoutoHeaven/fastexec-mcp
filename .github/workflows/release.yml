@@ -2,7 +2,7 @@ name: release
 
 # A pushed tag vX.Y.Z runs CI on the tagged commit, builds all seven platform archives
 # (smoke-testing Linux, macOS, and Windows), and creates a draft GitHub Release.
-# A manual run skips CI, verifies archives and checksums, and does not create a release.
+# A manual run skips CI, checks the archive set, and uploads SHA256SUMS without creating a release.
 on:
   push:
     tags: ["v*"]
@@ -219,7 +219,7 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: verify archives and checksums
+      - name: verify archive set and generate checksums
         working-directory: dist
         run: |
           set -euo pipefail
@@ -233,15 +233,25 @@ jobs:
           sha256sum "${expected[@]}" > SHA256SUMS
           cat SHA256SUMS
 
+      - name: upload manual checksums
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: manual-release-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
       - name: draft release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILT_COMMIT: ${{ needs.check.outputs.commit }}
         run: |
           live="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)"
-          if [ "$live" != "${{ needs.check.outputs.commit }}" ]; then
-            echo "::error::$GITHUB_REF_NAME now points to $live, not the built ${{ needs.check.outputs.commit }}"
+          if [ "$live" != "$BUILT_COMMIT" ]; then
+            echo "::error::$GITHUB_REF_NAME now points to $live, not the built $BUILT_COMMIT"
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --draft --verify-tag --generate-notes --title "fastexec $VERSION"
+            --draft --verify-tag --generate-notes --title "fastexec $VERSION" \
+            --notes "Built and tested commit: $BUILT_COMMIT"

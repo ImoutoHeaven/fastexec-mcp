@@ -34,8 +34,10 @@ discovery checks `$PREFIX/bin/bash` before `PATH`; `FASTEXEC_BASH` can point to
 an absolute executable. Task launch requires Android 12 (API 31) or later and
 a kernel and policy that allow both pidfd syscalls. The NDK API 29 build target
 does not establish that tasks can run on Android 10 or 11. Android CI checks
-ARM64 builds and links tests, and checks ARMv7 code without running either on a
-device. Running the native Termux test suite also requires Clang and Perl.
+ARM64 builds and links tests, and checks ARMv7 code. The API 35 x86_64 emulator
+runs portable tests and exercises daemon startup, GNU Bash in a pipe and PTY,
+and file edits as the ADB shell user. This does not cover ARM execution or the
+Termux app sandbox. Running the Termux test suite also requires Clang and Perl.
 
 Builds require Rust 1.92 or newer (Rust 2024 edition) and a C compiler.
 Linux musl builds need `musl-tools`. FreeBSD source builds need FreeBSD 15.1 or
@@ -324,11 +326,13 @@ Ends the wait early when any condition holds (`waitEndedBy` reports
   `"gbk"`; UTF-16 is rejected). On `start`, sets the task default; on `poll`,
   overrides the read. When omitted on both `start` and `poll` and UTF-8 decoding
   produces invalid sequences, `src/term/detect.rs` samples up to 32 KiB of
-  non-ASCII lines via `chardetng`, verifies high confidence, zero bad lines, and
-  raw-C0/full-stream C1 guards for single-byte candidates, latches the detected
-  encoding per reader in `ReadState` (self-healing back to UTF-8 on errors), and
-  emits an auto-decoded notice (`detectedEncoding` in codemode). Explicit
-  `encoding` (including `"utf-8"`) always disables auto-detection.
+  non-ASCII lines via `chardetng` and requires high confidence. Both a newly
+  detected encoding and the reader's saved encoding require input without NUL
+  bytes and decoding without bad lines. Single-byte encodings also reject raw
+  C0 and decoded C1 controls. If the saved encoding fails these checks, the
+  reader tries UTF-8 before looking for another candidate. The result reports
+  auto-decoding (`detectedEncoding` in codemode). Explicit `encoding`, including
+  `"utf-8"`, disables auto-detection.
 - `screen`: Boolean (`false` default, UTF-8 PTY only). Returns the rendered
   screen at the task's size and 1-based cursor `[row, col]`, marking the output
   stream read up to that point. Cannot combine with `truncate`, `raw`, or
@@ -2127,11 +2131,12 @@ entries and asserts `rmcp::model::validate_skills` once at startup in
   the selected entries and their owned metadata before projecting a response.
   `Server::deliver_skill_response` measures the outbound frame and grows that
   staging lease exclusively from the `1 GiB` main `BytePool` (returning `-32603`
-  when full without touching the `8 MiB` control reserve). Stdio registers `(staging, outbound)` in `RequestLeases` by request
-  ID and retains the staging budget through encoding. A refused registration
-  returns its owners so the response is dropped before the budget is released.
-  HTTP bridges `HttpResponseLease` across `rmcp`'s `tokio::spawn` via
-  `Parts.extensions` into `LeaseBody`, which slices large single-frame bodies
-  into `16 KiB` chunks so Hyper holds `daemon.memory` while a slow client
-  stalls and releases it immediately in `LeaseBody::drop` (or via
-  `LeaseSlotGuard` if cancelled before body creation).
+  when full without touching the `8 MiB` control reserve). Stdio registers
+  `(staging, outbound)` in `RequestLeases` by request ID and retains staging
+  through encoding. If registration fails, the caller drops the response
+  before releasing its budget.
+  HTTP carries both leases in `Parts.extensions` and releases staging after
+  eager JSON serialization. For SSE, staging stays charged until body drop.
+  `LeaseBody` yields large frames in `16 KiB` chunks under backpressure. Its
+  guard releases the remaining budget after the inner body and pending bytes
+  drop. The same guard closes the slot if the request ends before body creation.
