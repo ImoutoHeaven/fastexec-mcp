@@ -147,6 +147,7 @@ pub struct Matcher {
     line_decode_error: bool,
     line_has_non_ascii: bool,
     rewrote_non_ascii: bool,
+    has_c1_controls: bool,
     encoding: &'static Encoding,
     cleaner: Cleaner,
     clean: bool,
@@ -229,6 +230,7 @@ impl Matcher {
             line_decode_error: false,
             line_has_non_ascii: false,
             rewrote_non_ascii: false,
+            has_c1_controls: false,
             encoding,
             cleaner,
             clean,
@@ -255,6 +257,11 @@ impl Matcher {
         self.had_decode_error || self.line_decode_error
     }
 
+    /// Returns whether any decoded single-byte output fell in the C1 control range U+0080..=U+009F.
+    pub(crate) fn has_c1_controls(&self) -> bool {
+        self.has_c1_controls
+    }
+
     pub(crate) fn take_rewrote_non_ascii(&mut self) -> bool {
         std::mem::take(&mut self.rewrote_non_ascii)
     }
@@ -272,6 +279,7 @@ impl Matcher {
         self.line_decode_error = false;
         self.line_has_non_ascii = false;
         self.rewrote_non_ascii = false;
+        self.has_c1_controls = false;
         self.line.clear();
         self.pending.clear();
     }
@@ -401,10 +409,17 @@ impl Matcher {
         if let Some(room) = self.decoder.max_utf8_buffer_length(pending.len()) {
             self.line.reserve(room);
         }
+        let prev_len = self.line.len();
         let (_, _, had_errors) = self
             .decoder
             .decode_to_string(&pending, &mut self.line, last);
         self.line_decode_error |= had_errors;
+        if self.encoding.is_single_byte()
+            && !self.has_c1_controls
+            && contains_c1_control(&self.line[prev_len..])
+        {
+            self.has_c1_controls = true;
+        }
         if !self.regexes.is_empty() && self.line.len() > MATCH_REGEX_LINE_BYTES {
             self.regex_overflow = true;
         }

@@ -2085,8 +2085,8 @@ mod auto_encoding_tests {
             Some(MatchHit::Literal(0))
         );
 
-        // 2. Sticky GBK output containing a NUL byte ("编译成功\0\n"): strict_candidate = false
-        //    retains GBK and matches "编译成功", matching read_log_window.
+        // 2. Sticky GBK output containing a NUL byte ("编译成功\0\n") is rejected by the binary
+        //    guard in both scan_log and read_log_window, unlatching to UTF-8.
         let mut gbk_nul = encoding_rs::GBK.encode("编译成功").0.into_owned();
         gbk_nul.push(0x00);
         gbk_nul.push(b'\n');
@@ -2098,8 +2098,9 @@ mod auto_encoding_tests {
         assert_eq!(
             task.scan(&mut sticky_matcher, &mut sticky_cursor, &cancel)
                 .unwrap(),
-            Some(MatchHit::Literal(0))
+            None
         );
+        assert_eq!(sticky_cursor.active(), encoding_rs::UTF_8);
 
         let mut state = ReadState {
             detected_encoding: Some(encoding_rs::GBK),
@@ -2114,9 +2115,118 @@ mod auto_encoding_tests {
                 &mut crate::lease::Lease::empty(crate::lease::process_pool()),
             )
             .unwrap();
-        assert_eq!(win.encoding, encoding_rs::GBK);
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
+        assert_eq!(win.bad_lines, 1);
+        assert_eq!(state.detected_encoding, None);
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn sticky_single_byte_enforces_c0_c1_and_nul_guards_and_self_heals_to_utf8() {
+        use crate::term::detect::ScanCursor;
+        use crate::term::output::{Cleaner, MatchHit};
+
+        let (_runtime, tasks, task) = make_finished_task();
+        let cancel = CancellationToken::new();
+
+        // 1. Valid UTF-8 containing bytes that map to C1 controls in windows-1252 (0x8D, 0x90)
+        //    must self-heal back to UTF-8 in both read_log_window and scan_log.
+        let utf8_with_c1 = "不成功\n";
+        assert!(
+            !encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(utf8_with_c1.as_bytes())
+                .1
+        );
+        write_test_log(&task, utf8_with_c1.as_bytes(), false);
+
+        let mut state = ReadState {
+            detected_encoding: Some(encoding_rs::WINDOWS_1252),
+            ..ReadState::default()
+        };
+        let win = task
+            .read_window_with_markers(
+                &mut state,
+                auto_spec(16384, false),
+                None,
+                None,
+                &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+            )
+            .unwrap();
+        assert_eq!(win.encoding, encoding_rs::UTF_8);
+        assert!(!win.auto_detected);
         assert_eq!(win.bad_lines, 0);
-        assert_eq!(win.text, "编译成功");
+        assert_eq!(state.detected_encoding, None);
+        assert_eq!(win.text, "不成功");
+
+        let mut matcher = scan_matcher(&["不成功"], &[], encoding_rs::WINDOWS_1252, true);
+        let mut cursor =
+            ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::WINDOWS_1252));
+        assert_eq!(
+            task.scan(&mut matcher, &mut cursor, &cancel).unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+        assert_eq!(cursor.active(), encoding_rs::UTF_8);
+
+        // 2. Subsequent burst after self-heal must stay UTF-8 instead of bouncing back to
+        //    sticky windows-1252.
+        let mut multi_burst = "不成功\n".as_bytes().to_vec();
+        write_test_log(&task, &multi_burst, false);
+        let mut later = scan_matcher(&["完成"], &[], encoding_rs::WINDOWS_1252, true);
+        let mut later_cursor =
+            ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::WINDOWS_1252));
+        assert_eq!(
+            task.scan(&mut later, &mut later_cursor, &cancel).unwrap(),
+            None
+        );
+        assert_eq!(later_cursor.active(), encoding_rs::UTF_8);
+        multi_burst.extend_from_slice("完成\n".as_bytes());
+        write_test_log(&task, &multi_burst, false);
+        assert_eq!(
+            task.scan(&mut later, &mut later_cursor, &cancel).unwrap(),
+            Some(MatchHit::Literal(0))
+        );
+        assert_eq!(later_cursor.active(), encoding_rs::UTF_8);
+
+        // 3. Sticky windows-1252 with raw C0 (BEL 0x07), C1 (0x81), or NUL (0x00) unlatches.
+        let french = encoding_rs::WINDOWS_1252
+            .encode("Bonjour café été résumé naïve déjà où château élève garçon.\n")
+            .0;
+        for bad_byte in [0x00_u8, 0x07_u8, 0x81_u8] {
+            let mut payload = french.clone().into_owned();
+            payload.push(bad_byte);
+            payload.push(b'\n');
+            write_test_log(&task, &payload, true);
+
+            let mut state = ReadState {
+                detected_encoding: Some(encoding_rs::WINDOWS_1252),
+                ..ReadState::default()
+            };
+            let win = task
+                .read_window_with_markers(
+                    &mut state,
+                    auto_spec(16384, false),
+                    None,
+                    None,
+                    &mut crate::lease::Lease::empty(crate::lease::process_pool()),
+                )
+                .unwrap();
+            assert_eq!(win.encoding, encoding_rs::UTF_8, "byte={bad_byte:#x}");
+            assert!(!win.auto_detected, "byte={bad_byte:#x}");
+            assert!(win.bad_lines > 0, "byte={bad_byte:#x}");
+            assert_eq!(state.detected_encoding, None, "byte={bad_byte:#x}");
+
+            let mut scan_m = scan_matcher(&["garçon"], &[], encoding_rs::WINDOWS_1252, true);
+            let mut scan_c =
+                ScanCursor::new(0, Cleaner::default(), None, Some(encoding_rs::WINDOWS_1252));
+            assert_eq!(
+                task.scan(&mut scan_m, &mut scan_c, &cancel).unwrap(),
+                None,
+                "byte={bad_byte:#x}"
+            );
+            assert_eq!(scan_c.active(), encoding_rs::UTF_8, "byte={bad_byte:#x}");
+        }
 
         tasks.shutdown();
     }

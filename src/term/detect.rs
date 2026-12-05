@@ -341,11 +341,11 @@ struct EncodingValidation {
     line_had_errors: bool,
     line_decoded_any: bool,
     decoded_any: bool,
-    strict: bool,
+    require_output: bool,
 }
 
 impl EncodingValidation {
-    fn new(encoding: &'static Encoding, cleaner: Cleaner, from: u64, strict: bool) -> Self {
+    fn new(encoding: &'static Encoding, cleaner: Cleaner, from: u64, require_output: bool) -> Self {
         Self {
             encoding,
             decoder: encoding.new_decoder_without_bom_handling(),
@@ -356,7 +356,7 @@ impl EncodingValidation {
             line_had_errors: false,
             line_decoded_any: false,
             decoded_any: false,
-            strict,
+            require_output,
         }
     }
 
@@ -365,7 +365,7 @@ impl EncodingValidation {
             let (state, read, written, errors) = self.decoder.decode_to_utf8(input, out, last);
             self.line_had_errors |= errors;
             self.line_decoded_any |= written > 0;
-            if self.strict && self.encoding.is_single_byte() && written > 0 {
+            if self.encoding.is_single_byte() && written > 0 {
                 let chunk = std::str::from_utf8(&out[..written]).expect("decoder emits UTF-8");
                 self.invalid |= contains_c1_control(chunk);
             }
@@ -409,14 +409,15 @@ impl EncodingValidation {
         }
         Ok(!self.invalid
             && !self.line_had_errors
-            && (!self.strict || self.line_decoded_any || self.decoded_any))
+            && (!self.require_output || self.line_decoded_any || self.decoded_any))
     }
 
     fn push(&mut self, clean: bool, bytes: &[u8], out: &mut [u8; 4096]) {
         let mut pending = [0_u8; 1024];
         let mut len = 0;
         for &byte in bytes {
-            if self.strict && (byte == 0x00 || (self.encoding.is_single_byte() && is_raw_c0(byte)))
+            if self.encoding != encoding_rs::UTF_8
+                && (byte == 0x00 || (self.encoding.is_single_byte() && is_raw_c0(byte)))
             {
                 self.invalid = true;
                 return;
@@ -616,7 +617,11 @@ pub(crate) fn scan_log(
         written > cursor.last_detect_end && cursor.retry_suffix_before > cursor.last_detect_end;
     let rewrote_non_ascii = matcher.take_rewrote_non_ascii();
     let hit = matcher_hit(matcher, closed, cursor.from >= written);
-    let mut decode_failed = matcher.had_decode_error();
+    let mut decode_failed = matcher.had_decode_error()
+        || (cursor.active != encoding_rs::UTF_8
+            && (cursor.meta.saw_nul
+                || (cursor.active.is_single_byte()
+                    && (cursor.meta.saw_raw_c0 || matcher.has_c1_controls()))));
     let preferred = cursor.preferred.encoding;
     let fallback = cursor.active != preferred;
     let reconsider_legacy = fallback
@@ -785,7 +790,10 @@ pub(crate) fn read_log_window(
             req.first_line,
             req.max_lines,
         )?;
-        if sticky_window.bad_lines == 0 {
+        let sticky_valid = sticky_window.bad_lines == 0
+            && !meta.saw_nul
+            && (!sticky.is_single_byte() || (!meta.saw_raw_c0 && !sticky_window.has_c1_controls));
+        if sticky_valid {
             sticky_window.auto_detected = !sticky_window.is_empty() && meta.non_ascii_bytes > 0;
             return Ok(AutoReadOutcome {
                 window: sticky_window,
@@ -794,47 +802,6 @@ pub(crate) fn read_log_window(
                 detected_encoding: Some(sticky),
             });
         }
-        spec.encoding = encoding_rs::UTF_8;
-        let end_utf8 = end_for(encoding_rs::UTF_8)?;
-        let (utf8_window, utf8_cleaner, utf8_meta) = decode_file_range(
-            req.log_path,
-            req.start,
-            end_utf8,
-            spec,
-            req.base_cleaner,
-            req.first_line,
-            req.max_lines,
-        )?;
-        if utf8_window.bad_lines == 0 {
-            return Ok(AutoReadOutcome {
-                window: utf8_window,
-                cleaner: utf8_cleaner,
-                end: end_utf8,
-                detected_encoding: None,
-            });
-        }
-        if !utf8_meta.saw_nul
-            && let Some((mut cand_window, cand_cleaner, end_cand, cand)) = detect_and_redecode(
-                &req,
-                utf8_meta.saw_raw_c0,
-                utf8_meta.first_non_ascii,
-                &end_for,
-            )?
-        {
-            cand_window.auto_detected = true;
-            return Ok(AutoReadOutcome {
-                window: cand_window,
-                cleaner: cand_cleaner,
-                end: end_cand,
-                detected_encoding: Some(cand),
-            });
-        }
-        return Ok(AutoReadOutcome {
-            window: utf8_window,
-            cleaner: utf8_cleaner,
-            end: end_utf8,
-            detected_encoding: None,
-        });
     }
 
     spec.encoding = encoding_rs::UTF_8;
