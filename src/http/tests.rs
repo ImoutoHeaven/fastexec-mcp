@@ -1697,6 +1697,37 @@ async fn leased_body_size_hint_tracks_each_response_chunk() {
     assert_eq!(memory.used(), 0);
 }
 
+#[tokio::test]
+async fn leased_body_keeps_outbound_budget_until_last_emitted_slice_drops() {
+    let length = LEASE_BODY_CHUNK_BYTES * 2 + 7;
+    let staging = 512;
+    let memory = BytePool::new(length + staging);
+    let slot = HttpResponseLease::default();
+    assert!(
+        slot.attach(
+            memory.try_acquire(staging).unwrap(),
+            memory.try_acquire(length).unwrap(),
+        )
+        .is_ok()
+    );
+    let mut body = LeaseBody {
+        inner: Full::new(Bytes::from(vec![b'a'; length])),
+        pending: None,
+        _lease: LeaseSlotGuard(slot),
+    };
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first.len(), LEASE_BODY_CHUNK_BYTES);
+    assert_eq!(second.len(), LEASE_BODY_CHUNK_BYTES);
+    assert_eq!(memory.used(), length + staging);
+    drop(body);
+    assert_eq!(memory.used(), length);
+    drop(first);
+    assert_eq!(memory.used(), length);
+    drop(second);
+    assert_eq!(memory.used(), 0);
+}
+
 #[test]
 fn leased_body_drops_inner_before_releasing_budget() {
     struct DropProbe<'a>(&'a BytePool);

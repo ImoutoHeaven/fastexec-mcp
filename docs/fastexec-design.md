@@ -2137,6 +2137,7 @@ entries and asserts `rmcp::model::validate_skills` once at startup in
   before releasing its budget.
   HTTP carries both leases in `Parts.extensions` and releases staging after
   eager JSON serialization. For SSE, staging stays charged until body drop.
-  `LeaseBody` yields large frames in `16 KiB` chunks under backpressure. Its
-  guard releases the remaining budget after the inner body and pending bytes
-  drop. The same guard closes the slot if the request ends before body creation.
+  `LeaseBody` yields large frames in `16 KiB` chunks under backpressure. Each
+  emitted chunk shares the outbound lease, so a queued slice keeps the budget
+  charged after the body drops. The guard closes the slot after dropping the
+  inner body and pending bytes, or if the request ends before body creation.

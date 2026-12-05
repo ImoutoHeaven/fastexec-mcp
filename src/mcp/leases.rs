@@ -18,7 +18,18 @@ pub struct Principal(pub usize);
 struct HttpResponseLeaseState {
     closed: bool,
     staging: Option<lease::Lease>,
-    outbound: Option<lease::Lease>,
+    outbound: Option<Arc<lease::Lease>>,
+}
+
+struct HttpResponseChunk {
+    bytes: bytes::Bytes,
+    _outbound: Arc<lease::Lease>,
+}
+
+impl AsRef<[u8]> for HttpResponseChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// Shared response lease slot bridged from `Server` to HTTP `LeaseBody` across
@@ -42,11 +53,30 @@ impl HttpResponseLease {
         }
         let replaced = (
             state.staging.replace(staging),
-            state.outbound.replace(outbound),
+            state.outbound.replace(Arc::new(outbound)),
         );
         drop(state);
         drop(replaced);
         Ok(())
+    }
+
+    pub(crate) fn hold_frame(&self, bytes: bytes::Bytes) -> bytes::Bytes {
+        if bytes.is_empty() {
+            return bytes;
+        }
+        let outbound = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .outbound
+            .clone();
+        match outbound {
+            Some(outbound) => bytes::Bytes::from_owner(HttpResponseChunk {
+                bytes,
+                _outbound: outbound,
+            }),
+            None => bytes,
+        }
     }
 
     pub(crate) fn release_staging(&self) {

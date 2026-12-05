@@ -368,8 +368,7 @@ impl Drop for LeaseSlotGuard {
     }
 }
 
-// Slice large single-frame JSON responses into small chunks so Hyper cannot drain and drop
-// `LeaseBody` before the client's transport window accepts the bytes.
+// Hand large frames to Hyper in bounded chunks.
 const LEASE_BODY_CHUNK_BYTES: usize = 16 * 1024;
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -383,7 +382,7 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
 struct LeaseBody<B> {
     inner: B,
     pending: Option<bytes::Bytes>,
-    // Release the budget after both owning body fields have dropped.
+    // Drop body storage before closing the lease slot.
     _lease: LeaseSlotGuard,
 }
 
@@ -414,7 +413,9 @@ where
         }
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                Ok(mut data) => {
+                Ok(data) => {
+                    // Hyper can keep emitted slices after dropping the body.
+                    let mut data = self._lease.0.hold_frame(data);
                     if data.len() > LEASE_BODY_CHUNK_BYTES {
                         let first = data.split_to(LEASE_BODY_CHUNK_BYTES);
                         self.pending = Some(data);
