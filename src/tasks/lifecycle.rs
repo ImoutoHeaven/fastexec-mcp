@@ -430,8 +430,12 @@ impl Tasks {
         debug_assert!(Arc::ptr_eq(self, &reserved.tasks));
         let output = OutputWorkers::new()
             .map_err(|error| format!("Cannot prepare the script workers: {error}."))?;
-        let (pipe, writer) =
-            std::io::pipe().map_err(|error| format!("Cannot create the script pipe: {error}."))?;
+        let (pipe, writer) = {
+            #[cfg(target_os = "macos")]
+            let _spawn = crate::platform::macos_spawn_guard();
+            std::io::pipe()
+        }
+        .map_err(|error| format!("Cannot create the script pipe: {error}."))?;
         let id = reserved.id.clone();
         let log_path = self.dir.join(format!("{id}.log"));
         let log = private_file(&log_path)

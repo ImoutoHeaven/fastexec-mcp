@@ -1617,6 +1617,13 @@ Runs
   limit, a `5` second deadline, and cleanup of descendants on every outcome.
   Task workers and startup reapers are reserved before launching processes;
   allocation failures return errors without admitting an untracked running task.
+
+On macOS, task and daemon launches share a process-local lock with Codemode
+pipe creation. Darwin creates pipes before setting close-on-exec, so another
+fork in that gap could keep a pipe writer open in the wrong child. The lock
+covers task host descriptor setup and spawn, then releases before waiting
+for Bash readiness.
+
 ### Tree ownership (`src/platform/process.rs`, `src/platform/host.rs`)
 
 Unix entry points restore `SIGCHLD` to its default disposition with automatic

@@ -25,6 +25,13 @@ pub(crate) mod unix_pty;
 #[cfg(windows)]
 pub(crate) mod windows_command;
 
+// Darwin creates pipes before setting close-on-exec. Keep our forks out of that gap.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SPAWN.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 #[cfg(all(test, unix))]
 pub(crate) const TEST_SH: &str = if cfg!(target_os = "android") {
     "/system/bin/sh"

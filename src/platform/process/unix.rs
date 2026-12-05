@@ -201,6 +201,8 @@ pub(super) fn spawn_host_args(
 ) -> std::io::Result<Spawned> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
+    #[cfg(target_os = "macos")]
+    let spawn_guard = crate::platform::macos_spawn_guard();
     let (mut status, status_writer) = std::io::pipe()?;
     let (lifeline_reader, lifeline) = std::io::pipe()?;
     // macOS: the host answers member and kill requests on a control socket, because the server
@@ -293,6 +295,8 @@ pub(super) fn spawn_host_args(
     drop((status_writer, lifeline_reader));
     #[cfg(target_os = "macos")]
     drop(control_host);
+    #[cfg(target_os = "macos")]
+    drop(spawn_guard);
     finish_host_startup(&mut host, &mut status)?;
     let input: Option<Box<dyn Write + Send>> = match input {
         Some(master) => Some(Box::new(master)),

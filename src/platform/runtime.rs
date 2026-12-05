@@ -1385,9 +1385,13 @@ fn spawn_daemon(
             }
         })
         .map_err(|error| format!("cannot prepare the daemon reaper: {error}"))?;
-    let child = command
-        .spawn()
-        .map_err(|error| format!("cannot start the daemon: {error}"))?;
+    let child = {
+        #[cfg(target_os = "macos")]
+        let _spawn_guard = crate::platform::macos_spawn_guard();
+        command
+            .spawn()
+            .map_err(|error| format!("cannot start the daemon: {error}"))?
+    };
     reap.send(child)
         .unwrap_or_else(|_| unreachable!("prepared daemon reaper stopped"));
     Ok(())
