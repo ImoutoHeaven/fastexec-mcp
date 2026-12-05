@@ -148,14 +148,14 @@ impl Server {
             .get::<::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<HttpResponseLease>())
         {
-            if !slot.attach(outbound) {
+            if let Err(held) = slot.attach(staging, outbound) {
                 drop(result);
+                drop(held);
                 return Err(rmcp::ErrorData::internal_error(
                     "Cancelled before the response was queued.",
                     None,
                 ));
             }
-            drop(staging);
             return Ok(result);
         }
 

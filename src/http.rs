@@ -330,10 +330,14 @@ where
                 HeaderName::from_static("x-accel-buffering"),
                 "no".parse().expect("a header value"),
             );
+            let slot = lease_guard.0.take().expect("lease slot");
+            if is_json_content_type(&parts.headers) {
+                slot.release_staging();
+            }
             let leased = LeaseBody {
                 inner: body,
                 pending: None,
-                slot: lease_guard.0.take().expect("lease slot"),
+                slot,
             };
             Ok(Response::from_parts(
                 parts,
@@ -370,6 +374,14 @@ impl Drop for LeaseSlotGuard {
 // Slice large single-frame JSON responses into small chunks so Hyper cannot drain and drop
 // `LeaseBody` before the client's transport window accepts the bytes.
 const LEASE_BODY_CHUNK_BYTES: usize = 16 * 1024;
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
 
 struct LeaseBody<B> {
     inner: B,

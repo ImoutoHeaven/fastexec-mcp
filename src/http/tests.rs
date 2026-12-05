@@ -1660,14 +1660,24 @@ async fn leased_body_size_hint_tracks_each_response_chunk() {
     use hyper::body::Body;
 
     let length = LEASE_BODY_CHUNK_BYTES * 2 + 7;
-    let memory = BytePool::new(length);
+    let staging_bytes = 512;
+    let memory = BytePool::new(length + staging_bytes);
     let slot = HttpResponseLease::default();
-    assert!(slot.attach(memory.try_acquire(length).unwrap()));
+    assert!(
+        slot.attach(
+            memory.try_acquire(staging_bytes).unwrap(),
+            memory.try_acquire(length).unwrap(),
+        )
+        .is_ok()
+    );
+    assert_eq!(memory.used(), length + staging_bytes);
     let mut body = LeaseBody {
         inner: Full::new(Bytes::from(vec![b'a'; length])),
         pending: None,
         slot,
     };
+    body.slot.release_staging();
+    assert_eq!(memory.used(), length);
     let mut remaining = length;
     let mut chunks = 0;
     assert_eq!(body.size_hint().exact(), Some(remaining as u64));
@@ -1723,13 +1733,22 @@ async fn skills_http_response_lease_holds_daemon_memory_until_body_dropped() {
     // Direct unit check for early-disconnect `closed == true` branch on HttpResponseLease.
     let closed_slot = HttpResponseLease::default();
     closed_slot.close();
-    let probe = daemon_memory.try_acquire(4096).unwrap();
-    assert_eq!(daemon_memory.used(), baseline + 4096);
-    assert!(!closed_slot.attach(probe));
+    let probe_staging = daemon_memory.try_acquire(2048).unwrap();
+    let probe_outbound = daemon_memory.try_acquire(4096).unwrap();
+    assert_eq!(daemon_memory.used(), baseline + 6144);
+    let returned = closed_slot
+        .attach(probe_staging, probe_outbound)
+        .unwrap_err();
+    assert_eq!(
+        daemon_memory.used(),
+        baseline + 6144,
+        "refused attach must return leases so the caller drops the payload first"
+    );
+    drop(returned);
     assert_eq!(
         daemon_memory.used(),
         baseline,
-        "attaching to a closed HttpResponseLease must immediately release outbound lease"
+        "dropping returned leases from a closed HttpResponseLease must release them"
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1779,12 +1798,13 @@ async fn skills_http_response_lease_holds_daemon_memory_until_body_dropped() {
     let res = h2_client.send(req).await;
     assert_eq!(res.status(), StatusCode::OK);
 
-    // While the response body is unread (flow-control blocked), daemon_memory holds the lease.
+    // While the response body is unread (flow-control blocked), daemon_memory holds only
+    // outbound; staging was released once rmcp finished serializing the JSON response.
     let held = daemon_memory.used();
     assert!(
-        held >= baseline + payload_size,
-        "expected LeaseBody to hold >= {} bytes, got {held} (baseline {baseline})",
-        baseline + payload_size
+        held >= baseline + payload_size && held < baseline + 2 * payload_size,
+        "expected LeaseBody to hold outbound (~{payload_size} B) without retaining staging; got {} (baseline {baseline})",
+        held.saturating_sub(baseline)
     );
 
     // Drop the response and client early (simulating client disconnect) -> lease returns to baseline.

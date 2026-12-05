@@ -17,29 +17,46 @@ pub struct Principal(pub usize);
 #[derive(Default)]
 struct HttpResponseLeaseState {
     closed: bool,
-    lease: Option<lease::Lease>,
+    staging: Option<lease::Lease>,
+    outbound: Option<lease::Lease>,
 }
 
-/// Shared outbound response lease slot bridged from `Server` to HTTP `LeaseBody` across
+/// Shared response lease slot bridged from `Server` to HTTP `LeaseBody` across
 /// `tokio::spawn` boundaries via `http::request::Parts::extensions`.
 #[derive(Clone, Default)]
 pub(crate) struct HttpResponseLease(Arc<std::sync::Mutex<HttpResponseLeaseState>>);
 
 impl HttpResponseLease {
-    pub(crate) fn attach(&self, outbound: lease::Lease) -> bool {
+    pub(crate) fn attach(
+        &self,
+        staging: lease::Lease,
+        outbound: lease::Lease,
+    ) -> Result<(), (lease::Lease, lease::Lease)> {
         let mut state = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.closed {
             drop(state);
-            drop(outbound);
-            return false;
+            return Err((staging, outbound));
         }
-        let replaced = state.lease.replace(outbound);
+        let replaced = (
+            state.staging.replace(staging),
+            state.outbound.replace(outbound),
+        );
         drop(state);
         drop(replaced);
-        true
+        Ok(())
+    }
+
+    pub(crate) fn release_staging(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dropped = state.staging.take();
+        drop(state);
+        drop(dropped);
     }
 
     pub(crate) fn close(&self) {
@@ -48,7 +65,7 @@ impl HttpResponseLease {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
-        let dropped = state.lease.take();
+        let dropped = (state.staging.take(), state.outbound.take());
         drop(state);
         drop(dropped);
     }

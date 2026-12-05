@@ -1241,6 +1241,49 @@ mod event_notification_tests {
         assert!(leases.take(&RequestId::Number(7)).is_none());
         assert_eq!(pool.used(), 0);
         assert_eq!(control.used(), 0);
+
+        // HTTP responses must keep both staging (live result) and outbound (serialized JSON)
+        // charged until serialization drops the Rust result and LeaseBody releases outbound.
+        let http_slot = super::super::leases::HttpResponseLease::default();
+        let (mut parts, _) = ::http::Request::new(()).into_parts();
+        parts.extensions.insert(http_slot.clone());
+        let mut http_ctx = context(8);
+        http_ctx.extensions.insert(parts);
+        let http_got = server
+            .handle_get_skill(get_request(), http_ctx)
+            .await
+            .unwrap();
+        let outbound_len = lease::json_len(&http_got).unwrap();
+        assert!(
+            pool.used() >= manifest_bytes + outbound_len,
+            "HTTP response must keep staging ({manifest_bytes}+) and outbound ({outbound_len}+) charged while result is live; used={}",
+            pool.used()
+        );
+        assert_eq!(control.used(), 0);
+        drop(http_got);
+        http_slot.release_staging();
+        assert!(
+            pool.used() >= outbound_len && pool.used() < manifest_bytes + outbound_len,
+            "releasing staging should keep only outbound ({outbound_len}+) held; used={}",
+            pool.used()
+        );
+        http_slot.close();
+        assert_eq!(pool.used(), 0);
+
+        let closed_slot = super::super::leases::HttpResponseLease::default();
+        closed_slot.close();
+        let (mut closed_parts, _) = ::http::Request::new(()).into_parts();
+        closed_parts.extensions.insert(closed_slot);
+        let mut closed_ctx = context(9);
+        closed_ctx.extensions.insert(closed_parts);
+        assert!(
+            server
+                .handle_get_skill(get_request(), closed_ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(pool.used(), 0);
+
         peer.close().await.unwrap();
         drop((server, catalog));
         assert_eq!(catalog_pool.used(), 0);
