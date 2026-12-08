@@ -2490,16 +2490,13 @@ mod script_tests {
             let pool = BytePool::new(limit);
             let mut lease = crate::lease::Lease::empty(&pool);
             let mut requested = Vec::new();
-            let snapshot = task.snapshot_held_reserved(
-                &mut |bytes| {
-                    requested.push(bytes);
-                    lease
-                        .try_grow(bytes)
-                        .then_some(())
-                        .ok_or_else(|| "metadata full".into())
-                },
-                &mut |_| panic!("a script has no native process members"),
-            );
+            let snapshot = task.snapshot_reserved(&mut |bytes| {
+                requested.push(bytes);
+                lease
+                    .try_grow(bytes)
+                    .then_some(())
+                    .ok_or_else(|| "metadata full".into())
+            });
             assert_eq!(requested, charges);
             if limit < required {
                 assert!(snapshot.is_err());
@@ -2508,6 +2505,7 @@ mod script_tests {
                 drop(lease);
             } else {
                 let snapshot = snapshot.unwrap();
+                assert!(!snapshot.kept);
                 assert_eq!(snapshot.leftovers[0].name, "worker");
                 assert_eq!(snapshot.log_error.as_deref(), Some("write note"));
                 assert_eq!(snapshot.input_warning.as_deref(), Some("input note"));
@@ -3894,6 +3892,62 @@ mod script_tests {
     }
 
     #[test]
+    fn cancelling_a_queued_member_query_keeps_its_snapshot_charged() {
+        use crate::service::{core::PreparedSnapshot, schema::Action};
+        use std::future::Future;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tasks = Tasks::new(Limits::OFF).unwrap();
+            let memory = BytePool::new(2 << 20);
+            let launch = Arc::new(
+                LaunchContext::new(std::env::temp_dir(), Vec::new())
+                    .with_memory(Arc::clone(&memory)),
+            );
+            let session = Session::new("test".into(), "test".into(), Arc::clone(&launch));
+            let (task, _) = make_synthetic_process_task(
+                &tasks,
+                &session,
+                "held",
+                None,
+                Some(finished_final(true)),
+                false,
+            );
+            let (started, ready) = oneshot::channel();
+            let (release, blocked) = mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            ready.await.unwrap();
+            let mut sampling = Box::pin(PreparedSnapshot::new(&task, &launch, Action::Poll));
+            std::future::poll_fn(|cx| {
+                assert!(sampling.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let charge = memory.used();
+            assert!(charge > 0);
+            drop(sampling);
+            assert_eq!(memory.used(), charge);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while memory.used() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            tasks.shutdown();
+        });
+    }
+
+    #[test]
     fn kill_dispatches_native_cleanup_and_stops_an_idle_script_immediately() {
         let (runtime, tasks, session) = fixture(Limits::OFF);
         let (native, _) =
@@ -4707,7 +4761,7 @@ mod script_tests {
             entry.mark_finished_reported(true);
         }
 
-        // 2. snapshot_held_reserved + tree_done transition never reports `kept` after tree ends.
+        // A tree that ends during membership sampling is reported as ended.
         let (race_snap_task, race_snap_entry) = make_synthetic_process_task(
             &tasks,
             &session,
@@ -4717,8 +4771,10 @@ mod script_tests {
             false,
         );
         let mut race_sampled = false;
-        let raced = race_snap_task
-            .snapshot_held_reserved(&mut |_| Ok(()), &mut |_| {
+        let mut raced = race_snap_task.snapshot_reserved(&mut |_| Ok(())).unwrap();
+        assert!(raced.kept);
+        race_snap_task
+            .sample_members(&mut raced, &mut |_| Ok(()), &mut |_| {
                 race_sampled = true;
                 race_snap_task.tree_done.send_replace(true);
                 Ok(None)

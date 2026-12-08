@@ -1275,7 +1275,9 @@ async fn cancellation_keeps_attachment_worker_memory_and_reader_pinned() {
     };
     let metadata_charge = {
         let before = pool.used();
-        let mut metadata = PreparedSnapshot::new(&task, &session.launch, Action::Poll).unwrap();
+        let mut metadata = PreparedSnapshot::new(&task, &session.launch, Action::Poll)
+            .await
+            .unwrap();
         metadata
             .refresh(&task, &session.launch, Action::Poll)
             .unwrap();

@@ -233,38 +233,55 @@ impl PreparedSnapshot {
         )
     }
 
-    pub(crate) fn new(
-        task: &Task,
-        launch: &LaunchContext,
+    pub(crate) async fn new(
+        task: &Arc<Task>,
+        launch: &Arc<LaunchContext>,
         action: Action,
     ) -> Result<Self, ServiceError> {
-        let workspace = std::cell::RefCell::new(Lease::empty(launch.memory()));
+        let mut workspace = Lease::empty(launch.memory());
         let fixed = task
             .id
             .capacity()
             .saturating_add(task.log_path.capacity().saturating_mul(3))
             .saturating_add(512);
         resize_metadata_workspace(
-            &mut workspace.borrow_mut(),
+            &mut workspace,
             metadata_workspace_bytes(fixed),
             launch,
             action,
         )
         .map_err(|_| Self::overload(launch, task))?;
         let value = task
-            .snapshot_held_reserved(
+            .snapshot_reserved(&mut |bytes| {
+                let target = workspace
+                    .bytes()
+                    .saturating_add(metadata_workspace_bytes(bytes));
+                resize_metadata_workspace(&mut workspace, target, launch, action)
+            })
+            .map_err(|_| Self::overload(launch, task))?;
+        let mut snapshot = Self { value, workspace };
+        if !snapshot.value.kept {
+            return Ok(snapshot);
+        }
+
+        let task = Arc::clone(task);
+        let launch = Arc::clone(launch);
+        tokio::task::spawn_blocking(move || {
+            let workspace = std::cell::RefCell::new(&mut snapshot.workspace);
+            task.sample_members(
+                &mut snapshot.value,
                 &mut |bytes| {
                     let mut held = workspace.borrow_mut();
                     let target = held.bytes().saturating_add(metadata_workspace_bytes(bytes));
-                    resize_metadata_workspace(&mut held, target, launch, action)
+                    resize_metadata_workspace(&mut held, target, &launch, action)
                 },
-                &mut |tree| metadata_members(tree, &mut workspace.borrow_mut(), launch, action),
+                &mut |tree| metadata_members(tree, &mut workspace.borrow_mut(), &launch, action),
             )
-            .map_err(|_| Self::overload(launch, task))?;
-        Ok(Self {
-            value,
-            workspace: workspace.into_inner(),
+            .map_err(|_| Self::overload(&launch, &task))?;
+            Ok(snapshot)
         })
+        .await
+        .map_err(|error| format!("Cannot inspect the task's remaining processes: {error}."))?
     }
 
     pub(crate) fn refresh(

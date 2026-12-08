@@ -3283,7 +3283,9 @@ mod exec_program_tests {
         let window = builder.finish();
         assert!(!window.text.contains("omitted"), "{}", window.text);
 
-        let metadata = PreparedSnapshot::new(&task, &session.launch, Action::Transcript).unwrap();
+        let metadata = PreparedSnapshot::new(&task, &session.launch, Action::Transcript)
+            .await
+            .unwrap();
         let prepared = PreparedExec::Transcript(Box::new(PreparedTranscript {
             workspace: crate::lease::Lease::empty(session.launch.memory()),
             permit: None,

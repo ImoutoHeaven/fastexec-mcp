@@ -822,32 +822,36 @@ impl Task {
         lock(&self.out).evicted
     }
 
-    /// Reserves diagnostic copies under their locks and admits held-process names before reading.
-    pub fn snapshot_held_reserved(
+    pub fn snapshot_reserved(
         &self,
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
-        members: &mut impl FnMut(&Tree) -> Result<Option<Vec<Member>>, String>,
     ) -> Result<Snapshot, String> {
         let end = lock(&self.end)
             .as_ref()
             .map(|end| end.clone_reserved(reserve))
             .transpose()?;
         let tree_done = *self.tree_done.borrow();
-        let mut snapshot = self.snapshot_at_reserved(end, tree_done, reserve)?;
-        if snapshot.kept {
-            let listed = match &self.root {
-                Root::Process(tree) => members(tree)?,
-                Root::Script(_) => Some(Vec::new()),
-            };
-            set_held(&mut snapshot, listed);
-            if *self.tree_done.borrow() {
-                mark_tree_ended(&mut snapshot);
-                snapshot.output_open &= !lock(&self.out).closed;
-            } else if !snapshot.held_known && snapshot.kill_error.is_none() {
-                snapshot.kill_error = copy_snapshot_text(&lock(&self.kill_error), reserve)?;
-            }
+        self.snapshot_at_reserved(end, tree_done, reserve)
+    }
+
+    pub fn sample_members(
+        &self,
+        snapshot: &mut Snapshot,
+        reserve: &mut impl FnMut(usize) -> Result<(), String>,
+        members: &mut impl FnMut(&Tree) -> Result<Option<Vec<Member>>, String>,
+    ) -> Result<(), String> {
+        let listed = match &self.root {
+            Root::Process(tree) => members(tree)?,
+            Root::Script(_) => Some(Vec::new()),
+        };
+        set_held(snapshot, listed);
+        if *self.tree_done.borrow() {
+            mark_tree_ended(snapshot);
+            snapshot.output_open &= !lock(&self.out).closed;
+        } else if !snapshot.held_known && snapshot.kill_error.is_none() {
+            snapshot.kill_error = copy_snapshot_text(&lock(&self.kill_error), reserve)?;
         }
-        Ok(snapshot)
+        Ok(())
     }
 
     /// Refreshes only the output fields that can change while a window is read.

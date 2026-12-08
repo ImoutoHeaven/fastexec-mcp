@@ -165,7 +165,9 @@ async fn consumer_reporting_is_independent_of_output_policy() {
 async fn response_snapshot_owns_its_workspace_and_uses_control_only_for_kill() {
     let (_service, tasks, session, _entry) = list_fixture().await;
     let task = tasks.all().pop().unwrap();
-    let probe = PreparedSnapshot::new(&task, &session.launch, Action::Poll).unwrap();
+    let probe = PreparedSnapshot::new(&task, &session.launch, Action::Poll)
+        .await
+        .unwrap();
     let required = probe.workspace.bytes();
     assert!(required > 0);
     drop(probe);
@@ -179,7 +181,7 @@ async fn response_snapshot_owns_its_workspace_and_uses_control_only_for_kill() {
                 .with_memory(Arc::clone(&memory))
                 .with_control_memory(Arc::clone(&control)),
         );
-        let snapshot = PreparedSnapshot::new(&task, &launch, Action::Poll);
+        let snapshot = PreparedSnapshot::new(&task, &launch, Action::Poll).await;
         assert_eq!(snapshot.is_ok(), limit >= required);
         assert_eq!(control.used(), 0);
         if limit >= required {
@@ -198,7 +200,10 @@ async fn response_snapshot_owns_its_workspace_and_uses_control_only_for_kill() {
             .with_control_memory(Arc::clone(&control)),
     );
     for action in [Action::Start, Action::Poll, Action::Transcript] {
-        let error = PreparedSnapshot::new(&task, &launch, action).err().unwrap();
+        let error = PreparedSnapshot::new(&task, &launch, action)
+            .await
+            .err()
+            .unwrap();
         assert!(
             matches!(&error, ServiceError::Overload(_, Some(meta)) if meta.bare_task_id == task.id)
         );
@@ -209,7 +214,9 @@ async fn response_snapshot_owns_its_workspace_and_uses_control_only_for_kill() {
         );
         assert_eq!((memory.used(), control.used()), (0, 0));
     }
-    let snapshot = PreparedSnapshot::new(&task, &launch, Action::Kill).unwrap();
+    let snapshot = PreparedSnapshot::new(&task, &launch, Action::Kill)
+        .await
+        .unwrap();
     assert_eq!(snapshot.value.state, "exited");
     assert_eq!(control.used(), required);
     drop(snapshot);
@@ -243,7 +250,9 @@ async fn preparation_errors_release_workspace_before_waking_the_next_reader() {
             .unwrap()
             .unwrap();
         let reader = entry.reader(Some("next")).unwrap();
-        let metadata = PreparedSnapshot::new(&task, &session.launch, Action::Poll).unwrap();
+        let metadata = PreparedSnapshot::new(&task, &session.launch, Action::Poll)
+            .await
+            .unwrap();
         let required = text_workspace_bytes(100) + metadata.workspace.bytes();
         drop(metadata);
         if failure == "report" {
