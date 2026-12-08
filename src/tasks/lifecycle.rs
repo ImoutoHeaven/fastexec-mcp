@@ -185,7 +185,9 @@ impl Tasks {
         let (expiring, mut done) = (Arc::clone(task), task.tree_done());
         self.handle.spawn(async move {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => expiring.expire(),
+                _ = tokio::time::sleep_until(deadline) => {
+                    drop(expiring.start_kill(true));
+                }
                 _ = done.wait_for(|done| *done) => {}
             }
         });

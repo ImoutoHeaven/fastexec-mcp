@@ -3893,6 +3893,58 @@ mod script_tests {
         (task, entry)
     }
 
+    #[test]
+    fn kill_dispatches_native_cleanup_and_stops_an_idle_script_immediately() {
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let (native, _) =
+            make_synthetic_process_task(&tasks, &session, "native", None, None, false);
+        let (script, _) = make_synthetic_task(&tasks, &session, "script", None, None, false);
+        runtime.block_on(async {
+            let cleanup = native
+                .start_kill(true)
+                .expect("native cleanup runs on a blocking worker");
+            assert!(native.expired.load(Ordering::SeqCst));
+            assert!(native.is_kill_requested());
+            assert!(script.start_kill(false).is_none());
+            assert!(script.script().unwrap().is_stopped());
+            cleanup.await.unwrap().unwrap();
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn a_kill_waiter_can_leave_while_snapshot_publication_finishes() {
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let (task, _) = make_synthetic_task(&tasks, &session, "script", None, None, false);
+        let control = task.script().unwrap();
+        let (inside, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                control
+                    .publish_snapshot(&task.kill_requested, move || {
+                        inside.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            runtime.block_on(async {
+                let cleanup = task
+                    .start_kill(false)
+                    .expect("the publishing thread holds the lock");
+                drop(cleanup);
+                release.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), control.cancel_token().cancelled())
+                    .await
+                    .unwrap();
+                assert!(control.is_stopped());
+            });
+        });
+        tasks.shutdown();
+    }
+
     fn finished_final(kept: bool) -> Final {
         Final {
             exit_code: Some(0),

@@ -1343,11 +1343,39 @@ impl Task {
     /// Terminates the task's tree. A running task is marked killed, and the waiter thread records
     /// the exit; a finished task keeps its result while its kept processes end.
     pub fn kill(&self) -> std::io::Result<()> {
-        if self.is_running() {
-            self.kill_requested.store(true, Ordering::SeqCst);
-        } else if self.is_finished() {
-            return Ok(());
+        if self.request_kill(false) {
+            self.kill_root()
+        } else {
+            Ok(())
         }
+    }
+
+    fn request_kill(&self, expired: bool) -> bool {
+        let end = lock(&self.end);
+        if end.is_none() {
+            if expired {
+                self.expired.store(true, Ordering::SeqCst);
+            }
+            self.kill_requested.store(true, Ordering::SeqCst);
+            true
+        } else {
+            !*self.tree_done.borrow()
+        }
+    }
+
+    /// Native process enumeration and signalling continue if the caller stops waiting.
+    pub(crate) fn start_kill(
+        self: &Arc<Self>,
+        expired: bool,
+    ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+        if !self.request_kill(expired) || self.script().is_some_and(ScriptControl::try_stop) {
+            return None;
+        }
+        let task = Arc::clone(self);
+        Some(tokio::task::spawn_blocking(move || task.kill_root()))
+    }
+
+    fn kill_root(&self) -> std::io::Result<()> {
         // Recorded for a running task too: its root may have exited already, with the waiter
         // past its own kill.
         let killed = self.root.kill();
@@ -1357,14 +1385,6 @@ impl Task {
         // Only confirmed tree completion clears an earlier cleanup failure: a successful
         // kill can return before the ender records host loss, then resume after that record.
         killed
-    }
-
-    /// Ends the task's tree because its `killAfterMs` lifetime elapsed.
-    pub fn expire(&self) {
-        if self.is_running() {
-            self.expired.store(true, Ordering::SeqCst);
-        }
-        let _ = self.kill();
     }
 
     pub fn read_window_with_markers(

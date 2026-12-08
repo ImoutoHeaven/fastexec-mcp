@@ -618,20 +618,25 @@ impl Service {
                 let task_reader = entry
                     .reader(key)
                     .map_err(|error| task_error(error, &task))?;
-                task.kill().map_err(|error| {
-                    format!(
-                        "Cannot terminate the process tree of {}: {error}. Poll to see its state, or retry kill.",
-                        task.id
-                    )
-                })?;
+                let cleanup = task.start_kill(false);
                 let (mut done, mut tree_done) = (task.done(), task.tree_done());
                 let mut activity = task.activity();
                 let finished = async {
+                    if let Some(cleanup) = cleanup {
+                        let result = cleanup
+                            .await
+                            .map_err(|error| format!("Task cleanup stopped: {error}."))?;
+                        result.map_err(|error| format!(
+                            "Cannot terminate the process tree of {}: {error}. Poll to see its state, or retry kill.",
+                            task.id
+                        ))?;
+                    }
                     let _ = done.wait_for(|done| *done).await;
                     let _ = tree_done.wait_for(|done| *done).await;
                     while !task.output_closed() {
                         let _ = activity.changed().await;
                     }
+                    Ok::<(), String>(())
                 };
                 tokio::select! {
                     biased;
@@ -640,7 +645,11 @@ impl Service {
                             "Cancelled while ending the task; use poll to see its state.".into()
                         ));
                     }
-                    _ = tokio::time::timeout(KILL_WAIT, finished) => {}
+                    result = tokio::time::timeout(KILL_WAIT, finished) => {
+                        if let Ok(result) = result {
+                            result?;
+                        }
+                    }
                 }
                 let state = read_gate(&task_reader, &ctx.cancel).await?;
                 read_result(
@@ -772,7 +781,6 @@ impl Service {
             })?;
         let explicit_encoding = view.encoding.or(task.encoding);
         let encoding = explicit_encoding.unwrap_or(encoding_rs::UTF_8);
-        let initial_metadata = PreparedSnapshot::new(&task, launch, action)?;
         let spec = WindowSpec {
             truncate: view.truncate,
             budget: view.max_bytes,
@@ -784,10 +792,11 @@ impl Service {
             source: "log",
         };
         let initial_seen = state.attachments_seen;
-        let control = Arc::clone(launch.control_memory());
+        let read_launch = Arc::clone(launch);
         let staged = (workspace, permit, StagedRead::new(state));
-        let pending = tokio::task::spawn_blocking(move || {
+        let (initial_metadata, pending) = tokio::task::spawn_blocking(move || {
             let mut held = staged;
+            let metadata = PreparedSnapshot::new(&reader, &read_launch, action)?;
             let start = held.2.state.cursor;
             let mut spec = spec;
             let mut window = reader.read_window_with_markers(
@@ -803,7 +812,7 @@ impl Service {
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
             {
                 spec.budget = spec.budget.min(64 << 10);
-                held.0 = Lease::empty(&control);
+                held.0 = Lease::empty(read_launch.control_memory());
                 if held.0.try_grow(text_workspace_bytes(spec.budget)) {
                     window = reader.read_window_with_markers(
                         &mut held.2.state,
@@ -820,10 +829,10 @@ impl Service {
             } else {
                 Vec::new()
             };
-            (window, unseen, had_new_text, held, spec.budget)
+            Ok::<_, ServiceError>((metadata, (window, unseen, had_new_text, held, spec.budget)))
         })
         .await
-        .map_err(|error| format!("Internal failure while reading output: {error}."))?;
+        .map_err(|error| format!("Internal failure while reading output: {error}."))??;
         // Preserve the owner tuple until all fallible preparation has finished.
         let mut metadata = initial_metadata;
         let window = pending
@@ -877,20 +886,21 @@ impl Service {
         } = output_read;
         let ended = ended.expect("screen applies to start and poll");
         let launch = ctx.launch();
-        let initial_metadata = PreparedSnapshot::new(&task, launch, action)?;
-        let mut screen = task
-            .screen(launch.memory())
-            .map_err(|error| task_error(error, &task))?;
-        if !screen
-            ._lease
-            .try_grow(text_workspace_bytes(MIN_BODY_BUDGET))
-        {
-            return Err(PreparedSnapshot::overload(launch, &task));
-        }
-        let (reader, until) = (Arc::clone(&task), screen.log_end);
-        let staged = (screen, permit, StagedRead::new(state));
-        let pending = tokio::task::spawn_blocking(move || {
-            let mut held = staged;
+        let reader = Arc::clone(&task);
+        let read_launch = Arc::clone(launch);
+        let (initial_metadata, pending) = tokio::task::spawn_blocking(move || {
+            let metadata = PreparedSnapshot::new(&reader, &read_launch, action)?;
+            let mut screen = reader
+                .screen(read_launch.memory())
+                .map_err(|error| task_error(error, &reader))?;
+            if !screen
+                ._lease
+                .try_grow(text_workspace_bytes(MIN_BODY_BUDGET))
+            {
+                return Err(PreparedSnapshot::overload(&read_launch, &reader));
+            }
+            let until = screen.log_end;
+            let mut held = (screen, permit, StagedRead::new(state));
             let spec = WindowSpec {
                 truncate: Truncate::Tail,
                 budget: MIN_BODY_BUDGET,
@@ -908,10 +918,10 @@ impl Service {
                 Some(until),
                 &mut held.0._lease,
             );
-            (window, held)
+            Ok((metadata, (window, held)))
         })
         .await
-        .map_err(|error| format!("Internal failure while reading output: {error}."))?;
+        .map_err(|error| format!("Internal failure while reading output: {error}."))??;
         let metadata = initial_metadata;
         let window = pending
             .0
@@ -963,26 +973,20 @@ impl Service {
             &task_reader,
         )
         .await?;
-        let initial_metadata = PreparedSnapshot::new(&task, launch, Action::Transcript)?;
         let (reader, tasks) = (Arc::clone(&task), Arc::clone(&self.tasks));
-        let memory = Arc::clone(launch.memory());
-        let workspace = memory
-            .try_acquire(text_workspace_bytes(view.max_bytes))
-            .ok_or_else(|| {
-                let meta = TaskMeta {
-                    bare_task_id: task.id.clone(),
-                    log_path: files::path::display_path(&task.log_path),
-                };
-                ServiceError::Overload(overload_task_message(memory.limit(), &meta), Some(meta))
-            })?;
-        let staged = (workspace, permit, StagedRead::new(state));
-        let mut pending = tokio::task::spawn_blocking(move || {
-            let held = staged;
-            let transcript = reader.transcript(&tasks, &held.2.state, &memory);
-            (transcript, held)
+        let read_launch = Arc::clone(launch);
+        let (initial_metadata, mut pending) = tokio::task::spawn_blocking(move || {
+            let metadata = PreparedSnapshot::new(&reader, &read_launch, Action::Transcript)?;
+            let memory = read_launch.memory();
+            let workspace = memory
+                .try_acquire(text_workspace_bytes(view.max_bytes))
+                .ok_or_else(|| PreparedSnapshot::overload(&read_launch, &reader))?;
+            let held = (workspace, permit, StagedRead::new(state));
+            let transcript = reader.transcript(&tasks, &held.2.state, memory);
+            Ok::<_, ServiceError>((metadata, (transcript, held)))
         })
         .await
-        .map_err(|error| format!("Internal failure while reading: {error}."))?;
+        .map_err(|error| format!("Internal failure while reading: {error}."))??;
         let metadata = initial_metadata;
         let transcript = pending.0.map_err(|error| task_error(error, &task))?;
         let pending_lines = transcript.pending.matches('\n').count() as u64;

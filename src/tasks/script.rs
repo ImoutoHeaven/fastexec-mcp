@@ -108,11 +108,20 @@ impl ScriptControl {
     }
 
     pub(crate) fn stop(&self) {
-        {
-            // Serialize cancellation with the final snapshot replacement.
-            let _publish = lock(&self.publishing_snapshot);
-            self.stopped.store(true, Ordering::Release);
-        }
+        let _publish = lock(&self.publishing_snapshot);
+        self.signal_stop();
+    }
+
+    pub(super) fn try_stop(&self) -> bool {
+        let Ok(_publish) = self.publishing_snapshot.try_lock() else {
+            return false;
+        };
+        self.signal_stop();
+        true
+    }
+
+    fn signal_stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         self.cancel.cancel();
         self.vm_thread.unpark();
     }
