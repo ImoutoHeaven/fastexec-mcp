@@ -1,71 +1,48 @@
-Run JavaScript (default) or stateful Python that calls this server's exec, read, write, and edit
-tools in-process, as a task. Prefer this over multi-turn exec or read calls when aggregating across
-multiple files, looping or branching on tool results, or filtering bulky output before returning it
-to context.
+Run JavaScript (default) or stateful Python as a task. Prefer this over multi-turn exec or read calls
+to combine files, branch on tool results, or filter output. cwd applies to nested starts and relative file paths.
 
-- JavaScript (default, language: "js"): code is an async function body; top-level await and return
-  work. cwd sets the directory for nested exec starts and relative paths in read, write, and edit.
-  sleep(ms) pauses without a process; TextEncoder, TextDecoder, atob, and btoa are available. There
-  are no modules, Node APIs, callback timers, file system, or network.
-- Python stateful REPL (language: "python", powered by Monty): omit sessionId to start a session,
-  or pass the returned 12-char sessionId to continue with live globals, functions, closures, and
-  classes persisted across turns (zero idle RAM). Clean turns commit a snapshot (up to 64 MiB) and
-  append ` · session <id>` to the status line; errors, timeouts, or kill roll back to the previous
-  snapshot. Supports top-level await, asyncio.gather, await tools.exec/read/write/edit(dict_or_kwargs),
-  await sleep(ms), print, text, attach, and stdlib shlex.quote/join. Tool failures raise
-  RuntimeError ("ToolError[<code>] <tool>: <msg>"). Sandboxed Python
-  subset: no C extensions, third-party packages, custom Exception subclasses, direct FS, or network;
-  for full CPython/packages use tools.exec with python3.
-- tools.exec/read/write/edit(args) take those tools' arguments and resolve directly to typed
-  objects: exec { action, taskId, kind, state, exitCode, pty, elapsedMs, output, truncated,
-  logPath, ... } (plus treeEnded/treeUnconfirmed for ended or unconfirmed kept processes), text
-  read { kind: "text", path, text, startLine, endLine, shownLines, totalLines,
-  truncated, nextOffset?, ... }, write { path, bytes }, edit { path, replacements, edits }.
-  output and text are raw (no status lines, footers, line prefixes, or inline omission/cut
-  markers); truncation and diagnostics live in explicit fields. Non-zero exitCode resolves. Failed
-  calls reject with ToolError carrying tool, code ("VALIDATION", "NOT_FOUND", "OVERLOAD", "LIMIT",
-  "CANCELLED", "EDIT_FAILED", "IO"), message, and partial result when available (full exec report
-  on IO errors, { path, failures } on EDIT_FAILED, { taskId, logPath } on OVERLOAD after a task
-  ran). Wrong argument shapes reject with TypeError. Use Promise.all or Promise.allSettled for
-  concurrency.
-- Nested exec defaults to truncate "head" (transcript: "tail") and maxBytes 4194304 (4 MiB), keeps
-  NUL bytes in clean output, and rejects truncate "head_tail" or list maxBytes/truncate
-  (VALIDATION). raw: true preserves ANSI/control sequences and line endings; output is still
-  decoded using encoding (UTF-8 by default; legacy encodings auto-detect when encoding is omitted,
-  reporting detectedEncoding, or pass encoding to override). Invalid sequences become replacement
-  characters, and encodingErrors counts affected lines. The task log holds captured bytes.
-  truncated, omittedLines, omittedRange, cutLines, and
-  omittedRows report overflow (read logPath for the rest). Without waitMs, start and poll wait
-  until exit; resize/input/keys waits 2000 ms, and returnWhen waits 30000 ms. Drive a PTY by
-  awaiting start with pty: true and returnWhen, then poll with input and keys. Nested exec list
-  returns { action: "list", totalCount, tasks } (entries include treeEnded/treeUnconfirmed; folded
-  parents include children.treeEnded), folding codemode children under their parent unless
-  parentTaskId is passed. Nested list marks only tasks this script started, leaving outer session
-  notices pending.
-- tools.read({ path }) returns a media descriptor { kind, path, mimeType, bytes, attachable:
-  true } (or { ..., sourceBytes?, attachable: false, note }) for images, audio, PDF, and video
-  without loading base64 into JS. For text without offset or limit, whole-file mode reads up to
-  4 MiB of strict UTF-8 or rejects with ToolError (LIMIT if larger, IO if non-UTF-8); offset or
-  limit reads a 4 MiB slice.
-- sh`...` builds bash commands with raw template text (keeping backslashes), quotes scalars with
-  sh.quote(value), and expands arrays with sh.join(values); do not quote ${...}. For multiline
-  interpreter scripts (python3, awk, jq), pass command: "python3 -" with input: String.raw`...`.
-- text(value) appends strings verbatim and other values as JSON; console.log/info/warn/error/debug
-  join args with spaces. A non-undefined return value must be a string or JSON-serializable and
-  appends last; exit() ends with 0. Output fits maxBytes (default 16384); logPath keeps the rest.
-- attach(value) saves a file path, read media descriptor (attachable: false throws TypeError with
-  note), opaque handle from nested poll/kill codemode.attachments, MCP image/audio/resource(blob)
-  block, or base64 data URL as 1-based attachment #index. Outer MCP responses return text and media
-  blocks (no structuredContent), pack attachments in index order with Attached: #index in the text
-  summary, and leave overflow for inputless poll; reattach with bare taskId and deduplicate by
-  index if delivery is uncertain.
-- Waits like exec start (waitMs, returnWhen outputContains/outputMatches/quietMs, killAfterMs, truncate,
-  maxBytes) and returns a task handle for poll/kill. Uncaught errors exit 1 with "Script error:".
-- Ending cancels unawaited calls. Killing cancels pending calls: completed calls stand, started
-  tasks keep running.
-- Limits: 256 KiB code, 256 MiB VM memory, 8 exec starts and 8 file/transcript I/O calls in
-  flight (poll/kill/list/sleep take no slot), 1024 pending calls, 256 MiB pending bridge data, 64
-  MiB text output, 1024 attachments per script (4 GiB task store), 4096 starts per script, 4
-  running scripts (8 in daemon/HTTP). Pending-call, start-count, and bridge limits reject with
-  ToolError ("LIMIT" or "OVERLOAD"); oversized results reject after running, so check effects
-  before retrying. attach() count/disk quotas throw RangeError.
+- JavaScript ("js") runs an async function body. Use top-level await, Promise.all or
+  Promise.allSettled. text(value) writes strings verbatim or JSON. console methods join arguments with
+  spaces. A return value other than undefined appends a string or JSON. exit() ends successfully.
+  TextEncoder, TextDecoder, atob, btoa and sleep(ms) are available. No modules, Node APIs or callback
+  timers. sh`...` quotes interpolated scalars with sh.quote and expands arrays with sh.join. Leave
+  ${...} unquoted. For multiline scripts, pass command: "python3 -" and input: String.raw`...`.
+- Python ("python") runs a Monty REPL. Omit sessionId on the first turn. Reuse the 12-character ID from
+  the final status line (session <id>) for the next turn. One turn per session can run at once.
+  Successful turns save globals, functions and classes to disk (64 MiB per snapshot). Errors, kill and
+  killAfterMs before commit roll back Python state. A failed first turn yields no ID. Snapshots share
+  the local server or daemon namespace. Local capacity is 64 sessions. Daemons keep up to 256 and
+  expire sessions after 24 idle hours. Eviction or shutdown can invalidate an ID. Use print,
+  text(value), top-level await, await tools.read(path="file"), await sleep(ms), asyncio.gather(*calls)
+  (positional arguments) and shlex.quote/join. A final expression displays its value. Tool errors raise
+  RuntimeError("ToolError[<code>] <tool>: <message>"), with partial results as JSON when available. Use
+  tools.exec with python3 for full CPython or third-party packages.
+- Await tools.exec/read/write/edit with the tool's arguments (Python accepts a dict or keywords).
+  Results contain raw output/text and separate diagnostics. exec returns action, taskId, state,
+  exitCode, output, logPath and truncation fields. Nonzero exitCode is a result. write returns path and
+  bytes. edit returns path, replacements and edits. In JS, ToolError carries tool, code, message and
+  available partial result (full exec report on IO, {path, failures} on EDIT_FAILED, {taskId, logPath}
+  after exec overload). Codes include VALIDATION, NOT_FOUND, OVERLOAD, LIMIT, CANCELLED, EDIT_FAILED
+  and IO. Wrong argument shapes can throw TypeError.
+- Nested exec defaults to head (transcript: tail) and maxBytes 4194304. It rejects head_tail and list
+  maxBytes/truncate. Clean output keeps NUL. raw preserves ANSI and line endings. encoding overrides
+  auto-detection. detectedEncoding, encodingErrors, omittedLines, omittedRange, cutLines and
+  omittedRows describe the window. Invalid decoded bytes become replacement characters. Read logPath
+  for captured bytes. Without waitMs, start/poll wait until exit (2000 ms with resize/input/keys, 30000
+  with returnWhen). For a PTY, start with pty and returnWhen, then poll with input or keys. list
+  returns {action, totalCount, tasks} with treeEnded/treeUnconfirmed where applicable, folds children
+  under parents, and supports parentTaskId. It marks only this script's tasks.
+- Text read returns path, text, line counts and truncation fields. Omit offset/limit for a strict UTF-8
+  whole-file read up to 4 MiB, or set either for a slice up to 4 MiB. Oversized whole-file reads fail
+  with LIMIT and non-UTF-8 with IO. Media read returns a descriptor (kind, path, mimeType, bytes,
+  attachable, optional note/sourceBytes). attach(value) takes a path, attachable descriptor,
+  current-turn nested attachment handle, MCP image/audio/resource(blob) or base64 data URL. Outer
+  responses contain text and media blocks with 1-based attachment indices. Use inputless poll for
+  overflow. Reattach with the bare taskId and deduplicate by index if delivery is uncertain.
+- waitMs and returnWhen end the caller's wait. Use exec poll to continue, or kill to stop. Ending
+  cancels pending calls. Completed file operations stand and started tasks keep running. Uncaught
+  errors exit 1 with "Script error:". Limits per script include 256 KiB code, 256 MiB VM memory, 8
+  concurrent starts, 8 file/transcript operations, 1024 pending calls, 256 MiB pending bridge data, 64
+  MiB output, 4096 starts and 1024 attachments. The 4 GiB disk quota is shared. JS attach throws
+  TypeError for an unattachable descriptor and RangeError at quota. Up to 4 scripts run locally or 8 in
+  daemon/HTTP. An oversized result can fail after a tool runs. Check effects before retrying.

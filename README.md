@@ -36,7 +36,7 @@ Download the matching archive from
 against `SHA256SUMS`, then extract `fastexec` (`fastexec.exe` on Windows).
 Linux, macOS, and Windows provide amd64 and arm64 archives; FreeBSD provides
 amd64. See [platform notes](docs/fastexec-design.md#platform-notes) for package
-and build prerequisites. To build from source:
+and build prerequisites. To build from source with Rust 1.98 or newer:
 
 ```bash
 cargo build --release --locked
@@ -85,7 +85,7 @@ oversized Codemode result, inspect task state before retrying.
 | Setting | Default | When to change it |
 | --- | --- | --- |
 | `FASTEXEC_DAEMON` | `off` | Set `on` to share tasks across sessions in one namespace and keep them running after disconnect. |
-| `FASTEXEC_CODEMODE` | `false` | Set `true` to expose `codemode` for async JavaScript tool workflows. |
+| `FASTEXEC_CODEMODE` | `false` | Set `true` to expose `codemode` for JavaScript workflows and stateful Python sessions. |
 | `FASTEXEC_TRANSFER` | `false` | Set `true` to publish files through `/t/<id>` capability URLs. Treat each URL as a bearer credential. |
 | `FASTEXEC_PUBLIC_URL` | unset | Set the external base URL (such as `https://example.com/mac/`) when `FASTEXEC_TRANSFER=true` runs behind a reverse proxy or on `0.0.0.0` / `[::]`. |
 | `FASTEXEC_TRANSFER_ADDR` | `127.0.0.1:0` | Set the standalone `/t/` listener address outside `--http` daemon mode. |
@@ -162,6 +162,32 @@ script and supports `parentTaskId` (with optional `state: "active"` or
 `"finished"`) to list children flat. See the
 [Codemode tool contract](src/description-codemode.md) for arguments and limits.
 
+### Stateful Python tasks
+
+Enable `FASTEXEC_CODEMODE=true` and call `codemode` with `language: "python"`.
+This first turn reads a file and saves the list of lines in the session.
+
+```json
+{"language":"python","code":"doc = await tools.read(path='README.md')\nlines = doc['text'].splitlines()\nlen(lines)"}
+```
+
+The final status line includes `session <id>`. Substitute that ID below to
+count headings in the same list.
+
+```json
+{"language":"python","sessionId":"<id>","code":"sum(1 for line in lines if line.startswith('#'))"}
+```
+
+Monty runs each turn in a child process. Successful turns save Python state.
+An exception or a kill before commit leaves the previous snapshot available.
+File changes and started bash tasks keep their own lifetimes. If `waitMs`
+elapses or `returnWhen` matches, poll the **task handle** for the final status.
+The **session ID** identifies the saved Python state for the next turn.
+
+Snapshots belong to the local server or shared daemon namespace. Idle snapshots
+can be evicted, and stopping the server clears them. Use `tools.exec` with
+`python3` when you need CPython or third-party packages.
+
 ### Shared daemon, remote HTTP, and events
 
 Stdio tasks end with the session unless `FASTEXEC_DAEMON=on`. Clients with the
@@ -210,6 +236,6 @@ for local tests. On Windows, run `cargo test --no-run` and execute daemon test
 binaries from a shell outside any Windows Job.
 
 Licensed under [Apache-2.0](LICENSE). Derived code, key-encoding credits,
-QuickJS-NG, and bundled library notices are listed in [NOTICE](NOTICE).
+QuickJS-NG, Monty, and bundled library notices are listed in [NOTICE](NOTICE).
 Windows builds embed [Microsoft ConPTY](vendor/conpty/README.md) under the MIT
 license.

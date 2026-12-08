@@ -39,7 +39,7 @@ runs portable tests and exercises daemon startup, GNU Bash in a pipe and PTY,
 and file edits as the ADB shell user. This does not cover ARM execution or the
 Termux app sandbox. Running the Termux test suite also requires Clang and Perl.
 
-Builds require Rust 1.92 or newer (Rust 2024 edition) and a C compiler.
+Builds require Rust 1.98 or newer (Rust 2024 edition) and a C compiler.
 Linux musl builds need `musl-tools`. FreeBSD source builds need FreeBSD 15.1 or
 newer, `llvm`, and `LIBCLANG_PATH` set to its library directory, such as
 `/usr/local/llvm21/lib`. Source CI runs on FreeBSD 15.1. The release workflow
@@ -175,7 +175,7 @@ execution, naming `exec` actions in lowercase.
 | Tool | Parameters | Summary |
 | --- | --- | --- |
 | `exec` | `action` plus action-specific fields | Runs bash commands as tasks. |
-| `codemode` | `code`, `cwd`, `waitMs`, `returnWhen`, `killAfterMs`, `truncate`, `maxBytes` | Runs async JavaScript as a task when `FASTEXEC_CODEMODE=true`. |
+| `codemode` | `code`, `language`, `sessionId`, `cwd`, `waitMs`, `returnWhen`, `killAfterMs`, `truncate`, `maxBytes` | Runs JavaScript (default) or a stateful Python turn when `FASTEXEC_CODEMODE=true`. |
 | `read` | `path`, `offset`, `limit` | Reads a text file, or attaches an image, audio, PDF, or video file. |
 | `write` | `path`, `content` | Saves a complete replacement of a regular file. |
 | `edit` | `path`, `edits` | Applies exact text replacements to a UTF-8 file. |
@@ -346,10 +346,11 @@ Ends the wait early when any condition holds (`waitEndedBy` reports
 
 ### Codemode
 
-`FASTEXEC_CODEMODE=true` adds `codemode` and includes JavaScript orchestration
-guidance in server `instructions`. Its required `code` is an async
-function body with top-level `await` and `return`, up to 256 KiB of UTF-8,
-nonempty after trimming and without NUL bytes. Unknown parameters are refused.
+`FASTEXEC_CODEMODE=true` exposes `codemode`. The optional `language` selects
+a JavaScript async function body (`"js"`, the default) or a Python REPL turn
+(`"python"`). Only `code` is required. Both languages accept up to 256 KiB
+of UTF-8 source, nonempty after trimming and without NUL bytes. Python alone
+accepts `sessionId`. Unknown parameters are refused.
 It shares `exec start`'s directory, wait, and output options except `raw`:
 `cwd`, `waitMs`, `killAfterMs`, `truncate` (default `head_tail`, keeping lines
 uncut up to `maxBytes`), `maxBytes` (`100-4194304`, default `16384`), and
@@ -364,12 +365,54 @@ control reserve and defers larger pending attachments to inputless `poll`). A li
 truncated like bash commands. A script poll rejects `input` (including an empty
 string), `keys`, `keyDelayMs`, resize, `encoding`, and true values for `eof`,
 `screen`, or `raw`. Optional fields accept `null`. Scripts have no terminal
-or process tree and reject `transcript` requests.
+or transcript. A local server admits four scripts and a daemon eight, within
+the existing total task limit.
 
-The VM uses synchronous rquickjs 0.14.0 on a dedicated thread, with 256 MiB
-of VM memory, a 512 KiB JavaScript stack, and a 2 MiB thread stack. A local
-server admits four scripts and a daemon eight, within the existing total task
-limit. The VM, output reader and capture workers are prepared before admission
+#### Python turns
+
+Monty 1.7.0 runs in a fresh fastexec worker process for each turn. On startup
+the worker loads the prior snapshot (if any) and binds the `tools` module,
+`sleep`, `text` and `attach`. The host services asynchronous tool calls over
+framed pipes. Idle sessions retain a file and bookkeeping in the server.
+The interpreter heap and worker terminate after each turn.
+
+Omit `sessionId` to create a session. After a successful turn the final status
+line contains ` · session <id>`. Pass that 12-character ID to continue with the
+same globals, functions, closures and classes. One turn per ID can run at once.
+Every turn uses its caller's launch context. A local stdio server owns its
+sessions. Clients of a shared daemon can resume sessions in that daemon's
+namespace. Shutdown discards all sessions and idle sessions do not delay idle exit.
+
+A turn commits after successful completion and tool-call cleanup. An exception,
+worker failure or kill before commit preserves the last snapshot and reports
+` · session <id> (rolled back)`. A failed first turn has no committed ID.
+Completed host operations keep their effects. A kill after commit reports the
+saved state. `waitMs` and `returnWhen` may return while a turn is running.
+Use `exec poll` with its task handle to see the final result. `killAfterMs`
+sets the task's execution deadline.
+
+Snapshots are capped at 64 MiB each and share the 4 GiB task store. Capacity is
+64 committed sessions locally and 256 in a daemon. Eviction prefers the least
+recently used idle session at the session cap. Under disk pressure, snapshots
+and finished task logs compete by age. A daemon also expires sessions after
+24 hours idle. Active turns protect their snapshot from eviction.
+
+Python accepts top-level `await`, tool arguments as a dict or keywords,
+`await sleep(ms)`, and Monty's asyncio subset, including positional
+`asyncio.gather(*calls)`. Monty 1.7.0 does not accept `return_exceptions`.
+Catch `RuntimeError` inside each coroutine to handle failures independently.
+Tool errors include `ToolError[<code>] <tool>: <message>` and any available
+partial result as compact JSON. `print` streams text, `text(value)` emits a
+line, and a final expression displays as a string, JSON, or Python repr.
+Nested attachment handles and outstanding host calls belong to their turn.
+For full CPython, native extensions or third-party packages, run `python3`
+through `tools.exec`. Each turn has a 256 MiB soft VM memory limit and a cap
+of 65,536 host suspensions.
+
+#### JavaScript tasks
+
+The JavaScript VM uses synchronous rquickjs 0.14.0 on a dedicated thread, with 256 MiB
+of VM memory, a 512 KiB JavaScript stack, and a 2 MiB thread stack. The VM, output reader and capture workers are prepared before admission
 is published; a failed preparation returns its capacity and files.
 
 The script globals are `tools.exec/read/write/edit`, `sleep`, `sh`, `text`,
@@ -399,12 +442,14 @@ functions, `BigInt`, or circular objects, end the script with exit `1` and
 ends successfully even inside a try/catch. Each script owns its globals; bridge
 and codec functions bind the built-ins they depend on before user code runs.
 
+#### Shared tool calls
+
 Nested calls bypass MCP formatting and `CallToolResult` completely, resolving
 directly to typed objects (no `ok` wrapper). Their data channel (`output` on
 `exec`, `text` on `read`) is raw with zero status lines, footers, line-number
 prefixes, or inline omission/cut markers; truncation and diagnostics appear in
-explicit control fields. Wrong argument shapes (such as non-object arguments or
-non-finite `sleep` values) reject with `TypeError`. Operational, validation,
+explicit control fields. In JavaScript, wrong argument shapes (such as non-object arguments or
+non-finite `sleep` values) reject with `TypeError`. JavaScript operational, validation,
 quota, overload, cancellation, edit, and I/O failures reject with `ToolError`
 (`name: "ToolError"`, `tool`, `code`, `message`, `result`):
 
@@ -431,7 +476,7 @@ were sent. Input queued before a cancellation or timeout remains an `"IO"`
 failure when delivery is unconfirmed. It can still take effect later, so do not
 replay it blindly.
 
-Non-zero command `exitCode`s resolve normally. Async rejections from `tools.*`
+Non-zero command `exitCode`s resolve normally. In JavaScript, async rejections from `tools.*`
 and `sleep` carry the caller's script stack frame (`codemode.js:<line>:<col>`).
 `exec` returns `{action, taskId, kind, state, exitCode, pty, elapsedMs, output,
 truncated, logPath, ...}` (defaulting to `truncate: "head"`, or `"tail"` for
@@ -482,13 +527,13 @@ reject with `ToolError` (`code: "LIMIT"`), so the complete `startedTasks` histor
 Script output streams through the existing pipe capture and task log. The
 64 MiB per-script text limit reserves 4 KiB for final diagnostics, while stored
 attachments count separately under the 4 GiB server task quota and 1024-entry
-per-task cap. Normal completion and `exit()` have exit code 0;
+per-task cap. Normal completion and JavaScript `exit()` have exit code 0;
 syntax errors, uncaught exceptions, unhandled rejection, stalled promises
 and resource failures have exit code 1 with a `Script error:` line. These are
 normal task results (`isError: false`). Stop has state `killed`, null exitCode,
 and a line naming cancelled calls; deadline stops also set lifetimeExpired.
 
-Error descriptions borrow QuickJS strings and copy at most 4 KiB into Rust,
+JavaScript error descriptions borrow QuickJS strings and copy at most 4 KiB into Rust,
 ending with `...` when truncated. Before the VM starts, the worker reserves
 12 KiB from the control pool for the description and pending-call summary;
 it holds that workspace until the VM has stopped and its final diagnostic has
@@ -702,7 +747,7 @@ summaries, warnings, and background footers appear in the text body.
 
 Nested `codemode` calls (`tools.exec`, `tools.read`, `tools.write`,
 `tools.edit`) skip MCP presentation and `CallToolResult` completely. They
-encode typed DTOs directly in `src/codemode/encode.rs` so JavaScript callers
+encode typed DTOs directly in `src/codemode/encode.rs` so scripts
 receive raw data (`output` or `text`) and explicit control fields without
 Fastexec-injected prose.
 
@@ -936,10 +981,9 @@ text before formatting. Missing paths, binary files, media results, write/edit
 results, and transfer inspection retain the owner through their returned result.
 Media and path failures do not require the text decoder allowance.
 
-The native path bounds match the Rust `1.92` and `1.100` standard-library
-implementations. `rust-version = "1.92"` sets the minimum supported Rust
-version; normal CI runs on stable Rust alongside a pinned Rust `1.92` job on
-Alpine.
+The native path bounds were checked against the Rust `1.92` and `1.100`
+standard-library implementations. The package requires Rust `1.98`. CI runs
+stable Rust and pins `1.98.0` for Alpine amd64/arm64 and Android x86_64.
 
 Native target resolution has a separate budget because a short symlink can name
 a much longer target. Unix `canonical_target` supplies `realpath` with a
@@ -1383,8 +1427,8 @@ exit status `1`.
 
 A nonzero command `exitCode` is a normal result (`isError: false` on direct
 calls; resolves normally in `codemode`). Operational failures set
-`isError: true` on direct MCP calls (with no `structuredContent`) and reject
-with `ToolError` in `codemode`.
+`isError: true` on direct MCP calls (with no `structuredContent`) and raise
+`ToolError` in JavaScript or a `RuntimeError` carrying the tool error in Python.
 
 ### Programmatic result fields (`codemode`)
 
@@ -1413,8 +1457,10 @@ always-present.
   `exitCode`, `pty`, `elapsedMs`, `output`, `truncated`, `logPath`,
   `transcriptPath`, `transcriptLines`, `finalLines`, and `firstLine`, plus
   non-default window and task diagnostics when set.
-- `codemode` report is included when any array is non-empty (nested
-  `attachments` sealed handles, `cancelledCalls`, `startedTasks`).
+- A nested `codemode` report carries any nonempty `attachments`, `cancelledCalls`
+  and `startedTasks` arrays. Python reports also carry `sessionId` after a
+  commit or rollback to an existing snapshot, even with empty arrays.
+  `sessionRolledBack` appears only when true.
 - `read` text reads return `{ kind: "text", path, text, startLine,
   endLine, shownLines, totalLines, truncated, nextOffset?, lineTooLong?,
   lossy? }`. Media reads return `{ kind, path, mimeType, bytes, sourceBytes?,
@@ -2045,7 +2091,7 @@ and pass a plain `&Path` into `skills::preflight_check` and `skills::load`.
 `tests/dag_axioms.rs` enforces the 24-module top-level DAG order, keeps all 6
 diagonal blocks unchanged, forbids cross-top-module inherent `impl` blocks and
 non-test `#[allow(...)]` suppressions, and isolates third-party protocol and
-engine crates (`RQUICKJS_ALLOWED`, `ALACRITTY_ALLOWED`, `HYPER_ALLOWED`,
+engine crates (`MONTY_ALLOWED`, `RQUICKJS_ALLOWED`, `ALACRITTY_ALLOWED`, `HYPER_ALLOWED`,
 `RMCP_ALLOWED`, and `SERDE_SAPHYR_ALLOWED = &["skills"]`). It also enforces
 two structural gates across the repository:
 
@@ -2060,8 +2106,11 @@ two structural gates across the repository:
 The decomposed multi-file module trees follow a thin-facade layout with downward
 sibling dependencies:
 
-- `src/codemode.rs`: `src/codemode/vm.rs` loads `src/codemode/prelude.js` via
-  `include_str!`.
+- `src/codemode.rs` dispatches through `codemode/runtime.rs`. `codemode/js.rs`
+  loads `prelude.js`. `codemode/python.rs` drives the child in
+  `codemode/python_worker.rs` using `codemode/python_proto.rs`. Both engines
+  share `codemode/bridge.rs` and `codemode/encode.rs`. Monty dependencies
+  stay in codemode and the binary entry point.
 - `src/media.rs`: `src/media/detect.rs`, `src/media/uri.rs`,
   `src/media/compress.rs`.
 - `src/platform/process.rs`: `src/platform/process/types.rs`,
@@ -2071,7 +2120,7 @@ sibling dependencies:
   `src/term/terminal/recorder.rs`.
 - `src/render.rs`: `src/render/types.rs`, `src/render/files.rs`,
   `src/render/budget.rs`, `src/render/list.rs`, `src/render/exec.rs`.
-- `src/tasks.rs`: `src/tasks/script.rs`, `src/tasks/quota.rs`,
+- `src/tasks.rs`: `src/tasks/script.rs`, `src/tasks/quota.rs`, `src/tasks/repl.rs`,
   `src/tasks/state.rs`, `src/tasks/store.rs`, `src/tasks/workers.rs`,
   `src/tasks/session.rs`, `src/tasks/lifecycle.rs`, `src/tasks/query.rs`.
 - `src/daemon.rs`: `src/daemon/wire.rs`, `src/daemon/events.rs`,
