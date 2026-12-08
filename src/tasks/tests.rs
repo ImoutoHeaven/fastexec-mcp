@@ -2996,14 +2996,24 @@ mod script_tests {
     }
 
     fn finished_pty_task(tasks: &Arc<Tasks>, cols: u16, rows: u16) -> Arc<Task> {
+        simulated_pty_task(tasks, cols, rows, true)
+    }
+
+    fn simulated_pty_task(tasks: &Arc<Tasks>, cols: u16, rows: u16, finished: bool) -> Arc<Task> {
         let id = tasks.next_id();
         let log_path = tasks.dir.join(format!("{id}.log"));
         let _log = private_file(&log_path).unwrap();
         let transcript_path = tasks.dir.join(format!("{id}.transcript.txt"));
         let tfile = private_file(&transcript_path).unwrap();
         let ended_at = OnceLock::new();
-        let _ = ended_at.set(Instant::now());
-        let script = Arc::new(super::script::ScriptControl::new(std::thread::current()));
+        let root = if finished {
+            ended_at.set(Instant::now()).unwrap();
+            Root::Script(Arc::new(super::script::ScriptControl::new(
+                std::thread::current(),
+            )))
+        } else {
+            Root::Process(process::Tree::synthetic_for_test())
+        };
         let task = Arc::new(Task {
             id,
             command: "pty-sim".into(),
@@ -3016,14 +3026,14 @@ mod script_tests {
             started_by: None,
             parent_task_id: None,
             started: Instant::now(),
-            root: Root::Script(script),
-            tree_done: watch::Sender::new(true),
+            root,
+            tree_done: watch::Sender::new(finished),
             tree_ended_at: ended_at,
             kill_error: Mutex::new(None),
             kill_requested: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             out: Mutex::default(),
-            end: Mutex::new(Some(Final {
+            end: Mutex::new(finished.then_some(Final {
                 exit_code: Some(0),
                 killed: false,
                 expired: false,
@@ -3033,10 +3043,10 @@ mod script_tests {
                 leftovers: Vec::new(),
                 kept: false,
             })),
-            done: watch::Sender::new(true),
+            done: watch::Sender::new(finished),
             activity: watch::Sender::new(()),
             input: Mutex::new(None),
-            writer_done: WriterDone::new(true),
+            writer_done: WriterDone::new(finished),
             input_warning: Mutex::new(None),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
@@ -3267,6 +3277,104 @@ mod script_tests {
                 tasks.shutdown();
             }
         }
+    }
+
+    #[test]
+    fn poll_keys_use_the_live_mode_at_each_deadline_and_zero_delay_writes_one_burst() {
+        use crate::service::{Consumer, Service, schema::ExecPolicy};
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        async fn next_write<F: Future>(
+            mut poll: std::pin::Pin<&mut F>,
+            writes: &mpsc::Receiver<Input>,
+            task: &Task,
+        ) -> Vec<u8> {
+            let input = tokio::time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        poll.as_mut().poll(cx).is_pending(),
+                        "poll finished before writing"
+                    );
+                    match writes.try_recv() {
+                        Ok(input) => std::task::Poll::Ready(input),
+                        Err(mpsc::TryRecvError::Empty) => std::task::Poll::Pending,
+                        Err(mpsc::TryRecvError::Disconnected) => panic!("input writer closed"),
+                    }
+                }),
+            )
+            .await
+            .expect("expected input within two virtual seconds");
+            task.queued.fetch_sub(input.bytes.len(), Ordering::SeqCst);
+            input.done.unwrap().send(Ok(())).unwrap();
+            input.bytes
+        }
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let service = Service::new(Arc::clone(&tasks), false);
+        runtime.block_on(async {
+            tokio::time::pause();
+            for delay in [None, Some(1000_u64), Some(0)] {
+                lock(task.terminal.as_ref().unwrap()).live.process(
+                    b"\x1b[?1l",
+                    Instant::now(),
+                    None,
+                );
+                let mut request = serde_json::json!({
+                    "action":"poll", "taskId":task.id, "input":"ab",
+                    "keys":["Up","Up"], "waitMs":0
+                });
+                if let Some(delay) = delay {
+                    request["keyDelayMs"] = serde_json::json!(delay);
+                }
+                let mut ctx = test_exec_context(&session);
+                let mut poll = std::pin::pin!(service.exec_core(
+                    serde_json::from_value(request).unwrap(),
+                    ExecPolicy::AGENT,
+                    Consumer::Agent,
+                    &mut ctx,
+                    None,
+                ));
+                let started = tokio::time::Instant::now();
+                let first = next_write(poll.as_mut(), &writes, &task).await;
+                assert_eq!(started.elapsed(), Duration::ZERO);
+                if delay == Some(0) {
+                    assert_eq!(first, b"ab\x1b[A\x1b[A");
+                } else {
+                    assert_eq!(first, b"ab");
+                    for (change_mode, expected) in [(false, b"\x1b[A"), (true, b"\x1bOA")] {
+                        let before_key = tokio::time::Instant::now();
+                        assert!(
+                            poll.as_mut()
+                                .poll(&mut Context::from_waker(Waker::noop()))
+                                .is_pending()
+                        );
+                        if change_mode {
+                            lock(task.terminal.as_ref().unwrap()).live.process(
+                                b"\x1b[?1h",
+                                Instant::now(),
+                                None,
+                            );
+                        }
+                        assert_eq!(next_write(poll.as_mut(), &writes, &task).await, expected);
+                        // Tokio rounds deadlines up to its millisecond timer tick.
+                        let expected_ms = u128::from(delay.unwrap_or(150));
+                        let elapsed_ms = before_key.elapsed().as_millis();
+                        assert!(
+                            (expected_ms..=expected_ms + 1).contains(&elapsed_ms),
+                            "expected {expected_ms} ms, got {elapsed_ms} ms"
+                        );
+                    }
+                }
+                poll.await.unwrap();
+                assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            }
+        });
+        tasks.shutdown();
     }
 
     #[test]

@@ -102,48 +102,33 @@ fn ctrl_c_interrupts_the_program_of_a_pty_task() {
 }
 
 #[test]
-fn keys_pause_after_input_and_follow_the_modes_set_meanwhile() {
+fn up_follows_the_cursor_mode_set_after_input() {
     let mut server = Server::start();
-    // The program dumps each read, which returns the bytes that have arrived, and switches to
-    // application cursor mode after the first one.
     let command = concat!(
-        "stty raw -echo; printf 'ready\\r\\n'; dd bs=64 count=1 2>/dev/null | od -An -tx1; ",
-        "printf '\\033[?1h'; for i in 1 2; do dd bs=64 count=1 2>/dev/null | od -An -tx1; done"
+        "stty raw -echo; printf 'ready\\r\\n'; head -c 2 | od -An -tx1; ",
+        "printf '\\033[?1hmode-ready\\r\\n'; head -c 3 | od -An -tx1"
     );
-    // With a pause the keys come after the text, Up after the mode switch; without one, the
-    // text and keys go out in one write, read at once, before it. The pause is longer than the
-    // default, so a slow machine starts the program's next read in time; the default pause is
-    // measured below.
-    for (delay, first, up) in [
-        (Some(1000), " 61 62\n", "1b 4f 41"),
-        (Some(0), " 61 62 0d 1b 5b 41\n", "1b 5b 41"),
-        (None, "", ""),
-    ] {
-        let started = server.ok(json!({
-            "action": "start", "command": command, "pty": true, "waitMs": 20000,
-            "returnWhen": {"outputContains": ["ready"]}
-        }));
-        let task = task_id_of(&started).to_owned();
-        let mut poll = json!({
-            "action": "poll", "taskId": task, "input": "ab", "keys": ["Enter", "Up"],
-            "waitMs": 10000, "returnWhen": {"outputContains": [" 41"]}
-        });
-        if let Some(delay) = delay {
-            poll["keyDelayMs"] = json!(delay);
-        }
-        let begun = Instant::now();
-        let text = server.ok(poll);
-        let text = od(&text);
-        if delay.is_none() {
-            // 150 ms before each of the two keys.
-            assert!(begun.elapsed() >= Duration::from_millis(300), "{text}");
-        }
-        assert!(
-            text.starts_with(first) && text.contains(up),
-            "{first:?}, {up}: {text}"
-        );
-        server.ok(json!({"action": "kill", "taskId": task}));
-    }
+    let started = server.ok(json!({
+        "action": "start", "command": command, "pty": true, "waitMs": 20000,
+        "returnWhen": {"outputContains": ["ready"]}
+    }));
+    assert!(started.contains("ready"), "{started}");
+    let task = task_id_of(&started);
+    let mode = server.ok(json!({
+        "action": "poll", "taskId": task, "input": "ab", "waitMs": 20000,
+        "returnWhen": {"outputContains": ["mode-ready"]}
+    }));
+    assert!(
+        od(&mode).contains(" 61 62") && mode.contains("mode-ready"),
+        "{mode}"
+    );
+    let key = server.ok(json!({
+        "action": "poll", "taskId": task, "keys": ["Up"], "waitMs": 10000
+    }));
+    assert!(
+        key.contains("[exited 0]") && od(&key).contains(" 1b 4f 41"),
+        "{key}"
+    );
 }
 
 #[test]
