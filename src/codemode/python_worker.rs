@@ -25,7 +25,15 @@ const PRINT_FLUSH_THRESHOLD: usize = 4096;
 
 /// Child process entrypoint. Never returns.
 pub(crate) fn main() -> ! {
-    install_parent_death_guard();
+    #[cfg(unix)]
+    if let Err(error) = install_parent_death_guard() {
+        let _ = write_error(
+            &mut io::stdout().lock(),
+            &format!("Cannot supervise Python worker: {error}"),
+            false,
+        );
+        std::process::exit(1);
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -37,79 +45,110 @@ pub(crate) fn main() -> ! {
     std::process::exit(code);
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn install_parent_death_guard() {
-    // SAFETY: `getppid` and `prctl(PR_SET_PDEATHSIG, SIGKILL)` have no memory preconditions.
-    unsafe {
-        let parent_before = libc::getppid();
-        let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-        if parent_before <= 1 || libc::getppid() != parent_before {
-            std::process::exit(1);
-        }
+#[cfg(unix)]
+fn install_parent_death_guard() -> io::Result<()> {
+    let parent: libc::pid_t = std::env::args_os()
+        .nth(2)
+        .and_then(|arg| arg.to_str()?.parse().ok())
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| io::Error::other("missing parent PID"))?;
+    watch_parent(parent)?;
+    // SAFETY: getppid has no preconditions.
+    if unsafe { libc::getppid() } != parent {
+        return Err(io::Error::other("parent exited during worker startup"));
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn watch_parent(_parent: libc::pid_t) -> io::Result<()> {
+    // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "freebsd")]
-fn install_parent_death_guard() {
-    // SAFETY: `getppid` and `procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &mut sig)` operate on
-    // stack-owned `c_int` for the current process.
-    unsafe {
-        let parent_before = libc::getppid();
-        let mut sig: libc::c_int = libc::SIGKILL;
-        let _ = libc::procctl(
+fn watch_parent(_parent: libc::pid_t) -> io::Result<()> {
+    let mut sig: libc::c_int = libc::SIGKILL;
+    // SAFETY: procctl reads the signal from a live c_int for this process.
+    if unsafe {
+        libc::procctl(
             libc::P_PID,
             0,
             libc::PROC_PDEATHSIG_CTL,
-            (&raw mut sig).cast::<libc::c_void>(),
-        );
-        if parent_before <= 1 || libc::getppid() != parent_before {
-            std::process::exit(1);
-        }
+            (&raw mut sig).cast(),
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn install_parent_death_guard() {
-    // SAFETY: `getppid` has no preconditions.
-    let ppid = unsafe { libc::getppid() };
-    if ppid <= 1 {
-        std::process::exit(1);
+fn watch_parent(parent: libc::pid_t) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    // SAFETY: kqueue returns a new owned descriptor on success.
+    let raw = unsafe { libc::kqueue() };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
     }
-    let _ = std::thread::Builder::new()
+    // SAFETY: raw is the successful kqueue result.
+    let queue = unsafe { OwnedFd::from_raw_fd(raw) };
+    let change = libc::kevent {
+        ident: parent as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: one initialized change is submitted without requesting events.
+    if unsafe { libc::kevent(raw, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::thread::Builder::new()
         .name("fastexec-pdeath".into())
         .spawn(move || {
-            // SAFETY: kqueue/kevent operate on valid local structs and process PID.
-            unsafe {
-                let kq = libc::kqueue();
-                if kq < 0 {
-                    return;
-                }
-                let change = libc::kevent {
-                    ident: ppid as libc::uintptr_t,
-                    filter: libc::EVFILT_PROC,
-                    flags: libc::EV_ADD | libc::EV_ONESHOT,
-                    fflags: libc::NOTE_EXIT,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
+            loop {
+                let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+                // SAFETY: the thread owns the queue; the kernel may write one event.
+                let ready = unsafe {
+                    libc::kevent(
+                        queue.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        event.as_mut_ptr(),
+                        1,
+                        std::ptr::null(),
+                    )
                 };
-                let mut event: libc::kevent = std::mem::zeroed();
-                let res = libc::kevent(kq, &change, 1, &mut event, 1, std::ptr::null());
-                let _ = libc::close(kq);
-                if res > 0 || libc::getppid() != ppid {
-                    std::process::exit(1);
+                if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
                 }
+                std::process::exit(1);
             }
-        });
+        })?;
+    Ok(())
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "macos"
-)))]
-fn install_parent_death_guard() {
-    // Windows parent assigns a Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    ))
+))]
+fn watch_parent(_parent: libc::pid_t) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "worker supervision unavailable on this operating system",
+    ))
 }
 
 fn worker_os_policy() -> OsPolicy {

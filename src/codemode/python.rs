@@ -110,40 +110,18 @@ fn resolve_worker_path() -> Result<PathBuf, String> {
         .map_err(|error| format!("Cannot locate fastexec worker binary: {error}"))
 }
 
-#[cfg(windows)]
-fn assign_kill_on_close_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-
-    let raw_process = child.raw_handle()?;
-    // SAFETY: null arguments create an unnamed job with default security.
-    let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if raw_job.is_null() {
-        return None;
+fn completed_snapshot(
+    status: io::Result<std::process::ExitStatus>,
+    snapshot: Owned<Vec<u8>>,
+) -> Result<Owned<Vec<u8>>, String> {
+    match status {
+        Ok(status) if status.success() => Ok(snapshot),
+        Ok(status) if status.code() == Some(monty_types::OOM_EXIT_CODE) => {
+            Err("MemoryError: Python script exceeded the 256 MiB memory limit.".into())
+        }
+        Ok(status) => Err(format!("The Python worker exited unexpectedly ({status}).")),
+        Err(error) => Err(format!("Cannot wait for Python worker: {error}")),
     }
-    // SAFETY: `CreateJobObjectW` returned a fresh owned handle.
-    let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: `limits` matches `JobObjectExtendedLimitInformation` and outlives the call.
-    let configured = unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        )
-    };
-    // SAFETY: both handles are valid for the call; ignore failures (early exit or restricted parent job).
-    if configured == 0 || unsafe { AssignProcessToJobObject(job.as_raw_handle(), raw_process) } == 0
-    {
-        return None;
-    }
-    Some(job)
 }
 
 async fn kill_and_reap(child: &mut Child) {
@@ -412,6 +390,8 @@ pub(super) fn run_vm(
                 .stderr(Stdio::null())
                 .env_clear()
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.arg(std::process::id().to_string());
             #[cfg(windows)]
             {
                 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -423,7 +403,15 @@ pub(super) fn run_vm(
                 .map_err(|error| format!("Cannot spawn Python worker: {error}"))?
         };
         #[cfg(windows)]
-        let _job = assign_kill_on_close_job(&child);
+        let _job = match child.raw_handle().ok_or_else(|| io::Error::other("worker exited before Job assignment"))
+            .and_then(crate::platform::process::Tree::adopt)
+        {
+            Ok(job) => job,
+            Err(error) => {
+                kill_and_reap(&mut child).await;
+                return Err(format!("Cannot supervise Python worker: {error}"));
+            }
+        };
 
         let child_stdin = child
             .stdin
@@ -609,8 +597,7 @@ pub(super) fn run_vm(
                                             break Err(err);
                                         }
                                     }
-                                    let _ = child.wait().await;
-                                    break Ok(Some(Owned::new(blob, owner)));
+                                    break completed_snapshot(child.wait().await, Owned::new(blob, owner)).map(Some);
                                 }
                                 WorkerToHost::Error { message, .. } => {
                                     close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
@@ -743,4 +730,34 @@ pub(super) fn run_vm(
         drain_settled_into_report(&mut buffered_results, &mut async_settled_rx, script);
         outcome
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn a_complete_frame_from_a_failed_worker_cannot_commit() {
+        let pool = BytePool::new(8);
+        let snapshot = Owned::new(vec![1; 8], Owner::new(pool.try_acquire(8).unwrap()));
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        assert!(completed_snapshot(Ok(status), snapshot).is_err());
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn worker_reports_parent_mismatch_before_running_guest_code() {
+        let result = std::process::Command::new(resolve_worker_path().unwrap())
+            .args([WORKER_FLAG, "2147483647"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let (frame, _) = super::super::python_proto::read_frame_sync::<WorkerToHost>(
+            &mut result.stdout.as_slice(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(frame, WorkerToHost::Error { .. }));
+    }
 }
