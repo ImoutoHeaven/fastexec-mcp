@@ -25,7 +25,6 @@ pub struct CallInfo {
     pub task_id: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplSessionReport {
     Committed(String),
@@ -150,7 +149,6 @@ impl ScriptControl {
         lock(&self.ledger).cancelled = cancelled;
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_repl_session(&self, session: ReplSessionReport) {
         lock(&self.ledger).session = Some(session);
     }

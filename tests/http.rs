@@ -2592,7 +2592,7 @@ fn yolo_overrides_all_http_tools_and_rejects_invalid_values() {
             .with_instructions_tool("copy")
             .with_yolo("true");
         let all_titles = [
-            ("codemode", "Run JavaScript"),
+            ("codemode", "Run script"),
             ("edit", "Edit file"),
             ("exec", "Run bash command"),
             ("instructions", "Server instructions"),

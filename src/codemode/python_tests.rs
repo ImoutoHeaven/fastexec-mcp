@@ -1,0 +1,644 @@
+#![cfg(test)]
+
+use super::control::{Language, Request, validate};
+use super::{ScriptSpawnArgs, prepare_script, spawn_script, spawn_script_inner};
+use crate::env::LaunchContext;
+use crate::id;
+use crate::render::types::AgentDelivery;
+use crate::service::core::ServiceError;
+use crate::service::{ExecContext, Service};
+use crate::tasks::session::Session;
+use crate::tasks::state::Task;
+use crate::tasks::{Limits, Tasks};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+struct PyFixture {
+    tasks: Arc<Tasks>,
+    service: Arc<Service>,
+    session: Arc<Session>,
+    dir: std::path::PathBuf,
+}
+
+impl PyFixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "fastexec-py-test-{}",
+            id::random_chars(12).unwrap()
+        ));
+        let tasks = Tasks::new_in(Limits::OFF, dir.clone()).unwrap();
+        let service = Arc::new(Service::new(Arc::clone(&tasks), false));
+        let session = Session::new(
+            "py-tests".into(),
+            "py-tests".into(),
+            Arc::new(LaunchContext::new(
+                dir.clone(),
+                std::env::vars_os().collect(),
+            )),
+        );
+        Self {
+            tasks,
+            service,
+            session,
+            dir,
+        }
+    }
+
+    fn ctx(&self) -> ExecContext<'_> {
+        ExecContext {
+            session: &self.session,
+            launch: None,
+            cancel: CancellationToken::new(),
+            progress: None,
+            call_id: None,
+            parent_task_id: None,
+            queued_guard: None,
+            on_started: None,
+            input_owner: Default::default(),
+        }
+    }
+
+    async fn run_py(&self, code: &str, session_id: Option<&str>, wait_ms: Option<u64>) -> String {
+        let req = Request {
+            code: code.into(),
+            language: Some(Language::Python),
+            session_id: session_id.map(str::to_owned),
+            cwd: None,
+            wait_ms,
+            return_when: None,
+            kill_after_ms: Some(15_000),
+            truncate: None,
+            max_bytes: None,
+        };
+        let mut ctx = self.ctx();
+        let outcome = prepare_script(&self.service, req, &mut ctx, None, false).await;
+        let tracked = crate::render::finish_exec_agent(
+            &self.service,
+            outcome,
+            &ctx,
+            &AgentDelivery::default(),
+        )
+        .await;
+        extract_text(&tracked.result)
+    }
+
+    async fn run_exec(&self, arguments: Value) -> String {
+        let ctx = self.ctx();
+        let tracked =
+            crate::render::exec_agent_json(&self.service, arguments, ctx, AgentDelivery::default())
+                .await;
+        extract_text(&tracked.result)
+    }
+
+    async fn run_py_raw(
+        &self,
+        code: &str,
+        session_id: Option<&str>,
+        kill_after_ms: Option<u64>,
+        vm_memory_limit: Option<usize>,
+    ) -> (Arc<Task>, String) {
+        let ((task, _, _), _) = spawn_script_inner(
+            &self.tasks,
+            ScriptSpawnArgs {
+                code: code.into(),
+                language: Language::Python,
+                session_id: session_id.map(str::to_owned),
+                launch: Arc::clone(&self.session.launch),
+                kill_after_ms,
+                transfer: false,
+                call_id: None,
+                service: Arc::clone(&self.service),
+                input_owner: Default::default(),
+            },
+            &self.session,
+            id::random_chars(4).unwrap(),
+            vm_memory_limit,
+        )
+        .unwrap();
+        complete(&task).await;
+        let log = std::fs::read_to_string(&task.log_path).unwrap();
+        (task, log)
+    }
+}
+
+impl Drop for PyFixture {
+    fn drop(&mut self) {
+        self.tasks.shutdown();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn extract_text(result: &rmcp::model::CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|t| t.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn status_line(text: &str) -> &str {
+    text.lines()
+        .find(|l| l.starts_with('['))
+        .unwrap_or_else(|| panic!("missing status line in output:\n{text}"))
+}
+
+fn extract_session_id(text: &str) -> String {
+    let status = status_line(text);
+    let after = status
+        .split_once(" · session ")
+        .unwrap_or_else(|| panic!("missing session id in status line: {status}"))
+        .1;
+    after
+        .split(|c: char| c.is_whitespace() || c == '·')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+fn extract_task_handle(text: &str) -> String {
+    let status = status_line(text);
+    let after_bracket = status.split_once("] ").unwrap().1;
+    after_bracket.split_whitespace().next().unwrap().to_owned()
+}
+
+async fn complete(task: &Task) {
+    let mut done = task.done();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !*done.borrow_and_update() {
+            done.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("python script did not finish");
+}
+
+#[tokio::test]
+async fn python_multi_turn_stateful_repl_persists_state_and_formats_output() {
+    let f = PyFixture::new();
+    std::fs::write(f.dir.join("notes.txt"), "alpha\nbeta\ngamma\n").unwrap();
+
+    // Turn 1: vars, functions, closures, dataclass, tools.read, print(end=""), trailing dict.
+    let t1 = f
+        .run_py(
+            r#"
+from dataclasses import dataclass
+
+@dataclass
+class Summary:
+    count: int
+    first: str
+
+doc = await tools.read(path="notes.txt")
+lines = [line for line in doc["text"].splitlines() if line]
+def make_offset(k):
+    return lambda n: n + k
+
+plus10 = make_offset(10)
+summary = Summary(len(lines), lines[0])
+print("a", end="")
+print("b")
+{"count": summary.count, "first": summary.first}
+"#,
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    let sid = extract_session_id(&t1);
+    assert_eq!(sid.len(), 12, "{sid}");
+    assert!(t1.contains("ab\n"), "{t1}");
+    assert!(
+        !t1.contains("a\nb"),
+        "print(end='') must not double newline: {t1}"
+    );
+    assert!(t1.contains("\"count\":3"), "{t1}");
+
+    // Turn 2: reuse live state without re-reading the file; return non-JSON set (repr fallback).
+    let t2 = f
+        .run_py(
+            r#"
+text({"plus": plus10(summary.count), "last": lines[-1]})
+{1, 2}
+"#,
+            Some(&sid),
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 0] "), "{t2}");
+    assert_eq!(extract_session_id(&t2), sid);
+    assert!(t2.contains("\"plus\":13"), "{t2}");
+    assert!(t2.contains("\"last\":\"gamma\""), "{t2}");
+    assert!(t2.contains("{1, 2}") || t2.contains("{2, 1}"), "{t2}");
+}
+
+#[tokio::test]
+async fn python_exec_poll_and_nested_codemode_dto_surface_session_id() {
+    let f = PyFixture::new();
+
+    // Start with waitMs=0 so it returns [running] before completion.
+    let started = f
+        .run_py(
+            "import asyncio\nawait asyncio.sleep(0.15)\nx = 7\nx",
+            None,
+            Some(0),
+        )
+        .await;
+    let handle = extract_task_handle(&started);
+
+    // Poll to completion and verify ` · session <id>` is visible on exec poll.
+    let polled = f
+        .run_exec(json!({
+            "action": "poll",
+            "taskId": handle,
+            "waitMs": 15000,
+        }))
+        .await;
+    assert!(status_line(&polled).starts_with("[exited 0] "), "{polled}");
+    let sid = extract_session_id(&polled);
+
+    // Trigger a rollback on Turn 2, then inspect both tasks via nested JS codemode `tools.exec poll`
+    // to verify CodemodeDto carries sessionId / sessionRolledBack even with zero child tasks/attachments.
+    let t2 = f
+        .run_py("raise ValueError('boom')", Some(&sid), Some(15_000))
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 1] "), "{t2}");
+    assert!(
+        status_line(&t2).contains(&format!(" · session {sid} (rolled back)")),
+        "{t2}"
+    );
+    let t2_bare = extract_task_handle(&t2)
+        .split('.')
+        .next()
+        .unwrap()
+        .to_owned();
+    let t1_bare = handle.split('.').next().unwrap().to_owned();
+
+    let inspect_js = format!(
+        r#"
+const p1 = await tools.exec({{ action: "poll", taskId: "{t1_bare}", waitMs: 5000 }});
+const p2 = await tools.exec({{ action: "poll", taskId: "{t2_bare}", waitMs: 5000 }});
+return {{ cm1: p1.codemode, cm2: p2.codemode }};
+"#
+    );
+    let ((inspect_task, _, _), _) = spawn_script(
+        &f.tasks,
+        ScriptSpawnArgs {
+            code: inspect_js,
+            language: Language::Js,
+            session_id: None,
+            launch: Arc::clone(&f.session.launch),
+            kill_after_ms: Some(15_000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&f.service),
+            input_owner: Default::default(),
+        },
+        &f.session,
+        id::random_chars(4).unwrap(),
+    )
+    .unwrap();
+    complete(&inspect_task).await;
+    let log = std::fs::read_to_string(&inspect_task.log_path).unwrap();
+    let val: Value = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(val["cm1"]["sessionId"], sid);
+    assert!(val["cm1"].get("sessionRolledBack").is_none());
+    assert_eq!(val["cm2"]["sessionId"], sid);
+    assert_eq!(val["cm2"]["sessionRolledBack"], true);
+}
+
+#[tokio::test]
+async fn python_async_concurrency_sync_sleep_and_sync_call_error() {
+    let f = PyFixture::new();
+    std::fs::write(f.dir.join("hello.txt"), "world").unwrap();
+
+    let out = f
+        .run_py(
+            r#"
+import asyncio, time
+
+async def safe(coro):
+    try:
+        return await coro
+    except RuntimeError as e:
+        return str(e)
+
+r_exec, r_read, r_write, r_sleep, r_bad = await asyncio.gather(
+    tools.exec(action="list"),
+    tools.read(path="hello.txt"),
+    tools.write(path="written.txt", content="hi"),
+    asyncio.sleep(0.05),
+    safe(tools.exec({"unknownField": 1})),
+)
+time.sleep(0.03)
+{
+    "exec_action": r_exec["action"],
+    "read": r_read["text"],
+    "written": r_write["bytes"],
+    "slept": r_sleep is None,
+    "bad": r_bad,
+}
+"#,
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&out).starts_with("[exited 0] "), "{out}");
+    assert!(out.contains("\"exec_action\":\"list\""), "{out}");
+    assert!(out.contains("\"read\":\"world\""), "{out}");
+    assert!(out.contains("\"written\":2"), "{out}");
+    assert!(out.contains("\"slept\":true"), "{out}");
+    assert!(out.contains("ToolError[VALIDATION] exec:"), "{out}");
+}
+
+#[tokio::test]
+async fn python_orphaned_future_from_prior_turn_fails_cleanly_and_rolls_back() {
+    let f = PyFixture::new();
+
+    let t1 = f
+        .run_py(
+            r#"
+import asyncio
+pending_task = asyncio.create_task(tools.exec(action="start", command="echo bg"))
+keep = "alive"
+"#,
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    let sid = extract_session_id(&t1);
+
+    let t2 = f
+        .run_py("await pending_task", Some(&sid), Some(15_000))
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 1] "), "{t2}");
+    assert!(
+        t2.contains("Cannot await a pending tool task from a previous turn or unknown call."),
+        "{t2}"
+    );
+    assert!(
+        status_line(&t2).contains(&format!(" · session {sid} (rolled back)")),
+        "{t2}"
+    );
+
+    // Turn 3 confirms Turn 1 state survived rollback.
+    let t3 = f.run_py("keep", Some(&sid), Some(15_000)).await;
+    assert!(status_line(&t3).starts_with("[exited 0] "), "{t3}");
+    assert!(t3.contains("alive"), "{t3}");
+}
+
+#[tokio::test]
+async fn python_attach_works_in_turn_and_rejects_stale_cross_turn_handle() {
+    let f = PyFixture::new();
+    // 1x1 transparent PNG.
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(f.dir.join("pixel.png"), png_bytes).unwrap();
+
+    // First create a child JS codemode task that attaches pixel.png so Python can poll it
+    // and obtain a nested attachment handle.
+    let ((child_task, _, _), _) = spawn_script(
+        &f.tasks,
+        ScriptSpawnArgs {
+            code: "attach('pixel.png'); return 'ok';".into(),
+            language: Language::Js,
+            session_id: None,
+            launch: Arc::clone(&f.session.launch),
+            kill_after_ms: Some(15_000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&f.service),
+            input_owner: Default::default(),
+        },
+        &f.session,
+        id::random_chars(4).unwrap(),
+    )
+    .unwrap();
+    complete(&child_task).await;
+    let child_id = child_task.id.clone();
+
+    // Turn 1: attach direct file AND re-attach nested handle from child_task, saving handle in state.
+    let t1 = f
+        .run_py(
+            &format!(
+                r#"
+d1 = attach("pixel.png")
+polled = await tools.exec(action="poll", taskId="{child_id}", waitMs=5000)
+saved_handle = polled["codemode"]["attachments"][0]
+d2 = attach(saved_handle)
+{{"d1": d1["kind"], "d2": d2["kind"]}}
+"#
+            ),
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    assert!(t1.contains("\"d1\":\"image\""), "{t1}");
+    assert!(t1.contains("\"d2\":\"image\""), "{t1}");
+    let sid = extract_session_id(&t1);
+
+    // Turn 2: passing the Turn-1 saved_handle into attach() must fail as invalid/expired.
+    let t2 = f
+        .run_py("attach(saved_handle)", Some(&sid), Some(15_000))
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 1] "), "{t2}");
+    assert!(t2.contains("Invalid or expired attachment handle."), "{t2}");
+}
+
+#[tokio::test]
+async fn python_rollback_on_value_error_tool_error_oom_and_kill() {
+    let f = PyFixture::new();
+
+    // Turn 1: establish state.
+    let t1 = f.run_py("val = 100\nval", None, Some(15_000)).await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    let sid = extract_session_id(&t1);
+
+    // Turn 2a: ValueError rollback.
+    let t2a = f
+        .run_py(
+            "val = 999\nraise ValueError('bad')",
+            Some(&sid),
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t2a).starts_with("[exited 1] "), "{t2a}");
+    assert!(status_line(&t2a).contains("(rolled back)"), "{t2a}");
+
+    // Turn 2b: ToolError (RuntimeError) rollback.
+    let t2b = f
+        .run_py(
+            "val = 888\nawait tools.read(path='does-not-exist.txt')",
+            Some(&sid),
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t2b).starts_with("[exited 1] "), "{t2b}");
+    assert!(t2b.contains("ToolError[NOT_FOUND] read:"), "{t2b}");
+    assert!(status_line(&t2b).contains("(rolled back)"), "{t2b}");
+
+    // Turn 2c: MemoryError rollback (using small test memory limit for fast deterministic OOM).
+    let (oom_task, oom_log) = f
+        .run_py_raw(
+            "val = 777\nbig = 'x' * (16 * 1024 * 1024)",
+            Some(&sid),
+            Some(15_000),
+            Some(2 * 1024 * 1024),
+        )
+        .await;
+    assert_eq!(oom_task.snapshot().exit_code, Some(1));
+    assert!(
+        oom_log.contains("MemoryError"),
+        "expected MemoryError in log: {oom_log}"
+    );
+
+    // Turn 2d: infinite loop stopped by killAfterMs.
+    let (killed_task, _) = f
+        .run_py_raw(
+            "val = 666\nwhile True:\n    pass",
+            Some(&sid),
+            Some(200),
+            None,
+        )
+        .await;
+    let snap = killed_task.snapshot();
+    assert_eq!(snap.state, "killed");
+    assert!(snap.expired);
+
+    // Turn 3: Turn 1 state (`val == 100`) is still completely intact!
+    let t3 = f.run_py("val", Some(&sid), Some(15_000)).await;
+    assert!(status_line(&t3).starts_with("[exited 0] "), "{t3}");
+    assert!(t3.contains("100"), "{t3}");
+}
+
+#[tokio::test]
+async fn python_validation_and_concurrent_session_boundaries() {
+    let f = PyFixture::new();
+    let launch = &f.session.launch;
+
+    // Invalid sessionId rejected statelessly (path traversal, excluded Crockford chars, wrong length).
+    for bad in [
+        "../foo",
+        "0123456789il",
+        "0123456789ou",
+        "short",
+        "0123456789abc",
+    ] {
+        let req = Request {
+            code: "1 + 1".into(),
+            language: Some(Language::Python),
+            session_id: Some(bad.into()),
+            cwd: None,
+            wait_ms: None,
+            return_when: None,
+            kill_after_ms: None,
+            truncate: None,
+            max_bytes: None,
+        };
+        let err = validate(&req, launch).unwrap_err();
+        assert_eq!(err, "Invalid sessionId.", "bad={bad}");
+    }
+
+    // sessionId with JS rejected statelessly.
+    let js_with_sid = Request {
+        code: "return 1;".into(),
+        language: Some(Language::Js),
+        session_id: Some("0123456789ab".into()),
+        cwd: None,
+        wait_ms: None,
+        return_when: None,
+        kill_after_ms: None,
+        truncate: None,
+        max_bytes: None,
+    };
+    assert!(
+        validate(&js_with_sid, launch)
+            .unwrap_err()
+            .contains("only supported when language is \"python\"")
+    );
+
+    // Unknown sessionId rejected as ServiceError::Validation.
+    let mut ctx = f.ctx();
+    let err = prepare_script(
+        &f.service,
+        Request {
+            code: "1".into(),
+            language: Some(Language::Python),
+            session_id: Some("0123456789ab".into()),
+            cwd: None,
+            wait_ms: Some(5000),
+            return_when: None,
+            kill_after_ms: Some(5000),
+            truncate: None,
+            max_bytes: None,
+        },
+        &mut ctx,
+        None,
+        false,
+    )
+    .await
+    .err()
+    .expect("unknown sessionId must fail");
+    assert!(matches!(err, ServiceError::Validation(_)), "{err:?}");
+
+    // Establish a real session, start a slow turn, and verify a concurrent turn on the same sessionId
+    // is rejected atomically as ServiceError::Validation.
+    let t1 = f.run_py("x = 1", None, Some(15_000)).await;
+    let sid = extract_session_id(&t1);
+
+    let ((running_task, _, _), _) = spawn_script(
+        &f.tasks,
+        ScriptSpawnArgs {
+            code: "import asyncio\nawait asyncio.sleep(2.0)".into(),
+            language: Language::Python,
+            session_id: Some(sid.clone()),
+            launch: Arc::clone(&f.session.launch),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&f.service),
+            input_owner: Default::default(),
+        },
+        &f.session,
+        id::random_chars(4).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx2 = f.ctx();
+    let concurrent_err = prepare_script(
+        &f.service,
+        Request {
+            code: "x".into(),
+            language: Some(Language::Python),
+            session_id: Some(sid.clone()),
+            cwd: None,
+            wait_ms: Some(5000),
+            return_when: None,
+            kill_after_ms: Some(5000),
+            truncate: None,
+            max_bytes: None,
+        },
+        &mut ctx2,
+        None,
+        false,
+    )
+    .await
+    .err()
+    .expect("concurrent turn must fail");
+    assert!(
+        matches!(concurrent_err, ServiceError::Validation(ref msg) if msg.contains("currently running another turn")),
+        "{concurrent_err:?}"
+    );
+
+    let _ = running_task.kill();
+    complete(&running_task).await;
+}

@@ -1,11 +1,21 @@
-Run JavaScript that calls this server's exec, read, write, and edit tools in-process, as a task.
-Prefer this over multi-turn exec or read calls when aggregating across multiple files, looping or
-branching on tool results, or filtering bulky output before returning it to context.
+Run JavaScript (default) or stateful Python that calls this server's exec, read, write, and edit
+tools in-process, as a task. Prefer this over multi-turn exec or read calls when aggregating across
+multiple files, looping or branching on tool results, or filtering bulky output before returning it
+to context.
 
-- code is the body of an async function: top-level await and return work. cwd sets the directory
-  for nested exec starts and relative paths in read, write, and edit. sleep(ms) pauses without a
-  process; TextEncoder, TextDecoder, atob, and btoa are available. There are no modules, Node
-  APIs, callback timers, file system, or network.
+- JavaScript (default, language: "js"): code is an async function body; top-level await and return
+  work. cwd sets the directory for nested exec starts and relative paths in read, write, and edit.
+  sleep(ms) pauses without a process; TextEncoder, TextDecoder, atob, and btoa are available. There
+  are no modules, Node APIs, callback timers, file system, or network.
+- Python stateful REPL (language: "python", powered by Monty): omit sessionId to start a session,
+  or pass the returned 12-char sessionId to continue with live globals, functions, closures, and
+  classes persisted across turns (zero idle RAM). Clean turns commit a snapshot (up to 64 MiB) and
+  append ` · session <id>` to the status line; errors, timeouts, or kill roll back to the previous
+  snapshot. Supports top-level await, asyncio.gather, await tools.exec/read/write/edit(dict_or_kwargs),
+  await sleep(ms), print, text, attach, and stdlib shlex.quote/join. Tool failures raise
+  RuntimeError ("ToolError[<code>] <tool>: <msg>"). Sandboxed Python
+  subset: no C extensions, third-party packages, custom Exception subclasses, direct FS, or network;
+  for full CPython/packages use tools.exec with python3.
 - tools.exec/read/write/edit(args) take those tools' arguments and resolve directly to typed
   objects: exec { action, taskId, kind, state, exitCode, pty, elapsedMs, output, truncated,
   logPath, ... } (plus treeEnded/treeUnconfirmed for ended or unconfirmed kept processes), text

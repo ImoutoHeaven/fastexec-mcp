@@ -100,6 +100,8 @@ async fn list_fixture() -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntr
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "return undefined;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -170,6 +172,8 @@ async fn background_metadata_keeps_owner_and_claim_until_commit_and_only_kill_us
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "return undefined;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -247,6 +251,8 @@ fn response_snapshot_cancellation_releases_metadata_but_keeps_queued_window_owne
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: "text('hello');".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -584,6 +590,8 @@ async fn rpc_id_budget_refusal_precedes_reader_commit_on_local_and_daemon_paths(
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: format!("text('hello'); attach({});", json!(pixel_url())),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch,
                 kill_after_ms: None,
                 transfer: false,
@@ -706,6 +714,8 @@ async fn daemon_ipc_wire_lease_and_tight_pool_boundary_are_exact_across_call_ids
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: "text('exact-ipc-wire');".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&prep_launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -1097,6 +1107,8 @@ async fn script_report_uses_control_only_for_kill_and_keeps_one_snapshot() {
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "return undefined;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch,
             kill_after_ms: None,
             transfer: false,
@@ -1675,6 +1687,8 @@ async fn critical_warnings_survive_small_budgets() {
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "text('captured prefix');".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -1814,6 +1828,8 @@ async fn a_large_list_row_does_not_hide_the_opposite_end() {
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: format!("return '{}';", "x".repeat(200)),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -1829,6 +1845,8 @@ async fn a_large_list_row_does_not_hide_the_opposite_end() {
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "return 1;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -1900,6 +1918,8 @@ async fn status_line_appends_parent_task_id_hint_only_when_more_than_three_child
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: "await sleep(30000);".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -1924,6 +1944,8 @@ async fn status_line_appends_parent_task_id_hint_only_when_more_than_three_child
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: "return undefined;".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -1980,6 +2002,8 @@ async fn status_line_appends_parent_task_id_hint_only_when_more_than_three_child
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: "await sleep(30000);".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -2035,6 +2059,8 @@ async fn combined_background_footer_fits_and_rejected_results_keep_events_unseen
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "return undefined;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -2204,6 +2230,8 @@ async fn three_render_slot_pools_prevent_busy_ordinary_renders_from_starving_kil
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "text('live-output'); await sleep(60000);".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -2321,6 +2349,8 @@ async fn kill_defers_queue_head_oversize_attachment_until_subsequent_poll_skips_
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: format!("attach({huge_url:?}); attach({small_url:?}); await sleep(60000);"),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -2438,6 +2468,8 @@ async fn background_drop_releases_workspace_before_unlocking_outside_claim() {
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "await sleep(60000);".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&other_session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -2453,6 +2485,8 @@ async fn background_drop_releases_workspace_before_unlocking_outside_claim() {
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "return undefined;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -2511,6 +2545,8 @@ async fn list_showing_note_uses_kept_count_when_both_limit_and_max_bytes_truncat
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code,
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,

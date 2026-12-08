@@ -629,6 +629,8 @@ mod tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "await sleep(60000);".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -826,6 +828,8 @@ mod tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "await sleep(60000);".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -914,6 +918,8 @@ mod tests {
                 &tasks,
                 ScriptSpawnArgs {
                         code: "text('ready'); await sleep(60000);".into(),
+                        language: crate::codemode::control::Language::Js,
+                        session_id: None,
                         launch,
                         kill_after_ms: None,
                         transfer: false,
@@ -1025,6 +1031,8 @@ mod tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "text('done');".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -1062,6 +1070,8 @@ mod tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "while (true) {}".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch,
                 kill_after_ms: None,
                 transfer: false,

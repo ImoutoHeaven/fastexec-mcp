@@ -145,6 +145,10 @@ struct CodemodeDto<'a> {
     started_tasks: Vec<StartedTaskDto<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<NestedAttachmentDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    session_rolled_back: bool,
 }
 
 #[derive(Serialize)]
@@ -684,20 +688,34 @@ fn encode_window(
                     state: s.state,
                 })
                 .collect();
+            let (session_id, session_rolled_back) = match &report.session {
+                Some(crate::tasks::script::ReplSessionReport::Committed(id)) => {
+                    (Some(id.as_str()), false)
+                }
+                Some(crate::tasks::script::ReplSessionReport::RolledBack(id)) => {
+                    (Some(id.as_str()), true)
+                }
+                None => (None, false),
+            };
             let dto = CodemodeDto {
                 cancelled_calls: &report.cancelled_calls,
                 started_tasks,
                 attachments: nested_handles,
+                session_id,
+                session_rolled_back,
             };
             (!dto.cancelled_calls.is_empty()
                 || !dto.started_tasks.is_empty()
-                || !dto.attachments.is_empty())
+                || !dto.attachments.is_empty()
+                || dto.session_id.is_some())
             .then_some(dto)
         }
         None if !nested_handles.is_empty() => Some(CodemodeDto {
             cancelled_calls: &[],
             started_tasks: Vec::new(),
             attachments: nested_handles,
+            session_id: None,
+            session_rolled_back: false,
         }),
         None => None,
     };

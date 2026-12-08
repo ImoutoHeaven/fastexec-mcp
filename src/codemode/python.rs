@@ -1,0 +1,746 @@
+//! Host-side async Python (Monty) worker driver.
+
+use super::bridge::{
+    AttachContext, AttachError, BRIDGE_MEMORY_RESULT_ERROR, BRIDGE_RESULT_ERROR, Host, Output,
+    SyncCallError, attach_media,
+};
+use super::control::{BridgeHandle, InFlightGuard, Outcome, SettledCall, lock};
+use super::python_proto::{
+    AsyncResult, HostToWorker, MAX_SUSPENSIONS, MEMORY_LIMIT, WorkerToHost, encode_frame_leased,
+    read_frame_async,
+};
+use super::python_worker::WORKER_FLAG;
+use crate::id;
+use crate::lease::{BytePool, Owned, Owner};
+use crate::tasks::state::Task;
+use crate::tasks::{MAX_SNAPSHOT_BYTES, ReplTurnGuard, Tasks};
+use serde::Deserialize;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::rc::Rc;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachArgs {
+    mode: u8,
+    payload: String,
+    #[serde(default)]
+    declared_mime: String,
+    #[serde(default)]
+    expected_kind: String,
+}
+
+struct BufferedResult {
+    host_id: Option<u64>,
+    result: AsyncResult,
+    _owner: Owner,
+}
+
+type ReadFuture = Pin<
+    Box<
+        dyn Future<
+            Output = (
+                ChildStdout,
+                io::Result<Option<Owned<(WorkerToHost, Vec<u8>)>>>,
+            ),
+        >,
+    >,
+>;
+type WriteFuture = Pin<Box<dyn Future<Output = (ChildStdin, io::Result<()>)>>>;
+
+enum WriteState {
+    Idle(ChildStdin),
+    Writing(WriteFuture),
+    Closed,
+}
+
+async fn read_next_frame(
+    mut stdout: ChildStdout,
+    pool: Arc<BytePool>,
+) -> (
+    ChildStdout,
+    io::Result<Option<Owned<(WorkerToHost, Vec<u8>)>>>,
+) {
+    let result = read_frame_async::<WorkerToHost>(&mut stdout, &pool).await;
+    (stdout, result)
+}
+
+async fn write_one_frame(
+    mut stdin: ChildStdin,
+    frame: Owned<Vec<u8>>,
+) -> (ChildStdin, io::Result<()>) {
+    let result = async {
+        stdin.write_all(&frame.value).await?;
+        stdin.flush().await
+    }
+    .await;
+    drop(frame);
+    (stdin, result)
+}
+
+fn resolve_worker_path() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Ok(exe) = std::env::current_exe() {
+        let bin_name = if cfg!(windows) {
+            "fastexec.exe"
+        } else {
+            "fastexec"
+        };
+        if let Some(bin) = exe
+            .ancestors()
+            .skip(1)
+            .take(5)
+            .map(|dir| dir.join(bin_name))
+            .find(|bin| bin.is_file())
+        {
+            return Ok(bin);
+        }
+    }
+    crate::platform::runtime::image_path()
+        .map_err(|error| format!("Cannot locate fastexec worker binary: {error}"))
+}
+
+#[cfg(windows)]
+fn assign_kill_on_close_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let raw_process = child.raw_handle()?;
+    // SAFETY: null arguments create an unnamed job with default security.
+    let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw_job.is_null() {
+        return None;
+    }
+    // SAFETY: `CreateJobObjectW` returned a fresh owned handle.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `limits` matches `JobObjectExtendedLimitInformation` and outlives the call.
+    let configured = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+    };
+    // SAFETY: both handles are valid for the call; ignore failures (early exit or restricted parent job).
+    if configured == 0 || unsafe { AssignProcessToJobObject(job.as_raw_handle(), raw_process) } == 0
+    {
+        return None;
+    }
+    Some(job)
+}
+
+async fn kill_and_reap(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+fn close_pipes(
+    write_state: &mut WriteState,
+    write_queue: &mut VecDeque<Owned<Vec<u8>>>,
+    read_fut: &mut Option<ReadFuture>,
+) {
+    *write_state = WriteState::Closed;
+    write_queue.clear();
+    let _ = read_fut.take();
+}
+
+fn outcome_to_buffered(worker_call_id: u64, host_id: u64, outcome: Outcome) -> BufferedResult {
+    match outcome {
+        Outcome::Value(owned) => {
+            let Owned { value, owner } = owned;
+            BufferedResult {
+                host_id: Some(host_id),
+                result: AsyncResult {
+                    call_id: worker_call_id,
+                    ok: true,
+                    envelope_json: Some(value),
+                    error_code: None,
+                    error_msg: None,
+                    task_id: None,
+                    log_path: None,
+                },
+                _owner: owner,
+            }
+        }
+        Outcome::Error(msg) => BufferedResult {
+            host_id: Some(host_id),
+            result: AsyncResult {
+                call_id: worker_call_id,
+                ok: false,
+                envelope_json: None,
+                error_code: Some("IO".into()),
+                error_msg: Some(msg.into_owned()),
+                task_id: None,
+                log_path: None,
+            },
+            _owner: Owner::default(),
+        },
+        Outcome::Cancelled(msg) => BufferedResult {
+            host_id: Some(host_id),
+            result: AsyncResult {
+                call_id: worker_call_id,
+                ok: false,
+                envelope_json: None,
+                error_code: Some("CANCELLED".into()),
+                error_msg: Some(msg.into_owned()),
+                task_id: None,
+                log_path: None,
+            },
+            _owner: Owner::default(),
+        },
+        Outcome::Limit => BufferedResult {
+            host_id: Some(host_id),
+            result: AsyncResult {
+                call_id: worker_call_id,
+                ok: false,
+                envelope_json: None,
+                error_code: Some("LIMIT".into()),
+                error_msg: Some(BRIDGE_RESULT_ERROR.into()),
+                task_id: None,
+                log_path: None,
+            },
+            _owner: Owner::default(),
+        },
+        Outcome::Memory(meta) => {
+            let (task_id, log_path) = match meta {
+                Some((tid, lpath)) => (Some(tid), Some(lpath)),
+                None => (None, None),
+            };
+            BufferedResult {
+                host_id: Some(host_id),
+                result: AsyncResult {
+                    call_id: worker_call_id,
+                    ok: false,
+                    envelope_json: None,
+                    error_code: Some("OVERLOAD".into()),
+                    error_msg: Some(BRIDGE_MEMORY_RESULT_ERROR.into()),
+                    task_id,
+                    log_path,
+                },
+                _owner: Owner::default(),
+            }
+        }
+    }
+}
+
+fn sync_call_error_to_buffered(worker_call_id: u64, err: SyncCallError) -> BufferedResult {
+    let (code, msg) = match err {
+        SyncCallError::Type(msg) => ("VALIDATION", msg),
+        SyncCallError::Limit(msg) => ("LIMIT", msg),
+        SyncCallError::Overload(msg) => ("OVERLOAD", msg),
+    };
+    BufferedResult {
+        host_id: None,
+        result: AsyncResult {
+            call_id: worker_call_id,
+            ok: false,
+            envelope_json: None,
+            error_code: Some(code.into()),
+            error_msg: Some(msg),
+            task_id: None,
+            log_path: None,
+        },
+        _owner: Owner::default(),
+    }
+}
+
+fn kick_writer(write_state: &mut WriteState, write_queue: &mut VecDeque<Owned<Vec<u8>>>) {
+    if matches!(write_state, WriteState::Idle(_))
+        && let Some(frame) = write_queue.pop_front()
+    {
+        let WriteState::Idle(stdin) = std::mem::replace(write_state, WriteState::Closed) else {
+            unreachable!();
+        };
+        *write_state = WriteState::Writing(Box::pin(write_one_frame(stdin, frame)));
+    }
+}
+
+fn enqueue_frame(
+    header: &HostToWorker,
+    blob: &[u8],
+    memory: &Arc<BytePool>,
+    write_state: &mut WriteState,
+    write_queue: &mut VecDeque<Owned<Vec<u8>>>,
+) -> Result<(), String> {
+    let wire = encode_frame_leased(header, blob, memory).map_err(|error| error.to_string())?;
+    write_queue.push_back(wire);
+    kick_writer(write_state, write_queue);
+    Ok(())
+}
+
+fn try_flush_waiting(
+    waiting_for: &mut Option<Vec<u64>>,
+    buffered_results: &mut HashMap<u64, BufferedResult>,
+    script: &BridgeHandle,
+    memory: &Arc<BytePool>,
+    write_state: &mut WriteState,
+    write_queue: &mut VecDeque<Owned<Vec<u8>>>,
+) -> Result<(), String> {
+    let Some(pending_ids) = waiting_for.as_ref() else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    let matching: Vec<u64> = pending_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id) && buffered_results.contains_key(id))
+        .collect();
+    if matching.is_empty() {
+        return Ok(());
+    }
+    *waiting_for = None;
+
+    let mut results = Vec::with_capacity(matching.len());
+    let mut host_ids = Vec::with_capacity(matching.len());
+    let mut owners = Vec::with_capacity(matching.len());
+    for worker_id in matching {
+        if let Some(entry) = buffered_results.remove(&worker_id) {
+            if let Some(hid) = entry.host_id {
+                host_ids.push(hid);
+            }
+            results.push(entry.result);
+            owners.push(entry._owner);
+        }
+    }
+    let frame = HostToWorker::FuturesResolved { results };
+    let encoded = enqueue_frame(&frame, &[], memory, write_state, write_queue);
+    {
+        let mut report = lock(&script.0.report);
+        for hid in host_ids {
+            report.remove(hid);
+        }
+    }
+    drop(owners);
+    encoded
+}
+
+fn drain_settled_into_report(
+    buffered_results: &mut HashMap<u64, BufferedResult>,
+    async_settled_rx: &mut mpsc::UnboundedReceiver<SettledCall>,
+    script: &BridgeHandle,
+) {
+    let mut report = lock(&script.0.report);
+    for (_, entry) in buffered_results.drain() {
+        if let Some(hid) = entry.host_id
+            && entry.result.error_code.as_deref() != Some("CANCELLED")
+        {
+            report.remove(hid);
+        }
+    }
+    while let Ok(settled) = async_settled_rx.try_recv() {
+        if !matches!(settled.outcome, Outcome::Cancelled(_)) {
+            report.remove(settled.id);
+        }
+    }
+}
+
+pub(super) fn run_vm(
+    code: &str,
+    script: &BridgeHandle,
+    host: Rc<RefCell<Host>>,
+    output: Rc<RefCell<Output>>,
+    (task, tasks): (&Arc<Task>, &Arc<Tasks>),
+    repl_guard: Option<&ReplTurnGuard>,
+    #[cfg(test)] vm_memory_limit: Option<usize>,
+) -> Result<Option<Owned<Vec<u8>>>, String> {
+    let (async_settled_tx, mut async_settled_rx) = mpsc::unbounded_channel();
+    script.set_async_settled_tx(Some(async_settled_tx));
+
+    let launch = Arc::clone(&host.borrow().launch);
+    let memory = Arc::clone(launch.memory());
+    let runtime = host.borrow().runtime.clone();
+
+    let prior_snapshot: Option<Owned<Vec<u8>>> = match repl_guard {
+        Some(guard) if guard.had_prior_snapshot() => tasks
+            .load_repl_snapshot(guard, &memory)
+            .map_err(|error| error.to_string())?,
+        _ => None,
+    };
+    if let Some(snap) = &prior_snapshot
+        && snap.value.len() > MAX_SNAPSHOT_BYTES
+    {
+        return Err("Python session snapshot exceeds the 64 MiB limit.".into());
+    }
+
+    let turn_nonce = id::random_chars(16)
+        .map_err(|error| format!("Cannot generate Python turn nonce: {error}"))?;
+    #[cfg(test)]
+    let max_memory = vm_memory_limit.unwrap_or(MEMORY_LIMIT);
+    #[cfg(not(test))]
+    let max_memory = MEMORY_LIMIT;
+
+    let init_frame = HostToWorker::Init {
+        code: code.to_owned(),
+        max_memory,
+        max_recursion_depth: monty_types::DEFAULT_MAX_RECURSION_DEPTH,
+        max_suspensions: MAX_SUSPENSIONS,
+        max_feed_duration_ms: None,
+        turn_nonce,
+    };
+    let prior_bytes: &[u8] = prior_snapshot
+        .as_ref()
+        .map_or(&[], |snap| snap.value.as_slice());
+    let init_wire = encode_frame_leased(&init_frame, prior_bytes, &memory)
+        .map_err(|error| error.to_string())?;
+    drop(prior_snapshot);
+
+    let worker_path = resolve_worker_path()?;
+
+    runtime.block_on(async move {
+        let mut child = {
+            let mut cmd = Command::new(&worker_path);
+            cmd.arg(WORKER_FLAG)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .env_clear()
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            #[cfg(target_os = "macos")]
+            let _spawn_guard = crate::platform::macos_spawn_guard();
+            cmd.spawn()
+                .map_err(|error| format!("Cannot spawn Python worker: {error}"))?
+        };
+        #[cfg(windows)]
+        let _job = assign_kill_on_close_job(&child);
+
+        let child_stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Python worker stdin pipe unavailable.".to_owned())?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Python worker stdout pipe unavailable.".to_owned())?;
+
+        let mut write_queue: VecDeque<Owned<Vec<u8>>> = VecDeque::new();
+        let mut write_state = WriteState::Idle(child_stdin);
+        write_queue.push_back(init_wire);
+        kick_writer(&mut write_state, &mut write_queue);
+
+        let mut read_fut: Option<ReadFuture> =
+            Some(Box::pin(read_next_frame(child_stdout, Arc::clone(&memory))));
+        let mut in_flight_attach: Option<(u64, JoinHandle<Result<String, AttachError>>)> = None;
+
+        let mut worker_to_host: HashMap<u64, u64> = HashMap::new();
+        let mut host_to_worker: HashMap<u64, u64> = HashMap::new();
+        let mut buffered_results: HashMap<u64, BufferedResult> = HashMap::new();
+        let mut waiting_for: Option<Vec<u64>> = None;
+
+        let cancel = script.control().cancel_token();
+
+        let outcome: Result<Option<Owned<Vec<u8>>>, String> = loop {
+            let has_writer = matches!(write_state, WriteState::Writing(_));
+            let has_attach = in_flight_attach.is_some();
+
+            tokio::select! {
+                biased;
+
+                _ = cancel.cancelled() => {
+                    close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                    kill_and_reap(&mut child).await;
+                    break Ok(None);
+                }
+
+                (stdout, frame_res) = async {
+                    read_fut.as_mut().expect("read_fut active").await
+                }, if read_fut.is_some() => {
+                    match frame_res {
+                        Ok(Some(leased)) => {
+                            let Owned { value: (msg, blob), owner } = leased;
+                            match msg {
+                                WorkerToHost::Print { chunk } => {
+                                    let write_res = output.borrow_mut().write_raw(&chunk);
+                                    if let Err(err) = write_res {
+                                        close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                        drop(stdout);
+                                        kill_and_reap(&mut child).await;
+                                        break Err(err);
+                                    }
+                                    read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&memory))));
+                                }
+                                WorkerToHost::StartCall { call_id, tool, args_json } => {
+                                    let call_res = host.borrow_mut().call(&tool, &args_json);
+                                    match call_res {
+                                        Ok(host_id) => {
+                                            worker_to_host.insert(call_id, host_id);
+                                            host_to_worker.insert(host_id, call_id);
+                                        }
+                                        Err(owned_err) => {
+                                            let err = owned_err.value;
+                                            buffered_results.insert(
+                                                call_id,
+                                                sync_call_error_to_buffered(call_id, err),
+                                            );
+                                            if let Err(send_err) = try_flush_waiting(
+                                                &mut waiting_for,
+                                                &mut buffered_results,
+                                                script,
+                                                &memory,
+                                                &mut write_state,
+                                                &mut write_queue,
+                                            ) {
+                                                close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                                drop(stdout);
+                                                kill_and_reap(&mut child).await;
+                                                break Err(send_err);
+                                            }
+                                        }
+                                    }
+                                    read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&memory))));
+                                }
+                                WorkerToHost::SyncCall { call_id, op, args_json } => {
+                                    if op != "attach" {
+                                        let reply = HostToWorker::SyncResult {
+                                            call_id,
+                                            ok: false,
+                                            payload_json: String::new(),
+                                            error: Some(format!("Unsupported sync op: {op}")),
+                                        };
+                                        if let Err(err) = enqueue_frame(&reply, &[], &memory, &mut write_state, &mut write_queue) {
+                                            close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                            drop(stdout);
+                                            kill_and_reap(&mut child).await;
+                                            break Err(err);
+                                        }
+                                    } else {
+                                        match serde_json::from_str::<AttachArgs>(&args_json) {
+                                            Ok(args) => {
+                                                let launch_clone = Arc::clone(&launch);
+                                                let script_clone = script.clone();
+                                                let task_clone = Arc::clone(task);
+                                                let tasks_clone = Arc::clone(tasks);
+                                                let guard = InFlightGuard::enter(script.clone());
+                                                let handle = tokio::task::spawn_blocking(move || {
+                                                    let _guard = guard;
+                                                    let ctx = AttachContext {
+                                                        launch: &launch_clone,
+                                                        control: &script_clone,
+                                                        task: &task_clone,
+                                                        tasks: &tasks_clone,
+                                                    };
+                                                    attach_media(
+                                                        &ctx,
+                                                        args.mode,
+                                                        &args.payload,
+                                                        &args.declared_mime,
+                                                        &args.expected_kind,
+                                                    )
+                                                });
+                                                in_flight_attach = Some((call_id, handle));
+                                            }
+                                            Err(error) => {
+                                                let reply = HostToWorker::SyncResult {
+                                                    call_id,
+                                                    ok: false,
+                                                    payload_json: String::new(),
+                                                    error: Some(format!("Invalid attach arguments: {error}")),
+                                                };
+                                                if let Err(err) = enqueue_frame(&reply, &[], &memory, &mut write_state, &mut write_queue) {
+                                                    close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                                    drop(stdout);
+                                                    kill_and_reap(&mut child).await;
+                                                    break Err(err);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&memory))));
+                                }
+                                WorkerToHost::WaitFutures { pending_ids } => {
+                                    let any_known = pending_ids.iter().any(|id| {
+                                        worker_to_host.contains_key(id)
+                                            || buffered_results.contains_key(id)
+                                    });
+                                    if !any_known {
+                                        close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                        drop(stdout);
+                                        kill_and_reap(&mut child).await;
+                                        break Err("Cannot await a pending tool task from a previous turn or unknown call.".into());
+                                    }
+                                    waiting_for = Some(pending_ids);
+                                    if let Err(err) = try_flush_waiting(
+                                        &mut waiting_for,
+                                        &mut buffered_results,
+                                        script,
+                                        &memory,
+                                        &mut write_state,
+                                        &mut write_queue,
+                                    ) {
+                                        close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                        drop(stdout);
+                                        kill_and_reap(&mut child).await;
+                                        break Err(err);
+                                    }
+                                    read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&memory))));
+                                }
+                                WorkerToHost::Complete { trailing_text } => {
+                                    close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                    drop(stdout);
+                                    if blob.len() > MAX_SNAPSHOT_BYTES {
+                                        kill_and_reap(&mut child).await;
+                                        break Err("Python session snapshot exceeds the 64 MiB limit.".into());
+                                    }
+                                    if let Some(text) = trailing_text {
+                                        let write_res = output.borrow_mut().write(&text);
+                                        if let Err(err) = write_res {
+                                            kill_and_reap(&mut child).await;
+                                            break Err(err);
+                                        }
+                                    }
+                                    let _ = child.wait().await;
+                                    break Ok(Some(Owned::new(blob, owner)));
+                                }
+                                WorkerToHost::Error { message, .. } => {
+                                    close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                                    drop(stdout);
+                                    let _ = child.wait().await;
+                                    break Err(message);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                            drop(stdout);
+                            let status = child.wait().await.ok();
+                            if status.and_then(|s| s.code()) == Some(monty_types::OOM_EXIT_CODE) {
+                                break Err("MemoryError: Python script exceeded the 256 MiB memory limit.".into());
+                            }
+                            if script.control().is_stopped() {
+                                break Ok(None);
+                            }
+                            break Err("The Python worker exited unexpectedly.".into());
+                        }
+                        Err(io_err) => {
+                            close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                            drop(stdout);
+                            if matches!(io_err.kind(), io::ErrorKind::OutOfMemory | io::ErrorKind::InvalidData) {
+                                kill_and_reap(&mut child).await;
+                                break Err(io_err.to_string());
+                            }
+                            let status = child.wait().await.ok();
+                            if status.and_then(|s| s.code()) == Some(monty_types::OOM_EXIT_CODE) {
+                                break Err("MemoryError: Python script exceeded the 256 MiB memory limit.".into());
+                            }
+                            if script.control().is_stopped() {
+                                break Ok(None);
+                            }
+                            break Err("The Python worker exited unexpectedly.".into());
+                        }
+                    }
+                }
+
+                maybe_settled = async_settled_rx.recv() => {
+                    let Some(SettledCall { id: host_id, outcome }) = maybe_settled else {
+                        close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                        kill_and_reap(&mut child).await;
+                        break Ok(None);
+                    };
+                    if let Some(worker_call_id) = host_to_worker.remove(&host_id) {
+                        worker_to_host.remove(&worker_call_id);
+                        buffered_results.insert(
+                            worker_call_id,
+                            outcome_to_buffered(worker_call_id, host_id, outcome),
+                        );
+                        if let Err(err) = try_flush_waiting(
+                            &mut waiting_for,
+                            &mut buffered_results,
+                            script,
+                            &memory,
+                            &mut write_state,
+                            &mut write_queue,
+                        ) {
+                            close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                            kill_and_reap(&mut child).await;
+                            break Err(err);
+                        }
+                    } else if !matches!(outcome, Outcome::Cancelled(_)) {
+                        lock(&script.0.report).remove(host_id);
+                    }
+                }
+
+                (stdin, write_res) = async {
+                    match &mut write_state {
+                        WriteState::Writing(fut) => fut.await,
+                        _ => unreachable!(),
+                    }
+                }, if has_writer => {
+                    match write_res {
+                        Ok(()) => {
+                            write_state = WriteState::Idle(stdin);
+                            kick_writer(&mut write_state, &mut write_queue);
+                        }
+                        Err(_) => {
+                            // Keep reading stdout so a pending Error frame or OOM exit code is classified cleanly.
+                            write_state = WriteState::Closed;
+                            write_queue.clear();
+                            drop(stdin);
+                        }
+                    }
+                }
+
+                join_res = async {
+                    let (_, handle) = in_flight_attach.as_mut().expect("attach active");
+                    handle.await
+                }, if has_attach => {
+                    let (call_id, _) = in_flight_attach.take().expect("attach active");
+                    let reply = match join_res {
+                        Ok(Ok(payload_json)) => Some(HostToWorker::SyncResult {
+                            call_id,
+                            ok: true,
+                            payload_json,
+                            error: None,
+                        }),
+                        Ok(Err(AttachError::Type(msg) | AttachError::Range(msg))) => {
+                            Some(HostToWorker::SyncResult {
+                                call_id,
+                                ok: false,
+                                payload_json: String::new(),
+                                error: Some(msg),
+                            })
+                        }
+                        Ok(Err(AttachError::Ending)) => None,
+                        Err(join_err) => Some(HostToWorker::SyncResult {
+                            call_id,
+                            ok: false,
+                            payload_json: String::new(),
+                            error: Some(format!("Attachment task failed: {join_err}")),
+                        }),
+                    };
+                    if let Some(reply) = reply
+                        && let Err(err) = enqueue_frame(&reply, &[], &memory, &mut write_state, &mut write_queue)
+                    {
+                        close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
+                        kill_and_reap(&mut child).await;
+                        break Err(err);
+                    }
+                }
+            }
+        };
+
+        script.set_async_settled_tx(None);
+        drain_settled_into_report(&mut buffered_results, &mut async_settled_rx, script);
+        outcome
+    })
+}

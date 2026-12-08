@@ -369,7 +369,6 @@ impl Tasks {
         self.repl.expire_idle_at(now, ttl, &self.quota);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn reserve_repl_turn(
         &self,
         session_id: Option<&str>,
@@ -380,7 +379,6 @@ impl Tasks {
         self.repl.reserve_turn(session_id)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn load_repl_snapshot(
         &self,
         guard: &ReplTurnGuard,
@@ -389,7 +387,6 @@ impl Tasks {
         self.repl.load_snapshot(guard, memory)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn commit_repl_snapshot(
         &self,
         guard: ReplTurnGuard,
@@ -399,7 +396,6 @@ impl Tasks {
             .commit_snapshot(guard, bytes, &self.quota, self, &self.stopping)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn rollback_repl_turn(&self, guard: ReplTurnGuard) {
         self.repl.rollback_turn(guard);
     }

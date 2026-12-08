@@ -1,14 +1,20 @@
-//! JavaScript tasks and their asynchronous bridge to the four host tools.
+//! Script tasks (JavaScript and Python) and their asynchronous bridge to the four host tools.
 
 pub(crate) mod bridge;
 pub(crate) mod control;
 pub(crate) mod encode;
+mod js;
+mod python;
+pub(crate) mod python_proto;
+#[cfg(test)]
+mod python_tests;
+pub(crate) mod python_worker;
+mod runtime;
 #[cfg(test)]
 mod tests;
-mod vm;
 
-use self::control::{BridgeHandle, Request};
-use self::vm::Work;
+use self::control::{BridgeHandle, Language, Request};
+use self::runtime::Work;
 use crate::env::LaunchContext;
 use crate::id;
 use crate::service::core::{RenderSlot, ServiceError};
@@ -22,6 +28,8 @@ use std::time::Duration;
 
 pub(crate) struct ScriptSpawnArgs {
     pub code: String,
+    pub language: Language,
+    pub session_id: Option<String>,
     pub launch: Arc<LaunchContext>,
     pub kill_after_ms: Option<u64>,
     pub transfer: bool,
@@ -42,7 +50,7 @@ pub(super) fn prepare_worker()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
             if let Ok((io, (work, bridge))) = job_rx.recv() {
-                vm::run(io, work, bridge, settled_rx);
+                runtime::run(io, work, bridge, settled_rx);
             }
         })
         .map_err(|error| format!("Cannot create the script worker: {error}"))?;
@@ -76,6 +84,10 @@ fn spawn_script_inner(
     #[cfg(test)] vm_memory_limit: Option<usize>,
 ) -> Result<(Started, BridgeHandle), TaskError> {
     let reserved = tasks.reserve_script_slot()?;
+    let repl_guard = match args.language {
+        Language::Js => None,
+        Language::Python => Some(tasks.reserve_repl_turn(args.session_id.as_deref())?),
+    };
     let (control, bridge, job_tx) = prepare_worker()?;
     let publish_args = ScriptPublishArgs {
         command: format!("[codemode] {}", args.code),
@@ -91,6 +103,8 @@ fn spawn_script_inner(
         transfer: args.transfer,
         call_id: args.call_id,
         code: args.code,
+        language: args.language,
+        repl_guard,
         runtime: tasks.runtime_handle().clone(),
         input_owner: args.input_owner,
         #[cfg(test)]
@@ -125,6 +139,8 @@ pub(crate) async fn prepare_script(
     };
     let args = ScriptSpawnArgs {
         code: request.code,
+        language: request.language.unwrap_or_default(),
+        session_id: request.session_id,
         launch,
         kill_after_ms: start.kill_after_ms,
         transfer,

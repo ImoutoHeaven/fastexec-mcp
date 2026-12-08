@@ -367,7 +367,7 @@ impl Server {
     #[tool(
         name = "codemode",
         annotations(
-            title = "Run JavaScript",
+            title = "Run script",
             read_only_hint = false,
             destructive_hint = true,
             open_world_hint = true

@@ -4,11 +4,15 @@ use super::control::{BridgeHandle, InFlightGuard, Outcome, ProgramDelivery, Sett
 use super::encode::{self, ProgramOutcome};
 use crate::env::LaunchContext;
 use crate::files;
+use crate::media::{self, CompressFailure, MediaKind};
 use crate::service::schema::{self as service_schema, Action, ExecPolicy};
 use crate::service::{Consumer, ExecContext, Service};
-use crate::tasks::TASK_LOG_LIMIT;
 use crate::tasks::script::{CallInfo, QueuedStartGuard};
 use crate::tasks::session::Session;
+use crate::tasks::state::Task;
+use crate::tasks::{TASK_LOG_LIMIT, Tasks};
+use base64::Engine;
+use serde_json::json;
 use std::io::{PipeWriter, Write};
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -31,12 +35,27 @@ pub(super) enum SyncCallError {
     Overload(String),
 }
 
+pub(super) enum AttachError {
+    Type(String),
+    Range(String),
+    Ending,
+}
+
 pub(super) struct Output {
     pub(super) writer: PipeWriter,
     pub(super) written: u64,
+    pub(super) ends_with_newline: bool,
 }
 
 impl Output {
+    pub(super) fn new(writer: PipeWriter) -> Self {
+        Self {
+            writer,
+            written: 0,
+            ends_with_newline: false,
+        }
+    }
+
     fn capacity(&self, bytes: u64) -> Result<(), String> {
         if self.written + bytes > TASK_LOG_LIMIT - DIAGNOSTIC_RESERVE {
             Err("Script output exceeds 64 MiB (4 KiB is reserved for diagnostics).".into())
@@ -45,10 +64,32 @@ impl Output {
         }
     }
 
+    pub(super) fn write_raw(&mut self, chunk: &str) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.capacity(chunk.len() as u64)?;
+        self.writer
+            .write_all(chunk.as_bytes())
+            .map_err(|error| format!("Cannot write script output: {error}"))?;
+        self.written += chunk.len() as u64;
+        self.ends_with_newline = chunk.ends_with('\n');
+        Ok(())
+    }
+
     pub(super) fn write(&mut self, text: &str) -> Result<(), String> {
-        self.capacity(text.len() as u64 + 1)?;
+        let need_prefix = self.written > 0 && !self.ends_with_newline;
+        self.capacity(text.len() as u64 + 1 + u64::from(need_prefix))?;
+        if need_prefix {
+            self.writer
+                .write_all(b"\n")
+                .map_err(|error| format!("Cannot write script output: {error}"))?;
+            self.written += 1;
+        }
         self.line(text)
-            .map_err(|error| format!("Cannot write script output: {error}"))
+            .map_err(|error| format!("Cannot write script output: {error}"))?;
+        self.ends_with_newline = true;
+        Ok(())
     }
 
     fn line(&mut self, text: &str) -> std::io::Result<()> {
@@ -60,11 +101,22 @@ impl Output {
     }
 
     pub(super) fn diagnostic(&mut self, parts: &[&str]) {
-        let left = TASK_LOG_LIMIT
+        let mut left = TASK_LOG_LIMIT
             .saturating_sub(self.written)
             .min(DIAGNOSTIC_RESERVE);
         if left == 0 {
             return;
+        }
+        if self.written > 0 && !self.ends_with_newline {
+            if self.writer.write_all(b"\n").is_err() {
+                return;
+            }
+            self.written += 1;
+            self.ends_with_newline = true;
+            left = left.saturating_sub(1);
+            if left == 0 {
+                return;
+            }
         }
         let room = left.saturating_sub(1) as usize;
         let total = parts
@@ -94,8 +146,264 @@ impl Output {
         }
         if self.writer.write_all(b"\n").is_ok() {
             self.written += 1;
+            self.ends_with_newline = true;
         }
     }
+}
+
+fn is_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+pub(super) struct AttachContext<'a> {
+    pub(super) launch: &'a Arc<LaunchContext>,
+    pub(super) control: &'a BridgeHandle,
+    pub(super) task: &'a Arc<Task>,
+    pub(super) tasks: &'a Arc<Tasks>,
+}
+
+pub(super) fn attach_media(
+    ctx: &AttachContext<'_>,
+    mode: u8,
+    payload: &str,
+    declared_mime: &str,
+    expected_kind: &str,
+) -> Result<String, AttachError> {
+    let launch_ctx = ctx.launch;
+    let control = ctx.control;
+    if control.interrupted() {
+        return Err(AttachError::Ending);
+    }
+    // The callback borrows VM strings. Path and MIME diagnostics
+    // can create Rust copies independently of the media bytes.
+    let copied = declared_mime.len().saturating_add(expected_kind.len());
+    let _argument_workspace = if mode == 1 {
+        files::path::with_path_workspace(payload, launch_ctx, copied.saturating_mul(16), |_| ())
+            .map_err(AttachError::Range)?
+            .owner
+    } else {
+        crate::lease::Owner::new(
+            launch_ctx
+                .memory()
+                .try_acquire(copied.saturating_mul(16).saturating_add(4096))
+                .ok_or_else(|| AttachError::Range("Server active memory budget is full.".into()))?,
+        )
+    };
+    let max_bytes = launch_ctx.max_media_bytes().map_err(AttachError::Type)?;
+    let compress = launch_ctx.image_compress().map_err(AttachError::Type)?;
+
+    let (bytes, mut lease, kind, mime): (Vec<u8>, crate::lease::Lease, MediaKind, String) =
+        match mode {
+            0 => {
+                let hid: u64 = payload
+                    .parse()
+                    .map_err(|_| AttachError::Type("Invalid attachment handle.".into()))?;
+                let Some(att_lease) = control.get_attachment(hid) else {
+                    return Err(AttachError::Type(
+                        "Invalid or expired attachment handle.".into(),
+                    ));
+                };
+                let src_meta = att_lease.meta().clone();
+                let mut file = std::fs::File::open(&src_meta.path).map_err(|err| {
+                    AttachError::Type(format!("Cannot read source attachment: {err}."))
+                })?;
+                let (loaded, loaded_lease) = match files::read::read_media_from_zero(
+                    &mut file,
+                    src_meta.size,
+                    files::read::MediaStart::Rewind,
+                    max_bytes,
+                    launch_ctx.memory(),
+                    None,
+                    Some(control.control().cancel_token()),
+                ) {
+                    Ok(files::read::MediaBytes::Loaded { bytes, lease }) => (bytes, lease),
+                    Ok(files::read::MediaBytes::Oversized { .. }) => {
+                        return Err(AttachError::Range(format!(
+                            "Attachment exceeds FASTEXEC_MAX_MEDIA_BYTES ({max_bytes} bytes)."
+                        )));
+                    }
+                    Err(files::read::MediaReadError::Overload) => {
+                        return Err(AttachError::Range(
+                            "Server active memory budget is full.".into(),
+                        ));
+                    }
+                    Err(files::read::MediaReadError::Cancelled) => {
+                        return Err(AttachError::Ending);
+                    }
+                    Err(files::read::MediaReadError::Io(err)) => {
+                        return Err(AttachError::Type(format!(
+                            "Cannot read source attachment: {err}."
+                        )));
+                    }
+                };
+                drop(att_lease);
+                if loaded.len() as u64 != src_meta.size {
+                    drop(loaded);
+                    drop(loaded_lease);
+                    return Err(AttachError::Type(
+                        "Source attachment size changed on disk.".into(),
+                    ));
+                }
+                (loaded, loaded_lease, src_meta.kind, src_meta.mime)
+            }
+            1 => {
+                let resolved =
+                    files::path::resolve(payload, launch_ctx).map_err(AttachError::Type)?;
+                let shown = files::path::display_path(&resolved);
+                let (mut file, meta) = files::path::open_regular(&resolved)
+                    .map_err(|err| AttachError::Type(format!("Cannot read {shown}: {err}.")))?;
+                let mut prefix = [0u8; media::SNIFF];
+                let mut sniffed = 0;
+                while sniffed < prefix.len() {
+                    match std::io::Read::read(&mut file, &mut prefix[sniffed..]) {
+                        Ok(0) => break,
+                        Ok(n) => sniffed += n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            return Err(AttachError::Type(format!("Cannot read {shown}: {err}.")));
+                        }
+                    }
+                }
+                let Some(det) = media::detect_path(&prefix[..sniffed], Some(&resolved)) else {
+                    return Err(AttachError::Type(format!(
+                        "Cannot attach {shown}: file is not a supported image, audio, PDF, or video format."
+                    )));
+                };
+                match files::read::read_media_from_zero(
+                    &mut file,
+                    meta.len(),
+                    files::read::MediaStart::Prefix(&prefix[..sniffed]),
+                    max_bytes,
+                    launch_ctx.memory(),
+                    None,
+                    Some(control.control().cancel_token()),
+                ) {
+                    Ok(files::read::MediaBytes::Loaded { bytes, lease }) => {
+                        (bytes, lease, det.kind, det.mime.to_owned())
+                    }
+                    Ok(files::read::MediaBytes::Oversized { .. }) => {
+                        return Err(AttachError::Range(format!(
+                            "Cannot attach {shown}: exceeds FASTEXEC_MAX_MEDIA_BYTES ({max_bytes} bytes)."
+                        )));
+                    }
+                    Err(files::read::MediaReadError::Overload) => {
+                        return Err(AttachError::Range(
+                            "Server active memory budget is full.".into(),
+                        ));
+                    }
+                    Err(files::read::MediaReadError::Cancelled) => {
+                        return Err(AttachError::Ending);
+                    }
+                    Err(files::read::MediaReadError::Io(err)) => {
+                        return Err(AttachError::Type(format!("Cannot read {shown}: {err}.")));
+                    }
+                }
+            }
+            _ => {
+                let clean_len: usize = payload
+                    .chars()
+                    .filter(|ch| !is_js_whitespace(*ch))
+                    .map(char::len_utf8)
+                    .sum();
+                let needs_cleaning = clean_len != payload.len();
+                let unpadded_len: usize = payload
+                    .chars()
+                    .rev()
+                    .skip_while(|ch| is_js_whitespace(*ch) || *ch == '=')
+                    .filter(|ch| !is_js_whitespace(*ch))
+                    .map(char::len_utf8)
+                    .sum();
+                let min_decoded = (unpadded_len / 4)
+                    .saturating_mul(3)
+                    .saturating_add((unpadded_len % 4).saturating_sub(1));
+                if min_decoded as u64 > max_bytes {
+                    return Err(AttachError::Range(format!(
+                        "Inline media exceeds FASTEXEC_MAX_MEDIA_BYTES ({max_bytes} bytes)."
+                    )));
+                }
+                let est_decoded = (clean_len / 4).saturating_mul(3).saturating_add(3);
+                let Some(mut inline_lease) = (if needs_cleaning { clean_len } else { 0usize })
+                    .checked_add(est_decoded)
+                    .and_then(|peak| launch_ctx.memory().try_acquire(peak))
+                else {
+                    return Err(AttachError::Range(
+                        "Server active memory budget is full.".into(),
+                    ));
+                };
+                let cleaned_owned = needs_cleaning.then(|| {
+                    let mut cleaned = String::with_capacity(clean_len);
+                    cleaned.extend(payload.chars().filter(|ch| !is_js_whitespace(*ch)));
+                    cleaned
+                });
+                let b64_str = cleaned_owned.as_deref().unwrap_or(payload);
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(b64_str)
+                    .map_err(|_| {
+                        AttachError::Type("Inline media data is not valid base64.".into())
+                    })?;
+                drop(cleaned_owned);
+                inline_lease.shrink_to(raw.capacity());
+                if raw.len() as u64 > max_bytes {
+                    return Err(AttachError::Range(format!(
+                        "Inline media exceeds FASTEXEC_MAX_MEDIA_BYTES ({max_bytes} bytes)."
+                    )));
+                }
+                let hint = (!declared_mime.is_empty()).then_some(declared_mime);
+                let det = media::detect_inline(&raw, hint).map_err(AttachError::Type)?;
+                if !expected_kind.is_empty() && det.kind.as_str() != expected_kind {
+                    return Err(AttachError::Type(format!(
+                        "MCP {} block contains {} ({}) bytes.",
+                        expected_kind,
+                        det.kind.as_str(),
+                        det.mime
+                    )));
+                }
+                (raw, inline_lease, det.kind, det.mime.to_owned())
+            }
+        };
+
+    let (final_bytes, final_mime) =
+        if compress && kind == MediaKind::Image && media::is_compressible_image(&mime, &bytes) {
+            match media::compress_image(bytes, &mime, &mut lease) {
+                Ok(img) => (img.bytes, img.mime),
+                Err(CompressFailure::Overload) => {
+                    return Err(AttachError::Range(
+                        "Server active memory budget is full.".into(),
+                    ));
+                }
+                Err(CompressFailure::Rejected(reason)) => {
+                    return Err(AttachError::Type(reason));
+                }
+            }
+        } else {
+            (bytes, mime)
+        };
+    let stored = ctx
+        .tasks
+        .store_attachment(ctx.task, kind, &final_mime, &final_bytes)
+        .map_err(AttachError::Range)?;
+    drop(final_bytes);
+    drop(lease);
+    Ok(json!({
+        "index": stored.index,
+        "kind": stored.kind.as_str(),
+        "mimeType": stored.mime,
+        "bytes": stored.size,
+    })
+    .to_string())
 }
 
 pub(super) struct Host {
@@ -377,20 +685,13 @@ impl Host {
                             () = sleep(ms) => {}
                         }
                         let _ = lock(&script.0.report).result(id, 0);
-                        if script
-                            .0
-                            .settled_tx
-                            .send(SettledCall {
-                                id,
-                                outcome: Outcome::Value(crate::lease::Owned::new(
-                                    String::new(),
-                                    Default::default(),
-                                )),
-                            })
-                            .is_ok()
-                        {
-                            script.control().unpark();
-                        }
+                        script.deliver_settled(SettledCall {
+                            id,
+                            outcome: Outcome::Value(crate::lease::Owned::new(
+                                String::new(),
+                                Default::default(),
+                            )),
+                        });
                         return;
                     }
                     ToolCall::Exec(request) => {
@@ -481,14 +782,7 @@ impl Host {
                         outcome = Outcome::Limit;
                     }
                 }
-                if script
-                    .0
-                    .settled_tx
-                    .send(SettledCall { id, outcome })
-                    .is_ok()
-                {
-                    script.control().unpark();
-                }
+                script.deliver_settled(SettledCall { id, outcome });
             }));
         Ok(id)
     }

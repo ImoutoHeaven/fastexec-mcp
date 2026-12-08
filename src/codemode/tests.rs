@@ -7,7 +7,8 @@ use super::control::{
     Report, Request, SettledCall, lock, validate,
 };
 use super::encode::{encode_exec_program, encode_service_error};
-use super::vm::{STALLED, describe, pending_text};
+use super::js::{STALLED, describe};
+use super::runtime::pending_text;
 use super::*;
 use crate::env::LaunchContext;
 use crate::id;
@@ -65,6 +66,8 @@ impl Fixture {
             &self.tasks,
             ScriptSpawnArgs {
                 code: code.into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&self.session.launch),
                 kill_after_ms: deadline,
                 transfer: false,
@@ -1432,6 +1435,8 @@ async fn attach_covers_r4_4_inline_and_paths_opaque_handles_and_lease_cleanup() 
                     return "quota-ok";
                     "#
                 ),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&tight_session.launch),
                 kill_after_ms: Some(5000),
                 transfer: false,
@@ -2719,6 +2724,8 @@ mod exec_program_tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "return undefined;".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -2872,6 +2879,8 @@ mod exec_program_tests {
             &tasks,
             ScriptSpawnArgs {
                 code: format!("text('hello'); attach({});", json!(pixel_url())),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch,
                 kill_after_ms: None,
                 transfer: false,
@@ -2968,6 +2977,8 @@ mod exec_program_tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "return 7".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -3079,6 +3090,8 @@ mod exec_program_tests {
                 &tasks,
                 ScriptSpawnArgs {
                     code: code.into(),
+                    language: crate::codemode::control::Language::Js,
+                    session_id: None,
                     launch: Arc::clone(&session.launch),
                     kill_after_ms: None,
                     transfer: false,
@@ -3149,6 +3162,8 @@ mod exec_program_tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "return undefined;".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -3349,6 +3364,8 @@ mod exec_program_tests {
             &tasks,
             ScriptSpawnArgs {
                 code: format!("text('rollback-body'); attach({});", json!(pixel_url())),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -3493,6 +3510,8 @@ mod exec_program_tests {
             &tasks,
             ScriptSpawnArgs {
                 code: "await sleep(60000);".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -3617,6 +3636,8 @@ async fn g3_immutable_vm_thread_concurrent_kill_1000x_and_dense_bridge_unpark() 
                             &tasks,
                             ScriptSpawnArgs {
                                 code: code.into(),
+                                language: crate::codemode::control::Language::Js,
+                                session_id: None,
                                 launch: Arc::clone(&session.launch),
                                 kill_after_ms: None,
                                 transfer: false,
@@ -3740,6 +3761,8 @@ async fn g4_post_publish_vm_and_diagnostic_failures_exit_1_with_is_error_false()
         &fixture.tasks,
         ScriptSpawnArgs {
             code: "return 42;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&fixture.session.launch),
             kill_after_ms: Some(5000),
             transfer: false,
@@ -4072,6 +4095,8 @@ async fn report_result_releases_input_owner_and_done_has_zero_pool_bytes() {
         &fixture.tasks,
         ScriptSpawnArgs {
             code: "const w = await tools.write({ path: 'done-lease.txt', content: 'x'.repeat(8192) }); return w.bytes;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&launch),
             kill_after_ms: Some(5000),
             transfer: false,
@@ -4094,6 +4119,8 @@ async fn report_result_releases_input_owner_and_done_has_zero_pool_bytes() {
         &fixture.tasks,
         ScriptSpawnArgs {
             code: "tools.write({ path: 'queued-lease.txt', content: 'y'.repeat(16384) }); while (true) {}".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch,
             kill_after_ms: None,
             transfer: false,

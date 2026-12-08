@@ -678,6 +678,10 @@ impl Task {
         out.log_error = log_error.map(str::to_owned);
     }
 
+    pub(crate) fn is_kill_requested(&self) -> bool {
+        self.kill_requested.load(Ordering::SeqCst)
+    }
+
     pub fn is_script(&self) -> bool {
         matches!(self.root, Root::Script(_))
     }

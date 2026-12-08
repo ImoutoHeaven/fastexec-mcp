@@ -59,6 +59,8 @@ async fn list_fixture() -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntr
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "return undefined;".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,
@@ -223,6 +225,8 @@ async fn preparation_errors_release_workspace_before_waking_the_next_reader() {
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: "text('retained output');".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 launch: Arc::clone(&session.launch),
                 kill_after_ms: None,
                 transfer: false,
@@ -540,6 +544,8 @@ async fn window_line_refusal_is_overload_and_kill_retries_the_control_pool() {
         &tasks,
         crate::codemode::ScriptSpawnArgs {
             code: "text('\\n'.repeat(140000));".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::clone(&session.launch),
             kill_after_ms: None,
             transfer: false,

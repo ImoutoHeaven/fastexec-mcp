@@ -21,11 +21,25 @@ pub(super) const BRIDGE_ERROR: &str =
 pub(super) const MAX_CODE: usize = 256 * 1024;
 const PENDING_CALLS: usize = 1024;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Js,
+    Python,
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Request {
-    /// Body of an async JavaScript function, up to 256 KiB. Top-level await and return work.
+    /// Script source, up to 256 KiB. Async JS function body by default, or Python snippet when language is "python".
     pub code: String,
+    /// Script language: "js" (default, stateless) or "python" (stateful REPL).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
+    /// Opaque 12-character Python REPL session ID from a prior turn. Omit to start a new session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Working directory for nested exec (when it omits cwd) and relative paths in read, write, and edit. Omit for the session's default working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -67,6 +81,8 @@ impl Request {
             .as_object_mut()
             .expect("a request serializes to an object");
         fields.remove("code");
+        fields.remove("language");
+        fields.remove("sessionId");
         fields.insert("action".into(), json!("start"));
         fields.insert("command".into(), json!("[codemode]"));
         serde_json::from_value(arguments).map_err(|error| error.to_string())
@@ -77,14 +93,37 @@ pub fn validate(
     request: &Request,
     launch: &LaunchContext,
 ) -> Result<(service_schema::Request, Option<std::path::PathBuf>), String> {
-    if request.code.trim().is_empty() {
-        return Err("code must contain JavaScript.".into());
-    }
-    if request.code.len() > MAX_CODE {
-        return Err("code exceeds the 256 KiB limit.".into());
-    }
-    if request.code.contains('\0') {
-        return Err("code must not contain NUL bytes; use a JavaScript \\0 escape.".into());
+    match request.language.unwrap_or_default() {
+        Language::Js => {
+            if request.session_id.is_some() {
+                return Err("sessionId is only supported when language is \"python\".".into());
+            }
+            if request.code.trim().is_empty() {
+                return Err("code must contain JavaScript.".into());
+            }
+            if request.code.len() > MAX_CODE {
+                return Err("code exceeds the 256 KiB limit.".into());
+            }
+            if request.code.contains('\0') {
+                return Err("code must not contain NUL bytes; use a JavaScript \\0 escape.".into());
+            }
+        }
+        Language::Python => {
+            if request.code.trim().is_empty() {
+                return Err("code must contain Python.".into());
+            }
+            if request.code.len() > MAX_CODE {
+                return Err("code exceeds the 256 KiB limit.".into());
+            }
+            if request.code.contains('\0') {
+                return Err("code must not contain NUL bytes; use a Python \\x00 escape.".into());
+            }
+            if let Some(id) = &request.session_id
+                && (id.len() != 12 || !id.bytes().all(|b| crate::id::ALPHABET.contains(&b)))
+            {
+                return Err("Invalid sessionId.".into());
+            }
+        }
     }
     let resolved_cwd = match &request.cwd {
         Some(dir) => Some(service_schema::validate_cwd(dir, launch)?),
@@ -266,6 +305,7 @@ pub(super) struct BridgeState {
     pub(super) control: Arc<ScriptControl>,
     pub(super) exited: AtomicBool,
     pub(super) settled_tx: mpsc::Sender<SettledCall>,
+    pub(super) async_settled_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<SettledCall>>>,
     pub(super) report: Mutex<Report>,
     pub(super) in_flight: (Mutex<usize>, Condvar),
     pub(super) held_attachments: Mutex<AttachmentRegistry>,
@@ -307,10 +347,32 @@ impl BridgeHandle {
             control,
             exited: AtomicBool::new(false),
             settled_tx,
+            async_settled_tx: Mutex::new(None),
             report: Mutex::new(Report::default()),
             in_flight: (Mutex::new(0), Condvar::new()),
             held_attachments: Mutex::default(),
         }))
+    }
+
+    pub(super) fn set_async_settled_tx(
+        &self,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<SettledCall>>,
+    ) {
+        *lock(&self.0.async_settled_tx) = tx;
+    }
+
+    pub(super) fn deliver_settled(&self, settled: SettledCall) {
+        let settled = if let Some(tx) = lock(&self.0.async_settled_tx).as_ref() {
+            match tx.send(settled) {
+                Ok(()) => return,
+                Err(err) => err.0,
+            }
+        } else {
+            settled
+        };
+        if self.0.settled_tx.send(settled).is_ok() {
+            self.0.control.unpark();
+        }
     }
 
     pub(crate) fn control(&self) -> &ScriptControl {

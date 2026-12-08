@@ -32,12 +32,10 @@ pub(crate) struct ReplTurnGuard {
 }
 
 impl ReplTurnGuard {
-    #[allow(dead_code)]
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
     }
 
-    #[allow(dead_code)]
     pub(crate) fn had_prior_snapshot(&self) -> bool {
         self.had_prior_snapshot
     }

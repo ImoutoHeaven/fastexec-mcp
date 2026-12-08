@@ -72,6 +72,12 @@ With no arguments, fastexec serves MCP over stdio.";
     {
         platform::process::dump_env();
     }
+    if args
+        .first()
+        .is_some_and(|arg| arg == codemode::python_worker::WORKER_FLAG)
+    {
+        codemode::python_worker::main();
+    }
     if args.first().is_some_and(|arg| arg == "daemon") {
         std::process::exit(cli::daemon::daemon_main(&args[1..]));
     }

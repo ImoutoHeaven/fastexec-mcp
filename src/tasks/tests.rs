@@ -2280,6 +2280,8 @@ mod script_tests {
     fn script_args(tasks: &Arc<Tasks>) -> crate::codemode::ScriptSpawnArgs {
         crate::codemode::ScriptSpawnArgs {
             code: "return undefined".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
             launch: Arc::new(LaunchContext::new(std::env::temp_dir(), Vec::new())),
             kill_after_ms: None,
             transfer: false,
@@ -2604,6 +2606,8 @@ mod script_tests {
             &tasks,
             crate::codemode::ScriptSpawnArgs {
                 code: "while (true) {}".into(),
+                language: crate::codemode::control::Language::Js,
+                session_id: None,
                 ..script_args(&tasks)
             },
             &session,
