@@ -14,7 +14,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// Maximum combined payload bytes (JSON header + binary blob) per frame: 64 MiB + 64 KiB.
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024 + 64 * 1024;
-/// Maximum binary blob size (snapshot payload): 64 MiB.
+/// Each header or blob can occupy up to 64 MiB.
 pub(crate) const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum Monty suspension events per turn before aborting.
 pub(crate) const MAX_SUSPENSIONS: usize = 65_536;
@@ -24,8 +24,9 @@ pub(crate) const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum HostToWorker {
+    /// UTF-8 source in the blob leaves room for a full snapshot in Init.
+    Source,
     Init {
-        code: String,
         max_memory: usize,
         max_recursion_depth: usize,
         max_suspensions: usize,
@@ -56,6 +57,14 @@ pub(crate) struct AsyncResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttachArgs {
+    pub mode: u8,
+    pub payload: String,
+    pub declared_mime: String,
+    pub expected_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum WorkerToHost {
     Print {
@@ -66,24 +75,35 @@ pub(crate) enum WorkerToHost {
         tool: String,
         args_json: String,
     },
-    SyncCall {
+    Attach {
         call_id: u64,
-        op: String,
-        args_json: String,
+        args: AttachArgs,
     },
-    WaitFutures {
-        pending_ids: Vec<u64>,
-    },
-    Complete {
-        trailing_text: Option<String>,
-    },
+    /// The blob contains big-endian u32 call IDs.
+    WaitFutures,
+    BeginTrailing,
+    Complete,
     Error {
         message: String,
         is_memory_error: bool,
     },
 }
 
+pub(super) fn pending_call_ids(bytes: &[u8]) -> impl Iterator<Item = u64> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|id| u64::from(u32::from_be_bytes(*id)))
+}
+
 fn validate_frame_lengths(header_len: usize, blob_len: usize) -> io::Result<()> {
+    if header_len > MAX_BLOB_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Python frame header exceeds 64 MiB",
+        ));
+    }
     if blob_len > MAX_BLOB_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -296,4 +316,17 @@ pub(crate) async fn read_frame_async<T: DeserializeOwned>(
     drop(header_bytes);
     lease.shrink_to(header_len.saturating_add(blob_len));
     Ok(Some(Owned::new((header, blob), Owner::new(lease))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn header_blob_and_combined_limits_are_independent() {
+        assert!(validate_frame_lengths(MAX_BLOB_BYTES, 0).is_ok());
+        assert!(validate_frame_lengths(0, MAX_BLOB_BYTES).is_ok());
+        assert!(validate_frame_lengths(MAX_BLOB_BYTES + 1, 0).is_err());
+        assert!(validate_frame_lengths(0, MAX_BLOB_BYTES + 1).is_err());
+        assert!(validate_frame_lengths(65537, MAX_BLOB_BYTES).is_err());
+    }
 }

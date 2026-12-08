@@ -2,7 +2,7 @@
 
 use super::bridge::{
     AttachContext, AttachError, BRIDGE_MEMORY_RESULT_ERROR, BRIDGE_RESULT_ERROR,
-    DIAGNOSTIC_RESERVE, Host, Output, SyncCallError, attach_media,
+    DIAGNOSTIC_RESERVE, Host, Output, SyncCallError, attach_media, push_diagnostic,
 };
 use super::control::{BridgeHandle, Outcome, SettledCall, lock};
 use crate::tasks::Tasks;
@@ -21,26 +21,6 @@ const SCRIPT_PREFIX: &str = "(async () => {\n";
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 pub(super) const STALLED: &str =
     "The script is waiting on a promise that can never settle: no tool call or sleep is pending.";
-
-fn push_diagnostic(text: &mut String, part: &str) -> bool {
-    let room = (DIAGNOSTIC_RESERVE as usize).saturating_sub(text.len());
-    if part.len() <= room {
-        text.push_str(part);
-        return true;
-    }
-    let mut end = part.len().min(room);
-    while !part.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.push_str(&part[..end]);
-    let mut end = text.len().min(DIAGNOSTIC_RESERVE as usize - 3);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text.push_str("...");
-    false
-}
 
 pub(super) fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
     use rquickjs::{Coerced, FromJs};

@@ -6,17 +6,16 @@ use super::bridge::{
 };
 use super::control::{BridgeHandle, InFlightGuard, Outcome, SettledCall, lock};
 use super::python_proto::{
-    AsyncResult, HostToWorker, MAX_SUSPENSIONS, MEMORY_LIMIT, WorkerToHost, encode_frame_leased,
-    read_frame_async,
+    AsyncResult, HostToWorker, MAX_BLOB_BYTES, MAX_SUSPENSIONS, MEMORY_LIMIT, WorkerToHost,
+    encode_frame_leased, pending_call_ids, read_frame_async,
 };
 use super::python_worker::WORKER_FLAG;
 use crate::id;
 use crate::lease::{BytePool, Owned, Owner};
 use crate::tasks::state::Task;
 use crate::tasks::{MAX_SNAPSHOT_BYTES, ReplTurnGuard, Tasks};
-use serde::Deserialize;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -29,22 +28,13 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AttachArgs {
-    mode: u8,
-    payload: String,
-    #[serde(default)]
-    declared_mime: String,
-    #[serde(default)]
-    expected_kind: String,
-}
-
 struct BufferedResult {
     host_id: Option<u64>,
     result: AsyncResult,
     _owner: Owner,
 }
+
+type AttachTask = JoinHandle<Owned<Result<String, AttachError>>>;
 
 type ReadFuture = Pin<
     Box<
@@ -218,8 +208,8 @@ fn outcome_to_buffered(worker_call_id: u64, host_id: u64, outcome: Outcome) -> B
     }
 }
 
-fn sync_call_error_to_buffered(worker_call_id: u64, err: SyncCallError) -> BufferedResult {
-    let (code, msg) = match err {
+fn sync_call_error_to_buffered(worker_call_id: u64, err: Owned<SyncCallError>) -> BufferedResult {
+    let (code, msg) = match err.value {
         SyncCallError::Type(msg) => ("VALIDATION", msg),
         SyncCallError::Limit(msg) => ("LIMIT", msg),
         SyncCallError::Overload(msg) => ("OVERLOAD", msg),
@@ -235,7 +225,7 @@ fn sync_call_error_to_buffered(worker_call_id: u64, err: SyncCallError) -> Buffe
             task_id: None,
             log_path: None,
         },
-        _owner: Owner::default(),
+        _owner: err.owner,
     }
 }
 
@@ -264,7 +254,7 @@ fn enqueue_frame(
 }
 
 fn try_flush_waiting(
-    waiting_for: &mut Option<Vec<u64>>,
+    waiting_for: &mut Option<Owned<Vec<u8>>>,
     buffered_results: &mut HashMap<u64, BufferedResult>,
     script: &BridgeHandle,
     memory: &Arc<BytePool>,
@@ -274,29 +264,34 @@ fn try_flush_waiting(
     let Some(pending_ids) = waiting_for.as_ref() else {
         return Ok(());
     };
-    let mut seen = HashSet::new();
-    let matching: Vec<u64> = pending_ids
-        .iter()
-        .copied()
-        .filter(|id| seen.insert(*id) && buffered_results.contains_key(id))
-        .collect();
-    if matching.is_empty() {
-        return Ok(());
-    }
-    *waiting_for = None;
-
-    let mut results = Vec::with_capacity(matching.len());
-    let mut host_ids = Vec::with_capacity(matching.len());
-    let mut owners = Vec::with_capacity(matching.len());
-    for worker_id in matching {
-        if let Some(entry) = buffered_results.remove(&worker_id) {
-            if let Some(hid) = entry.host_id {
-                host_ids.push(hid);
+    let mut results = Vec::new();
+    let mut host_ids = Vec::new();
+    let mut owners = Vec::new();
+    let mut bytes = crate::lease::json_len(&HostToWorker::FuturesResolved {
+        results: Vec::new(),
+    })
+    .map_err(|error| error.to_string())?;
+    for worker_id in pending_call_ids(&pending_ids.value) {
+        if let Some(entry) = buffered_results.get(&worker_id) {
+            let size = crate::lease::json_len(&entry.result).map_err(|error| error.to_string())?;
+            bytes = bytes.saturating_add(size + usize::from(!results.is_empty()));
+            if bytes > MAX_BLOB_BYTES && !results.is_empty() {
+                break;
+            }
+            let entry = buffered_results
+                .remove(&worker_id)
+                .expect("buffered result");
+            if let Some(id) = entry.host_id {
+                host_ids.push(id);
             }
             results.push(entry.result);
             owners.push(entry._owner);
         }
     }
+    if results.is_empty() {
+        return Ok(());
+    }
+    *waiting_for = None;
     let frame = HostToWorker::FuturesResolved { results };
     let encoded = enqueue_frame(&frame, &[], memory, write_state, write_queue);
     {
@@ -365,7 +360,6 @@ pub(super) fn run_vm(
     let max_memory = MEMORY_LIMIT;
 
     let init_frame = HostToWorker::Init {
-        code: code.to_owned(),
         max_memory,
         max_recursion_depth: monty_types::DEFAULT_MAX_RECURSION_DEPTH,
         max_suspensions: MAX_SUSPENSIONS,
@@ -378,6 +372,8 @@ pub(super) fn run_vm(
     let init_wire = encode_frame_leased(&init_frame, prior_bytes, &memory)
         .map_err(|error| error.to_string())?;
     drop(prior_snapshot);
+    let source_wire = encode_frame_leased(&HostToWorker::Source, code.as_bytes(), &memory)
+        .map_err(|error| error.to_string())?;
 
     let worker_path = resolve_worker_path()?;
 
@@ -425,16 +421,17 @@ pub(super) fn run_vm(
         let mut write_queue: VecDeque<Owned<Vec<u8>>> = VecDeque::new();
         let mut write_state = WriteState::Idle(child_stdin);
         write_queue.push_back(init_wire);
+        write_queue.push_back(source_wire);
         kick_writer(&mut write_state, &mut write_queue);
 
         let mut read_fut: Option<ReadFuture> =
             Some(Box::pin(read_next_frame(child_stdout, Arc::clone(&memory))));
-        let mut in_flight_attach: Option<(u64, JoinHandle<Result<String, AttachError>>)> = None;
+        let mut in_flight_attach: Option<(u64, AttachTask)> = None;
 
         let mut worker_to_host: HashMap<u64, u64> = HashMap::new();
         let mut host_to_worker: HashMap<u64, u64> = HashMap::new();
         let mut buffered_results: HashMap<u64, BufferedResult> = HashMap::new();
-        let mut waiting_for: Option<Vec<u64>> = None;
+        let mut waiting_for: Option<Owned<Vec<u8>>> = None;
 
         let cancel = script.control().cancel_token();
 
@@ -458,8 +455,15 @@ pub(super) fn run_vm(
                         Ok(Some(leased)) => {
                             let Owned { value: (msg, blob), owner } = leased;
                             match msg {
-                                WorkerToHost::Print { chunk } => {
-                                    let write_res = output.borrow_mut().write_raw(&chunk);
+                                WorkerToHost::Print { .. } | WorkerToHost::BeginTrailing => {
+                                    let write_res = {
+                                        let mut out = output.borrow_mut();
+                                        match msg {
+                                        WorkerToHost::Print { chunk } => out.write_raw(&chunk),
+                                        _ if out.written > 0 && !out.ends_with_newline => out.write_raw("\n"),
+                                        _ => Ok(()),
+                                        }
+                                    };
                                     if let Err(err) = write_res {
                                         close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
                                         drop(stdout);
@@ -476,10 +480,9 @@ pub(super) fn run_vm(
                                             host_to_worker.insert(host_id, call_id);
                                         }
                                         Err(owned_err) => {
-                                            let err = owned_err.value;
                                             buffered_results.insert(
                                                 call_id,
-                                                sync_call_error_to_buffered(call_id, err),
+                                                sync_call_error_to_buffered(call_id, owned_err),
                                             );
                                             if let Err(send_err) = try_flush_waiting(
                                                 &mut waiting_for,
@@ -498,68 +501,25 @@ pub(super) fn run_vm(
                                     }
                                     read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&memory))));
                                 }
-                                WorkerToHost::SyncCall { call_id, op, args_json } => {
-                                    if op != "attach" {
-                                        let reply = HostToWorker::SyncResult {
-                                            call_id,
-                                            ok: false,
-                                            payload_json: String::new(),
-                                            error: Some(format!("Unsupported sync op: {op}")),
-                                        };
-                                        if let Err(err) = enqueue_frame(&reply, &[], &memory, &mut write_state, &mut write_queue) {
-                                            close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
-                                            drop(stdout);
-                                            kill_and_reap(&mut child).await;
-                                            break Err(err);
-                                        }
-                                    } else {
-                                        match serde_json::from_str::<AttachArgs>(&args_json) {
-                                            Ok(args) => {
-                                                let launch_clone = Arc::clone(&launch);
-                                                let script_clone = script.clone();
-                                                let task_clone = Arc::clone(task);
-                                                let tasks_clone = Arc::clone(tasks);
-                                                let guard = InFlightGuard::enter(script.clone());
-                                                let handle = tokio::task::spawn_blocking(move || {
-                                                    let _guard = guard;
-                                                    let ctx = AttachContext {
-                                                        launch: &launch_clone,
-                                                        control: &script_clone,
-                                                        task: &task_clone,
-                                                        tasks: &tasks_clone,
-                                                    };
-                                                    attach_media(
-                                                        &ctx,
-                                                        args.mode,
-                                                        &args.payload,
-                                                        &args.declared_mime,
-                                                        &args.expected_kind,
-                                                    )
-                                                });
-                                                in_flight_attach = Some((call_id, handle));
-                                            }
-                                            Err(error) => {
-                                                let reply = HostToWorker::SyncResult {
-                                                    call_id,
-                                                    ok: false,
-                                                    payload_json: String::new(),
-                                                    error: Some(format!("Invalid attach arguments: {error}")),
-                                                };
-                                                if let Err(err) = enqueue_frame(&reply, &[], &memory, &mut write_state, &mut write_queue) {
-                                                    close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
-                                                    drop(stdout);
-                                                    kill_and_reap(&mut child).await;
-                                                    break Err(err);
-                                                }
-                                            }
-                                        }
-                                    }
+                                WorkerToHost::Attach { call_id, args } => {
+                                    let args = Owned::new(args, owner);
+                                    let launch = Arc::clone(&launch);
+                                    let script = script.clone();
+                                    let task = Arc::clone(task);
+                                    let tasks = Arc::clone(tasks);
+                                    let guard = InFlightGuard::enter(script.clone());
+                                    let handle = tokio::task::spawn_blocking(move || {
+                                        let _guard = guard;
+                                        let ctx = AttachContext { launch: &launch, control: &script, task: &task, tasks: &tasks };
+                                        args.map(|args| attach_media(&ctx, args.mode, &args.payload, &args.declared_mime, &args.expected_kind))
+                                    });
+                                    in_flight_attach = Some((call_id, handle));
                                     read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&memory))));
                                 }
-                                WorkerToHost::WaitFutures { pending_ids } => {
-                                    let any_known = pending_ids.iter().any(|id| {
-                                        worker_to_host.contains_key(id)
-                                            || buffered_results.contains_key(id)
+                                WorkerToHost::WaitFutures => {
+                                    let any_known = blob.len().is_multiple_of(4) && pending_call_ids(&blob).any(|id| {
+                                        worker_to_host.contains_key(&id)
+                                            || buffered_results.contains_key(&id)
                                     });
                                     if !any_known {
                                         close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
@@ -567,7 +527,7 @@ pub(super) fn run_vm(
                                         kill_and_reap(&mut child).await;
                                         break Err("Cannot await a pending tool task from a previous turn or unknown call.".into());
                                     }
-                                    waiting_for = Some(pending_ids);
+                                    waiting_for = Some(Owned::new(blob, owner));
                                     if let Err(err) = try_flush_waiting(
                                         &mut waiting_for,
                                         &mut buffered_results,
@@ -583,19 +543,12 @@ pub(super) fn run_vm(
                                     }
                                     read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&memory))));
                                 }
-                                WorkerToHost::Complete { trailing_text } => {
+                                WorkerToHost::Complete => {
                                     close_pipes(&mut write_state, &mut write_queue, &mut read_fut);
                                     drop(stdout);
                                     if blob.len() > MAX_SNAPSHOT_BYTES {
                                         kill_and_reap(&mut child).await;
                                         break Err("Python session snapshot exceeds the 64 MiB limit.".into());
-                                    }
-                                    if let Some(text) = trailing_text {
-                                        let write_res = output.borrow_mut().write(&text);
-                                        if let Err(err) = write_res {
-                                            kill_and_reap(&mut child).await;
-                                            break Err(err);
-                                        }
                                     }
                                     break completed_snapshot(child.wait().await, Owned::new(blob, owner)).map(Some);
                                 }
@@ -692,7 +645,11 @@ pub(super) fn run_vm(
                     handle.await
                 }, if has_attach => {
                     let (call_id, _) = in_flight_attach.take().expect("attach active");
-                    let reply = match join_res {
+                    let (value, _owner) = match join_res {
+                        Ok(owned) => (Ok(owned.value), owned.owner),
+                        Err(err) => (Err(err), Owner::default()),
+                    };
+                    let reply = match value {
                         Ok(Ok(payload_json)) => Some(HostToWorker::SyncResult {
                             call_id,
                             ok: true,

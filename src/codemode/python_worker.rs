@@ -1,7 +1,7 @@
 //! Isolated child worker process executing stateful Python turns via Monty 1.7.0.
 
 use super::python_proto::{
-    AsyncResult, HostToWorker, WorkerToHost, read_frame_sync, write_frame_sync,
+    AsyncResult, AttachArgs, HostToWorker, WorkerToHost, read_frame_sync, write_frame_sync,
 };
 use monty::{Dump, MontyRepl, ReplProgress, ReplStartError, Session, SessionRef, dump};
 use monty_types::{
@@ -204,6 +204,22 @@ fn resolve_builtin_name(name: &str) -> NameLookupResult {
     }
 }
 
+fn write_print(writer: &mut impl Write, mut text: &str) -> io::Result<()> {
+    while !text.is_empty() {
+        let end = text.floor_char_boundary(text.len().min(64 * 1024));
+        let (chunk, rest) = text.split_at(end);
+        write_frame_sync(
+            writer,
+            &WorkerToHost::Print {
+                chunk: chunk.to_owned(),
+            },
+            &[],
+        )?;
+        text = rest;
+    }
+    Ok(())
+}
+
 struct FramePrinter<'a, W: Write> {
     writer: &'a mut W,
     buf: String,
@@ -219,12 +235,19 @@ impl<'a, W: Write> FramePrinter<'a, W> {
         }
     }
 
+    fn finish(mut self) -> io::Result<()> {
+        if self.io_error.is_none() {
+            let _ = self.flush_buf();
+        }
+        self.io_error.map_or(Ok(()), Err)
+    }
+
     fn flush_buf(&mut self) -> Result<(), MontyException> {
         if self.buf.is_empty() {
             return Ok(());
         }
         let chunk = std::mem::take(&mut self.buf);
-        if let Err(error) = write_frame_sync(self.writer, &WorkerToHost::Print { chunk }, &[]) {
+        if let Err(error) = write_print(self.writer, &chunk) {
             self.io_error = Some(error);
             return Err(MontyException::new(
                 ExcType::RuntimeError,
@@ -237,6 +260,17 @@ impl<'a, W: Write> FramePrinter<'a, W> {
 
 impl<W: Write> PrintWriterCallback for FramePrinter<'_, W> {
     fn stdout_write(&mut self, output: Cow<'_, str>) -> Result<(), MontyException> {
+        if output.len() >= PRINT_FLUSH_THRESHOLD {
+            self.flush_buf()?;
+            if let Err(error) = write_print(self.writer, &output) {
+                self.io_error = Some(error);
+                return Err(MontyException::new(
+                    ExcType::RuntimeError,
+                    Some("host output pipe closed".into()),
+                ));
+            }
+            return Ok(());
+        }
         self.buf.push_str(&output);
         if self.buf.contains('\n') || self.buf.len() >= PRINT_FLUSH_THRESHOLD {
             self.flush_buf()?;
@@ -250,14 +284,6 @@ impl<W: Write> PrintWriterCallback for FramePrinter<'_, W> {
             self.flush_buf()?;
         }
         Ok(())
-    }
-}
-
-impl<W: Write> Drop for FramePrinter<'_, W> {
-    fn drop(&mut self) {
-        if self.io_error.is_none() && !self.buf.is_empty() {
-            let _ = self.flush_buf();
-        }
     }
 }
 
@@ -329,7 +355,6 @@ pub(crate) fn run_worker(
         return Ok(());
     };
     let HostToWorker::Init {
-        code,
         max_memory,
         max_recursion_depth,
         max_suspensions,
@@ -345,6 +370,11 @@ pub(crate) fn run_worker(
         let _ = monty_alloc::set_hard_limit(hard);
     }
 
+    let Some((HostToWorker::Source, source)) = read_frame_sync(reader)? else {
+        return write_error(writer, "Expected Python source after Init.", false);
+    };
+    let code =
+        String::from_utf8(source).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let mut limits = ResourceLimits::default()
         .max_memory(max_memory)
         .max_recursion_depth(max_recursion_depth)
@@ -393,11 +423,7 @@ pub(crate) fn run_worker(
     let step = {
         let mut printer = FramePrinter::new(writer);
         let res = repl.feed_start(&code, turn_inputs(), PrintWriter::Callback(&mut printer));
-        let io_err = printer.io_error.take();
-        drop(printer);
-        if let Some(err) = io_err {
-            return Err(err);
-        }
+        printer.finish()?;
         res
     };
 
@@ -427,11 +453,12 @@ pub(crate) fn run_worker(
                         false,
                     );
                 }
-                return write_frame_sync(
-                    writer,
-                    &WorkerToHost::Complete { trailing_text },
-                    &dumped,
-                );
+                if let Some(text) = trailing_text {
+                    write_frame_sync(writer, &WorkerToHost::BeginTrailing, &[])?;
+                    write_print(writer, &text)?;
+                    write_print(writer, "\n")?;
+                }
+                return write_frame_sync(writer, &WorkerToHost::Complete, &dumped);
             }
             ReplProgress::NameLookup(lookup) => {
                 suspensions += 1;
@@ -496,12 +523,12 @@ pub(crate) fn run_worker(
                     };
                     continue;
                 }
-                let pending_ids: Vec<u64> = resolve
+                let ids: Vec<u8> = resolve
                     .pending_call_ids()
                     .iter()
-                    .map(|&id| u64::from(id))
+                    .flat_map(|id| id.to_be_bytes())
                     .collect();
-                write_frame_sync(writer, &WorkerToHost::WaitFutures { pending_ids }, &[])?;
+                write_frame_sync(writer, &WorkerToHost::WaitFutures, &ids)?;
                 let results = read_futures_resolved(reader)?;
                 let mut mapped = Vec::with_capacity(results.len());
                 for item in results {
@@ -531,11 +558,7 @@ fn run_with_printer<W: Write>(
 ) -> io::Result<Result<ReplProgress, Box<ReplStartError>>> {
     let mut printer = FramePrinter::new(writer);
     let res = f(PrintWriter::Callback(&mut printer));
-    let io_err = printer.io_error.take();
-    drop(printer);
-    if let Some(err) = io_err {
-        return Err(err);
-    }
+    printer.finish()?;
     Ok(res)
 }
 
@@ -555,10 +578,16 @@ fn emit_start_error(writer: &mut impl Write, err: ReplStartError) -> io::Result<
 }
 
 fn write_error(writer: &mut impl Write, message: &str, is_memory_error: bool) -> io::Result<()> {
+    let mut diagnostic = String::with_capacity(
+        message
+            .len()
+            .min(super::bridge::DIAGNOSTIC_RESERVE as usize),
+    );
+    super::bridge::push_diagnostic(&mut diagnostic, message);
     write_frame_sync(
         writer,
         &WorkerToHost::Error {
-            message: message.to_owned(),
+            message: diagnostic,
             is_memory_error,
         },
         &[],
@@ -627,23 +656,15 @@ fn handle_function_call(
         "text" => match format_text_arg(&call.args) {
             Ok(mut formatted) => {
                 formatted.push('\n');
-                write_frame_sync(writer, &WorkerToHost::Print { chunk: formatted }, &[])?;
+                write_print(writer, &formatted)?;
                 run_with_printer(writer, |pw| call.resume(MontyObject::none(), pw))
             }
             Err(exc) => run_with_printer(writer, |pw| call.resume(exc, pw)),
         },
         "attach" => match extract_attach_request(&call.args, state) {
-            Ok(args_json) => {
+            Ok(args) => {
                 let call_id = u64::from(call.call_id);
-                write_frame_sync(
-                    writer,
-                    &WorkerToHost::SyncCall {
-                        call_id,
-                        op: "attach".into(),
-                        args_json,
-                    },
-                    &[],
-                )?;
+                write_frame_sync(writer, &WorkerToHost::Attach { call_id, args }, &[])?;
                 let sync_res = match read_frame_sync::<HostToWorker>(reader)? {
                     Some((
                         HostToWorker::SyncResult {
@@ -729,13 +750,7 @@ fn handle_os_call(
                 },
                 &[],
             )?;
-            write_frame_sync(
-                writer,
-                &WorkerToHost::WaitFutures {
-                    pending_ids: vec![u64::from(call_id)],
-                },
-                &[],
-            )?;
+            write_frame_sync(writer, &WorkerToHost::WaitFutures, &call_id.to_be_bytes())?;
             let results = read_futures_resolved(reader)?;
             state.call_tools.remove(&call_id);
             let ext = match results
@@ -844,7 +859,10 @@ fn format_text_arg(args: &CallArgs) -> Result<String, MontyException> {
         .map_err(|error| MontyException::new(ExcType::TypeError, Some(error.to_string())))
 }
 
-fn extract_attach_request(args: &CallArgs, state: &TurnState) -> Result<String, MontyException> {
+fn extract_attach_request(
+    args: &CallArgs,
+    state: &TurnState,
+) -> Result<AttachArgs, MontyException> {
     if args.kwargs().len() != 0 || args.args().len() != 1 {
         return Err(MontyException::new(
             ExcType::TypeError,
@@ -854,21 +872,19 @@ fn extract_attach_request(args: &CallArgs, state: &TurnState) -> Result<String, 
     let arg = args.arg(0).expect("checked len == 1");
     if let Some(s) = arg.as_str() {
         if let Some((mime, data)) = parse_data_url(s)? {
-            return Ok(json!({
-                "mode": 2,
-                "payload": data,
-                "declaredMime": mime,
-                "expectedKind": "",
-            })
-            .to_string());
+            return Ok(AttachArgs {
+                mode: 2,
+                payload: data.into(),
+                declared_mime: mime.into(),
+                expected_kind: "".into(),
+            });
         }
-        return Ok(json!({
-            "mode": 1,
-            "payload": s,
-            "declaredMime": "",
-            "expectedKind": "",
-        })
-        .to_string());
+        return Ok(AttachArgs {
+            mode: 1,
+            payload: s.into(),
+            declared_mime: "".into(),
+            expected_kind: "".into(),
+        });
     }
     if arg.type_name() == "dict" {
         let json_val = monty_to_json(arg, 0)
@@ -876,13 +892,12 @@ fn extract_attach_request(args: &CallArgs, state: &TurnState) -> Result<String, 
         let obj = json_val.as_object().expect("dict converts to object");
         if let Some(token) = obj.get(HANDLE_KEY).and_then(Value::as_str) {
             let hid = state.resolve_attachment_token(token)?;
-            return Ok(json!({
-                "mode": 0,
-                "payload": hid.to_string(),
-                "declaredMime": "",
-                "expectedKind": "",
-            })
-            .to_string());
+            return Ok(AttachArgs {
+                mode: 0,
+                payload: hid.to_string(),
+                declared_mime: "".into(),
+                expected_kind: "".into(),
+            });
         }
         if obj.get("attachable").and_then(Value::as_bool) == Some(false) {
             let note = obj
@@ -895,13 +910,12 @@ fn extract_attach_request(args: &CallArgs, state: &TurnState) -> Result<String, 
         if let Some(path) = obj.get("path").and_then(Value::as_str)
             && !obj.contains_key("type")
         {
-            return Ok(json!({
-                "mode": 1,
-                "payload": path,
-                "declaredMime": "",
-                "expectedKind": "",
-            })
-            .to_string());
+            return Ok(AttachArgs {
+                mode: 1,
+                payload: path.into(),
+                declared_mime: "".into(),
+                expected_kind: "".into(),
+            });
         }
         if let Some(kind) = obj.get("type").and_then(Value::as_str) {
             if matches!(kind, "image" | "audio")
@@ -917,13 +931,12 @@ fn extract_attach_request(args: &CallArgs, state: &TurnState) -> Result<String, 
                         ));
                     }
                 };
-                return Ok(json!({
-                    "mode": 2,
-                    "payload": data,
-                    "declaredMime": mime,
-                    "expectedKind": kind,
-                })
-                .to_string());
+                return Ok(AttachArgs {
+                    mode: 2,
+                    payload: data.into(),
+                    declared_mime: mime.into(),
+                    expected_kind: kind.into(),
+                });
             }
             if kind == "resource"
                 && let Some(res) = obj.get("resource").and_then(Value::as_object)
@@ -948,13 +961,12 @@ fn extract_attach_request(args: &CallArgs, state: &TurnState) -> Result<String, 
                         Some("MCP resource block uri must be a string.".into()),
                     ));
                 }
-                return Ok(json!({
-                    "mode": 2,
-                    "payload": blob,
-                    "declaredMime": mime,
-                    "expectedKind": "",
-                })
-                .to_string());
+                return Ok(AttachArgs {
+                    mode: 2,
+                    payload: blob.into(),
+                    declared_mime: mime.into(),
+                    expected_kind: "".into(),
+                });
             }
         }
     }
@@ -968,7 +980,11 @@ fn extract_attach_request(args: &CallArgs, state: &TurnState) -> Result<String, 
 }
 
 fn parse_data_url(value: &str) -> Result<Option<(&str, &str)>, MontyException> {
-    if value.len() < 12 || !value[..5].eq_ignore_ascii_case("data:") {
+    if !value
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+    {
         return Ok(None);
     }
     let Some(rel_comma) = value[5..].find(',') else {
@@ -985,7 +1001,7 @@ fn parse_data_url(value: &str) -> Result<Option<(&str, &str)>, MontyException> {
         ));
     }
     let header = &value[5..comma];
-    if header.len() < 7 || !header[header.len() - 7..].eq_ignore_ascii_case(";base64") {
+    if header.len() < 7 || !header.as_bytes()[header.len() - 7..].eq_ignore_ascii_case(b";base64") {
         return Err(MontyException::new(
             ExcType::TypeError,
             Some("attach data URL must use ;base64 encoding.".into()),
@@ -1153,14 +1169,13 @@ mod tests {
         code: &str,
         snapshot: &[u8],
         turn_nonce: &str,
-        mut handler: impl FnMut(WorkerToHost) -> Option<HostToWorker>,
+        mut handler: impl FnMut(WorkerToHost, &[u8]) -> Option<HostToWorker>,
     ) -> (Vec<String>, TurnResult) {
         // Build an in-memory duplex channel using two threads + os pipe or std::io::pipe.
         let (mut host_to_worker_r, mut host_to_worker_w) = std::io::pipe().unwrap();
         let (mut worker_to_host_r, mut worker_to_host_w) = std::io::pipe().unwrap();
 
         let init = HostToWorker::Init {
-            code: code.to_owned(),
             max_memory: MEMORY_LIMIT,
             max_recursion_depth: 500,
             max_suspensions: MAX_SUSPENSIONS,
@@ -1174,20 +1189,36 @@ mod tests {
 
         write_frame_sync(&mut host_to_worker_w, &init, &snap).unwrap();
 
+        write_frame_sync(
+            &mut host_to_worker_w,
+            &HostToWorker::Source,
+            code.as_bytes(),
+        )
+        .unwrap();
         let mut prints = Vec::new();
+        let mut trailing: Option<String> = None;
         let outcome = loop {
             let (frame, blob) = read_frame_sync::<WorkerToHost>(&mut worker_to_host_r)
                 .unwrap()
                 .expect("worker closed without terminal frame");
             match frame {
-                WorkerToHost::Print { chunk } => prints.push(chunk),
-                WorkerToHost::Complete { trailing_text } => break Ok((trailing_text, blob)),
+                WorkerToHost::BeginTrailing => trailing = Some(String::new()),
+                WorkerToHost::Print { chunk } => match &mut trailing {
+                    Some(value) => value.push_str(&chunk),
+                    None => prints.push(chunk),
+                },
+                WorkerToHost::Complete => {
+                    if let Some(value) = &mut trailing {
+                        assert_eq!(value.pop(), Some('\n'));
+                    }
+                    break Ok((trailing, blob));
+                }
                 WorkerToHost::Error {
                     message,
                     is_memory_error,
                 } => break Err((message, is_memory_error)),
                 other => {
-                    if let Some(reply) = handler(other) {
+                    if let Some(reply) = handler(other, &blob) {
                         write_frame_sync(&mut host_to_worker_w, &reply, &[]).unwrap();
                     }
                 }
@@ -1198,11 +1229,44 @@ mod tests {
         (prints, outcome)
     }
 
+    #[test]
+    fn streams_multibyte_print_text_and_trailing_value() {
+        let (prints, result) = run_turn_with_host(
+            "s = '雪\\n' * 22000\nprint(s, end='')\ntext(s)\ns",
+            &[],
+            "turn",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        let expected = "雪\n".repeat(22000);
+        assert!(prints.iter().all(|chunk| chunk.len() <= 64 * 1024));
+        assert_eq!(prints.concat(), format!("{expected}{expected}\n"));
+        assert_eq!(result.unwrap().0.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn traceback_frame_fits_the_host_diagnostic_workspace() {
+        let mut frame = Vec::new();
+        write_error(&mut frame, &"雪".repeat(1400), false).unwrap();
+        let Some((WorkerToHost::Error { message, .. }, _)) =
+            read_frame_sync(&mut frame.as_slice()).unwrap()
+        else {
+            panic!("missing error")
+        };
+        assert!(message.len() <= crate::codemode::bridge::DIAGNOSTIC_RESERVE as usize);
+        assert!(message.ends_with("..."));
+        assert!(message.trim_end_matches('.').chars().all(|ch| ch == '雪'));
+    }
+
+    #[test]
+    fn unicode_media_paths_do_not_require_codepoint_boundaries_at_scheme_offsets() {
+        assert_eq!(parse_data_url("图片文件.png").unwrap(), None);
+        assert!(parse_data_url("data:图片文件,x").is_err());
+    }
+
     #[tokio::test]
     async fn proto_sync_and_async_leased_roundtrip() {
         let pool = BytePool::new(1024 * 1024);
         let msg = HostToWorker::Init {
-            code: "x = 1".into(),
             max_memory: 1024,
             max_recursion_depth: 100,
             max_suspensions: 100,
@@ -1269,7 +1333,7 @@ print("b")
 "#,
             &[],
             "turn1",
-            |msg| match msg {
+            |msg, _blob| match msg {
                 WorkerToHost::StartCall {
                     call_id,
                     tool,
@@ -1291,7 +1355,7 @@ print("b")
                     });
                     None
                 }
-                WorkerToHost::WaitFutures { .. } => Some(HostToWorker::FuturesResolved {
+                WorkerToHost::WaitFutures => Some(HostToWorker::FuturesResolved {
                     results: pending.drain(..).collect(),
                 }),
                 other => panic!("unexpected frame: {other:?}"),
@@ -1313,7 +1377,7 @@ text({"sum": add5(item.count), "out": out["output"]})
 "#,
             &snap1,
             "turn2",
-            |msg| match msg {
+            |msg, _blob| match msg {
                 WorkerToHost::StartCall {
                     call_id,
                     tool,
@@ -1335,7 +1399,7 @@ text({"sum": add5(item.count), "out": out["output"]})
                     });
                     None
                 }
-                WorkerToHost::WaitFutures { .. } => Some(HostToWorker::FuturesResolved {
+                WorkerToHost::WaitFutures => Some(HostToWorker::FuturesResolved {
                     results: pending.drain(..).collect(),
                 }),
                 other => panic!("unexpected frame: {other:?}"),
@@ -1371,7 +1435,7 @@ r1, r2, r3 = await asyncio.gather(
 "#,
             &[],
             "gather1",
-            |msg| match msg {
+            |msg, _blob| match msg {
                 WorkerToHost::StartCall { call_id, tool, .. } => {
                     started.push(tool.clone());
                     let res = match tool.as_str() {
@@ -1418,7 +1482,9 @@ r1, r2, r3 = await asyncio.gather(
                     results.push(res);
                     None
                 }
-                WorkerToHost::WaitFutures { pending_ids } => {
+                WorkerToHost::WaitFutures => {
+                    let pending_ids =
+                        super::super::python_proto::pending_call_ids(_blob).collect::<Vec<_>>();
                     // All three concurrent calls started before WaitFutures!
                     assert_eq!(pending_ids.len(), 3);
                     Some(HostToWorker::FuturesResolved {
@@ -1449,7 +1515,7 @@ r1, r2, r3 = await asyncio.gather(
             "import time\ntime.sleep(0.02)\n42",
             &[],
             "sleep1",
-            |msg| match msg {
+            |msg, _blob| match msg {
                 WorkerToHost::StartCall {
                     call_id,
                     tool,
@@ -1459,7 +1525,9 @@ r1, r2, r3 = await asyncio.gather(
                     let _ = call_id;
                     None
                 }
-                WorkerToHost::WaitFutures { pending_ids } => {
+                WorkerToHost::WaitFutures => {
+                    let pending_ids =
+                        super::super::python_proto::pending_call_ids(_blob).collect::<Vec<_>>();
                     assert_eq!(pending_ids.len(), 1);
                     events.push("wait".into());
                     Some(HostToWorker::FuturesResolved {
@@ -1495,7 +1563,7 @@ attached
 "#,
             &[],
             "nonce-turn-1",
-            |msg| match msg {
+            |msg, _blob| match msg {
                 WorkerToHost::StartCall { call_id, .. } => {
                     pending.push_back(AsyncResult {
                         call_id,
@@ -1520,19 +1588,13 @@ attached
                     });
                     None
                 }
-                WorkerToHost::WaitFutures { .. } => Some(HostToWorker::FuturesResolved {
+                WorkerToHost::WaitFutures => Some(HostToWorker::FuturesResolved {
                     results: pending.drain(..).collect(),
                 }),
-                WorkerToHost::SyncCall {
-                    call_id,
-                    op,
-                    args_json,
-                } => {
-                    assert_eq!(op, "attach");
-                    let parsed: Value = serde_json::from_str(&args_json).unwrap();
-                    assert_eq!(parsed["mode"], 0);
-                    assert_eq!(parsed["payload"], "7");
-                    sync_calls.push(parsed);
+                WorkerToHost::Attach { call_id, args } => {
+                    assert_eq!(args.mode, 0);
+                    assert_eq!(args.payload, "7");
+                    sync_calls.push(args);
                     Some(HostToWorker::SyncResult {
                         call_id,
                         ok: true,
@@ -1558,7 +1620,7 @@ msg
 "#,
             &snap1,
             "nonce-turn-2",
-            |msg| panic!("stale handle should fail before contacting host: {msg:?}"),
+            |msg, _| panic!("stale handle should fail before contacting host: {msg:?}"),
         );
         assert_eq!(
             res2.unwrap().0.as_deref(),

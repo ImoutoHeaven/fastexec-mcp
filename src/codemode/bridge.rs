@@ -41,6 +41,26 @@ pub(super) enum AttachError {
     Ending,
 }
 
+pub(super) fn push_diagnostic(text: &mut String, part: &str) -> bool {
+    let room = (DIAGNOSTIC_RESERVE as usize).saturating_sub(text.len());
+    if part.len() <= room {
+        text.push_str(part);
+        return true;
+    }
+    let mut end = part.len().min(room);
+    while !part.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.push_str(&part[..end]);
+    let mut end = text.len().min(DIAGNOSTIC_RESERVE as usize - 3);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...");
+    false
+}
+
 pub(super) struct Output {
     pub(super) writer: PipeWriter,
     pub(super) written: u64,

@@ -401,14 +401,14 @@ async fn python_attach_works_in_turn_and_rejects_stale_cross_turn_handle() {
         0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
         0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
-    std::fs::write(f.dir.join("pixel.png"), png_bytes).unwrap();
+    std::fs::write(f.dir.join("图片文件.png"), png_bytes).unwrap();
 
-    // First create a child JS codemode task that attaches pixel.png so Python can poll it
+    // First create a child JS codemode task that attaches 图片文件.png so Python can poll it
     // and obtain a nested attachment handle.
     let ((child_task, _, _), _) = spawn_script(
         &f.tasks,
         ScriptSpawnArgs {
-            code: "attach('pixel.png'); return 'ok';".into(),
+            code: "attach('图片文件.png'); return 'ok';".into(),
             language: Language::Js,
             session_id: None,
             launch: Arc::clone(&f.session.launch),
@@ -430,7 +430,7 @@ async fn python_attach_works_in_turn_and_rejects_stale_cross_turn_handle() {
         .run_py(
             &format!(
                 r#"
-d1 = attach("pixel.png")
+d1 = attach("图片文件.png")
 polled = await tools.exec(action="poll", taskId="{child_id}", waitMs=5000)
 saved_handle = polled["codemode"]["attachments"][0]
 d2 = attach(saved_handle)
