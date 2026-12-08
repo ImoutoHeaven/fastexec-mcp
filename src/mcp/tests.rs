@@ -161,7 +161,18 @@ mod portable_schema_tests {
             by_name.insert(tool.name.into_owned(), (schema, gemini));
         }
         let (exec_s, exec_g) = &by_name["exec"];
-        let (code_s, _) = &by_name["codemode"];
+        let (code_s, code_g) = &by_name["codemode"];
+        assert_eq!(code_s["required"], json!(["code"]));
+        assert_eq!(code_s["properties"]["language"]["type"], "string");
+        assert_eq!(
+            code_s["properties"]["language"]["enum"],
+            json!(["js", "python"])
+        );
+        assert_eq!(code_s["properties"]["sessionId"]["type"], "string");
+        assert_eq!(
+            code_g["properties"]["language"]["enum"],
+            json!(["js", "python"])
+        );
         let (edit_s, edit_g) = &by_name["edit"];
         assert_eq!(
             exec_s["properties"]["action"]["enum"],

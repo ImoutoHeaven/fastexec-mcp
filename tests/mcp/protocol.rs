@@ -1004,65 +1004,40 @@ fn yolo_overrides_stdio_tool_annotations_and_rejects_invalid_values() {
     }
 }
 
-fn schema_description_words(node: &Value) -> usize {
-    match node {
-        Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| {
-                if key == "description" {
-                    value.as_str().unwrap().split_whitespace().count()
-                } else {
-                    schema_description_words(value)
-                }
-            })
-            .sum(),
-        Value::Array(items) => items.iter().map(schema_description_words).sum(),
-        _ => 0,
-    }
-}
-
 #[test]
 fn server_instructions_and_tool_descriptions_stay_within_their_word_budget() {
-    let mut disabled = Server::start();
-    let init_off = disabled.request(
-        "initialize",
-        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}),
-    );
-    let instructions_off = init_off["result"]["instructions"].as_str().unwrap();
-    assert!(!instructions_off.contains("codemode"), "{instructions_off}");
-
-    let mut enabled = codemode_server();
-    let init_on = enabled.request(
-        "initialize",
-        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}),
-    );
-    let instructions_on = init_on["result"]["instructions"].as_str().unwrap();
-    assert!(
-        instructions_on.contains("codemode") && instructions_on.contains("Prefer codemode"),
-        "{instructions_on}"
-    );
-
-    // Include decoding guidance; exclude the host line, whose paths may contain spaces.
-    let platform_words = if cfg!(windows) {
-        59
+    let disabled_limit = if cfg!(windows) {
+        2659
     } else if cfg!(target_os = "macos") {
-        69
+        2669
     } else {
-        0
+        2600
     };
-    for (server, instructions, baseline) in [
-        (&mut disabled, instructions_off, 2600),
-        (&mut enabled, instructions_on, 3500),
+    for (mut server, enabled, limit) in [
+        (Server::start(), false, disabled_limit),
+        (codemode_server(), true, 3500),
+        (
+            Server::start_with(|command| {
+                command
+                    .env("FASTEXEC_CODEMODE", "true")
+                    .env("FASTEXEC_TRANSFER", "true")
+                    .env("FASTEXEC_INSTRUCTIONS_TOOL", "move");
+            }),
+            true,
+            3500,
+        ),
     ] {
+        let init = server.request("initialize", stdio_init_params());
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert_eq!(instructions.contains("codemode"), enabled, "{instructions}");
+        assert_eq!(
+            instructions.contains("Prefer codemode"),
+            enabled,
+            "{instructions}"
+        );
         let listed = server.request("tools/list", json!({}));
-        let mut words = instructions.split_whitespace().count();
-        for tool in listed["result"]["tools"].as_array().unwrap() {
-            let text = tool["description"].as_str().unwrap();
-            let text = text.split_once("\n\nHost: ").map_or(text, |(body, _)| body);
-            words +=
-                text.split_whitespace().count() + schema_description_words(&tool["inputSchema"]);
-        }
-        let limit = baseline + platform_words;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let words = crate::word_budget::advertised_words(instructions, tools);
         assert!(words <= limit, "{words} advertised words exceed {limit}");
     }
 }

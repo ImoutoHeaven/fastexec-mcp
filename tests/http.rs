@@ -2,6 +2,8 @@
 //! MCP over HTTP does: one request per connection, and an answer read back as it arrives.
 
 mod support;
+#[path = "support/word_budget.rs"]
+mod word_budget;
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -2604,10 +2606,16 @@ fn yolo_overrides_all_http_tools_and_rejects_invalid_values() {
         let mut modern = Client::new(fixture.addr, fixture.tokens[0].clone());
         let modern_listed = modern.modern("tools/list", json!({}));
         let mut legacy = Client::new(fixture.addr, fixture.tokens[0].clone());
-        legacy.initialize();
+        let initialized = legacy.initialize();
         let legacy_listed =
             legacy.send(json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}));
         let legacy_tools = legacy_listed.answer(99)["result"]["tools"].clone();
+
+        let words = word_budget::advertised_words(
+            initialized["instructions"].as_str().unwrap(),
+            legacy_tools.as_array().unwrap(),
+        );
+        assert!(words <= 3500, "{words} advertised words exceed 3500");
 
         for tools_value in [&modern_listed["tools"], &legacy_tools] {
             let tools = tools_value.as_array().unwrap();

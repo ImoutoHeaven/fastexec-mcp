@@ -3,6 +3,8 @@
 mod support;
 #[path = "support/transfer_http.rs"]
 mod transfer_http;
+#[path = "support/word_budget.rs"]
+mod word_budget;
 
 #[path = "mcp/codemode.rs"]
 mod codemode;
