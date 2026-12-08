@@ -555,6 +555,7 @@ impl Tasks {
 
     /// Kills every tree, kept processes included, and removes the log directory.
     pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
         let tasks = {
             let mut registry = lock(&self.registry);
             // An already admitted start still publishes, then ends its tree.

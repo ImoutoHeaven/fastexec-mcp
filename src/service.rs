@@ -1299,6 +1299,9 @@ async fn press(
             .await
             .map_err(|error| {
                 let error = match error {
+                    tasks::TaskError::Validation(message) => {
+                        tasks::TaskError::Validation(sent(message))
+                    }
                     tasks::TaskError::Overload(message) => {
                         tasks::TaskError::Overload(sent(message))
                     }

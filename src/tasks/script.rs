@@ -25,9 +25,25 @@ pub struct CallInfo {
     pub task_id: Option<String>,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplSessionReport {
+    Committed(String),
+    RolledBack(String),
+}
+
+impl ReplSessionReport {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Committed(id) | Self::RolledBack(id) => id.capacity(),
+        }
+    }
+}
+
 pub(crate) struct ReportSnapshot {
     pub cancelled: Vec<CallInfo>,
     pub started: Vec<String>,
+    pub session: Option<ReplSessionReport>,
     // Drops last so cloned strings release before refunding the pool reservation.
     pub _lease: Lease,
 }
@@ -37,6 +53,7 @@ struct ScriptLedger {
     started: Vec<String>,
     started_ids: HashSet<String>,
     cancelled: Vec<CallInfo>,
+    session: Option<ReplSessionReport>,
 }
 
 impl ScriptLedger {
@@ -47,11 +64,19 @@ impl ScriptLedger {
                 .saturating_add(call.action.as_ref().map_or(0, String::capacity))
                 .saturating_add(call.task_id.as_ref().map_or(0, String::capacity))
         });
-        let strings = self.started.iter().fold(cancelled, |bytes, handle| {
-            bytes.saturating_add(handle.capacity())
-        });
+        let strings = self
+            .started
+            .iter()
+            .fold(cancelled, |bytes, handle| {
+                bytes.saturating_add(handle.capacity())
+            })
+            .saturating_add(self.session.as_ref().map_or(0, ReplSessionReport::capacity));
         // Per-item field names and state strings, plus the outer report keys.
-        let fields = self.cancelled.len().saturating_add(self.started.len());
+        let fields = self
+            .cancelled
+            .len()
+            .saturating_add(self.started.len())
+            .saturating_add(usize::from(self.session.is_some()));
         // Raw snapshots, JSON values, a candidate copy, and String growth coexist.
         strings
             .saturating_add(fields.saturating_mul(32))
@@ -125,6 +150,11 @@ impl ScriptControl {
         lock(&self.ledger).cancelled = cancelled;
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn set_repl_session(&self, session: ReplSessionReport) {
+        lock(&self.ledger).session = Some(session);
+    }
+
     pub(crate) fn report(
         &self,
         memory: &Arc<BytePool>,
@@ -138,6 +168,7 @@ impl ScriptControl {
         Some(ReportSnapshot {
             cancelled: ledger.cancelled.clone(),
             started: ledger.started.clone(),
+            session: ledger.session.clone(),
             _lease: lease,
         })
     }

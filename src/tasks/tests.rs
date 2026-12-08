@@ -404,6 +404,7 @@ mod tests {
             max_scripts: 4,
             max_finished: 1,
             finished_ttl: None,
+            ..Limits::OFF
         });
         let session = session("prune");
         let mut started = Vec::new();
@@ -2895,6 +2896,7 @@ mod script_tests {
             max_scripts: 4,
             max_finished: 1,
             finished_ttl: Some(Duration::from_millis(1)),
+            ..Limits::OFF
         });
         Arc::get_mut(&mut tasks).unwrap().set_log_limit(1024);
         let ((task1, _, _), _) =

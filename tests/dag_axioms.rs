@@ -153,6 +153,7 @@ const TASKS_SUBMODULES: &[&str] = &[
     "script",
     "quota",
     "state",
+    "repl",
     "store",
     "workers",
     "session",
@@ -162,9 +163,12 @@ const TASKS_SUBMODULES: &[&str] = &[
 const TASKS_ALLOWED_SIBLING_EDGES: &[(&str, &str)] = &[
     ("state", "script"),
     ("state", "quota"),
+    ("repl", "quota"),
+    ("repl", "state"),
     ("store", "script"),
     ("store", "quota"),
     ("store", "state"),
+    ("store", "repl"),
     ("workers", "quota"),
     ("workers", "state"),
     ("workers", "store"),
@@ -172,6 +176,7 @@ const TASKS_ALLOWED_SIBLING_EDGES: &[(&str, &str)] = &[
     ("lifecycle", "script"),
     ("lifecycle", "quota"),
     ("lifecycle", "state"),
+    ("lifecycle", "repl"),
     ("lifecycle", "store"),
     ("lifecycle", "workers"),
     ("lifecycle", "session"),
@@ -185,6 +190,7 @@ const TASKS_ALLOWED_SIBLING_EDGES: &[(&str, &str)] = &[
 ];
 
 const RQUICKJS_ALLOWED: &[&str] = &["codemode"];
+const MONTY_ALLOWED: &[&str] = &["codemode"];
 const ALACRITTY_ALLOWED: &[&str] = &["term"];
 const HYPER_ALLOWED: &[&str] = &["http_wire", "http"];
 const RMCP_ALLOWED: &[&str] = &["render", "ipc", "endpoint", "daemon", "mcp", "http", "cli"];
@@ -1549,6 +1555,7 @@ fn check_crate_token(tok: &Token, current_top: &str, file_label: &str, report: &
     if let Some(ident) = tok.ident_name() {
         let forbidden = match ident {
             "rquickjs" => !RQUICKJS_ALLOWED.contains(&current_top),
+            "monty" | "monty_types" | "monty_alloc" => !MONTY_ALLOWED.contains(&current_top),
             "alacritty_terminal" => !ALACRITTY_ALLOWED.contains(&current_top),
             "hyper" | "hyper_util" | "http_body_util" | "tower_service" | "axum" | "rustls"
             | "tokio_rustls" => !HYPER_ALLOWED.contains(&current_top),

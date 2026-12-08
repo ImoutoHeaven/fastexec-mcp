@@ -7,7 +7,7 @@ use crate::id::parse_handle;
 use crate::lease::Lease;
 use crate::platform::members::{Member, MemberBudget};
 use crate::platform::process::Tree;
-use crate::tasks::script::{CallInfo, ReportSnapshot};
+use crate::tasks::script::{CallInfo, ReplSessionReport, ReportSnapshot};
 use crate::tasks::state::{Snapshot, Task};
 use crate::tasks::{self, Tasks};
 use crate::term::output::Window;
@@ -64,6 +64,7 @@ impl std::ops::Deref for ServiceError {
 impl From<tasks::TaskError> for ServiceError {
     fn from(error: tasks::TaskError) -> Self {
         match error {
+            tasks::TaskError::Validation(message) => Self::Validation(message),
             tasks::TaskError::Overload(message) => Self::Overload(message, None),
             tasks::TaskError::Cancelled(message) => Self::Cancelled(message),
             tasks::TaskError::Io(message) => Self::Io(message),
@@ -306,6 +307,7 @@ pub(crate) struct ScriptReport {
     pub(crate) cancelled_calls: Vec<CallInfo>,
     pub(crate) started_tasks: Vec<StartedTaskSummary>,
     pub(crate) running: Vec<String>,
+    pub(crate) session: Option<ReplSessionReport>,
     pub(crate) _lease: Lease,
 }
 
@@ -321,6 +323,7 @@ pub(crate) fn script_report(
     let ReportSnapshot {
         cancelled,
         started: handles,
+        session,
         _lease: lease,
     } = script
         .report(
@@ -361,6 +364,7 @@ pub(crate) fn script_report(
         cancelled_calls: cancelled,
         started_tasks,
         running,
+        session,
         _lease: lease,
     }))
 }

@@ -1,5 +1,10 @@
 //! Fastexec MCP server binary root.
 
+/// Unarmed in the parent process (`HARD_LIMIT = usize::MAX`); armed only inside the
+/// `--fastexec-monty-worker` child process via `monty_alloc::set_hard_limit`.
+#[global_allocator]
+static ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
+
 mod cli;
 mod codemode;
 mod config;

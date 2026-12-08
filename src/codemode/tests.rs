@@ -3588,6 +3588,7 @@ async fn g3_immutable_vm_thread_concurrent_kill_1000x_and_dense_bridge_unpark() 
         max_scripts: 16,
         max_finished: 8,
         finished_ttl: None,
+        ..Limits::OFF
     });
 
     // (a) 1000 concurrent kills spanning pre-job/pre-Runtime::new(), startup, and park() idle wait.

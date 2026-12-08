@@ -14,6 +14,7 @@ pub struct Limits {
     pub max_running: usize,
     pub max_scripts: usize,
     pub max_finished: usize,
+    pub max_repl_sessions: usize,
     pub finished_ttl: Option<Duration>,
 }
 
@@ -24,6 +25,7 @@ impl Limits {
         max_running: 16,
         max_scripts: 4,
         max_finished: 64,
+        max_repl_sessions: 64,
         finished_ttl: None,
     };
 
@@ -33,6 +35,7 @@ impl Limits {
         max_running: 64,
         max_scripts: 8,
         max_finished: 256,
+        max_repl_sessions: 256,
         finished_ttl: Some(Duration::from_secs(24 * 60 * 60)),
     };
 }

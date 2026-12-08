@@ -3,6 +3,7 @@
 #[cfg(test)]
 use super::quota::RemoveHook;
 use super::quota::{Limits, LogEvictor, LogQuota, MAX_TASK_ATTACHMENTS, lock, private_file};
+use super::repl::{ReplStore, ReplTurnGuard};
 use super::state::{
     AttachmentMeta, AttachmentSlot, AttachmentSlotState, ReadState, Task, TaskError, Transcript,
 };
@@ -11,7 +12,7 @@ use crate::lease::BytePool;
 use crate::media::MediaKind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::runtime::Handle;
@@ -28,6 +29,8 @@ pub struct Tasks {
     pub(super) registry: Mutex<Registry>,
     pub(super) limits: Limits,
     pub(super) quota: Arc<LogQuota>,
+    pub(super) repl: ReplStore,
+    pub(super) stopping: AtomicBool,
     pub(super) event_bus: Arc<crate::events::EventBus>,
 }
 
@@ -57,21 +60,33 @@ pub(crate) static ONE_TASKS: Mutex<()> = Mutex::new(());
 
 impl LogEvictor for Tasks {
     fn evict_oldest_logs(&self) {
-        let mut candidates: Vec<(Instant, Arc<Task>)> = lock(&self.registry)
-            .tasks
-            .iter()
-            .filter(|task| task.is_finished())
-            .filter_map(|task| task.ended_at().map(|at| (at, Arc::clone(task))))
-            .collect();
-        // The log that ended earliest goes first, as retire_finished removes it: registry order
-        // is start order, and a task that started first can end last.
-        candidates
-            .sort_by(|(a, first), (b, second)| a.cmp(b).then_with(|| first.id.cmp(&second.id)));
-        for (_, task) in candidates {
+        // Compare finished tasks (`ended_at`) and idle REPL snapshots (`last_used`) on the same
+        // `Instant` timeline and evict the globally oldest idle item first.
+        loop {
             if self.quota.log_bytes.load(Ordering::SeqCst) <= self.quota.log_limit {
                 break;
             }
-            self.evict_log(&task);
+            let oldest_task = lock(&self.registry)
+                .tasks
+                .iter()
+                .filter(|task| task.is_finished() && !lock(&task.out).evicted)
+                .filter_map(|task| task.ended_at().map(|at| (at, Arc::clone(task))))
+                .min_by(|(a, first), (b, second)| a.cmp(b).then_with(|| first.id.cmp(&second.id)));
+            let oldest_repl = self.repl.oldest_idle();
+            match (oldest_task, oldest_repl) {
+                (Some((task_at, task)), Some((repl_id, repl_at))) => {
+                    if task_at <= repl_at {
+                        self.evict_log(&task);
+                    } else {
+                        self.repl.evict_idle(&repl_id, &self.quota);
+                    }
+                }
+                (Some((_, task)), None) => self.evict_log(&task),
+                (None, Some((repl_id, _))) => {
+                    self.repl.evict_idle(&repl_id, &self.quota);
+                }
+                (None, None) => break,
+            }
         }
     }
 }
@@ -112,6 +127,7 @@ impl Tasks {
         let event_bus = Arc::new(crate::events::EventBus::new()?);
         crate::platform::runtime::create_private(&dir)?;
         let quota = LogQuota::new();
+        let repl = ReplStore::new(&dir, limits.max_repl_sessions);
         Ok(Arc::new(Self {
             dir,
             handle,
@@ -120,6 +136,8 @@ impl Tasks {
             registry: Mutex::default(),
             limits,
             quota,
+            repl,
+            stopping: AtomicBool::new(false),
             event_bus,
         }))
     }
@@ -348,6 +366,42 @@ impl Tasks {
         for task in &expired {
             self.evict_log(task);
         }
+        self.repl.expire_idle_at(now, ttl, &self.quota);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reserve_repl_turn(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<ReplTurnGuard, TaskError> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err("The server is shutting down; the task was not started.".into());
+        }
+        self.repl.reserve_turn(session_id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn load_repl_snapshot(
+        &self,
+        guard: &ReplTurnGuard,
+        memory: &Arc<BytePool>,
+    ) -> Result<Option<crate::lease::Owned<Vec<u8>>>, TaskError> {
+        self.repl.load_snapshot(guard, memory)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn commit_repl_snapshot(
+        &self,
+        guard: ReplTurnGuard,
+        bytes: &[u8],
+    ) -> Result<String, TaskError> {
+        self.repl
+            .commit_snapshot(guard, bytes, &self.quota, self, &self.stopping)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn rollback_repl_turn(&self, guard: ReplTurnGuard) {
+        self.repl.rollback_turn(guard);
     }
 
     /// Whether the registry holds nothing at all: no task and no start in flight.

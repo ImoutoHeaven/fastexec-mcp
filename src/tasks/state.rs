@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub enum TaskError {
+    Validation(String),
     Overload(String),
     Cancelled(String),
     Io(String),
@@ -30,7 +31,10 @@ pub enum TaskError {
 impl TaskError {
     pub fn message(&self) -> &str {
         match self {
-            Self::Overload(message) | Self::Cancelled(message) | Self::Io(message) => message,
+            Self::Validation(message)
+            | Self::Overload(message)
+            | Self::Cancelled(message)
+            | Self::Io(message) => message,
         }
     }
 }

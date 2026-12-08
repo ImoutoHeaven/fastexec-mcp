@@ -1059,6 +1059,16 @@ fn status_line(
                 task.id
             ));
         }
+        if let Some(session) = &report.session {
+            match session {
+                crate::tasks::script::ReplSessionReport::Committed(id) => {
+                    line.push_str(&format!(" · session {id}"));
+                }
+                crate::tasks::script::ReplSessionReport::RolledBack(id) => {
+                    line.push_str(&format!(" · session {id} (rolled back)"));
+                }
+            }
+        }
     }
     line
 }
