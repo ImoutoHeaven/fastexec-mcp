@@ -1,6 +1,8 @@
 //! The daemon's Streamable HTTP front door, driven over a socket the way a client that speaks
 //! MCP over HTTP does: one request per connection, and an answer read back as it arrives.
 
+#[path = "support/daemon_log.rs"]
+mod daemon_log;
 mod support;
 #[path = "support/word_budget.rs"]
 mod word_budget;
@@ -100,6 +102,8 @@ impl Fixture {
     /// A fixture with its runtime directory, and no daemon yet: the shape of a start that is
     /// expected to be refused.
     fn bare(tag: &str) -> Fixture {
+        // Preparing a Windows runtime starts a CLI process that hashes the executable.
+        let starting = STARTING.lock().unwrap_or_else(|error| error.into_inner());
         #[cfg(target_os = "freebsd")]
         support::freebsd::init();
         let runtime =
@@ -114,9 +118,6 @@ impl Fixture {
         }
         #[cfg(windows)]
         support::create_private_runtime(&runtime);
-        // The turn is taken before the fixture exists, so a start that panics still cleans up with
-        // it held.
-        let starting = STARTING.lock().unwrap_or_else(|error| error.into_inner());
         Fixture {
             runtime,
             namespace: format!("http{tag}-{}", std::process::id()),
@@ -139,7 +140,12 @@ impl Fixture {
     /// Starts the daemon, and reads back the address it bound.
     fn start(&mut self) {
         let (code, out, err) = self.run(&["daemon", "start", "--http", "127.0.0.1:0"]);
-        assert_eq!(code, 0, "the daemon started: {out}{err}");
+        assert_eq!(
+            code,
+            0,
+            "HTTP daemon start failed: {out:.4096}{err:.4096}\n{}",
+            daemon_log::tail(&self.runtime)
+        );
         let addr = out
             .split_whitespace()
             .skip_while(|word| *word != "http")

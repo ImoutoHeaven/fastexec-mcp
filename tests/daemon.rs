@@ -2,6 +2,8 @@
 //! directory of the test's own; and the MCP endpoint in `on` mode, which forwards every call to
 //! that daemon.
 
+#[path = "support/daemon_log.rs"]
+mod daemon_log;
 mod support;
 #[path = "support/transfer_http.rs"]
 mod transfer_http;
@@ -2469,7 +2471,11 @@ fn outside_session_running_footer_is_delivered_once_and_preserved_across_tiny_bu
         .call(json!({"action": "start", "loginShell": false, "command": "sleep 30", "waitMs": 50}));
     let (t2_text, e2) = ep_a
         .call(json!({"action": "start", "loginShell": false, "command": "sleep 30", "waitMs": 50}));
-    assert!(!e1 && !e2);
+    assert!(
+        !e1 && !e2,
+        "first start (isError={e1}): {t1_text:.4096}\nsecond start (isError={e2}): {t2_text:.4096}\n{}",
+        daemon_log::tail(&fixture.runtime)
+    );
     let id1 = Endpoint::task_id(&t1_text);
     let id2 = Endpoint::task_id(&t2_text);
 
@@ -3019,7 +3025,8 @@ fn non_http_daemon_cli_ignores_missing_instructions_file() {
         assert_eq!(
             output.status.code(),
             Some(0),
-            "daemon {subcommand} failed: {out}{err}"
+            "daemon {subcommand} failed: {out:.4096}{err:.4096}\n{}",
+            daemon_log::tail(&fixture.runtime)
         );
     }
 }
