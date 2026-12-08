@@ -1291,8 +1291,7 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
     }
 }
 
-/// Atomically replaces `target` with `temp` (Unix: `rename`; Windows: `ReplaceFileW` when
-/// `target` exists, with transient sharing-violation retry, or `rename` otherwise).
+/// Replaces an opaque snapshot in the task directory.
 pub(crate) fn replace_file_atomic(temp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -1300,56 +1299,7 @@ pub(crate) fn replace_file_atomic(temp: &Path, target: &Path) -> io::Result<()> 
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-        use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-
-        if !target.try_exists()? {
-            return std::fs::rename(temp, target);
-        }
-        let wide_target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        let wide_temp: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut last_err = None;
-        for attempt in 0..4u64 {
-            match replace_with_backup(
-                target,
-                |backup| {
-                    let backup: Vec<u16> =
-                        backup.as_os_str().encode_wide().chain(Some(0)).collect();
-                    // SAFETY: all three NUL-terminated paths remain live for the call.
-                    if unsafe {
-                        ReplaceFileW(
-                            wide_target.as_ptr(),
-                            wide_temp.as_ptr(),
-                            backup.as_ptr(),
-                            0,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                        )
-                    } == 0
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                },
-                |backup| move_new_windows(backup, target),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(code)
-                            if code == ERROR_SHARING_VIOLATION as i32
-                                || code == ERROR_ACCESS_DENIED as i32
-                    ) && attempt < 3 =>
-                {
-                    last_err = Some(err);
-                    std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(last_err.expect("loop ran at least once"))
+        publish(temp, target, target.try_exists()?)
     }
 }
 

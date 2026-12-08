@@ -87,6 +87,7 @@ impl ScriptLedger {
 pub struct ScriptControl {
     vm_thread: Thread,
     stopped: AtomicBool,
+    publishing_snapshot: Mutex<()>,
     cancel: CancellationToken,
     queued_starts: AtomicUsize,
     cancelled_starts: AtomicUsize,
@@ -98,6 +99,7 @@ impl ScriptControl {
         Self {
             vm_thread,
             stopped: AtomicBool::new(false),
+            publishing_snapshot: Mutex::new(()),
             cancel: CancellationToken::new(),
             queued_starts: AtomicUsize::new(0),
             cancelled_starts: AtomicUsize::new(0),
@@ -106,7 +108,11 @@ impl ScriptControl {
     }
 
     pub(crate) fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
+        {
+            // Serialize cancellation with the final snapshot replacement.
+            let _publish = lock(&self.publishing_snapshot);
+            self.stopped.store(true, Ordering::Release);
+        }
         self.cancel.cancel();
         self.vm_thread.unpark();
     }
@@ -147,6 +153,21 @@ impl ScriptControl {
 
     pub(crate) fn set_cancelled_calls(&self, cancelled: Vec<CallInfo>) {
         lock(&self.ledger).cancelled = cancelled;
+    }
+
+    pub(super) fn publish_snapshot(
+        &self,
+        kill_requested: &AtomicBool,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let _publish = lock(&self.publishing_snapshot);
+        if self.is_stopped() || kill_requested.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "the Python turn was cancelled before its snapshot was saved",
+            ));
+        }
+        publish()
     }
 
     pub(crate) fn set_repl_session(&self, session: ReplSessionReport) {

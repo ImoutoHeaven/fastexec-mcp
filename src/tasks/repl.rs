@@ -6,7 +6,7 @@ use crate::id::random_chars;
 use crate::lease::{BytePool, Owned, Owner};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,6 +49,7 @@ impl ReplTurnGuard {
         if let Some(entry) = entries.get_mut(&self.session_id) {
             if entry.committed {
                 entry.in_use = false;
+                entry.last_used = Instant::now();
             } else {
                 entries.remove(&self.session_id);
             }
@@ -70,12 +71,14 @@ pub(super) struct ReplStore {
 }
 
 impl ReplStore {
-    pub(super) fn new(tasks_dir: &std::path::Path, max_sessions: usize) -> Self {
-        Self {
-            dir: tasks_dir.join("repl"),
+    pub(super) fn new(tasks_dir: &Path, max_sessions: usize) -> std::io::Result<Self> {
+        let dir = tasks_dir.join("repl");
+        crate::platform::runtime::create_private(&dir)?;
+        Ok(Self {
+            dir,
             max_sessions,
             entries: Arc::new(Mutex::new(HashMap::new())),
-        }
+        })
     }
 
     /// Atomically reserves a turn on an existing committed session or allocates a fresh
@@ -230,6 +233,7 @@ impl ReplStore {
         quota: &LogQuota,
         evictor: &dyn LogEvictor,
         stopping: &AtomicBool,
+        publish: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<String, TaskError> {
         if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(TaskError::Io(format!(
@@ -254,19 +258,6 @@ impl ReplStore {
                 quota.log_bytes.fetch_sub(new_bytes, Ordering::SeqCst);
             }
         };
-
-        if stopping.load(Ordering::Acquire) {
-            refund_uncreated(quota);
-            return Err(TaskError::Io(
-                "The server is shutting down; the Python session was not saved.".into(),
-            ));
-        }
-        if let Err(error) = crate::platform::runtime::create_private(&self.dir) {
-            refund_uncreated(quota);
-            return Err(TaskError::Io(format!(
-                "Cannot create Python session snapshot directory: {error}."
-            )));
-        }
 
         let nonce = match random_chars(8) {
             Ok(nonce) => nonce,
@@ -306,7 +297,28 @@ impl ReplStore {
             ));
         }
 
-        if let Err(error) = crate::files::write::replace_file_atomic(&tmp_path, &target_path) {
+        let publish = || publish(&tmp_path, &target_path);
+        #[cfg(windows)]
+        let published = {
+            use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+            let mut retries = 0;
+            loop {
+                match publish() {
+                    Err(error)
+                        if retries < 3
+                            && matches!(error.raw_os_error(), Some(code)
+                        if code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_ACCESS_DENIED as i32) =>
+                    {
+                        retries += 1;
+                        std::thread::sleep(Duration::from_millis(10 * retries));
+                    }
+                    result => break result,
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let published = publish();
+        if let Err(error) = published {
             quota.reclaim_file(tmp_path, new_bytes);
             return Err(TaskError::Io(format!(
                 "Cannot commit Python session snapshot: {error}."
@@ -315,27 +327,14 @@ impl ReplStore {
 
         let evicted = {
             let mut entries = lock(&self.entries);
-            let old_bytes = if let Some(entry) = entries.get_mut(&id) {
-                let prev = if entry.committed { entry.bytes } else { 0 };
-                entry.path = target_path;
-                entry.bytes = new_bytes;
-                entry.last_used = Instant::now();
-                entry.in_use = false;
-                entry.committed = true;
-                prev
-            } else {
-                entries.insert(
-                    id.clone(),
-                    ReplEntry {
-                        path: target_path,
-                        bytes: new_bytes,
-                        last_used: Instant::now(),
-                        in_use: false,
-                        committed: true,
-                    },
-                );
-                0
-            };
+            let entry = entries
+                .get_mut(&id)
+                .expect("the active turn pins its entry");
+            let old_bytes = entry.bytes;
+            entry.bytes = new_bytes;
+            entry.last_used = Instant::now();
+            entry.in_use = false;
+            entry.committed = true;
             guard.active = false;
             if old_bytes > 0 {
                 quota.log_bytes.fetch_sub(old_bytes, Ordering::SeqCst);
@@ -388,11 +387,13 @@ impl ReplStore {
     }
 
     /// Evicts a single idle committed session, reclaiming its disk bytes via `quota`.
-    pub(super) fn evict_idle(&self, id: &str, quota: &LogQuota) -> bool {
+    pub(super) fn evict_idle(&self, id: &str, observed: Instant, quota: &LogQuota) -> bool {
         let removed = {
             let mut entries = lock(&self.entries);
             match entries.get(id) {
-                Some(entry) if entry.committed && !entry.in_use => entries.remove(id),
+                Some(entry) if entry.committed && !entry.in_use && entry.last_used == observed => {
+                    entries.remove(id)
+                }
                 _ => None,
             }
         };
@@ -434,7 +435,21 @@ impl ReplStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::write::replace_file_atomic;
     use std::sync::atomic::AtomicUsize;
+
+    impl ReplStore {
+        fn save(
+            &self,
+            guard: ReplTurnGuard,
+            bytes: &[u8],
+            quota: &LogQuota,
+            evictor: &dyn LogEvictor,
+            stopping: &AtomicBool,
+        ) -> Result<String, TaskError> {
+            self.commit_snapshot(guard, bytes, quota, evictor, stopping, replace_file_atomic)
+        }
+    }
 
     struct NoopEvictor;
 
@@ -450,10 +465,10 @@ mod tests {
     impl LogEvictor for ReplEvictor<'_> {
         fn evict_oldest_logs(&self) {
             while self.quota.log_bytes.load(Ordering::SeqCst) > self.quota.log_limit {
-                let Some((id, _)) = self.store.oldest_idle() else {
+                let Some((id, used)) = self.store.oldest_idle() else {
                     break;
                 };
-                if !self.store.evict_idle(&id, self.quota) {
+                if !self.store.evict_idle(&id, used, self.quota) {
                     break;
                 }
             }
@@ -473,7 +488,7 @@ mod tests {
     #[test]
     fn commit_reload_and_overwrite_preserve_exact_bytes() {
         let root = temp_root("commit-reload");
-        let store = ReplStore::new(&root, 8);
+        let store = ReplStore::new(&root, 8).unwrap();
         let quota = LogQuota::new();
         let stopping = AtomicBool::new(false);
         let pool = BytePool::new(1024 * 1024);
@@ -484,7 +499,7 @@ mod tests {
         assert!(store.load_snapshot(&guard, &pool).unwrap().is_none());
 
         let id = store
-            .commit_snapshot(guard, b"turn-1-state", &quota, &NoopEvictor, &stopping)
+            .save(guard, b"turn-1-state", &quota, &NoopEvictor, &stopping)
             .unwrap();
         assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 12);
 
@@ -497,7 +512,7 @@ mod tests {
         assert_eq!(pool.used(), 0);
 
         let id2 = store
-            .commit_snapshot(
+            .save(
                 guard2,
                 b"turn-2-longer-state",
                 &quota,
@@ -519,7 +534,7 @@ mod tests {
     #[test]
     fn rollback_and_drop_preserve_prior_snapshot_and_remove_uncommitted_new() {
         let root = temp_root("rollback");
-        let store = ReplStore::new(&root, 8);
+        let store = ReplStore::new(&root, 8).unwrap();
         let quota = LogQuota::new();
         let stopping = AtomicBool::new(false);
         let pool = BytePool::new(1024 * 1024);
@@ -535,7 +550,7 @@ mod tests {
         // Commit turn 1, then roll back turn 2.
         let guard1 = store.reserve_turn(None).unwrap();
         let id = store
-            .commit_snapshot(guard1, b"stable-v1", &quota, &NoopEvictor, &stopping)
+            .save(guard1, b"stable-v1", &quota, &NoopEvictor, &stopping)
             .unwrap();
 
         let guard2 = store.reserve_turn(Some(&id)).unwrap();
@@ -554,13 +569,13 @@ mod tests {
     #[test]
     fn concurrent_turn_on_same_session_is_rejected() {
         let root = temp_root("in-use");
-        let store = ReplStore::new(&root, 8);
+        let store = ReplStore::new(&root, 8).unwrap();
         let quota = LogQuota::new();
         let stopping = AtomicBool::new(false);
 
         let guard1 = store.reserve_turn(None).unwrap();
         let id = store
-            .commit_snapshot(guard1, b"v1", &quota, &NoopEvictor, &stopping)
+            .save(guard1, b"v1", &quota, &NoopEvictor, &stopping)
             .unwrap();
 
         let active = store.reserve_turn(Some(&id)).unwrap();
@@ -581,20 +596,20 @@ mod tests {
     #[test]
     fn oversized_snapshot_is_rejected_and_preserves_prior_state() {
         let root = temp_root("oversized");
-        let store = ReplStore::new(&root, 8);
+        let store = ReplStore::new(&root, 8).unwrap();
         let quota = LogQuota::new();
         let stopping = AtomicBool::new(false);
         let pool = BytePool::new(1024 * 1024);
 
         let guard1 = store.reserve_turn(None).unwrap();
         let id = store
-            .commit_snapshot(guard1, b"small-ok", &quota, &NoopEvictor, &stopping)
+            .save(guard1, b"small-ok", &quota, &NoopEvictor, &stopping)
             .unwrap();
 
         let guard2 = store.reserve_turn(Some(&id)).unwrap();
         let huge = vec![0u8; MAX_SNAPSHOT_BYTES + 1];
         let err = store
-            .commit_snapshot(guard2, &huge, &quota, &NoopEvictor, &stopping)
+            .save(guard2, &huge, &quota, &NoopEvictor, &stopping)
             .unwrap_err();
         assert!(matches!(err, TaskError::Io(msg) if msg.contains("64 MiB")));
         assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 8);
@@ -610,21 +625,21 @@ mod tests {
     #[test]
     fn log_quota_peak_accounting_and_deferred_reclaim_work_cleanly() {
         let root = temp_root("quota-peak");
-        let store = ReplStore::new(&root, 8);
+        let store = ReplStore::new(&root, 8).unwrap();
         let mut quota = LogQuota::new();
         Arc::get_mut(&mut quota).unwrap().set_log_limit(100);
         let stopping = AtomicBool::new(false);
 
         let guard1 = store.reserve_turn(None).unwrap();
         let id = store
-            .commit_snapshot(guard1, &[b'a'; 60], &quota, &NoopEvictor, &stopping)
+            .save(guard1, &[b'a'; 60], &quota, &NoopEvictor, &stopping)
             .unwrap();
         assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 60);
 
         // Peak during overwrite is old (60) + new (50) = 110 > 100, so reserve fails cleanly.
         let guard2 = store.reserve_turn(Some(&id)).unwrap();
         let err = store
-            .commit_snapshot(guard2, &[b'b'; 50], &quota, &NoopEvictor, &stopping)
+            .save(guard2, &[b'b'; 50], &quota, &NoopEvictor, &stopping)
             .unwrap_err();
         assert!(matches!(err, TaskError::Overload(_)));
         assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 60);
@@ -632,7 +647,7 @@ mod tests {
         // Peak 60 + 40 = 100 fits; after replace succeeds, old 60 is refunded -> 40.
         let guard3 = store.reserve_turn(Some(&id)).unwrap();
         store
-            .commit_snapshot(guard3, &[b'c'; 40], &quota, &NoopEvictor, &stopping)
+            .save(guard3, &[b'c'; 40], &quota, &NoopEvictor, &stopping)
             .unwrap();
         assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 40);
 
@@ -649,7 +664,7 @@ mod tests {
                 std::fs::remove_file(path)
             }
         })));
-        assert!(store.evict_idle(&id, &quota));
+        assert!(store.evict_idle(&id, store.oldest_idle().unwrap().1, &quota));
         assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 40);
         quota.retry_pending_deletes();
         assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 0);
@@ -660,26 +675,26 @@ mod tests {
     #[test]
     fn lru_eviction_and_quota_eviction_skip_in_use_sessions() {
         let root = temp_root("lru-in-use");
-        let store = ReplStore::new(&root, 2);
+        let store = ReplStore::new(&root, 2).unwrap();
         let mut quota = LogQuota::new();
         Arc::get_mut(&mut quota).unwrap().set_log_limit(1000);
         let stopping = AtomicBool::new(false);
 
         let g1 = store.reserve_turn(None).unwrap();
         let id1 = store
-            .commit_snapshot(g1, &[1u8; 10], &quota, &NoopEvictor, &stopping)
+            .save(g1, &[1u8; 10], &quota, &NoopEvictor, &stopping)
             .unwrap();
         std::thread::sleep(Duration::from_millis(5));
         let g2 = store.reserve_turn(None).unwrap();
         let id2 = store
-            .commit_snapshot(g2, &[2u8; 20], &quota, &NoopEvictor, &stopping)
+            .save(g2, &[2u8; 20], &quota, &NoopEvictor, &stopping)
             .unwrap();
 
         // Hold id1 in_use; committing id3 must evict idle id2, NOT in-use id1.
         let hold1 = store.reserve_turn(Some(&id1)).unwrap();
         let g3 = store.reserve_turn(None).unwrap();
         let id3 = store
-            .commit_snapshot(g3, &[3u8; 30], &quota, &NoopEvictor, &stopping)
+            .save(g3, &[3u8; 30], &quota, &NoopEvictor, &stopping)
             .unwrap();
         drop(hold1);
 
@@ -699,7 +714,7 @@ mod tests {
         };
         let g4 = store.reserve_turn(None).unwrap();
         let _id4 = store
-            .commit_snapshot(g4, &[4u8; 40], &quota, &evictor, &stopping)
+            .save(g4, &[4u8; 40], &quota, &evictor, &stopping)
             .unwrap();
         drop(hold1_again);
         assert!(store.reserve_turn(Some(&id3)).is_err());
@@ -712,17 +727,17 @@ mod tests {
     #[test]
     fn ttl_expiry_removes_only_idle_expired_sessions() {
         let root = temp_root("ttl");
-        let store = ReplStore::new(&root, 8);
+        let store = ReplStore::new(&root, 8).unwrap();
         let quota = LogQuota::new();
         let stopping = AtomicBool::new(false);
 
         let g1 = store.reserve_turn(None).unwrap();
         let id1 = store
-            .commit_snapshot(g1, b"idle-old", &quota, &NoopEvictor, &stopping)
+            .save(g1, b"idle-old", &quota, &NoopEvictor, &stopping)
             .unwrap();
         let g2 = store.reserve_turn(None).unwrap();
         let id2 = store
-            .commit_snapshot(g2, b"busy-old", &quota, &NoopEvictor, &stopping)
+            .save(g2, b"busy-old", &quota, &NoopEvictor, &stopping)
             .unwrap();
 
         let active2 = store.reserve_turn(Some(&id2)).unwrap();
@@ -741,16 +756,92 @@ mod tests {
     }
 
     #[test]
+    fn rollback_restarts_idle_time_and_invalidates_an_eviction_candidate() {
+        let root = temp_root("idle-since-rollback");
+        let store = ReplStore::new(&root, 2).unwrap();
+        let quota = LogQuota::new();
+        let stopping = AtomicBool::new(false);
+        let guard = store.reserve_turn(None).unwrap();
+        let id = store
+            .save(guard, b"prior", &quota, &NoopEvictor, &stopping)
+            .unwrap();
+        let ttl = Duration::from_secs(10);
+        let now = Instant::now();
+        lock(&store.entries).get_mut(&id).unwrap().last_used = now - ttl;
+        let (_, observed) = store.oldest_idle().unwrap();
+
+        drop(store.reserve_turn(Some(&id)).unwrap());
+        assert!(!store.evict_idle(&id, observed, &quota));
+        store.expire_idle_at(now, ttl, &quota);
+        assert!(store.reserve_turn(Some(&id)).is_ok());
+        assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 5);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancellation_after_staging_preserves_the_committed_snapshot() {
+        use crate::tasks::script::ScriptControl;
+        let root = temp_root("cancel-before-publish");
+        let store = ReplStore::new(&root, 2).unwrap();
+        let quota = LogQuota::new();
+        let stopping = AtomicBool::new(false);
+        let guard = store.reserve_turn(None).unwrap();
+        let id = store
+            .save(guard, b"prior", &quota, &NoopEvictor, &stopping)
+            .unwrap();
+        let control = ScriptControl::new(std::thread::current());
+        let turn = store.reserve_turn(Some(&id)).unwrap();
+        let result = store.commit_snapshot(
+            turn,
+            b"candidate",
+            &quota,
+            &NoopEvictor,
+            &stopping,
+            |tmp, target| {
+                assert_eq!(std::fs::read(tmp).unwrap(), b"candidate");
+                control.stop();
+                control
+                    .publish_snapshot(&AtomicBool::new(false), || replace_file_atomic(tmp, target))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(store.dir.join(format!("{id}.monty"))).unwrap(),
+            b"prior"
+        );
+        assert_eq!(std::fs::read_dir(&store.dir).unwrap().count(), 1);
+        assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 5);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_turn_cannot_recreate_the_removed_task_directory() {
+        let root = temp_root("shutdown-during-commit");
+        let store = ReplStore::new(&root, 2).unwrap();
+        let quota = LogQuota::new();
+        let stopping = AtomicBool::new(false);
+        let turn = store.reserve_turn(None).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            store
+                .save(turn, b"candidate", &quota, &NoopEvictor, &stopping)
+                .is_err()
+        );
+        assert!(!root.exists());
+        assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn byte_pool_exhaustion_on_load_returns_overload() {
         let root = temp_root("pool-full");
-        let store = ReplStore::new(&root, 8);
+        let store = ReplStore::new(&root, 8).unwrap();
         let quota = LogQuota::new();
         let stopping = AtomicBool::new(false);
         let tiny_pool = BytePool::new(4);
 
         let g1 = store.reserve_turn(None).unwrap();
         let id = store
-            .commit_snapshot(g1, b"ten-bytes!", &quota, &NoopEvictor, &stopping)
+            .save(g1, b"ten-bytes!", &quota, &NoopEvictor, &stopping)
             .unwrap();
 
         let g2 = store.reserve_turn(Some(&id)).unwrap();

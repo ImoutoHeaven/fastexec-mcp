@@ -184,7 +184,7 @@ pub(super) fn run(
         let clean = !script.control().is_stopped() && !task.is_kill_requested();
         match (&result, clean) {
             (Ok(Some(snapshot)), true) => {
-                match tasks.commit_repl_snapshot(guard, &snapshot.value) {
+                match tasks.commit_repl_snapshot(&task, guard, &snapshot.value) {
                     Ok(id) => {
                         script
                             .control()

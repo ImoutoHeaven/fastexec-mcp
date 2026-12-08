@@ -78,12 +78,12 @@ impl LogEvictor for Tasks {
                     if task_at <= repl_at {
                         self.evict_log(&task);
                     } else {
-                        self.repl.evict_idle(&repl_id, &self.quota);
+                        self.repl.evict_idle(&repl_id, repl_at, &self.quota);
                     }
                 }
                 (Some((_, task)), None) => self.evict_log(&task),
-                (None, Some((repl_id, _))) => {
-                    self.repl.evict_idle(&repl_id, &self.quota);
+                (None, Some((repl_id, repl_at))) => {
+                    self.repl.evict_idle(&repl_id, repl_at, &self.quota);
                 }
                 (None, None) => break,
             }
@@ -127,7 +127,7 @@ impl Tasks {
         let event_bus = Arc::new(crate::events::EventBus::new()?);
         crate::platform::runtime::create_private(&dir)?;
         let quota = LogQuota::new();
-        let repl = ReplStore::new(&dir, limits.max_repl_sessions);
+        let repl = ReplStore::new(&dir, limits.max_repl_sessions)?;
         Ok(Arc::new(Self {
             dir,
             handle,
@@ -389,11 +389,23 @@ impl Tasks {
 
     pub(crate) fn commit_repl_snapshot(
         &self,
+        task: &Task,
         guard: ReplTurnGuard,
         bytes: &[u8],
     ) -> Result<String, TaskError> {
-        self.repl
-            .commit_snapshot(guard, bytes, &self.quota, self, &self.stopping)
+        let script = task.script().expect("a REPL turn belongs to a script");
+        self.repl.commit_snapshot(
+            guard,
+            bytes,
+            &self.quota,
+            self,
+            &self.stopping,
+            |temp, target| {
+                script.publish_snapshot(&task.kill_requested, || {
+                    crate::files::write::replace_file_atomic(temp, target)
+                })
+            },
+        )
     }
 
     pub(crate) fn rollback_repl_turn(&self, guard: ReplTurnGuard) {
