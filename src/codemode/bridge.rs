@@ -736,32 +736,26 @@ impl Host {
                     }
                     ToolCall::Write(request) => {
                         let permit = permit.expect("write acquires an I/O permit");
-                        let result = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return,
-                            result = files::write::write_core(
-                                request,
-                                Arc::clone(&launch),
-                                Some(permit),
-                                input_owner.clone(),
-                            ) => result,
-                        };
+                        let result = files::write::write_core(
+                            request,
+                            Arc::clone(&launch),
+                            Some(permit),
+                            input_owner.clone(),
+                        )
+                        .await;
                         result.run(|res| {
                             encode::encode_write_program(res, &launch, &delivery, &cancel)
                         })
                     }
                     ToolCall::Edit(request) => {
                         let permit = permit.expect("edit acquires an I/O permit");
-                        let result = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return,
-                            result = files::edit::edit_core(
-                                request,
-                                Arc::clone(&launch),
-                                Some(permit),
-                                input_owner.clone(),
-                            ) => result,
-                        };
+                        let result = files::edit::edit_core(
+                            request,
+                            Arc::clone(&launch),
+                            Some(permit),
+                            input_owner.clone(),
+                        )
+                        .await;
                         result.run(|res| {
                             encode::encode_edit_program(res, &launch, &delivery, &cancel)
                         })

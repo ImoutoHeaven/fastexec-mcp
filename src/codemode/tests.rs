@@ -3990,6 +3990,97 @@ async fn g13_program_exec_preserves_nul_bytes_defaults_to_head_and_rejects_head_
 }
 
 #[tokio::test]
+async fn cancellation_drains_dispatched_mutations_and_cancels_queued_ones() {
+    let fixture = Fixture::new();
+    let path = fixture.dir.join("edit.txt");
+    std::fs::write(&path, "before").unwrap();
+    let (settled, results) = std::sync::mpsc::channel();
+    let control = Arc::new(ScriptControl::new(std::thread::current()));
+    let script = BridgeHandle::new(Arc::clone(&control), settled);
+    let memory = BytePool::new(1 << 20);
+    let launch = Arc::new(
+        fixture
+            .session
+            .launch
+            .for_session()
+            .with_memory(Arc::clone(&memory)),
+    );
+    let mut host = Host {
+        service: Arc::clone(&fixture.service),
+        session: Arc::clone(&fixture.session),
+        launch: Arc::clone(&launch),
+        transfer: false,
+        call_id: None,
+        parent_task_id: "aaaaaaaa-0".into(),
+        runtime: Handle::current(),
+        script: script.clone(),
+        start_permits: Arc::new(Semaphore::new(0)),
+        io_permits: Arc::new(Semaphore::new(2)),
+        next: 1,
+        starts: 0,
+    };
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (ready, holding) = tokio::sync::oneshot::channel();
+    let gate = tokio::task::spawn_blocking(move || {
+        let _lock = crate::files::lock();
+        ready.send(()).unwrap();
+        let _ = blocked.recv_timeout(Duration::from_secs(15));
+    });
+    holding.await.unwrap();
+    let workspace: usize = ["w.txt", "edit.txt"]
+        .into_iter()
+        .map(|path| {
+            crate::files::path::with_path_workspace(path, &launch, 0, |lease| lease.bytes())
+                .unwrap()
+                .value
+        })
+        .sum();
+    let write = unwrap_sync_ok(host.call("write", r#"{"path":"w.txt","content":"written"}"#));
+    let edit = unwrap_sync_ok(host.call(
+        "edit",
+        r#"{"path":"edit.txt","edits":[{"oldText":"before","newText":"after"}]}"#,
+    ));
+    let queued = unwrap_sync_ok(host.call("write", r#"{"path":"queued.txt","content":"skip"}"#));
+    let dispatched = memory.used() + workspace;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while memory.used() < dispatched {
+        assert!(
+            Instant::now() < deadline,
+            "mutations did not reach the file lock"
+        );
+        tokio::task::yield_now().await;
+    }
+    control.stop();
+    while *lock(&script.0.in_flight.0) == 3 {
+        assert!(Instant::now() < deadline, "queued operation did not cancel");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(*lock(&script.0.in_flight.0), 2);
+    release.send(()).unwrap();
+    gate.await.unwrap();
+    while *lock(&script.0.in_flight.0) != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "dispatched operations did not finish"
+        );
+        tokio::task::yield_now().await;
+    }
+    for result in results.try_iter() {
+        assert!(result.id == write || result.id == edit);
+        assert!(matches!(result.outcome, Outcome::Value(_)));
+        lock(&script.0.report).remove(result.id);
+    }
+    assert!(lock(&script.0.report).pending.contains_key(&queued));
+    assert_eq!(lock(&script.0.report).pending.len(), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "after");
+    assert_eq!(
+        std::fs::read_to_string(fixture.dir.join("w.txt")).unwrap(),
+        "written"
+    );
+    assert!(!fixture.dir.join("queued.txt").exists());
+}
+
+#[tokio::test]
 async fn settled_write_before_concurrent_kill_is_not_reported_cancelled() {
     let fixture = Fixture::new();
     let ((bg, _, _), _) = fixture.start("await sleep(60000);", None);
