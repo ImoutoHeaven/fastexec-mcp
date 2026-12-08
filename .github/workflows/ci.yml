@@ -201,8 +201,27 @@ jobs:
     name: test (freebsd-15.1-amd64)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      FREEBSD_PACKAGES: https://pkg.freebsd.org/FreeBSD:15:amd64/latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: resolve FreeBSD toolchain packages
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --retry 1 --connect-timeout 15 --max-time 90 \
+            "$FREEBSD_PACKAGES/packagesite.pkg" -o "$RUNNER_TEMP/packagesite.pkg"
+          tar -xOf "$RUNNER_TEMP/packagesite.pkg" packagesite.yaml |
+            python3 scripts/ci/freebsd-packages.py index > freebsd-toolchain.json
+          rm "$RUNNER_TEMP/packagesite.pkg"
+
+      - uses: actions/cache@v4
+        with:
+          path: .freebsd-packages
+          key: freebsd-15-amd64-toolchain-${{ hashFiles('freebsd-toolchain.json') }}
+
+      - name: prefetch and verify FreeBSD toolchain packages
+        run: python3 scripts/ci/freebsd-packages.py fetch < freebsd-toolchain.json
 
       - name: native FreeBSD build and tests
         uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
@@ -212,6 +231,9 @@ jobs:
           mem: 6144
           cpu: 4
           prepare: |
+            set -eu
+            mkdir -p /var/cache/pkg
+            mv -v .freebsd-packages/*.pkg /var/cache/pkg/
             pkg install -y bash rust python3 perl5 llvm
           run: |
             set -eu
