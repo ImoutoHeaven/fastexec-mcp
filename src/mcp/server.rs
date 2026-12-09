@@ -433,7 +433,7 @@ impl Server {
         }
     }
 
-    #[doc = "Read a file. Supports text, images, audio, PDF, and video; media files attach directly and ignore offset, limit, and encoding. Text files decode as UTF-8 by default with automatic legacy encoding fallback (e.g. GBK, Big5); pass encoding (including \"utf-8\") to override detection. Text output caps at 2000 lines or 50KB. Pass offset (1-indexed, or negative from the end) and limit for text slices, continuing with nextOffset until complete."]
+    #[doc = "Read a file. Supports text, images, audio, PDF, and video; media files attach directly and ignore offset, limit, and encoding. Text decodes as UTF-8 with auto-decode fallback; pass encoding (including \"utf-8\") to override. Text output caps at 2000 lines or 50KB. Pass offset (1-indexed, or negative from the end) and limit for text slices, continuing with nextOffset until complete."]
     #[tool(name = "read", annotations(title = "Read file", read_only_hint = true))]
     async fn read(
         &self,

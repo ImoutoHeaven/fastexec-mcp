@@ -79,7 +79,7 @@ pub struct ReadRequest {
     #[schemars(range(min = 1))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
-    /// WHATWG label of the text encoding, e.g. "utf-8", "gbk", or "big5". Omit to decode as UTF-8 with automatic legacy fallback; pass "utf-8" to disable auto-detection. Ignored for media files.
+    /// ASCII-compatible WHATWG text encoding (e.g. "utf-8", "gbk", "big5"). Overrides auto-decode; ignored for media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
 }
