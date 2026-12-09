@@ -670,6 +670,7 @@ s = sh
 {{
     "sh_cmd": sh("printf '%s\\n' {{}}", args),
     "shlex_cmd": "printf '%s\\n' " + shlex.join(args),
+    "quoted_cmd": "printf '%s\\n' " + " ".join(shlex.quote(arg) for arg in args),
 }}
 "#
             ),
@@ -689,6 +690,7 @@ s = sh
 {
     "sh_cmd": s("printf '%s\\n' {}", args),
     "shlex_cmd": "printf '%s\\n' " + shlex.join(args),
+    "quoted_cmd": "printf '%s\\n' " + " ".join(shlex.quote(arg) for arg in args),
 }
 "#,
             Some(&sid),
@@ -700,7 +702,7 @@ s = sh
     let cmds2: Value = serde_json::from_str(body2).unwrap();
     assert_eq!(cmds1, cmds2);
 
-    // Execute both commands through the platform POSIX shell (Git Bash on Windows,
+    // Execute the commands through the platform POSIX shell (Git Bash on Windows,
     // `/system/bin/sh` on Android, GNU bash or `/bin/sh` on other Unix platforms)
     // and assert verbatim round-trip.
     let expected = format!("{}\n", args.join("\n"));
@@ -717,7 +719,7 @@ s = sh
     } else {
         "C.UTF-8"
     };
-    for key in ["sh_cmd", "shlex_cmd"] {
+    for key in ["sh_cmd", "shlex_cmd", "quoted_cmd"] {
         let cmd = cmds1[key].as_str().unwrap();
         let output = std::process::Command::new(&shell)
             .args(prefix_args)

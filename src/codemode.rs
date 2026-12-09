@@ -6,6 +6,7 @@ pub(crate) mod encode;
 mod js;
 mod python;
 pub(crate) mod python_proto;
+mod python_sh;
 #[cfg(test)]
 mod python_tests;
 pub(crate) mod python_worker;

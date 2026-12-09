@@ -1,7 +1,9 @@
 # Spec: Python Codemode `sh` Sugar, Transitional `shlex` Shim, and `exec list` Session Visibility
 
-Status: Converged (Round 2 — All 3 Reviewers Pass)  
-Target Repo: `/root/fastexec-mcp` (baseline `dfaea56`, v0.19.0)  
+Status: Converged (Round 2 — All 3 Reviewers Pass)
+
+Target Repo: `/root/fastexec-mcp` (baseline `dfaea56`, v0.19.0)
+
 Scope: Architecture & specification only
 
 ---
@@ -18,7 +20,7 @@ Three concrete gaps affect Python stateful REPL (`codemode`, `language: "python"
 
 ## 2. Ponytail (`full`) Scope & Explicit Exclusions
 
-This design adds zero new crate dependencies, zero host-worker IPC protocol frames, zero new MCP tools/actions, and zero new lock ordering. All quoting/formatting logic lives in `src/codemode/python_worker.rs` (currently 1,155 production lines, leaving ~345 lines below `tests/dag_axioms.rs`'s 1,500-line cap); `exec list` reuses `ReplSessionReport` already stored on `ScriptControl`.
+This design adds zero new crate dependencies, zero host-worker IPC protocol frames, zero new MCP tools/actions, and zero new lock ordering. Quoting and template formatting live in `src/codemode/python_sh.rs`. The worker handles Monty dispatch. `exec list` reuses `ReplSessionReport` already stored on `ScriptControl`.
 
 ### Explicitly Skipped (Not Built)
 
@@ -43,13 +45,13 @@ This design adds zero new crate dependencies, zero host-worker IPC protocol fram
 
 - **FR1 (Safe POSIX Shell Quoting Primitive)**: Quote UTF-8 strings into POSIX single-quoted shell words, rejecting NUL bytes (`\0`), with zero regex ambiguity.
 - **FR2 (Python Built-in `sh` Sugar)**: Provide a zero-import global callable `sh` supporting `sh(template, /, *args, **kwargs)`, `sh.quote(value)`, and `sh.join(values)` (accepting `str` and finite `int`/`float` excluding `bool`, expanding `list`/`tuple` via `sh.join`), failing fast on unused template args, isolating `object_id` dispatch, and surviving multi-turn REPL `dump`/`Dump::load` snapshots.
-- **FR3 (Transitional `import shlex` Compatibility)**: Support `import shlex` and `from shlex import quote, join` across multi-turn REPL snapshots with **strictly `str`-only** semantics (a strict subset of CPython's `shlex.py`), guaranteeing zero breaking regressions when Monty `1.8.0` lands.
+- **FR3 (Transitional `import shlex` Compatibility)**: Support `import shlex` and `from shlex import quote, join` across multi-turn REPL snapshots with **strictly `str`-only** semantics (a strict subset of CPython's `shlex.py`), preserving the shell arguments produced for accepted inputs when Monty adopts stdlib `shlex`.
 - **FR4 (`exec list` Python Session Visibility)**: Surface committed/rolled-back Python REPL `sessionId` on finished tasks in both agent-facing `exec list` text and nested `ListTaskDto` JSON without introducing new lock-nesting orders, torn `running`+`session` states, or collisions with the daemon `session` field.
 - **FR5 (MCP Documentation & Word Budget)**: Update `src/description-codemode.md` (word-neutral or net-negative to preserve cross-platform headroom under `tests/mcp/protocol.rs`'s 3,500-word cap) and sync `README.md` / `docs/fastexec-design.md`.
 
 ### Design Parameters (DPs)
 
-- **DP1**: Pure Rust primitive `sh_quote_str(&str) -> Result<String, MontyException>` plus `sh_quote_scalar`, `sh_join_sequence`, and `sh_format_template` in `src/codemode/python_worker.rs`.
+- **DP1**: Pure Rust primitive `sh_quote_str(&str) -> Result<String, MontyException>` plus `sh_quote_scalar`, `sh_join_sequence`, and `sh_format_template` in `src/codemode/python_sh.rs`.
 - **DP2**: Built-in `sh` host object constructed as a single `MontyObject::class_type("sh", SH_ID, true, false, [("quote", ...), ("join", ...)])` bound via `turn_inputs()` and `resolve_builtin_name()`, with `handle_function_call` dispatching on `(call.object_id, call.function_name.as_str())` first.
 - **DP3**: `OsFunctionCall::Import(args)` handler for `args.module == "shlex"` returning `MontyObject::module("shlex", SHLEX_MODULE_ID, [("quote", ...), ("join", ...)])`, plus `str`-only `"shlex.quote"` and `"shlex.join"` arms under `(None, ...)` in `handle_function_call`.
 - **DP4**: `ScriptControl::repl_session(&self) -> Option<ReplSessionReport>` in `src/tasks/script.rs`; `pub(crate) repl_session: Option<ReplSessionReport>` on `ListedTask` populated in `Tasks::listed` (`src/tasks/query.rs`) after dropping `self.registry` **only when `snapshot.state != "running"`**; rendered at the start of `TopRow.tail` (`src/render/list.rs`) and serialized as `replSessionId` / `replSessionRolledBack` on `ListTaskDto` (`src/codemode/encode.rs`).
@@ -66,13 +68,13 @@ FR4  [   0    0    0    X    0  ]
 FR5  [   0    0    0    0    X  ]
 ```
 
-Every entry above the main diagonal is `0` (**strictly lower-triangular**), `DP1..DP3` (confined to `src/codemode/python_worker.rs`) are completely orthogonal to `DP4` (`tasks` / `render` / `encode`), and `DP2` (`sh` with numeric coercion) is decoupled from `DP3` (`shlex` strictly `str`-only).
+Every entry above the main diagonal is `0` (**strictly lower-triangular**), `DP1..DP3` (in the Python worker and its shell helpers) are completely orthogonal to `DP4` (`tasks` / `render` / `encode`), and `DP2` (`sh` with numeric coercion) is decoupled from `DP3` (`shlex` strictly `str`-only).
 
 ---
 
 ## 4. Detailed Design
 
-### 4.1 Quoting & Template Formatting (DP1 — `src/codemode/python_worker.rs`)
+### 4.1 Quoting & Template Formatting (DP1 — `src/codemode/python_sh.rs`)
 
 #### `sh_quote_str(s: &str) -> Result<String, MontyException>`
 - If `s.contains('\0')`, return `ValueError("sh.quote string must not contain NUL (U+0000).")` (idiomatic Python `ValueError` for invalid string content, contrasting with JS `prelude.js` which throws `TypeError`).
@@ -130,7 +132,7 @@ Dispatch explicitly on `obj.type_name()` (verified against `monty-types 1.7.0` `
   )
   ```
   Using `MontyObject::class_type` directly avoids an unnecessary second UUID and dummy `class_instance` wrapper: `sh(...)` suspends via `HostClassType::py_call` as `FunctionCall { function_name: "__call__", object_id: Some(SH_ID) }`, while `sh.quote` and `sh.join` resolve directly from eager attributes. (Note: `callable(sh)` returns `False` in Monty `1.7.0` because `HeapData::is_callable` omits host classes; tests should call `sh(...)` directly rather than asserting `callable(sh)`.)
-- Bind `"sh"` in `turn_inputs()` and `resolve_builtin_name()`.
+- Supply `sh` as an input to new sessions. Restored sessions keep their saved binding, including a user-defined `sh`. `resolve_builtin_name()` supplies the helper for unresolved global lookups.
 - **Strict `call.object_id` isolation in `handle_function_call`**:
   Dispatch on `(call.object_id, call.function_name.as_str())` **before** any global builtin arm so `sh.text(...)`, `sh.sleep(...)`, `sh.attach(...)`, or `sh.nope()` can never hijack top-level builtins or leak `NameError`:
   - `(Some(id), "__call__") if id == SH_ID` -> `sh_format_template(&call.args)`.
@@ -151,7 +153,7 @@ Dispatch explicitly on `obj.type_name()` (verified against `monty-types 1.7.0` `
 - In `handle_function_call` under `(None, ...)`:
   - `"shlex.quote"` -> require 1 positional arg, 0 kwargs, `arg.type_name() == "str"` (else `TypeError("shlex.quote requires a str.")`) -> `sh_quote_str`.
   - `"shlex.join"` -> require 1 positional arg, 0 kwargs -> `sh_join_sequence(arg, true)` (strictly `list`/`tuple` of `str`).
-- **Monty `1.8.0` migration**: Because `"shlex.quote"` and `"shlex.join"` accept only `str` (a strict subset of CPython's `shlex.py`), upgrading to `monty >= 1.8.0` and deleting the shim cannot break any script that worked on `1.7.0`. Tests for `shlex` should assert POSIX shell round-trip equivalence rather than exact single-quoting of safe ASCII strings (since CPython leaves safe ASCII unquoted).
+- **Monty `1.8.0` migration**: The shim and stdlib `shlex` can spell quoted words differently. For inputs accepted by the shim, both must pass the same arguments to a POSIX shell. Test this by running the commands and comparing their arguments.
 
 ### 4.4 `exec list` Python REPL Session Visibility (DP4)
 
