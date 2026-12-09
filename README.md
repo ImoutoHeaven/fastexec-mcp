@@ -171,8 +171,9 @@ This first turn reads a file and saves the list of lines in the session.
 {"language":"python","code":"doc = await tools.read(path='README.md')\nlines = doc['text'].splitlines()\nlen(lines)"}
 ```
 
-The final status line includes `session <id>`. Substitute that ID below to
-count headings in the same list.
+The final status line includes `session <id>` (also shown on finished Python
+tasks in `exec list`). Substitute that ID below to count headings in the same
+list.
 
 ```json
 {"language":"python","sessionId":"<id>","code":"sum(1 for line in lines if line.startswith('#'))"}
@@ -185,8 +186,10 @@ elapses or `returnWhen` matches, poll the **task handle** for the final status.
 The **session ID** identifies the saved Python state for the next turn.
 
 Snapshots belong to the local server or shared daemon namespace. Idle snapshots
-can be evicted, and stopping the server clears them. Use `tools.exec` with
-`python3` when you need CPython or third-party packages.
+can be evicted, and stopping the server clears them. Build shell commands with
+`sh("cmd {} {}", a, xs)`, `sh.quote`/`sh.join`, or `import shlex`
+(`shlex.quote`/`shlex.join`). Use `tools.exec` with `python3` when you need
+CPython or third-party packages.
 
 ### Shared daemon, remote HTTP, and events
 

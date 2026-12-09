@@ -372,12 +372,12 @@ the existing total task limit.
 
 Monty 1.7.0 runs in a fresh fastexec worker process for each turn. On startup
 the worker loads the prior snapshot (if any) and binds the `tools` module,
-`sleep`, `text` and `attach`. The host services asynchronous tool calls over
+`sleep`, `sh`, `text` and `attach`. The host services asynchronous tool calls over
 framed pipes. Idle sessions retain a file and bookkeeping in the server.
 The interpreter heap and worker terminate after each turn.
 
 Omit `sessionId` to create a session. After a successful turn the final status
-line contains ` · session <id>`. Pass that 12-character ID to continue with the
+line (and `exec list` for finished Python tasks) contains ` · session <id>`. Pass that 12-character ID to continue with the
 same globals, functions, closures and classes. One turn per ID can run at once.
 Every turn uses its caller's launch context. A local stdio server owns its
 sessions. Clients of a shared daemon can resume sessions in that daemon's
@@ -401,6 +401,11 @@ Python accepts top-level `await`, tool arguments as a dict or keywords,
 `await sleep(ms)`, and Monty's asyncio subset, including positional
 `asyncio.gather(*calls)`. Monty 1.7.0 does not accept `return_exceptions`.
 Catch `RuntimeError` inside each coroutine to handle failures independently.
+Built-in `sh(template, /, *args, **kwargs)`, `sh.quote(value)`, and `sh.join(values)`
+quote `str` and finite `int`/`float` scalars (excluding `bool`) into POSIX
+single-quoted words, expand `list`/`tuple` placeholders via `sh.join`, and reject
+NUL bytes or unused arguments. `import shlex` provides a `str`-only `shlex.quote`
+and `shlex.join` shim until Monty bundles stdlib `shlex`.
 Tool errors include `ToolError[<code>] <tool>: <message>` and any available
 partial result as compact JSON. `print` streams text, `text(value)` emits a
 line, and a final expression displays as a string, JSON, or Python repr.
@@ -1469,8 +1474,10 @@ always-present.
   `limit`, rejecting `maxBytes` and `truncate`). Each entry carries `taskId` as
   a bare task ID, `kind`, `state`, `exitCode`, `pty`, `elapsedMs`, `command` up
   to 120 chars, `owner`, and `logPath`, omitting `cols`, `rows`, `session`,
-  `callId`, `parentTaskId`, `treeEnded`, `treeUnconfirmed`, and task
-  diagnostics when null/false/zero/empty.
+  `callId`, `parentTaskId`, `treeEnded`, `treeUnconfirmed`, `replSessionId`,
+  `replSessionRolledBack`, and task diagnostics when null/false/zero/empty.
+  Finished Python tasks with a committed or rolled-back REPL snapshot populate
+  `replSessionId` (and `replSessionRolledBack: true` on rollback).
   Flat child entries (in `parentTaskId` drill-down or as promoted orphans) set
   `parentTaskId` to the bare parent ID. `codemode` entries include `children`
   (`{ total, done, failed, warned, treeEnded, active, queued, cancelled,

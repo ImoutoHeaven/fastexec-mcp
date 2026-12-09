@@ -2981,3 +2981,51 @@ fn codemode_exec_list_surfaces_python_repl_session_in_text_and_nested_json() {
         );
     }
 }
+
+#[test]
+fn python_sh_and_shlex_roundtrip_tricky_strings_through_bash() {
+    let mut server = codemode_server();
+    let code = r#"
+import shlex
+
+args = [
+    "hello world",
+    "it's a 'quote'",
+    "$HOME $(uname) `id` ; echo pwn",
+    "",
+    "a\\b",
+    '"quoted"',
+]
+r1 = await tools.exec({
+    "action": "start",
+    "command": sh("printf '%s\\n' {}", args),
+    "loginShell": False,
+})
+r2 = await tools.exec({
+    "action": "start",
+    "command": "printf '%s\\n' " + shlex.join(args),
+    "loginShell": False,
+})
+return {
+    "sh_code": r1["exitCode"],
+    "sh_lines": r1["output"].split("\n"),
+    "shlex_code": r2["exitCode"],
+    "shlex_lines": r2["output"].split("\n"),
+    "expected": args,
+}
+"#;
+    let res = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": code,
+        }),
+    );
+    let text = code_text(&res);
+    assert!(text.contains("[exited 0]"), "{res}");
+    let out: Value = serde_json::from_str(body_of(text)).expect("valid JSON output");
+    assert_eq!(out["sh_code"], json!(0), "{out}");
+    assert_eq!(out["shlex_code"], json!(0), "{out}");
+    assert_eq!(out["sh_lines"], out["expected"], "{out}");
+    assert_eq!(out["shlex_lines"], out["expected"], "{out}");
+}
