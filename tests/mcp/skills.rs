@@ -1,3 +1,6 @@
+#[path = "../support/daemon_log.rs"]
+mod daemon_log;
+
 use super::common::Scratch;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -101,6 +104,51 @@ impl Drop for RawStdio {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+struct DaemonCleanup<'a> {
+    runtime: &'a Path,
+    namespace: &'a str,
+}
+
+impl Drop for DaemonCleanup<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = writeln!(std::io::stderr(), "{}", daemon_log::tail(self.runtime));
+        }
+        let mut stop = Command::new(env!("CARGO_BIN_EXE_fastexec"));
+        crate::support::scrub_fastexec_env(&mut stop);
+        match stop
+            .args(["daemon", "stop"])
+            .env("FASTEXEC_TEST_RUNTIME_DIR", self.runtime)
+            .env("FASTEXEC_NAMESPACE", self.namespace)
+            .output()
+        {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let reported_stop = output.status.success()
+                    && (stdout.contains("Stopped") || stdout.starts_with("No fastexec daemon"));
+                if !reported_stop {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "skills daemon cleanup did not confirm a stop for {} under {}: {}; stdout={stdout:?}; stderr={stderr:?}",
+                        self.namespace,
+                        self.runtime.display(),
+                        output.status,
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "cannot run skills daemon cleanup for {} under {}: {error}",
+                    self.namespace,
+                    self.runtime.display(),
+                );
+            }
+        }
     }
 }
 
@@ -326,6 +374,11 @@ fn skills_daemon_on_stdio_full_pipeline() {
     create_sample_skills(&skills_root);
 
     let ns = format!("skills-on-{}", std::process::id());
+    // Declared before the endpoint so cleanup runs after it closes.
+    let _daemon = DaemonCleanup {
+        runtime: &runtime,
+        namespace: &ns,
+    };
     let mut server = RawStdio::start(|cmd| {
         cmd.env("FASTEXEC_DAEMON", "on")
             .env("FASTEXEC_TEST_RUNTIME_DIR", &runtime)
@@ -364,15 +417,6 @@ fn skills_daemon_on_stdio_full_pipeline() {
             .contains("daemon-ok"),
         "{exec}"
     );
-
-    drop(server);
-    let mut stop = Command::new(env!("CARGO_BIN_EXE_fastexec"));
-    crate::support::scrub_fastexec_env(&mut stop);
-    let _ = stop
-        .args(["daemon", "stop"])
-        .env("FASTEXEC_TEST_RUNTIME_DIR", &runtime)
-        .env("FASTEXEC_NAMESPACE", &ns)
-        .output();
 }
 
 #[cfg(debug_assertions)]
