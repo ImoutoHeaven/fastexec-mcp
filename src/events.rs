@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1197,66 +1198,48 @@ impl EventBus {
         &self,
         session_id: &str,
         max_bytes: usize,
+        mut reserve_output: impl FnMut(usize) -> bool,
     ) -> Option<(String, u64)> {
         let state = lock(&self.state);
         let last_seen = state
             .session_cursors
             .get(session_id)
             .map_or(0, |&(seq, _)| seq);
-        let mut total = 0usize;
-        let mut newest_seq = last_seen;
-        let mut group_order: Vec<String> = Vec::new();
-        let mut group_counts: HashMap<String, usize> = HashMap::new();
-
-        for rec in &state.ring {
-            if rec.seq <= last_seen {
-                continue;
-            }
-            if let EventMeta::External {
+        let first = state.ring.partition_point(|rec| rec.seq <= last_seen);
+        let unseen = state.ring.range(first..).filter_map(|rec| match &rec.meta {
+            EventMeta::External {
                 source,
                 topic,
                 upstream_name,
                 ..
-            } = &rec.meta
-            {
-                total += 1;
-                newest_seq = rec.seq;
-                let label = format_sanitized_label(source, topic.as_deref(), upstream_name);
-                let count = group_counts.entry(label.clone()).or_insert(0);
-                if *count == 0 {
-                    group_order.push(label);
-                }
-                *count += 1;
-            }
+            } => Some((
+                rec.seq,
+                (source.as_str(), topic.as_deref(), upstream_name.as_str()),
+            )),
+            _ => None,
+        });
+        let seq = unseen.clone().next_back()?.0;
+        let total = unseen.clone().count();
+        if max_bytes >= "External events: 1 new (?/?)".len()
+            && let Some(line) = grouped_summary(
+                unseen.map(|(_, label)| label),
+                total,
+                max_bytes,
+                &self.output_pool,
+                &mut reserve_output,
+            )
+        {
+            return Some((line, seq));
         }
-
-        if total == 0 {
+        let digits = total.ilog10() as usize + 1;
+        let short_len = "External events:  new; use events/poll.".len() + digits;
+        if short_len > max_bytes || !reserve_output(short_len) {
             return None;
         }
-
-        let mut parts = Vec::new();
-        for label in group_order.iter().take(MAX_SUMMARY_GROUPS) {
-            let count = group_counts[label];
-            if count > 1 {
-                parts.push(format!("{label} x{count}"));
-            } else {
-                parts.push(label.clone());
-            }
-        }
-        let extra_groups = group_order.len().saturating_sub(MAX_SUMMARY_GROUPS);
-        let suffix = if extra_groups > 0 {
-            format!(", +{extra_groups} more")
-        } else {
-            String::new()
-        };
-        let mut line = format!(
-            "External events: {total} new ({}{suffix})",
-            parts.join(", ")
-        );
-        if line.len() > max_bytes {
-            line = format!("External events: {total} new; use events/poll.");
-        }
-        (line.len() <= max_bytes).then_some((line, newest_seq))
+        let mut line = String::with_capacity(short_len);
+        write!(line, "External events: {total} new; use events/poll.")
+            .expect("writing to a String");
+        Some((line, seq))
     }
 
     /// Advances the session's `background()` external-event cursor after a notice is committed.
@@ -1293,7 +1276,7 @@ impl EventBus {
     /// Convenience wrapper that reads and immediately commits the session's external-event summary.
     #[cfg(test)]
     pub fn external_background_summary(&self, session_id: &str) -> Option<String> {
-        let (summary, seq) = self.peek_external_background_summary(session_id, 512)?;
+        let (summary, seq) = self.peek_external_background_summary(session_id, 512, |_| true)?;
         self.commit_external_background_cursor(session_id, seq);
         Some(summary)
     }
@@ -1446,6 +1429,48 @@ fn estimate_entry_bytes(name: &str, data_bytes: usize, meta: &EventMeta) -> usiz
         .saturating_add(name.len())
         .saturating_add(data_bytes)
         .saturating_add(meta_bytes)
+}
+
+fn grouped_summary<'a>(
+    events: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>,
+    total: usize,
+    max_bytes: usize,
+    pool: &Arc<BytePool>,
+    reserve_output: &mut impl FnMut(usize) -> bool,
+) -> Option<String> {
+    // Three labels of up to 48 four-byte characters per component, their formatting
+    // buffers, and the joined notice fit in 16 KiB. Distinct map entries are charged below.
+    let mut scratch = pool.try_acquire(16 * 1024)?;
+    let mut counts = HashMap::<String, usize>::new();
+    let mut first = Vec::with_capacity(MAX_SUMMARY_GROUPS);
+    for (source, topic, name) in events {
+        let label = format_sanitized_label(source, topic, name);
+        if let Some(count) = counts.get_mut(&label) {
+            *count += 1;
+        } else {
+            // Includes old and new bucket arrays during HashMap growth.
+            if !scratch.try_grow(label.capacity().saturating_add(512)) {
+                return None;
+            }
+            if first.len() < MAX_SUMMARY_GROUPS {
+                first.push(label.clone());
+            }
+            counts.insert(label, 1);
+        }
+    }
+    let extra = counts.len() - first.len();
+    for label in &mut first {
+        let count = counts[label];
+        if count > 1 {
+            write!(label, " x{count}").expect("writing to a String");
+        }
+    }
+    let mut line = format!("External events: {total} new ({}", first.join(", "));
+    if extra > 0 {
+        write!(line, ", +{extra} more").expect("writing to a String");
+    }
+    line.push(')');
+    (line.len() <= max_bytes && reserve_output(line.capacity())).then_some(line)
 }
 
 fn sanitize_label_part(raw: &str) -> String {
@@ -2413,16 +2438,104 @@ mod tests {
         ))
         .unwrap();
 
-        assert!(bus.peek_external_background_summary("s1", 1).is_none());
-        let (line, seq) = bus.peek_external_background_summary("s1", 64).unwrap();
+        assert!(
+            bus.peek_external_background_summary("s1", 1, |_| true)
+                .is_none()
+        );
+        let (line, seq) = bus
+            .peek_external_background_summary("s1", 64, |_| true)
+            .unwrap();
         assert_eq!(line, "External events: 1 new; use events/poll.");
         assert!(line.len() <= 64);
         assert_eq!(
-            bus.peek_external_background_summary("s1", 64),
+            bus.peek_external_background_summary("s1", 64, |_| true),
             Some((line, seq))
         );
         bus.commit_external_background_cursor("s1", seq);
-        assert!(bus.peek_external_background_summary("s1", 512).is_none());
+        assert!(
+            bus.peek_external_background_summary("s1", 512, |_| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn background_summary_skips_output_reservation_when_count_needs_another_digit() {
+        let (bus, _) = test_bus(32, 1 << 20, 8, 1 << 20);
+        for i in 0..10 {
+            bus.publish_external(ext_input(
+                "build service",
+                &i.to_string(),
+                "completed",
+                json!({}),
+            ))
+            .unwrap();
+        }
+        let expected = "External events: 10 new; use events/poll.";
+        assert!(
+            bus.peek_external_background_summary("s", expected.len() - 1, |_| {
+                panic!("a notice that cannot fit must not reserve output")
+            })
+            .is_none()
+        );
+        let (short, _) = bus
+            .peek_external_background_summary("s", expected.len(), |bytes| {
+                assert_eq!(bytes, expected.len());
+                true
+            })
+            .unwrap();
+        assert_eq!(short, expected);
+        assert_eq!(short.capacity(), expected.len());
+    }
+
+    #[test]
+    fn background_summary_charges_grouping_and_fallback_without_consuming_events() {
+        let output = BytePool::new(64 * 1024);
+        let bus = EventBus::with_config(
+            "test".into(),
+            32,
+            1 << 20,
+            8,
+            BytePool::new(1 << 20),
+            Arc::clone(&output),
+        );
+        for (i, name) in ["one", "two", "one", "three", "four", "five"]
+            .iter()
+            .enumerate()
+        {
+            bus.publish_external(ext_input("ci", &i.to_string(), name, json!({})))
+                .unwrap();
+        }
+        let mut held = Lease::empty(&output);
+        let peek = |held: &mut Lease| {
+            bus.peek_external_background_summary("s", 512, |bytes| held.try_resize(bytes))
+        };
+        let (detail, seq) = peek(&mut held).unwrap();
+        assert_eq!(
+            detail,
+            "External events: 6 new (ci/pr/one x2, ci/pr/two, ci/pr/three, +2 more)"
+        );
+        assert_eq!(output.used(), held.bytes());
+        drop(detail);
+        held.shrink_to(0);
+
+        // Admit initial scratch and one map entry, then refuse the remaining groups.
+        let mut busy = output
+            .try_acquire(output.limit() - (16 * 1024 + 512 + 600))
+            .unwrap();
+        let (short, next_seq) = peek(&mut held).unwrap();
+        assert_eq!(next_seq, seq);
+        assert_eq!(short, "External events: 6 new; use events/poll.");
+        assert!(held.bytes() >= short.capacity());
+        assert_eq!(output.used(), busy.bytes() + held.bytes());
+        drop(short);
+        held.shrink_to(0);
+
+        assert!(busy.try_resize(output.limit()));
+        assert!(peek(&mut held).is_none());
+        drop(busy);
+        assert_eq!(peek(&mut held).unwrap().1, seq);
+        bus.commit_external_background_cursor("s", seq);
+        assert!(peek(&mut held).is_none());
     }
 
     #[test]

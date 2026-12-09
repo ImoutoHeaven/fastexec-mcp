@@ -1379,7 +1379,7 @@ async fn sweep_drops_a_session_detached_past_the_ttl_and_keeps_an_attached_one()
     })
     .unwrap();
     let (_, pending_seq) = bus
-        .peek_external_background_summary(&old_session.id, 512)
+        .peek_external_background_summary(&old_session.id, 512, |_| true)
         .unwrap();
     drop(gone);
     let mut kept = connect(daemon).await;
@@ -1409,7 +1409,7 @@ async fn sweep_drops_a_session_detached_past_the_ttl_and_keeps_an_attached_one()
     replacement.welcome("gone11", 2).await;
     old_session.commit_external_cursor(bus, pending_seq);
     assert!(
-        bus.peek_external_background_summary("gone11", 512)
+        bus.peek_external_background_summary("gone11", 512, |_| true)
             .is_some()
     );
 }
