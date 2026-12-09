@@ -1366,6 +1366,21 @@ async fn sweep_drops_a_session_detached_past_the_ttl_and_keeps_an_attached_one()
     let daemon = &fixture.daemon;
     let mut gone = connect(daemon).await;
     gone.welcome("gone11", 1).await;
+    let old_session = Arc::clone(&lock(&daemon.sessions)["gone11"].session);
+    let bus = daemon.service.event_bus();
+    bus.publish_external(crate::events::ExternalEventInput {
+        event_type: None,
+        source: "ci".into(),
+        topic: None,
+        name: "done".into(),
+        event_id: "build-1".into(),
+        timestamp: None,
+        data: serde_json::json!({}),
+    })
+    .unwrap();
+    let (_, pending_seq) = bus
+        .peek_external_background_summary(&old_session.id, 512)
+        .unwrap();
     drop(gone);
     let mut kept = connect(daemon).await;
     kept.welcome("kept22", 1).await;
@@ -1379,16 +1394,24 @@ async fn sweep_drops_a_session_detached_past_the_ttl_and_keeps_an_attached_one()
     daemon.sweep_sessions(Instant::now());
     assert_eq!(lock(&daemon.sessions).len(), 2, "a fresh detach stays");
     daemon.sweep_sessions(Instant::now() + SESSION_TTL);
-    let sessions = lock(&daemon.sessions);
+    {
+        let sessions = lock(&daemon.sessions);
+        assert!(
+            !sessions.contains_key("gone11"),
+            "the detached session was dropped"
+        );
+        assert!(
+            sessions.contains_key("kept22"),
+            "the attached session stays"
+        );
+    }
+    let mut replacement = connect(daemon).await;
+    replacement.welcome("gone11", 2).await;
+    old_session.commit_external_cursor(bus, pending_seq);
     assert!(
-        !sessions.contains_key("gone11"),
-        "the detached session was dropped"
+        bus.peek_external_background_summary("gone11", 512)
+            .is_some()
     );
-    assert!(
-        sessions.contains_key("kept22"),
-        "the attached session stays"
-    );
-    drop(sessions);
 }
 /// Runs `daemon` on `endpoint`, so the test talks to it over the transport as a client does.
 fn run_on(daemon: &Arc<Daemon>, endpoint: &Endpoint) -> tokio::task::JoinHandle<()> {

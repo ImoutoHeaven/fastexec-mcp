@@ -42,6 +42,7 @@ pub struct Session {
     pub launch: Arc<LaunchContext>,
     tasks: Mutex<HashMap<String, Arc<TaskEntry>>>,
     outside_consumed: Mutex<bool>,
+    external_cursor_open: Mutex<bool>,
 }
 
 impl Session {
@@ -52,7 +53,23 @@ impl Session {
             launch,
             tasks: Mutex::default(),
             outside_consumed: Mutex::new(false),
+            external_cursor_open: Mutex::new(true),
         })
+    }
+
+    pub(crate) fn commit_external_cursor(&self, bus: &crate::events::EventBus, seq: u64) {
+        let open = lock(&self.external_cursor_open);
+        if *open {
+            bus.commit_external_background_cursor(&self.id, seq);
+        }
+    }
+
+    pub(crate) fn close_external_cursor(&self, bus: &crate::events::EventBus) {
+        let mut open = lock(&self.external_cursor_open);
+        if *open {
+            *open = false;
+            bus.remove_session(&self.id);
+        }
     }
 
     /// Final renderers wait for an earlier commit instead of overtaking an in-flight claim.

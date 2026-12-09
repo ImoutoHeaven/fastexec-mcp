@@ -137,7 +137,7 @@ fn commit_agent_report(
     drop(background._workspace);
     background.claim.consume();
     if let (Some(bus), Some(seq)) = (background.event_bus, background.external_cursor) {
-        bus.commit_external_background_cursor(&session.id, seq);
+        session.commit_external_cursor(&bus, seq);
     }
 }
 
