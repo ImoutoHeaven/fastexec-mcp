@@ -11,7 +11,7 @@ use rmcp::transport::streamable_http_server::session::{
 use tokio::sync::Mutex;
 
 pub(super) struct Sessions {
-    pub(super) inner: LocalSessionManager,
+    inner: LocalSessionManager,
     // Serialize checks and insertion. Removal never needs this lock.
     admission: Mutex<()>,
     limit: usize,
@@ -26,6 +26,11 @@ impl Sessions {
             admission: Mutex::new(()),
             limit,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn is_empty(&self) -> bool {
+        self.inner.sessions.read().await.is_empty()
     }
 }
 

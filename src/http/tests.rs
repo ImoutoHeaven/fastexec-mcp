@@ -2121,6 +2121,71 @@ async fn stateless_legacy_http_lifecycle_sse_progress_405_and_stale_session_isol
         }
     }
 
+    // 7. Modern requests retain capabilities after legacy requests on the same listener.
+    for (id, method) in [
+        (200, "server/discover"),
+        (201, "events/list"),
+        (202, "skills/list"),
+    ] {
+        let req = Request::post("/mcp")
+            .header(header::HOST, bound.to_string())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method)
+            .body(Full::new(modern_post_body(
+                id,
+                method,
+                serde_json::json!({}),
+            )))
+            .unwrap();
+        let res = client.send(req).await;
+        assert_eq!(res.status(), StatusCode::OK, "{method}");
+        assert!(is_json_content_type(res.headers()), "{method}");
+        assert!(!res.headers().contains_key("mcp-session-id"), "{method}");
+        let json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let result = &json["result"];
+        assert_eq!(result["resultType"], "complete", "{method}: {json}");
+        match method {
+            "server/discover" => {
+                assert!(
+                    result["supportedVersions"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&serde_json::json!("2026-07-28")),
+                    "{json}"
+                );
+                let caps = &result["capabilities"];
+                assert!(caps["resources"].is_object(), "{json}");
+                assert_eq!(
+                    caps["extensions"]["io.modelcontextprotocol/events"],
+                    serde_json::json!({ "listChanged": false }),
+                    "{json}"
+                );
+                assert_eq!(
+                    caps["extensions"]["io.modelcontextprotocol/skills"],
+                    serde_json::json!({ "directoryRead": true }),
+                    "{json}"
+                );
+            }
+            "events/list" => {
+                let events = result["events"].as_array().unwrap();
+                for name in ["task.exited", "external.event"] {
+                    assert!(events.iter().any(|event| event["name"] == name), "{json}");
+                }
+            }
+            "skills/list" => {
+                let skills = result["skills"].as_array().unwrap();
+                assert_eq!(skills.len(), 1, "{json}");
+                assert_eq!(skills[0]["uri"], "skill://demo/SKILL.md", "{json}");
+                assert_eq!(skills[0]["frontmatter"]["name"], "demo", "{json}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
     drop(client);
     stopped.cancel();
     server_task.await.unwrap();
@@ -2306,7 +2371,7 @@ async fn stateless_40_plus_initializes_create_zero_sessions_and_earlier_caller_r
     }
 
     assert!(
-        sessions.inner.sessions.read().await.is_empty(),
+        sessions.is_empty().await,
         "stateless initialize must create zero retained Sessions entries"
     );
 
@@ -2351,7 +2416,7 @@ async fn stateless_40_plus_initializes_create_zero_sessions_and_earlier_caller_r
             .contains("No tasks"),
         "{call_json}"
     );
-    assert!(sessions.inner.sessions.read().await.is_empty());
+    assert!(sessions.is_empty().await);
 
     std::fs::remove_dir_all(dir).unwrap();
 }
