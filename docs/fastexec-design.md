@@ -176,7 +176,7 @@ execution, naming `exec` actions in lowercase.
 | --- | --- | --- |
 | `exec` | `action` plus action-specific fields | Runs bash commands as tasks. |
 | `codemode` | `code`, `language`, `sessionId`, `cwd`, `waitMs`, `returnWhen`, `killAfterMs`, `truncate`, `maxBytes` | Runs JavaScript (default) or a stateful Python turn when `FASTEXEC_CODEMODE=true`. |
-| `read` | `path`, `offset`, `limit` | Reads a text file, or attaches an image, audio, PDF, or video file. |
+| `read` | `path`, `offset`, `limit`, `encoding` | Reads a text file, or attaches an image, audio, PDF, or video file. |
 | `write` | `path`, `content` | Saves a complete replacement of a regular file. |
 | `edit` | `path`, `edits` | Applies exact text replacements to a UTF-8 file. |
 | `transfer` | `path` | Publishes one regular file at a `/t/<id>` URL when `FASTEXEC_TRANSFER=true`, returning the capability URL, path, and current byte size. |
@@ -630,11 +630,12 @@ to `4` MiB decoded as UTF-8 or the explicit `encoding`, rejecting with
   AVI, classified from bounded `8` KiB container/brand headers) attach directly
   up to `FASTEXEC_MAX_MEDIA_BYTES` (`100` MiB default, `1` MiB to `360` MiB),
   returning verbatim bytes by default (`FASTEXEC_IMAGE_COMPRESS=false`) or
-  scaling compressible images when `FASTEXEC_IMAGE_COMPRESS=true`. Files over
-  `FASTEXEC_MAX_MEDIA_BYTES` or rejected during opt-in compression return a text
-  notice on direct calls (and `{ kind, path, mimeType, sourceBytes?, attachable:
-  false, note }` on nested `codemode` calls), while genuine I/O failures return
-  `isError: true` (or `ToolError` in `codemode`). Media reads ignore valid
+  scaling compressible images when `FASTEXEC_IMAGE_COMPRESS=true`. Direct calls return a text notice if the file
+  exceeds the size limit or compression rejects it. Nested reads check the
+  source size and return a descriptor with `attachable: false` and a note for
+  oversized files. For an in-limit descriptor, `attach()` runs compression
+  when enabled and reports any compression rejection. I/O errors return
+  `isError: true` on direct calls or raise a `ToolError` on nested reads. Media reads ignore valid
   `offset`, `limit`, and `encoding` values after validation. A non-regular file, and one
   that is not a recognized media format and has a NUL byte in its first `8` KiB, are
   refused (binary files suggest `exec`, and also `transfer` when
@@ -1142,14 +1143,16 @@ The display String uses its actual capacity; freshly constructed JSON copies are
 bounded by their encoded length. This owner covers successful replies and errors
 until the application passes the result onward.
 
-File text readers then extend the fixed read workspace to 512 KiB and reserve
-16 times the largest retained text span requested so far.
-The slice decoder reads explicit 8 KiB blocks; the fixed allowance covers its
-decoded text and replacement-position vectors, including old allocations during
-growth. Whole-file reads use the same allowance for their fixed read chunk. Each
-retained line, accumulated window, or whole-file buffer grows only after
-non-blocking admission. The workspace follows the blocking worker into its
-Outcome and tracked result, with payload fields dropped before the lease.
+File text reads have a 512 KiB fixed workspace, including the path owner's
+sniff allowance. It covers the 8 KiB slice reader, 4 KiB decoder output,
+8 KiB detection reader, 32 KiB detection sample, and 64 KiB whole-file chunk.
+Before growing a line, window, or whole-file buffer, the reader charges 16
+times the retained span on top of the fixed workspace. A candidate encoding
+scan also charges the first window's text at the same rate while it remains
+available for fallback. The result retains the largest admitted charge until
+its payload is dropped. An oversized whole-file read with an explicit non-UTF-8 encoding
+discards its decoded text and keeps only the fixed workspace while it checks
+the remaining bytes for decoding errors.
 File workers also return derived metadata and errors with their input owner,
 including after their waiter is cancelled, and move it into the final result.
 Transfer inspection likewise captures the input and owner together before the
@@ -2013,8 +2016,10 @@ reserve their owned copies before cloning and keep that budget until release.
   truncated, heartbeatMs }`), followed by `notifications/events/event` (`{
   eventId, name, timestamp, data, cursor }`), idle
   `notifications/events/heartbeat` (`{ cursor }`), or
-  `notifications/events/terminated` when the stream ends due to lag, bus
-  shutdown, or per-stream memory backpressure.
+  `notifications/events/terminated` on bus shutdown or per-stream memory
+  backpressure. A subscriber that falls behind the event bus receives a fresh
+  `active` notice with `truncated: true` and the current cursor, then continues
+  receiving new events.
 - Error codes: `InvalidParams` maps to `-32602`, `NotFound` to `-32023`,
   `Forbidden` to `-32024`, and `ResourceExhausted` to `-32025` (carrying `{
   limit, max }` in `error.data`).
@@ -2022,7 +2027,7 @@ reserve their owned copies before cloning and keep that budget until release.
 ### Stream quotas and IPC backpressure isolation (`src/daemon/events.rs`, `src/endpoint.rs`)
 
 Active streams are bounded by `MAX_EVENT_STREAMS = 64` per server or daemon
-(`limit: "global_event_streams"`) and `MAX_EVENT_STREAMS_PER_CONN = 16` per
+(`limit: "active_event_streams"`) and `MAX_EVENT_STREAMS_PER_CONN = 16` per
 daemon IPC connection (`limit: "connection_event_streams"`). Exceeding either
 cap rejects the subscription with JSON-RPC `-32025`. Stream metadata uses the
 main byte pool for the life of the subscription. If it does not fit, the control
@@ -2037,7 +2042,7 @@ stream and queues `EventWireFrame::Terminated` (`code: -32025`) using the
 control reserve without calling connection-level `closing.cancel()`, keeping
 sibling tool calls and other event streams on the shared IPC connection alive.
 
-On the endpoint side, receiving a stream overload or broadcast-lag termination
+An endpoint whose per-stream queue fills, or which receives a stream overload,
 delivers `notifications/events/terminated` (`-32025`) to that stream and exits
 cleanly without entering a zero-backoff reconnect loop. `events/list`,
 `events/poll`, and `events/stream` reconnect at most once when an idle IPC
