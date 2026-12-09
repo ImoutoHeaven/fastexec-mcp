@@ -2539,6 +2539,7 @@ mod script_tests {
         let member_ptr = snapshot.leftovers[0].name.as_ptr();
         let kill_ptr = snapshot.kill_error.as_ref().unwrap().as_ptr();
         let old_lines = snapshot.lines;
+        snapshot.output_open = true;
         let diagnostic = |text: &str| {
             let mut value = String::with_capacity(64);
             value.push_str(text);
@@ -2546,6 +2547,7 @@ mod script_tests {
         };
         {
             let mut out = lock(&task.out);
+            out.closed = true;
             out.lines = 9;
             out.dropped = 2;
             out.log_error = Some(diagnostic("new log note"));
@@ -2570,6 +2572,7 @@ mod script_tests {
             if limit < required {
                 assert!(refreshed.is_err());
                 assert_eq!(snapshot.lines, old_lines);
+                assert!(snapshot.output_open);
                 assert!(snapshot.log_error.is_none());
                 assert!(snapshot.capture_error.is_none());
                 assert!(snapshot.input_warning.is_none());
@@ -2578,6 +2581,7 @@ mod script_tests {
             } else {
                 refreshed.unwrap();
                 assert_eq!((snapshot.lines, snapshot.dropped), (9, 2));
+                assert!(!snapshot.output_open);
                 assert_eq!(snapshot.log_error.as_deref(), Some("new log note"));
                 assert_eq!(snapshot.capture_error.as_deref(), Some("new capture note"));
                 assert_eq!(snapshot.input_warning.as_deref(), Some("new input warning"));
@@ -4449,6 +4453,7 @@ mod script_tests {
                 snapshot: snap_a,
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             100,
             test_exec_context(&session),
@@ -4475,6 +4480,7 @@ mod script_tests {
                 snapshot: snap_shuffled,
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             100,
             test_exec_context(&session),
@@ -4499,6 +4505,7 @@ mod script_tests {
                 snapshot: snap_short.clone(),
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             4096,
             test_exec_context(&session),
@@ -4514,6 +4521,7 @@ mod script_tests {
                 snapshot: snap_short,
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             budget_tier4_short,
             test_exec_context(&session),
@@ -4542,6 +4550,7 @@ mod script_tests {
                 snapshot: make_held_snapshot(&task_a, Some(members_ordered)),
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             exact_budget,
             test_exec_context(&session),
@@ -4573,6 +4582,7 @@ mod script_tests {
                 snapshot: make_held_snapshot(&task_mb, Some(mb_members)),
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             100,
             test_exec_context(&session),
@@ -4606,6 +4616,7 @@ mod script_tests {
                 snapshot: make_held_snapshot(&task_unconf, None),
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             100,
             test_exec_context(&session),
@@ -4638,6 +4649,7 @@ mod script_tests {
                 snapshot: make_held_snapshot(&task_empty, Some(Vec::new())),
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             50,
             test_exec_context(&session),
@@ -4695,6 +4707,7 @@ mod script_tests {
                 snapshot: parent_snap,
                 parent_task_id: None,
                 children: Some(summary),
+                repl_session: None,
             }],
             48,
             test_exec_context(&session),
@@ -4742,6 +4755,7 @@ mod script_tests {
                 snapshot: make_held_snapshot(&task_ctrl, Some(ctrl_members)),
                 parent_task_id: None,
                 children: None,
+                repl_session: None,
             }],
             4096,
             test_exec_context(&session),
@@ -5672,6 +5686,90 @@ mod script_tests {
         assert!(snap.input_error.is_none(), "{:?}", snap.input_error);
         assert!(snap.input_warning.is_none(), "{:?}", snap.input_warning);
         assert!(crate::service::core::task_io_ok(&snap));
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn listed_omits_repl_session_for_running_tasks_and_reports_for_finished() {
+        let (_runtime, tasks, session) = fixture(Limits::OFF);
+        let (running, _) = make_synthetic_task(
+            &tasks,
+            &session,
+            "[codemode:python] running",
+            None,
+            None,
+            false,
+        );
+        running
+            .script()
+            .unwrap()
+            .set_repl_session(super::script::ReplSessionReport::Committed(
+                "run123456789".into(),
+            ));
+
+        let (committed, _) = make_synthetic_task(
+            &tasks,
+            &session,
+            "[codemode:python] committed",
+            None,
+            Some(finished_final(false)),
+            true,
+        );
+        committed
+            .script()
+            .unwrap()
+            .set_repl_session(super::script::ReplSessionReport::Committed(
+                "com123456789".into(),
+            ));
+
+        let (rolled_back, _) = make_synthetic_task(
+            &tasks,
+            &session,
+            "[codemode:python] rolled_back",
+            None,
+            Some(finished_final(false)),
+            true,
+        );
+        rolled_back.script().unwrap().set_repl_session(
+            super::script::ReplSessionReport::RolledBack("rbk123456789".into()),
+        );
+
+        let listed = tasks
+            .listed(
+                &session,
+                ListQuery {
+                    all_scope: true,
+                    active_filter: None,
+                    parent_task_id: None,
+                    limit: 20,
+                },
+                &mut |_| Ok(()),
+                &mut |_| Ok(Some(Vec::new())),
+            )
+            .unwrap()
+            .unwrap();
+        let by_id = |id: &str| {
+            listed
+                .items
+                .iter()
+                .find(|item| item.task.id == id)
+                .expect("task listed")
+        };
+        assert_eq!(by_id(&running.id).snapshot.state, "running");
+        assert_eq!(by_id(&running.id).repl_session, None);
+        assert_eq!(
+            by_id(&committed.id).repl_session,
+            Some(super::script::ReplSessionReport::Committed(
+                "com123456789".into()
+            ))
+        );
+        assert_eq!(
+            by_id(&rolled_back.id).repl_session,
+            Some(super::script::ReplSessionReport::RolledBack(
+                "rbk123456789".into()
+            ))
+        );
 
         tasks.shutdown();
     }

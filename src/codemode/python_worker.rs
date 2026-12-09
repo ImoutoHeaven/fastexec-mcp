@@ -3,6 +3,9 @@
 use super::python_proto::{
     AsyncResult, AttachArgs, HostToWorker, WorkerToHost, read_frame_sync, write_frame_sync,
 };
+use super::python_sh::{
+    sh_format_template, sh_join_sequence, sh_quote_scalar, sh_quote_str, single_pos_arg,
+};
 use monty::{Dump, MontyRepl, ReplProgress, ReplStartError, Session, SessionRef, dump};
 use monty_types::{
     CallArgs, CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyUuid,
@@ -159,6 +162,8 @@ fn worker_os_policy() -> OsPolicy {
 }
 
 const TOOLS_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-tools01");
+const SH_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-shobj01");
+const SHLEX_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-shlex01");
 
 fn tools_module() -> MontyObject {
     MontyObject::module(
@@ -185,9 +190,49 @@ fn tools_module() -> MontyObject {
     )
 }
 
-fn turn_inputs() -> NamedValues {
+fn sh_object() -> MontyObject {
+    MontyObject::class_type(
+        "sh",
+        SH_ID,
+        true,
+        false,
+        [
+            (
+                MontyObject::string("quote"),
+                MontyObject::function("sh.quote", None),
+            ),
+            (
+                MontyObject::string("join"),
+                MontyObject::function("sh.join", None),
+            ),
+        ],
+    )
+}
+
+// shortcut: transitional worker-side OsFunctionCall::Import("shlex") shim exposing str-only quote and join on Monty 1.7.0; delete the shim when bumping monty to >= 1.8.0 (where Monty resolves vendored stdlib shlex.py before suspending to Import).
+fn shlex_module() -> MontyObject {
+    MontyObject::module(
+        "shlex",
+        SHLEX_MODULE_ID,
+        [
+            (
+                MontyObject::string("quote"),
+                MontyObject::function("shlex.quote", None),
+            ),
+            (
+                MontyObject::string("join"),
+                MontyObject::function("shlex.join", None),
+            ),
+        ],
+    )
+}
+
+fn turn_inputs(new_session: bool) -> NamedValues {
     let mut inputs = NamedValues::new();
     inputs.push("tools", tools_module());
+    if new_session {
+        inputs.push("sh", sh_object());
+    }
     inputs.push("text", MontyObject::function("text", None));
     inputs.push("attach", MontyObject::function("attach", None));
     inputs.push("sleep", MontyObject::async_function("sleep", None));
@@ -197,6 +242,7 @@ fn turn_inputs() -> NamedValues {
 fn resolve_builtin_name(name: &str) -> NameLookupResult {
     match name {
         "tools" => NameLookupResult::Value(tools_module()),
+        "sh" => NameLookupResult::Value(sh_object()),
         "text" => NameLookupResult::Value(MontyObject::function("text", None)),
         "attach" => NameLookupResult::Value(MontyObject::function("attach", None)),
         "sleep" => NameLookupResult::Value(MontyObject::async_function("sleep", None)),
@@ -383,7 +429,8 @@ pub(crate) fn run_worker(
         limits = limits.max_feed_duration(Duration::from_millis(ms));
     }
 
-    let repl = if snapshot_blob.is_empty() {
+    let new_session = snapshot_blob.is_empty();
+    let repl = if new_session {
         MontyRepl::new(
             SCRIPT_NAME,
             ResourceTracker::new(limits),
@@ -422,7 +469,11 @@ pub(crate) fn run_worker(
 
     let step = {
         let mut printer = FramePrinter::new(writer);
-        let res = repl.feed_start(&code, turn_inputs(), PrintWriter::Callback(&mut printer));
+        let res = repl.feed_start(
+            &code,
+            turn_inputs(new_session),
+            PrintWriter::Callback(&mut printer),
+        );
         printer.finish()?;
         res
     };
@@ -615,8 +666,52 @@ fn handle_function_call(
     state: &mut TurnState,
 ) -> io::Result<Result<ReplProgress, Box<ReplStartError>>> {
     let name = call.function_name.as_str();
-    match name {
-        "tools.exec" | "tools.read" | "tools.write" | "tools.edit" => {
+    match (call.object_id, name) {
+        (Some(id), "__call__") if id == SH_ID => {
+            let res = sh_format_template(&call.args);
+            resume_string_result(call, writer, res)
+        }
+        (Some(id), attr) if id == SH_ID => {
+            let exc = MontyException::new(
+                ExcType::AttributeError,
+                Some(format!("'sh' has no attribute '{attr}'")),
+            );
+            run_with_printer(writer, |pw| call.resume(exc, pw))
+        }
+        (Some(_), attr) => {
+            let exc = MontyException::new(
+                ExcType::AttributeError,
+                Some(format!("object has no attribute '{attr}'")),
+            );
+            run_with_printer(writer, |pw| call.resume(exc, pw))
+        }
+        (None, "sh.quote") => {
+            let res = single_pos_arg(&call.args, "sh.quote").and_then(sh_quote_scalar);
+            resume_string_result(call, writer, res)
+        }
+        (None, "sh.join") => {
+            let res =
+                single_pos_arg(&call.args, "sh.join").and_then(|arg| sh_join_sequence(arg, false));
+            resume_string_result(call, writer, res)
+        }
+        (None, "shlex.quote") => {
+            let res = single_pos_arg(&call.args, "shlex.quote").and_then(|arg| {
+                if arg.type_name() != "str" {
+                    return Err(MontyException::new(
+                        ExcType::TypeError,
+                        Some("shlex.quote requires a str.".into()),
+                    ));
+                }
+                sh_quote_str(arg.as_str().unwrap_or(""))
+            });
+            resume_string_result(call, writer, res)
+        }
+        (None, "shlex.join") => {
+            let res = single_pos_arg(&call.args, "shlex.join")
+                .and_then(|arg| sh_join_sequence(arg, true));
+            resume_string_result(call, writer, res)
+        }
+        (None, "tools.exec" | "tools.read" | "tools.write" | "tools.edit") => {
             let tool = name.strip_prefix("tools.").unwrap_or(name).to_owned();
             match extract_tool_args(&call.args) {
                 Ok(args_json) => {
@@ -636,7 +731,7 @@ fn handle_function_call(
                 Err(exc) => run_with_printer(writer, |pw| call.resume(exc, pw)),
             }
         }
-        "sleep" => match extract_sleep_ms(&call.args) {
+        (None, "sleep") => match extract_sleep_ms(&call.args) {
             Ok(ms_str) => {
                 let call_id = call.call_id;
                 state.call_tools.insert(call_id, "sleep".into());
@@ -653,7 +748,7 @@ fn handle_function_call(
             }
             Err(exc) => run_with_printer(writer, |pw| call.resume(exc, pw)),
         },
-        "text" => match format_text_arg(&call.args) {
+        (None, "text") => match format_text_arg(&call.args) {
             Ok(mut formatted) => {
                 formatted.push('\n');
                 write_print(writer, &formatted)?;
@@ -661,7 +756,7 @@ fn handle_function_call(
             }
             Err(exc) => run_with_printer(writer, |pw| call.resume(exc, pw)),
         },
-        "attach" => match extract_attach_request(&call.args, state) {
+        (None, "attach") => match extract_attach_request(&call.args, state) {
             Ok(args) => {
                 let call_id = u64::from(call.call_id);
                 write_frame_sync(writer, &WorkerToHost::Attach { call_id, args }, &[])?;
@@ -706,11 +801,23 @@ fn handle_function_call(
             }
             Err(exc) => run_with_printer(writer, |pw| call.resume(exc, pw)),
         },
-        other => {
+        (None, other) => {
             let err = ExtFunctionResult::NotFound(other.to_owned());
             run_with_printer(writer, |pw| call.resume(err, pw))
         }
     }
+}
+
+fn resume_string_result(
+    call: monty::ReplFunctionCall,
+    writer: &mut impl Write,
+    res: Result<String, MontyException>,
+) -> io::Result<Result<ReplProgress, Box<ReplStartError>>> {
+    let ext = match res {
+        Ok(s) => ExtFunctionResult::Return(MontyObject::string(s)),
+        Err(exc) => ExtFunctionResult::Error(exc),
+    };
+    run_with_printer(writer, |pw| call.resume(ext, pw))
 }
 
 fn handle_os_call(
@@ -761,6 +868,9 @@ fn handle_os_call(
                 None => ExtFunctionResult::Return(MontyObject::none()),
             };
             run_with_printer(writer, |pw| os_call.resume(ext, pw))
+        }
+        OsFunctionCall::Import(args) if args.module == "shlex" => {
+            run_with_printer(writer, |pw| os_call.resume(shlex_module(), pw))
         }
         other => {
             let exc = other.on_no_handler();
@@ -1095,7 +1205,13 @@ fn monty_to_json(obj: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
         "bool" => Ok(Value::Bool(obj.as_bool().unwrap_or(false))),
         "int" => obj
             .as_int()
-            .map(|n| Value::Number(n.into()))
+            .map(Value::from)
+            .or_else(|| match monty_types::unstable::node(obj) {
+                monty_types::unstable::MontyNode::BigInt(n) => {
+                    u64::try_from(n).ok().map(Value::from)
+                }
+                _ => None,
+            })
             .ok_or_else(|| "Integer exceeds 64-bit JSON range.".into()),
         "float" => obj
             .as_float()
@@ -1134,11 +1250,7 @@ fn json_to_monty(value: Value) -> MontyObject {
             if let Some(i) = n.as_i64() {
                 MontyObject::int(i)
             } else if let Some(u) = n.as_u64() {
-                if let Ok(i) = i64::try_from(u) {
-                    MontyObject::int(i)
-                } else {
-                    MontyObject::float(u as f64)
-                }
+                MontyObject::bigint(u.into())
             } else {
                 MontyObject::float(n.as_f64().unwrap_or(0.0))
             }
@@ -1626,5 +1738,240 @@ msg
             res2.unwrap().0.as_deref(),
             Some("Invalid or expired attachment handle.")
         );
+    }
+
+    #[test]
+    fn sh_quote_and_join_cover_scalars_and_reject_invalid_inputs() {
+        let (_prints, res) = run_turn_with_host(
+            r#"
+def expect_err(fn, exc_type):
+    try:
+        fn()
+    except exc_type:
+        return True
+    raise AssertionError(f"expected {exc_type}")
+
+assert sh.quote("") == "''"
+assert sh.quote("hello world") == "'hello world'"
+assert sh.quote("a'b") == "'a'\\''b'"
+assert sh.quote("'a") == "''\\''a'"
+assert sh.quote("'") == "''\\'''"
+assert sh.quote("$HOME") == "'$HOME'"
+assert sh.quote("`id`") == "'`id`'"
+assert sh.quote("a\nb") == "'a\nb'"
+assert sh.quote(0) == "'0'"
+assert sh.quote(-3.5) == "'-3.5'"
+assert sh.quote(1.0) == "'1.0'"
+assert sh.quote(-0.0) == "'-0.0'"
+assert sh.quote(1e20) == "'1e+20'"
+assert sh.quote(10**100) == "'" + ("1" + "0" * 100) + "'"
+
+for bad in (True, False, None, float("nan"), float("inf"), float("-inf"), b"hi", ["a"]):
+    expect_err(lambda v=bad: sh.quote(v), TypeError)
+expect_err(lambda: sh.quote("a\x00b"), ValueError)
+expect_err(lambda: sh.quote(), TypeError)
+expect_err(lambda: sh.quote("a", "b"), TypeError)
+expect_err(lambda: sh.quote(x="a"), TypeError)
+
+assert sh.join([]) == ""
+assert sh.join(()) == ""
+assert sh.join(["x"]) == "'x'"
+assert sh.join(["echo", "a b", 42, -3.5]) == "'echo' 'a b' '42' '-3.5'"
+assert sh.join(("a", "b'c")) == "'a' 'b'\\''c'"
+
+for bad in ("abc", b"abc", [["a"]], [True], 123):
+    expect_err(lambda v=bad: sh.join(v), TypeError)
+expect_err(lambda: sh.join(["a\x00b"]), ValueError)
+expect_err(lambda: sh.join(), TypeError)
+expect_err(lambda: sh.join([], []), TypeError)
+expect_err(lambda: sh.join(xs=[]), TypeError)
+"ok"
+"#,
+            &[],
+            "sh-quote-join",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        assert_eq!(res.unwrap().0.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn python_json_bridge_preserves_full_width_integers() {
+        for value in [
+            json!(i64::MIN),
+            json!(i64::MAX),
+            json!(i64::MAX as u64 + 2),
+            json!(u64::MAX),
+        ] {
+            let python = json_to_monty(value.clone());
+            assert_eq!(python.as_ref().type_name(), "int");
+            assert_eq!(monty_to_json(python.as_ref(), 0).unwrap(), value);
+        }
+        for value in [i128::from(i64::MIN) - 1, i128::from(u64::MAX) + 1] {
+            assert!(monty_to_json(MontyObject::bigint(value.into()).as_ref(), 0).is_err());
+        }
+    }
+
+    #[test]
+    fn sh_template_formatting_and_error_cases() {
+        let (_prints, res) = run_turn_with_host(
+            r#"
+def expect_err(fn, exc_type):
+    try:
+        fn()
+    except exc_type:
+        return True
+    raise AssertionError(f"expected {exc_type}")
+
+assert sh("rg {} {}", "a b", "c'd") == "rg 'a b' 'c'\\''d'"
+assert sh("cp {1} {0}", "dst", "src") == "cp 'src' 'dst'"
+assert sh("cp {0} {0}.bak", "a b") == "cp 'a b' 'a b'.bak"
+assert sh("echo {01} {00}", "a", "b") == "echo 'b' 'a'"
+assert sh("rg {pat} {dir}", pat="foo bar", dir="/tmp") == "rg 'foo bar' '/tmp'"
+assert sh("diff {x} {x}", x="a b") == "diff 'a b' 'a b'"
+assert sh("echo {template}", template="x") == "echo 'x'"
+assert sh("printf '%s' {}", ["a b", 1]) == "printf '%s' 'a b' '1'"
+assert sh("cmd {}", ("x", "y")) == "cmd 'x' 'y'"
+assert sh("cmd {}", []) == "cmd "
+assert sh("awk '{{print $1}}' {}", "a b") == "awk '{print $1}' 'a b'"
+
+expect_err(lambda: sh(), TypeError)
+expect_err(lambda: sh(template="x"), TypeError)
+expect_err(lambda: sh(123), TypeError)
+expect_err(lambda: sh("{} {0}", "a"), ValueError)
+expect_err(lambda: sh("{0} {}", "a"), ValueError)
+expect_err(lambda: sh("{} {}", "a"), IndexError)
+expect_err(lambda: sh("{1}", "a"), IndexError)
+expect_err(lambda: sh("{99999999999999999999999999}", "a"), IndexError)
+expect_err(lambda: sh("{missing}"), KeyError)
+expect_err(lambda: sh("echo {0} {0}", "a", "b"), ValueError)
+expect_err(lambda: sh("echo {}", "a", extra="b"), ValueError)
+expect_err(lambda: sh("echo {"), ValueError)
+expect_err(lambda: sh("echo }"), ValueError)
+expect_err(lambda: sh("echo {{{"), ValueError)
+expect_err(lambda: sh("{x:10}", x="a"), ValueError)
+expect_err(lambda: sh("{x!r}", x="a"), ValueError)
+expect_err(lambda: sh("{:10}", "a"), ValueError)
+expect_err(lambda: sh("{a.b}", a="x"), ValueError)
+expect_err(lambda: sh("{a[0]}", a="x"), ValueError)
+expect_err(lambda: sh("{变量}", **{"变量": "x"}), ValueError)
+expect_err(lambda: sh("echo \x00"), ValueError)
+expect_err(lambda: sh("echo {}", "a\x00b"), ValueError)
+"ok"
+"#,
+            &[],
+            "sh-template",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        assert_eq!(res.unwrap().0.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn sh_object_isolation_and_snapshot_persistence() {
+        let (_prints1, res1) = run_turn_with_host(
+            r#"
+import dataclasses
+
+def expect_attr_err(fn):
+    try:
+        fn()
+    except AttributeError:
+        return True
+    raise AssertionError("expected AttributeError")
+
+expect_attr_err(lambda: sh.text("hi"))
+expect_attr_err(lambda: sh.sleep(10))
+expect_attr_err(lambda: sh.attach("x"))
+expect_attr_err(lambda: sh.nope())
+assert dataclasses.is_dataclass(sh) is False
+s = sh
+sh = "project-shell"
+s("echo {}", "turn1")
+"#,
+            &[],
+            "sh-iso-1",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        let (t1, snap1) = res1.unwrap();
+        assert_eq!(t1.as_deref(), Some("echo 'turn1'"));
+
+        let (_prints2, res2) = run_turn_with_host(
+            r#"
+assert sh == "project-shell"
+[s("echo {}", "turn2"), s.quote("a'b"), s.join(["x", 2])]
+"#,
+            &snap1,
+            "sh-iso-2",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        let val: Value = serde_json::from_str(&res2.unwrap().0.unwrap()).unwrap();
+        assert_eq!(val, json!(["echo 'turn2'", "'a'\\''b'", "'x' '2'"]));
+    }
+
+    #[test]
+    fn transitional_shlex_shim_works_across_turns_and_enforces_str_only() {
+        let (_prints1, res1) = run_turn_with_host(
+            r#"
+import shlex
+from shlex import quote, join
+from shlex import *
+
+def expect_err(fn, exc_type):
+    try:
+        fn()
+    except exc_type:
+        return True
+    raise AssertionError(f"expected {exc_type}")
+
+words = ["a'b", "b c"]
+saved_quote = shlex.quote(words[0])
+saved_join = shlex.join(words)
+assert quote(words[0]) == saved_quote
+assert join(words) == saved_join
+assert shlex.join(()) == ""
+
+expect_err(lambda: shlex.quote(123), TypeError)
+expect_err(lambda: shlex.join([123]), TypeError)
+expect_err(lambda: shlex.join("abc"), TypeError)
+expect_err(lambda: shlex.quote("a\x00b"), ValueError)
+expect_err(lambda: shlex.join(["a\x00b"]), ValueError)
+
+try:
+    from shlex import split
+    raise AssertionError("expected ImportError")
+except ImportError:
+    pass
+
+try:
+    import shlex.sub
+    raise AssertionError("expected ModuleNotFoundError")
+except ModuleNotFoundError:
+    pass
+
+try:
+    import nonexistent_pkg
+    raise AssertionError("expected ModuleNotFoundError")
+except ModuleNotFoundError:
+    pass
+
+"t1"
+"#,
+            &[],
+            "shlex-1",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        let (t1, snap1) = res1.unwrap();
+        assert_eq!(t1.as_deref(), Some("t1"));
+
+        let (_prints2, res2) = run_turn_with_host(
+            r#"
+assert shlex.quote(words[0]) == quote(words[0]) == saved_quote
+assert shlex.join(words) == join(words) == saved_join
+"t2"
+"#,
+            &snap1,
+            "shlex-2",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        assert_eq!(res2.unwrap().0.as_deref(), Some("t2"));
     }
 }

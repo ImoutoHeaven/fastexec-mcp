@@ -12,6 +12,7 @@ use crate::service::core::{ServiceError, TaskMeta, resize_metadata_workspace, ta
 use crate::service::schema::{Action, ListState};
 use crate::service::{ExecContext, PreparedList};
 use crate::tasks::ChildSummary;
+use crate::tasks::script::ReplSessionReport;
 use crate::tasks::state::{Snapshot, Task};
 use crate::term::output::{self, Truncate};
 use rmcp::model::CallToolResult;
@@ -60,6 +61,7 @@ pub(super) fn render_list_agent(
             size,
             summary_text.as_deref(),
             via_parent,
+            item.repl_session.as_ref(),
         );
         let mut block_lines = vec![top_row.full_line()];
         let mut delivered_tasks = Vec::new();
@@ -275,6 +277,7 @@ impl TopRow {
         size: Option<(u16, u16)>,
         summary: Option<&str>,
         via_parent: Option<&str>,
+        repl_session: Option<&ReplSessionReport>,
     ) -> Self {
         let code = snapshot
             .exit_code
@@ -320,7 +323,15 @@ impl TopRow {
             Some(pid) => format!(" · via {pid}"),
             None => String::new(),
         };
-        let tail = format!(" · {owner}{via} · {}", format_command(&task.command));
+        let session_seg = match repl_session {
+            Some(ReplSessionReport::Committed(id)) => format!(" · session {id}"),
+            Some(ReplSessionReport::RolledBack(id)) => format!(" · session {id} (rolled back)"),
+            None => String::new(),
+        };
+        let tail = format!(
+            "{session_seg} · {owner}{via} · {}",
+            format_command(&task.command)
+        );
         Self {
             head,
             tree_full,

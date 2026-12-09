@@ -16,7 +16,7 @@ use crate::service::schema::Action;
 use crate::service::{
     ExecContext, PreparedExec, PreparedList, PreparedScreen, PreparedTranscript, PreparedWindow,
 };
-use crate::tasks::script::CallInfo;
+use crate::tasks::script::{CallInfo, ReplSessionReport};
 use crate::tasks::state::{Snapshot, Task};
 use crate::term::output;
 use crate::wait::WaitEnd;
@@ -377,6 +377,10 @@ struct ListTaskDto<'a> {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<ListChildrenDto<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repl_session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    repl_session_rolled_back: bool,
 }
 
 #[derive(Serialize)]
@@ -493,7 +497,13 @@ fn list_task_dto<'a>(
     size: Option<(u16, u16)>,
     parent_task_id: Option<&'a str>,
     children: Option<ListChildrenDto<'a>>,
+    repl_session: Option<&'a ReplSessionReport>,
 ) -> ListTaskDto<'a> {
+    let (repl_session_id, repl_session_rolled_back) = match repl_session {
+        Some(ReplSessionReport::Committed(id)) => (Some(id.as_str()), false),
+        Some(ReplSessionReport::RolledBack(id)) => (Some(id.as_str()), true),
+        None => (None, false),
+    };
     ListTaskDto {
         kind: if task.is_script() { "codemode" } else { "bash" },
         task_id: &task.id,
@@ -528,6 +538,8 @@ fn list_task_dto<'a>(
         kill_error: snapshot.kill_error.as_deref(),
         warnings: task_warnings(snapshot),
         children,
+        repl_session_id,
+        repl_session_rolled_back,
     }
 }
 
@@ -1120,7 +1132,7 @@ fn encode_list(
                         .iter()
                         .map(|(child, snap)| {
                             let child_size = child.pty.then(|| child.size());
-                            list_task_dto(child, snap, child_size, None, None)
+                            list_task_dto(child, snap, child_size, None, None, None)
                         })
                         .collect();
                     ListChildrenDto {
@@ -1142,6 +1154,7 @@ fn encode_list(
                 size,
                 item.parent_task_id.as_deref(),
                 children,
+                item.repl_session.as_ref(),
             )
         })
         .collect();

@@ -854,6 +854,7 @@ async fn daemon_ipc_wire_lease_and_tight_pool_boundary_are_exact_across_call_ids
                     snapshot: snap.clone(),
                     parent_task_id: None,
                     children: None,
+                    repl_session: None,
                 }],
                 parent_filter: None,
                 state_filter: None,
@@ -907,6 +908,7 @@ async fn daemon_ipc_wire_lease_and_tight_pool_boundary_are_exact_across_call_ids
                     snapshot: snap2.clone(),
                     parent_task_id: None,
                     children: None,
+                    repl_session: None,
                 }],
                 parent_filter: None,
                 state_filter: None,
@@ -1126,8 +1128,19 @@ async fn script_report_uses_control_only_for_kill_and_keeps_one_snapshot() {
         .unwrap();
     let handle = format!("{}.abcd", task.id);
     task.script().unwrap().record_started(handle.clone());
+    let snapshot = task.snapshot();
+    let mut running = snapshot.clone();
+    running.state = "running";
+    let committed = crate::tasks::script::ReplSessionReport::Committed("session12345".into());
+    task.script().unwrap().set_repl_session(committed.clone());
+    let early = script_report(&tasks, &task, &running, &session.launch, Action::Kill)
+        .unwrap()
+        .unwrap();
+    assert!(early.session.is_none());
+    assert_eq!(early.started_tasks[0].task_id, handle);
+    drop(early);
     for action in [Action::Start, Action::Poll] {
-        let error = script_report(&tasks, &task, &session.launch, action)
+        let error = script_report(&tasks, &task, &snapshot, &session.launch, action)
             .err()
             .unwrap();
         assert!(matches!(
@@ -1136,9 +1149,10 @@ async fn script_report_uses_control_only_for_kill_and_keeps_one_snapshot() {
         ));
         assert_eq!(control.used(), 0);
     }
-    let report = script_report(&tasks, &task, &session.launch, Action::Kill)
+    let report = script_report(&tasks, &task, &snapshot, &session.launch, Action::Kill)
         .unwrap()
         .unwrap();
+    assert_eq!(report.session, Some(committed));
     assert_eq!(report.started_tasks[0].task_id, handle);
     assert_eq!(report.started_tasks[0].state, "exited");
     assert!(report.running.is_empty());
@@ -2613,6 +2627,7 @@ async fn list_showing_note_uses_kept_count_when_both_limit_and_max_bytes_truncat
                     done: 1,
                     ..Default::default()
                 }),
+                repl_session: None,
             })
             .collect();
         PreparedExec::List(PreparedList {
@@ -2719,6 +2734,73 @@ async fn kill_narrow_window_reread_preserves_auto_detected_encoding() {
         killed_text.contains("中文自动编码检测输出行"),
         "{killed_text}"
     );
+
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn list_renders_repl_session_committed_rolled_back_none_and_tight_budget() {
+    use crate::tasks::script::ReplSessionReport;
+
+    let tasks = Tasks::new(crate::tasks::Limits::OFF).unwrap();
+    let launch = Arc::new(LaunchContext::new(std::env::temp_dir(), Vec::new()));
+    let session = Session::new("repl-list".into(), "repl-list".into(), Arc::clone(&launch));
+    let service = Service::new(Arc::clone(&tasks), false);
+
+    let (task, _, _) = tasks.test_auto_encoding_task(&session, b"ok\n");
+    let snap = task.snapshot();
+
+    let render = |repl_session: Option<ReplSessionReport>, max_bytes: usize| {
+        crate::render::render_list_items_for_test(
+            &service,
+            vec![crate::tasks::ListedTask {
+                task: Arc::clone(&task),
+                snapshot: snap.clone(),
+                parent_task_id: None,
+                children: None,
+                repl_session,
+            }],
+            max_bytes,
+            script_ctx(&session),
+        )
+    };
+
+    let committed = render(
+        Some(ReplSessionReport::Committed("sess12345678".into())),
+        4096,
+    );
+    assert!(
+        committed.contains(" · session sess12345678 · repl-list · "),
+        "{committed}"
+    );
+    assert!(!committed.contains("(rolled back)"), "{committed}");
+
+    let rolled_back = render(
+        Some(ReplSessionReport::RolledBack("sess87654321".into())),
+        4096,
+    );
+    assert!(
+        rolled_back.contains(" · session sess87654321 (rolled back) · repl-list · "),
+        "{rolled_back}"
+    );
+
+    let none = render(None, 4096);
+    assert!(!none.contains(" · session "), "{none}");
+
+    // Tight maxBytes keeps ` · session <id>` ahead of owner/command truncation.
+    let session_end = committed
+        .find(" · session sess12345678")
+        .expect("session segment")
+        + " · session sess12345678".len();
+    let tight_budget = session_end + " … [cut]".len();
+    assert!(tight_budget < committed.len(), "{committed}");
+    let tight = render(
+        Some(ReplSessionReport::Committed("sess12345678".into())),
+        tight_budget,
+    );
+    assert!(tight.len() <= tight_budget, "{tight}");
+    assert!(tight.contains(" · session sess12345678"), "{tight}");
+    assert!(tight.ends_with(" … [cut]"), "{tight}");
 
     tasks.shutdown();
 }

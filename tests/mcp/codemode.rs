@@ -2838,3 +2838,194 @@ fn eight_parallel_small_exec_results_keep_the_default_four_mib_budget() {
     assert!(code_text(&result).contains("[exited 0]"), "{result}");
     assert_eq!(body_of(code_text(&result)), "8");
 }
+
+#[test]
+fn codemode_exec_list_surfaces_python_repl_session_in_text_and_nested_json() {
+    let mut server = codemode_server();
+
+    // 1. Bash task.
+    let bash_out = server.ok(json!({
+        "action": "start",
+        "command": "echo bash-ok",
+        "loginShell": false,
+    }));
+    let bash_bare = bare_id(task_id_of(&bash_out)).to_owned();
+
+    // 2. JS codemode task.
+    let js_res = code_result(&mut server, json!({"code": "return 'js-ok';"}));
+    let js_text = code_text(&js_res);
+    assert!(js_text.contains("[exited 0]"), "{js_res}");
+    let js_bare = bare_id(task_id_of(js_text)).to_owned();
+
+    // 3. Failed first-turn Python task (no session created).
+    let py_fail_first_res = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": "raise RuntimeError('boom-first')",
+        }),
+    );
+    let py_fail_first_text = code_text(&py_fail_first_res);
+    assert!(
+        py_fail_first_text.contains("[exited 1]"),
+        "{py_fail_first_res}"
+    );
+    assert!(
+        !py_fail_first_text.contains(" · session "),
+        "{py_fail_first_text}"
+    );
+    let py_fail_first_bare = bare_id(task_id_of(py_fail_first_text)).to_owned();
+
+    // 4. Committed Python turn.
+    let py_ok_res = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": "x = 42\nreturn x",
+        }),
+    );
+    let py_ok_text = code_text(&py_ok_res);
+    assert!(py_ok_text.contains("[exited 0]"), "{py_ok_res}");
+    let py_ok_bare = bare_id(task_id_of(py_ok_text)).to_owned();
+    let session_id = py_ok_text
+        .lines()
+        .find_map(|line| line.split(" · session ").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("committed python turn must report session id:\n{py_ok_text}"))
+        .to_owned();
+
+    // 5. Rolled-back Python turn on the existing session.
+    let py_rb_res = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "sessionId": session_id,
+            "code": "raise RuntimeError('boom-turn2')",
+        }),
+    );
+    let py_rb_text = code_text(&py_rb_res);
+    assert!(py_rb_text.contains("[exited 1]"), "{py_rb_res}");
+    assert!(
+        py_rb_text.contains(&format!(" · session {session_id} (rolled back)")),
+        "{py_rb_text}"
+    );
+    let py_rb_bare = bare_id(task_id_of(py_rb_text)).to_owned();
+
+    // 6. Agent `exec list` text assertions.
+    let list_text = server.ok(json!({ "action": "list", "limit": 20 }));
+    let line_for = |id: &str| {
+        list_text
+            .lines()
+            .find(|line| line.starts_with(&format!("{id} ")))
+            .unwrap_or_else(|| panic!("missing {id} in list:\n{list_text}"))
+    };
+    let ok_line = line_for(&py_ok_bare);
+    assert!(
+        ok_line.contains(&format!(" · session {session_id} · ")),
+        "{ok_line}"
+    );
+    assert!(!ok_line.contains("(rolled back)"), "{ok_line}");
+
+    let rb_line = line_for(&py_rb_bare);
+    assert!(
+        rb_line.contains(&format!(" · session {session_id} (rolled back) · ")),
+        "{rb_line}"
+    );
+
+    for id in [&js_bare, &bash_bare, &py_fail_first_bare] {
+        let line = line_for(id);
+        assert!(
+            !line.contains(" · session "),
+            "unexpected session on {id}: {line}"
+        );
+    }
+
+    // 7. Nested `tools.exec(action="list")` JSON assertions.
+    let nested_res = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": "return await tools.exec(action='list', limit=20)",
+        }),
+    );
+    let nested_text = code_text(&nested_res);
+    assert!(nested_text.contains("[exited 0]"), "{nested_res}");
+    let nested_bare = bare_id(task_id_of(nested_text)).to_owned();
+    let list_json: Value =
+        serde_json::from_str(body_of(nested_text)).expect("valid nested list JSON");
+    let tasks = list_json["tasks"].as_array().expect("tasks array");
+    let task_for = |id: &str| {
+        tasks
+            .iter()
+            .find(|t| t["taskId"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing {id} in nested list JSON: {list_json}"))
+    };
+
+    let ok_dto = task_for(&py_ok_bare);
+    assert_eq!(ok_dto["replSessionId"], json!(session_id));
+    assert!(
+        ok_dto.get("replSessionRolledBack").is_none(),
+        "committed turn must omit replSessionRolledBack: {ok_dto}"
+    );
+
+    let rb_dto = task_for(&py_rb_bare);
+    assert_eq!(rb_dto["replSessionId"], json!(session_id));
+    assert_eq!(rb_dto["replSessionRolledBack"], json!(true));
+
+    // JS, bash, failed first-turn Python, and the currently running Python script all omit both fields.
+    for id in [&js_bare, &bash_bare, &py_fail_first_bare, &nested_bare] {
+        let dto = task_for(id);
+        assert!(
+            dto.get("replSessionId").is_none() && dto.get("replSessionRolledBack").is_none(),
+            "unexpected replSession fields on {id}: {dto}"
+        );
+    }
+}
+
+#[test]
+fn python_sh_and_shlex_roundtrip_tricky_strings_through_bash() {
+    let mut server = codemode_server();
+    let code = r#"
+import shlex
+
+args = [
+    "hello world",
+    "it's a 'quote'",
+    "$HOME $(uname) `id` ; echo pwn",
+    "",
+    "a\\b",
+    '"quoted"',
+]
+r1 = await tools.exec({
+    "action": "start",
+    "command": sh("printf '%s\\n' {}", args),
+    "loginShell": False,
+})
+r2 = await tools.exec({
+    "action": "start",
+    "command": "printf '%s\\n' " + shlex.join(args),
+    "loginShell": False,
+})
+return {
+    "sh_code": r1["exitCode"],
+    "sh_lines": r1["output"].split("\n"),
+    "shlex_code": r2["exitCode"],
+    "shlex_lines": r2["output"].split("\n"),
+    "expected": args,
+}
+"#;
+    let res = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": code,
+        }),
+    );
+    let text = code_text(&res);
+    assert!(text.contains("[exited 0]"), "{res}");
+    let out: Value = serde_json::from_str(body_of(text)).expect("valid JSON output");
+    assert_eq!(out["sh_code"], json!(0), "{out}");
+    assert_eq!(out["shlex_code"], json!(0), "{out}");
+    assert_eq!(out["sh_lines"], out["expected"], "{out}");
+    assert_eq!(out["shlex_lines"], out["expected"], "{out}");
+}

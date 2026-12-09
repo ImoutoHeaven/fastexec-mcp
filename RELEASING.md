@@ -75,4 +75,4 @@ Never delete a published release or move its tag. Ship fixes in the next patch r
 | `freebsd-amd64` | `x86_64-unknown-freebsd` | `ubuntu-24.04` (cross-compiled) |
 
 Every release archive includes the `fastexec` (`fastexec.exe`) binary, `LICENSE`, `NOTICE`, and
-`README.md`; Windows `.zip` archives also include `vendor/conpty/LICENSE`.
+`README.md`, with its logo assets and links to the source commit. Windows `.zip` archives also include `vendor/conpty/LICENSE`.

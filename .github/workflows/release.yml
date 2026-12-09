@@ -117,10 +117,14 @@ jobs:
       - name: package
         env:
           COPYFILE_DISABLE: "1"
+          SOURCE_COMMIT: ${{ needs.check.outputs.commit }}
         run: |
           name="fastexec-$VERSION-${{ matrix.name }}"
-          mkdir -p "dist/$name"
-          cp "$BIN" LICENSE NOTICE README.md "dist/$name/"
+          mkdir -p "dist/$name/assets"
+          cp "$BIN" LICENSE NOTICE "dist/$name/"
+          cp assets/*.svg "dist/$name/assets/"
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$SOURCE_COMMIT"
+          sed -E "s@][(](docs/|src/|vendor/conpty/)@]($source_url/\1@g" README.md > "dist/$name/README.md"
           if [ "$RUNNER_OS" = Windows ]; then
             mkdir -p "dist/$name/vendor/conpty"
             cp vendor/conpty/LICENSE "dist/$name/vendor/conpty/"

@@ -7,16 +7,15 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   TextEncoder, TextDecoder, atob, btoa and sleep(ms) are available. No modules, Node APIs or callback
   timers. sh`...` quotes interpolated scalars with sh.quote and expands arrays with sh.join. Leave
   ${...} unquoted. For multiline scripts, pass command: "python3 -" and input: String.raw`...`.
-- Python ("python") runs a Monty REPL. Omit sessionId on the first turn. Reuse the 12-character ID from
-  the final status line (session <id>) for the next turn. One turn per session can run at once.
-  Successful turns save globals, functions and classes to disk (64 MiB per snapshot). Errors, kill and
-  killAfterMs before commit roll back Python state. A failed first turn yields no ID. Snapshots share
-  the local server or daemon namespace. Local capacity is 64 sessions. Daemons keep up to 256 and
-  expire sessions after 24 idle hours. Eviction or shutdown can invalidate an ID. Use print,
-  text(value), top-level await, await tools.read(path="file"), await sleep(ms), asyncio.gather(*calls)
-  (positional arguments) and shlex.quote/join. A final expression displays its value. Tool errors raise
-  RuntimeError("ToolError[<code>] <tool>: <message>"), with partial results as JSON when available. Use
-  tools.exec with python3 for full CPython or third-party packages.
+- Python ("python") runs a Monty REPL. Omit sessionId on turn 1; reuse the 12-char ID from the final
+  status line or exec list (session <id>). One turn per session runs at once. Successful turns save
+  globals, functions and classes (64 MiB cap); errors, kill or killAfterMs before commit roll back
+  state, and failed turn 1 yields no ID. Snapshots share the local (64 cap) or daemon (256 cap, 24h
+  idle TTL) namespace; eviction or shutdown invalidates IDs. Use print, text(value), top-level await,
+  await tools.read(path="file"), await sleep(ms), asyncio.gather(*calls) (positional args),
+  sh("cmd {} {}", a, xs), sh.quote/join and shlex.quote/join. A final expression displays its value.
+  Tool errors raise RuntimeError("ToolError[<code>] <tool>: <message>") with partial JSON when
+  available. Use tools.exec with python3 for CPython or third-party packages.
 - Await tools.exec/read/write/edit with the tool's arguments (Python accepts a dict or keywords).
   Results contain raw output/text and separate diagnostics. exec returns action, taskId, state,
   exitCode, output, logPath and truncation fields. Nonzero exitCode is a result. write returns path and
@@ -30,8 +29,9 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   omittedRows describe the window. Invalid decoded bytes become replacement characters. Read logPath
   for captured bytes. Without waitMs, start/poll wait until exit (2000 ms with resize/input/keys, 30000
   with returnWhen). For a PTY, start with pty and returnWhen, then poll with input or keys. list
-  returns {action, totalCount, tasks} with treeEnded/treeUnconfirmed where applicable, folds children
-  under parents, and supports parentTaskId. It marks only this script's tasks.
+  returns {action, totalCount, tasks} with treeEnded/treeUnconfirmed and Python
+  replSessionId/replSessionRolledBack when set, folds children under parents, and supports
+  parentTaskId. It marks only this script's tasks.
 - Text read returns path, text, line counts and truncation fields. Omit offset/limit for a strict UTF-8
   whole-file read up to 4 MiB, or set either for a slice up to 4 MiB. Oversized whole-file reads fail
   with LIMIT and non-UTF-8 with IO. Media read returns a descriptor (kind, path, mimeType, bytes,

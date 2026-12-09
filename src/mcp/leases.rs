@@ -108,7 +108,7 @@ pub(crate) struct RegisteredSession {
 
 impl Drop for RegisteredSession {
     fn drop(&mut self) {
-        self.event_bus.remove_session(&self.session.id);
+        self.session.close_external_cursor(&self.event_bus);
     }
 }
 

@@ -642,3 +642,101 @@ async fn python_validation_and_concurrent_session_boundaries() {
     let _ = running_task.kill();
     complete(&running_task).await;
 }
+
+#[tokio::test]
+async fn python_sh_and_shlex_round_trip_tricky_strings_through_real_bash() {
+    let f = PyFixture::new();
+    let args = [
+        "",
+        "hello world",
+        "a'b'c",
+        "\"quoted\"",
+        "$HOME $(id) `uname`",
+        "semi;colon|pipe&bg",
+        "*?.txt",
+        "-n",
+        "雪",
+    ];
+    let args_json = serde_json::to_string(&args).unwrap();
+
+    // Turn 1: build commands via sh(...) and shlex.join(...) in the real Python worker.
+    let t1 = f
+        .run_py(
+            &format!(
+                r#"
+import shlex
+args = {args_json}
+s = sh
+{{
+    "sh_cmd": sh("printf '%s\\n' {{}}", args),
+    "shlex_cmd": "printf '%s\\n' " + shlex.join(args),
+    "quoted_cmd": "printf '%s\\n' " + " ".join(shlex.quote(arg) for arg in args),
+}}
+"#
+            ),
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    let sid = extract_session_id(&t1);
+    let body1 = t1.lines().next().unwrap();
+    let cmds1: Value = serde_json::from_str(body1).unwrap();
+
+    // Turn 2: verify saved `s = sh` and `shlex` persist across ReplStore snapshots.
+    let t2 = f
+        .run_py(
+            r#"
+{
+    "sh_cmd": s("printf '%s\\n' {}", args),
+    "shlex_cmd": "printf '%s\\n' " + shlex.join(args),
+    "quoted_cmd": "printf '%s\\n' " + " ".join(shlex.quote(arg) for arg in args),
+}
+"#,
+            Some(&sid),
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 0] "), "{t2}");
+    let body2 = t2.lines().next().unwrap();
+    let cmds2: Value = serde_json::from_str(body2).unwrap();
+    assert_eq!(cmds1, cmds2);
+
+    // Execute the commands through the platform POSIX shell (Git Bash on Windows,
+    // `/system/bin/sh` on Android, GNU bash or `/bin/sh` on other Unix platforms)
+    // and assert verbatim round-trip.
+    let expected = format!("{}\n", args.join("\n"));
+    let (shell, prefix_args): (std::path::PathBuf, &[&str]) =
+        match crate::platform::bash::resolve(&f.session.launch) {
+            Ok(bash) => (bash, &["--noprofile", "--norc", "-c"]),
+            #[cfg(unix)]
+            Err(_) => (std::path::PathBuf::from(crate::platform::TEST_SH), &["-c"]),
+            #[cfg(not(unix))]
+            Err(err) => panic!("failed to resolve GNU bash: {err}"),
+        };
+    let locale = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    for key in ["sh_cmd", "shlex_cmd", "quoted_cmd"] {
+        let cmd = cmds1[key].as_str().unwrap();
+        let output = std::process::Command::new(&shell)
+            .args(prefix_args)
+            .arg(cmd)
+            .env("LANG", locale)
+            .env("LC_ALL", locale)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {} for {key}: {e}", shell.display()));
+        assert!(
+            output.status.success(),
+            "{key} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "round-trip mismatch for {key}: {cmd}"
+        );
+    }
+}

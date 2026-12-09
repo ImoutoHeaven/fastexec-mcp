@@ -604,20 +604,15 @@ impl Daemon {
 
     /// Drops every session that has been detached for `SESSION_TTL`, counted from `now`.
     pub fn sweep_sessions(&self, now: Instant) {
-        let mut expired = Vec::new();
-        {
-            let mut sessions = lock(&self.sessions);
-            sessions.retain(|id, entry| match entry.detached_at {
-                Some(at) if now.saturating_duration_since(at) >= SESSION_TTL => {
-                    expired.push(id.clone());
-                    false
-                }
-                _ => true,
-            });
-        }
-        for id in expired {
-            self.service.event_bus().remove_session(&id);
-        }
+        lock(&self.sessions).retain(|_, entry| match entry.detached_at {
+            Some(at) if now.saturating_duration_since(at) >= SESSION_TTL => {
+                entry
+                    .session
+                    .close_external_cursor(self.service.event_bus());
+                false
+            }
+            _ => true,
+        });
     }
 
     /// Puts this connection in the table, or says why it cannot be. The gate is held across the
@@ -663,8 +658,11 @@ impl Daemon {
                 .map(|(id, _)| id.clone());
             match oldest {
                 Some(id) => {
-                    sessions.remove(&id);
-                    self.service.event_bus().remove_session(&id);
+                    if let Some(entry) = sessions.remove(&id) {
+                        entry
+                            .session
+                            .close_external_cursor(self.service.event_bus());
+                    }
                 }
                 None => return Err(format!("{MAX_SESSIONS} sessions are attached")),
             }
@@ -689,21 +687,15 @@ impl Daemon {
     /// Ends the session at once: its cursors go with it, so a later connection of the same ID
     /// starts a new session. Only the connection whose generation holds the entry may do this.
     pub(super) fn bye(&self, attached: &Attached) {
-        let removed = {
-            let mut sessions = lock(&self.sessions);
-            if sessions
-                .get(&attached.session_id)
-                .is_some_and(|entry| entry.connection == attached.connection)
-            {
-                sessions.remove(&attached.session_id).is_some()
-            } else {
-                false
-            }
-        };
-        if removed {
-            self.service
-                .event_bus()
-                .remove_session(&attached.session_id);
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&attached.session_id)
+            .is_some_and(|entry| entry.connection == attached.connection)
+        {
+            sessions.remove(&attached.session_id);
+            attached
+                .session
+                .close_external_cursor(self.service.event_bus());
         }
     }
 
