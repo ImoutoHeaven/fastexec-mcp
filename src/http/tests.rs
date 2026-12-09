@@ -1555,6 +1555,7 @@ async fn http2_authority_mints_transfer_url_without_host_header_and_blocks_useri
         extra_instructions: None,
         instructions_tool: InstructionsToolMode::Off,
         skills: None,
+        stateless: false,
         service,
         transfers: Arc::clone(&table),
         memory: BytePool::new(1 << 20),
@@ -1826,6 +1827,7 @@ async fn skills_http_response_lease_holds_daemon_memory_until_body_dropped() {
         extra_instructions: None,
         instructions_tool: InstructionsToolMode::Off,
         skills: Some(catalog),
+        stateless: false,
         service,
         transfers: table,
         memory: Arc::clone(&daemon_memory),
@@ -1881,5 +1883,475 @@ async fn skills_http_response_lease_holds_daemon_memory_until_body_dropped() {
     stopped.cancel();
     server_task.await.unwrap();
     let _ = h2_conn.await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn stateless_legacy_http_lifecycle_sse_progress_405_and_stale_session_isolation() {
+    let dir = std::env::temp_dir().join(format!(
+        "fastexec-http-stateless-{}",
+        crate::id::random_chars(12).unwrap()
+    ));
+    let skill_dir = dir.join("skills").join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+
+    let daemon_memory = BytePool::new(1 << 20);
+    let catalog = Arc::new(crate::skills::load(&dir.join("skills"), &daemon_memory).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let stopped = CancellationToken::new();
+    let token = "0123456789abcdef";
+    let tasks = crate::tasks::Tasks::new(crate::tasks::Limits::OFF).unwrap();
+    let service = Arc::new(crate::service::Service::new(tasks, true));
+    let launch = Arc::new(LaunchContext::new(
+        dir.clone(),
+        std::env::vars_os().collect(),
+    ));
+    let table = Arc::new(Transfers::new());
+    let server_task = tokio::spawn(serve(HttpServeArgs {
+        listener,
+        digests: vec![digest(token)],
+        tools: Tools::default(),
+        launch,
+        public_root: None,
+        extra_instructions: None,
+        instructions_tool: InstructionsToolMode::Off,
+        skills: Some(catalog),
+        stateless: true,
+        service,
+        transfers: table,
+        memory: daemon_memory,
+        control_memory: BytePool::new(256 * 1024),
+        stopped: stopped.clone(),
+    }));
+
+    let post_mcp = |extra_headers: &[(&str, &str)], body: serde_json::Value| {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, bound.to_string())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        builder
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap()
+    };
+
+    let (mut client, conn) = TestHttpSender::connect(bound, false).await;
+
+    // 1. Legacy 2025-11-25 initialize: 200 OK JSON, no Mcp-Session-Id, no 2026-07-28 extensions.
+    let init_res = client
+        .send(post_mcp(
+            &[],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "legacy-stateless", "version": "1.0" }
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(init_res.status(), StatusCode::OK);
+    assert!(
+        !init_res.headers().contains_key("mcp-session-id"),
+        "stateless initialize must not return Mcp-Session-Id"
+    );
+    assert!(
+        is_json_content_type(init_res.headers()),
+        "expected JSON response, got {:?}",
+        init_res.headers().get(header::CONTENT_TYPE)
+    );
+    let init_json: serde_json::Value =
+        serde_json::from_slice(&init_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+    assert!(
+        init_json["result"]["capabilities"]
+            .get("extensions")
+            .is_none(),
+        "legacy initialize must not advertise 2026-07-28 extensions: {init_json}"
+    );
+    assert!(
+        init_json["result"]["capabilities"]
+            .get("resources")
+            .is_none(),
+        "legacy initialize must not advertise resources: {init_json}"
+    );
+
+    // 2. notifications/initialized without Mcp-Session-Id returns 202 Accepted.
+    let inited_res = client
+        .send(post_mcp(
+            &[("mcp-protocol-version", "2025-11-25")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+        ))
+        .await;
+    assert_eq!(inited_res.status(), StatusCode::ACCEPTED);
+
+    // 3. tools/list succeeds without Mcp-Session-Id and returns JSON.
+    let list_res = client
+        .send(post_mcp(
+            &[("mcp-protocol-version", "2025-11-25")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        ))
+        .await;
+    assert_eq!(list_res.status(), StatusCode::OK);
+    assert!(is_json_content_type(list_res.headers()));
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let tools = list_json["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools.iter().any(|tool| tool["name"] == "exec"),
+        "{list_json}"
+    );
+
+    // 4. tools/call succeeds without Mcp-Session-Id and returns JSON.
+    let call_res = client
+        .send(post_mcp(
+            &[("mcp-protocol-version", "2025-11-25")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "exec",
+                    "arguments": {
+                        "action": "list"
+                    }
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(call_res.status(), StatusCode::OK);
+    assert!(is_json_content_type(call_res.headers()));
+    let call_json: serde_json::Value =
+        serde_json::from_slice(&call_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_ne!(
+        call_json["result"]["isError"],
+        serde_json::json!(true),
+        "{call_json}"
+    );
+    assert!(
+        call_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No tasks"),
+        "{call_json}"
+    );
+
+    // 5. GET /mcp and DELETE /mcp return 405 Method Not Allowed with Allow: POST.
+    for method in [Method::GET, Method::DELETE] {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri("/mcp")
+            .header(header::HOST, bound.to_string())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let res = client.send(req).await;
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(
+            res.headers()
+                .get(header::ALLOW)
+                .and_then(|value| value.to_str().ok()),
+            Some("POST"),
+            "{method}: {:?}",
+            res.headers()
+        );
+    }
+
+    // 6. Legacy 2025-11-25 events/list returns -32601; stale Mcp-Session-Id with 2025-11-25 or
+    //    absent MCP-Protocol-Version keeps legacy isolation on both events/list and skills/list.
+    let isolation_cases: &[(&str, &[(&str, &str)])] = &[
+        ("no-session-2025", &[("mcp-protocol-version", "2025-11-25")]),
+        (
+            "stale-session-2025",
+            &[
+                ("mcp-session-id", "stale-session-id"),
+                ("mcp-protocol-version", "2025-11-25"),
+            ],
+        ),
+        (
+            "stale-session-no-version",
+            &[("mcp-session-id", "stale-session-id")],
+        ),
+    ];
+    for (label, hdrs) in isolation_cases {
+        for (idx, method) in ["events/list", "skills/list"].iter().enumerate() {
+            let res = client
+                .send(post_mcp(
+                    hdrs,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 100 + idx,
+                        "method": method,
+                        "params": {}
+                    }),
+                ))
+                .await;
+            assert_eq!(res.status(), StatusCode::OK, "{label} {method}");
+            let json: serde_json::Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                json["error"]["code"],
+                serde_json::json!(-32601),
+                "{label} {method}: {json}"
+            );
+        }
+    }
+
+    drop(client);
+    stopped.cancel();
+    server_task.await.unwrap();
+    let _ = conn.await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn stateless_tools_call_upgrades_to_sse_on_progress_notification() {
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        ProgressNotification, ProgressNotificationParam, ServerNotification,
+    };
+    use tower_service::Service as _;
+
+    #[derive(Clone)]
+    struct ProgressToolHandler;
+
+    impl rmcp::ServerHandler for ProgressToolHandler {
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<CallToolResponse, rmcp::ErrorData> {
+            let token = context
+                .meta
+                .get_progress_token()
+                .expect("progressToken present");
+            context
+                .peer
+                .send_notification(ServerNotification::ProgressNotification(
+                    ProgressNotification::new(
+                        ProgressNotificationParam::new(token, 1.0).with_message("working"),
+                    ),
+                ))
+                .await
+                .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
+            Ok(CallToolResult::success(vec![ContentBlock::text("PROGRESS_DONE")]).into())
+        }
+    }
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.legacy_session_mode = false;
+    config.stateless_protocol_metadata_required = false;
+    config.json_response = true;
+    config.sse_retry = None;
+    let sessions = Arc::new(Sessions::new(SessionConfig::default(), 1));
+    let mut service = StreamableHttpService::new(|| Ok(ProgressToolHandler), sessions, config);
+
+    let req = Request::post("/mcp")
+        .header("host", "localhost")
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-11-25")
+        .body(Full::new(Bytes::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "demo",
+                    "arguments": {},
+                    "_meta": { "progressToken": "p1" }
+                }
+            })
+            .to_string(),
+        )))
+        .unwrap();
+    let res = service.call(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let content_type = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "expected SSE upgrade on progress notification, got {content_type:?}"
+    );
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(body.contains("notifications/progress"), "{body}");
+    assert!(body.contains("\"progressToken\":\"p1\""), "{body}");
+    assert!(body.contains("PROGRESS_DONE"), "{body}");
+}
+
+#[tokio::test]
+async fn stateless_40_plus_initializes_create_zero_sessions_and_earlier_caller_runs_tool() {
+    use tower_service::Service as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "fastexec-http-stateless-40-{}",
+        crate::id::random_chars(12).unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let tasks = crate::tasks::Tasks::new(crate::tasks::Limits::OFF).unwrap();
+    let service = Arc::new(crate::service::Service::new(tasks, true));
+    let launch = Arc::new(
+        LaunchContext::new(dir.clone(), std::env::vars_os().collect())
+            .with_memory(BytePool::new(1 << 20))
+            .with_control_memory(BytePool::new(256 * 1024)),
+    );
+    let principals: Arc<[Arc<Session>]> = vec![Session::new(
+        "t1".to_owned(),
+        "http-t1".to_owned(),
+        Arc::new(launch.for_session()),
+    )]
+    .into();
+    let tools = Tools::default();
+    let (instructions, tool_instructions) =
+        crate::config::compose_instructions(true, tools.codemode, None, InstructionsToolMode::Off);
+    let router = Arc::new(Server::build_router(
+        &launch,
+        tools,
+        tool_instructions.as_deref(),
+    ));
+    let factory = {
+        let service = Arc::clone(&service);
+        let launch = Arc::clone(&launch);
+        let principals = Arc::clone(&principals);
+        move || {
+            let backend = Backend::Local {
+                service: Arc::clone(&service),
+                session: Arc::new(OnceLock::new()),
+                launch: Arc::clone(&launch),
+                daemon: true,
+            };
+            let is_legacy = HTTP_REQ_LEGACY.try_with(|v| *v).unwrap_or(false);
+            let mut server = Server::with_shared(
+                backend,
+                Arc::clone(&router),
+                Arc::clone(&instructions),
+                tool_instructions.clone(),
+                None,
+                tools,
+            )
+            .with_legacy_session(is_legacy)
+            .with_stateless_http(true);
+            server.principals = Some(Arc::clone(&principals));
+            Ok(server)
+        }
+    };
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.legacy_session_mode = false;
+    config.stateless_protocol_metadata_required = false;
+    config.json_response = true;
+    config.sse_retry = None;
+    // Cap of 1 guarantees any accidental session creation fails immediately on the 2nd initialize.
+    let sessions = Arc::new(Sessions::new(SessionConfig::default(), 1));
+    let mut http_svc = StreamableHttpService::new(factory, Arc::clone(&sessions), config);
+
+    for caller in 1..=45u64 {
+        let mut req = Request::post("/mcp")
+            .header("host", "localhost")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": caller,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": { "name": format!("caller-{caller}"), "version": "1.0" }
+                    }
+                })
+                .to_string(),
+            )))
+            .unwrap();
+        req.extensions_mut().insert(Principal(0));
+        let res = HTTP_REQ_LEGACY
+            .scope(true, http_svc.call(req))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "caller {caller}");
+        assert!(
+            !res.headers().contains_key("mcp-session-id"),
+            "caller {caller} unexpectedly received Mcp-Session-Id"
+        );
+    }
+
+    assert!(
+        sessions.inner.sessions.read().await.is_empty(),
+        "stateless initialize must create zero retained Sessions entries"
+    );
+
+    // Earlier caller invokes a tool with no Mcp-Session-Id and succeeds.
+    let mut call_req = Request::post("/mcp")
+        .header("host", "localhost")
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-11-25")
+        .body(Full::new(Bytes::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "tools/call",
+                "params": {
+                    "name": "exec",
+                    "arguments": {
+                        "action": "list"
+                    }
+                }
+            })
+            .to_string(),
+        )))
+        .unwrap();
+    call_req.extensions_mut().insert(Principal(0));
+    let call_res = HTTP_REQ_LEGACY
+        .scope(true, http_svc.call(call_req))
+        .await
+        .unwrap();
+    assert_eq!(call_res.status(), StatusCode::OK);
+    let call_json: serde_json::Value =
+        serde_json::from_slice(&call_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_ne!(
+        call_json["result"]["isError"],
+        serde_json::json!(true),
+        "{call_json}"
+    );
+    assert!(
+        call_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No tasks"),
+        "{call_json}"
+    );
+    assert!(sessions.inner.sessions.read().await.is_empty());
+
     std::fs::remove_dir_all(dir).unwrap();
 }

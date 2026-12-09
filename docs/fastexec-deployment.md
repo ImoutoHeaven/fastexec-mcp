@@ -78,3 +78,9 @@ location /mac/ {
 Clients connect to `https://example.com/mac/mcp`.
 
 For Cloudflare, use a named tunnel. Quick Tunnels do not support server-sent events. See [Cloudflare's connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for plan limits.
+
+## Stateless HTTP mode
+
+Set `FASTEXEC_HTTP_STATELESS=true` (default `false`) when serving legacy (`<= 2025-11-25`) MCP clients over `--http` behind an OAuth gateway or reverse proxy that evicts or drops session bindings across restarts.
+
+In stateless mode, `POST /mcp` handles `initialize` without returning an `Mcp-Session-Id` header, `notifications/initialized` returns `202 Accepted`, and `GET` or `DELETE` on `/mcp` returns `405 Method Not Allowed`. Tool calls return JSON and upgrade to SSE when emitting progress notifications. All stateless callers sharing the same `FASTEXEC_HTTP_TOKEN` share one session for `scope: "session"` task lists and background notices; configure multiple bearer tokens if separate task views are needed.

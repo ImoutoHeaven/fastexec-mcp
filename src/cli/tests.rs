@@ -1038,6 +1038,7 @@ mod g15_http_daemon_wiring_tests {
                 extra_instructions: None,
                 instructions_tool: InstructionsToolMode::Off,
                 skills: None,
+                stateless: false,
             },
             crate::cli::daemon::spawn_http,
         );

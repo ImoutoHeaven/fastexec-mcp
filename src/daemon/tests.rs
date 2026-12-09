@@ -2371,6 +2371,7 @@ async fn g15_http_launch_handoff_bidirectional_stop_and_panic_propagation() {
                 extra_instructions: None,
                 instructions_tool: crate::config::InstructionsToolMode::Off,
                 skills: None,
+                stateless: false,
             },
             recording_spawner,
         );
@@ -2436,6 +2437,7 @@ async fn g15_http_launch_handoff_bidirectional_stop_and_panic_propagation() {
                 extra_instructions: None,
                 instructions_tool: crate::config::InstructionsToolMode::Off,
                 skills: None,
+                stateless: false,
             },
             panicking_spawner,
         );

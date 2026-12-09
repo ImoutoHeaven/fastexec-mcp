@@ -61,6 +61,8 @@ pub struct HttpServeArgs {
     pub instructions_tool: InstructionsToolMode,
     /// Optional read-only skills catalog loaded into `daemon.memory`.
     pub skills: Option<Arc<SkillCatalog>>,
+    /// When true, legacy (`< 2026-07-28`) HTTP requests run statelessly without `Mcp-Session-Id`.
+    pub stateless: bool,
     pub service: Arc<Service>,
     pub transfers: Arc<Transfers>,
     pub memory: Arc<BytePool>,
@@ -79,6 +81,7 @@ pub async fn serve(args: HttpServeArgs) {
         extra_instructions,
         instructions_tool,
         skills,
+        stateless,
         service,
         transfers: table,
         memory,
@@ -140,7 +143,8 @@ pub async fn serve(args: HttpServeArgs) {
                 tools,
             )
             .with_skills(skills.clone())
-            .with_legacy_session(is_legacy);
+            .with_legacy_session(is_legacy)
+            .with_stateless_http(stateless);
             server.principals = Some(Arc::clone(&principals));
             Ok(server)
         }
@@ -149,8 +153,8 @@ pub async fn serve(args: HttpServeArgs) {
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
     let mut config = StreamableHttpServerConfig::default();
-    // Legacy clients keep independent sessions; rmcp routes modern requests without one.
-    config.legacy_session_mode = true;
+    // Legacy clients keep independent sessions unless stateless mode is enabled; rmcp routes modern requests without one.
+    config.legacy_session_mode = !stateless;
     config.stateless_protocol_metadata_required = false;
     // Stateless responses return JSON unless the handler emits notifications first.
     config.json_response = true;
@@ -347,9 +351,6 @@ where
 }
 
 fn is_legacy_http_request(headers: &HeaderMap) -> bool {
-    if headers.contains_key("mcp-session-id") {
-        return false;
-    }
     match headers
         .get("mcp-protocol-version")
         .and_then(|value| value.to_str().ok())
