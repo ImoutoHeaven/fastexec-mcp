@@ -179,7 +179,7 @@ impl TextWorkspace {
 }
 
 pub(super) fn count_lines_streaming(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     shown_path: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<u64, FileError> {
@@ -193,12 +193,12 @@ pub(super) fn count_lines_streaming(
         if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Err(FileError::Cancelled("Cancelled while reading file.".into()));
         }
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| FileError::Io(format!("Cannot read {shown_path}: {error}.")))?;
-        if read == 0 {
-            break;
-        }
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FileError::Io(format!("Cannot read {shown_path}: {error}."))),
+        };
         let chunk = &buffer[..read];
         newlines += bytecount_lf(chunk);
         total_bytes += read as u64;
@@ -684,12 +684,14 @@ pub(super) fn read_whole_text(
 }
 
 /// Reads as much of `into` as the file gives, which is short only at the end.
-fn read_upto(file: &mut File, into: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn read_upto(file: &mut impl Read, into: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < into.len() {
-        match file.read(&mut into[filled..])? {
-            0 => break,
-            read => filled += read,
+        match file.read(&mut into[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
     Ok(filled)

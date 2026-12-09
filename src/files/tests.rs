@@ -3916,9 +3916,9 @@ async fn path_workspace_media_and_binary_errors_do_not_require_text_workspace() 
 }
 
 #[test]
-fn edit_readers_retry_interrupted_and_keep_other_errors() {
+fn file_readers_retry_interrupted_and_keep_other_errors() {
     struct Interrupted<'a> {
-        bytes: &'a [u8],
+        bytes: io::Cursor<&'a [u8]>,
         interrupt: bool,
     }
     impl Read for Interrupted<'_> {
@@ -3931,11 +3931,23 @@ fn edit_readers_retry_interrupted_and_keep_other_errors() {
             self.bytes.read(&mut buffer[..end])
         }
     }
+    impl Seek for Interrupted<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(pos)
+        }
+    }
     let original = "alpha\r\nbéta\n";
     let reader = || Interrupted {
-        bytes: original.as_bytes(),
+        bytes: io::Cursor::new(original.as_bytes()),
         interrupt: false,
     };
+    let mut prefix = [0; 64];
+    let len = read_upto(&mut reader(), &mut prefix).unwrap();
+    assert_eq!(&prefix[..len], original.as_bytes());
+    assert_eq!(
+        count_lines_streaming(&mut reader(), "lines", None).unwrap(),
+        2
+    );
     let pool = BytePool::new(TEXT_BLOCK + 64);
     let (content, lease) = read_edit_content(&mut reader(), &pool).unwrap();
     assert_eq!(content, original);
@@ -3952,6 +3964,10 @@ fn edit_readers_retry_interrupted_and_keep_other_errors() {
             Err(io::ErrorKind::UnexpectedEof.into())
         }
     }
+    assert_eq!(
+        read_upto(&mut Failed, &mut prefix).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
     assert_eq!(
         read_edit_content(&mut Failed, &pool).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
