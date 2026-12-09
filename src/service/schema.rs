@@ -456,14 +456,11 @@ pub(crate) fn validate(request: &Request, policy: ExecPolicy) -> Result<View, St
             "input exceeds 16 KiB; send it in smaller pieces or write it to a file.".into(),
         );
     }
-    let encoding = match request.encoding.as_deref() {
-        None => None,
-        Some(label) => Some(encoding_rs::Encoding::for_label(label.trim().as_bytes())
-            .filter(|encoding| encoding.is_ascii_compatible())
-            .ok_or_else(|| {
-            format!("Unknown or unsupported encoding {label:?}; use an ASCII-compatible WHATWG label such as \"utf-8\", \"big5\", or \"gbk\" (UTF-16 output is not supported).")
-        })?),
-    };
+    let encoding = request
+        .encoding
+        .as_deref()
+        .map(crate::term::detect::parse_ascii_compatible_encoding)
+        .transpose()?;
     if request.action == Action::Start
         && let Some(name) = request
             .return_when

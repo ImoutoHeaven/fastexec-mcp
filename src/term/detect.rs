@@ -37,7 +37,17 @@ impl ScanMeta {
     }
 }
 
-fn is_raw_c0(byte: u8) -> bool {
+pub(crate) fn parse_ascii_compatible_encoding(label: &str) -> Result<&'static Encoding, String> {
+    Encoding::for_label(label.trim().as_bytes())
+        .filter(|encoding| encoding.is_ascii_compatible())
+        .ok_or_else(|| {
+            format!(
+                "Unknown or unsupported encoding {label:?}; use an ASCII-compatible WHATWG label such as \"utf-8\", \"big5\", or \"gbk\" (UTF-16 is not supported)."
+            )
+        })
+}
+
+pub(crate) fn is_raw_c0(byte: u8) -> bool {
     matches!(
         byte,
         0x01..=0x08 | 0x0B | 0x0C | 0x0E..=0x1A | 0x1C..=0x1F | 0x7F
@@ -110,91 +120,129 @@ pub(crate) fn detect_candidate(
     buf: &mut [u8],
     cancel: Option<&CancellationToken>,
 ) -> std::io::Result<CandidateGuess> {
+    if sample_end <= sample_start || cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(CandidateGuess {
+            encoding: None,
+            sample_truncated: false,
+            saw_nul: false,
+            maybe_incomplete: false,
+        });
+    }
+    let mut file = std::fs::File::open(log_path)?;
+    detect_candidate_from_reader(
+        &mut file,
+        sample_start,
+        Some(sample_end),
+        initial_raw_c0,
+        closed,
+        buf,
+        cancel,
+    )
+}
+
+pub(crate) fn detect_candidate_from_reader(
+    reader: &mut (impl Read + Seek),
+    sample_start: u64,
+    sample_end: Option<u64>,
+    initial_raw_c0: bool,
+    closed: bool,
+    buf: &mut [u8],
+    cancel: Option<&CancellationToken>,
+) -> std::io::Result<CandidateGuess> {
     let empty = || CandidateGuess {
         encoding: None,
         sample_truncated: false,
         saw_nul: false,
         maybe_incomplete: false,
     };
-    if sample_end <= sample_start || cancel.is_some_and(CancellationToken::is_cancelled) {
+    if sample_end.is_some_and(|end| end <= sample_start)
+        || cancel.is_some_and(CancellationToken::is_cancelled)
+    {
         return Ok(empty());
     }
     let mut saw_raw_c0 = initial_raw_c0;
-    let mut sample = Vec::with_capacity(
-        usize::try_from(sample_end - sample_start)
+    let mut sample = Vec::with_capacity(sample_end.map_or(DETECT_SAMPLE_BYTES, |end| {
+        usize::try_from(end - sample_start)
             .unwrap_or(DETECT_SAMPLE_BYTES)
-            .min(DETECT_SAMPLE_BYTES),
-    );
+            .min(DETECT_SAMPLE_BYTES)
+    }));
     let mut sample_truncated = false;
     let mut saved_len = 0usize;
     let mut line_has_non_ascii = false;
     let mut line_overflowed = false;
 
-    {
-        let mut file = std::fs::File::open(log_path)?;
-        file.seek(SeekFrom::Start(sample_start))?;
-        let mut remaining = sample_end - sample_start;
-        'read: while remaining > 0 {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Ok(empty());
+    reader.seek(SeekFrom::Start(sample_start))?;
+    let mut remaining = sample_end.map(|end| end - sample_start);
+    'read: while remaining.is_none_or(|rem| rem > 0) {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(empty());
+        }
+        let want = remaining.map_or(buf.len(), |rem| rem.min(buf.len() as u64) as usize);
+        if want == 0 {
+            break;
+        }
+        let read = match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        for &byte in &buf[..read] {
+            if byte == 0x00 {
+                return Ok(CandidateGuess {
+                    encoding: None,
+                    sample_truncated: false,
+                    saw_nul: true,
+                    maybe_incomplete: false,
+                });
             }
-            let want = remaining.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..want])?;
-            for &byte in &buf[..want] {
-                if byte == 0x00 {
-                    return Ok(CandidateGuess {
-                        encoding: None,
-                        sample_truncated: false,
-                        saw_nul: true,
-                        maybe_incomplete: false,
-                    });
-                }
-                if is_raw_c0(byte) {
-                    saw_raw_c0 = true;
-                }
-                if byte == b'\n' {
-                    if line_has_non_ascii {
-                        if line_overflowed {
-                            if saved_len > 0 {
-                                sample.truncate(saved_len);
-                            }
-                            sample_truncated = true;
-                            break 'read;
-                        }
-                        saved_len = sample.len();
-                    } else {
-                        sample.truncate(saved_len);
-                    }
-                    line_has_non_ascii = false;
-                    line_overflowed = false;
-                } else {
-                    if byte >= 0x80 {
-                        line_has_non_ascii = true;
-                    }
-                    if !line_overflowed {
-                        if sample.len() == saved_len && saved_len > 0 {
-                            if sample.len() + 2 <= DETECT_SAMPLE_BYTES {
-                                sample.push(b'\n');
-                                sample.push(byte);
-                            } else {
-                                line_overflowed = true;
-                            }
-                        } else if sample.len() < DETECT_SAMPLE_BYTES {
-                            sample.push(byte);
-                        } else {
-                            line_overflowed = true;
-                        }
-                    }
-                    if line_overflowed && line_has_non_ascii {
+            if is_raw_c0(byte) {
+                saw_raw_c0 = true;
+            }
+            if byte == b'\n' {
+                if line_has_non_ascii {
+                    if line_overflowed {
                         if saved_len > 0 {
                             sample.truncate(saved_len);
                         }
                         sample_truncated = true;
                         break 'read;
                     }
+                    saved_len = sample.len();
+                } else {
+                    sample.truncate(saved_len);
+                }
+                line_has_non_ascii = false;
+                line_overflowed = false;
+            } else {
+                if byte >= 0x80 {
+                    line_has_non_ascii = true;
+                }
+                if !line_overflowed {
+                    if sample.len() == saved_len && saved_len > 0 {
+                        if sample.len() + 2 <= DETECT_SAMPLE_BYTES {
+                            sample.push(b'\n');
+                            sample.push(byte);
+                        } else {
+                            line_overflowed = true;
+                        }
+                    } else if sample.len() < DETECT_SAMPLE_BYTES {
+                        sample.push(byte);
+                    } else {
+                        line_overflowed = true;
+                    }
+                }
+                if line_overflowed && line_has_non_ascii {
+                    if saved_len > 0 {
+                        sample.truncate(saved_len);
+                    }
+                    sample_truncated = true;
+                    break 'read;
                 }
             }
-            remaining -= want as u64;
+        }
+        if let Some(rem) = remaining.as_mut() {
+            *rem -= read as u64;
         }
     }
     if !sample_truncated {
@@ -899,5 +947,108 @@ mod tests {
         target.written = bytes.len() as u64;
         assert!(!validator.validate(target, &mut buf).unwrap());
         assert_eq!(validator.from, 19);
+    }
+
+    #[test]
+    fn parse_ascii_compatible_encoding_accepts_trimmed_labels_and_rejects_unsupported() {
+        assert_eq!(
+            parse_ascii_compatible_encoding("utf-8").unwrap(),
+            encoding_rs::UTF_8
+        );
+        assert_eq!(
+            parse_ascii_compatible_encoding(" GBK ").unwrap(),
+            encoding_rs::GBK
+        );
+        assert_eq!(
+            parse_ascii_compatible_encoding("\tBig5\n").unwrap(),
+            encoding_rs::BIG5
+        );
+        assert_eq!(
+            parse_ascii_compatible_encoding("Shift_JIS").unwrap(),
+            encoding_rs::SHIFT_JIS
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "not-an-encoding",
+            "utf-16le",
+            "utf-16be",
+            "UTF-16",
+            "iso-2022-jp",
+        ] {
+            let err = parse_ascii_compatible_encoding(invalid)
+                .expect_err(&format!("expected rejection for {invalid:?}"));
+            assert!(err.contains("Unknown or unsupported encoding"), "{err}");
+            assert!(err.contains("(UTF-16 is not supported)."), "{err}");
+        }
+    }
+
+    #[test]
+    fn detect_candidate_from_reader_handles_eof_bounds_and_nul() {
+        let gbk_text = "中文编码检测测试内容，确保有足够的多字节字符供探测器高置信度识别。\n";
+        let (gbk_bytes, _, had_errors) = encoding_rs::GBK.encode(gbk_text);
+        assert!(!had_errors);
+
+        let mut buf = [0_u8; 64];
+
+        // sample_end: None reads through EOF and detects GBK.
+        let mut cursor = std::io::Cursor::new(gbk_bytes.as_ref());
+        let guess = detect_candidate_from_reader(&mut cursor, 0, None, false, true, &mut buf, None)
+            .unwrap();
+        assert_eq!(guess.encoding, Some(encoding_rs::GBK));
+        assert!(!guess.saw_nul);
+        assert!(!guess.sample_truncated);
+
+        // Bounded range stops before a trailing NUL byte and still detects GBK.
+        let mut with_prefix_and_nul = b"ascii prefix\n".to_vec();
+        let gbk_start = with_prefix_and_nul.len() as u64;
+        with_prefix_and_nul.extend_from_slice(&gbk_bytes);
+        let gbk_end = with_prefix_and_nul.len() as u64;
+        with_prefix_and_nul.push(0x00);
+        with_prefix_and_nul.extend_from_slice(b"after nul\n");
+
+        let mut cursor = std::io::Cursor::new(&with_prefix_and_nul);
+        let bounded = detect_candidate_from_reader(
+            &mut cursor,
+            gbk_start,
+            Some(gbk_end),
+            false,
+            true,
+            &mut buf,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bounded.encoding, Some(encoding_rs::GBK));
+        assert!(!bounded.saw_nul);
+
+        // Reading past the NUL byte triggers NUL bailout.
+        let nul_hit = detect_candidate_from_reader(
+            &mut cursor,
+            gbk_start,
+            Some(gbk_end + 1),
+            false,
+            true,
+            &mut buf,
+            None,
+        )
+        .unwrap();
+        assert_eq!(nul_hit.encoding, None);
+        assert!(nul_hit.saw_nul);
+
+        // Empty or inverted bounds return an empty guess without error.
+        let empty = detect_candidate_from_reader(
+            &mut cursor,
+            gbk_end,
+            Some(gbk_start),
+            false,
+            true,
+            &mut buf,
+            None,
+        )
+        .unwrap();
+        assert_eq!(empty.encoding, None);
+        assert!(!empty.saw_nul);
+        assert!(!empty.sample_truncated);
     }
 }
