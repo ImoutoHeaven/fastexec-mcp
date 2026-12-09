@@ -183,6 +183,10 @@ impl ScriptControl {
         lock(&self.ledger).session = Some(session);
     }
 
+    pub(crate) fn repl_session(&self) -> Option<ReplSessionReport> {
+        lock(&self.ledger).session.clone()
+    }
+
     pub(crate) fn report(
         &self,
         memory: &Arc<BytePool>,

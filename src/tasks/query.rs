@@ -1,6 +1,7 @@
 //! Task listing, session entry pruning, and background footer notice generation.
 
 use super::quota::lock;
+use super::script::{ReplSessionReport, ScriptControl};
 use super::session::{OutsideClaim, Session};
 use super::state::{Root, Snapshot, Task, copy_snapshot_text, mark_tree_ended, pids, set_held};
 use super::store::Tasks;
@@ -42,6 +43,7 @@ pub struct ListedTask {
     pub parent_task_id: Option<String>,
     /// Present on top-level `codemode` parents in default mode; `None` otherwise.
     pub children: Option<ChildSummary>,
+    pub(crate) repl_session: Option<ReplSessionReport>,
 }
 
 pub struct ListQuery<'a> {
@@ -169,6 +171,7 @@ impl Tasks {
                         snapshot,
                         parent_task_id: Some(pid.to_owned()),
                         children: None,
+                        repl_session: None,
                     });
                     Ok(())
                 };
@@ -303,6 +306,7 @@ impl Tasks {
                                 snapshot,
                                 parent_task_id: Some(parent_id),
                                 children: None,
+                                repl_session: None,
                             });
                         }
                         Candidate::Parent { task, .. } => {
@@ -336,6 +340,7 @@ impl Tasks {
                                 snapshot,
                                 parent_task_id: None,
                                 children,
+                                repl_session: None,
                             });
                         }
                     }
@@ -359,6 +364,9 @@ impl Tasks {
         };
         for item in &mut result.items {
             populate_held(&item.task, &mut item.snapshot)?;
+            if item.snapshot.state != "running" {
+                item.repl_session = item.task.script().and_then(ScriptControl::repl_session);
+            }
             if let Some(children) = &mut item.children {
                 for (child, snapshot) in &mut children.active_tasks {
                     populate_held(child, snapshot)?;
