@@ -865,6 +865,7 @@ impl Task {
         let capture_error = copy_snapshot_text(&out.capture_error, reserve)?;
         let input_warning = copy_snapshot_text(&lock(&self.input_warning), reserve)?;
         let input_error = copy_snapshot_text(&lock(&self.input_error), reserve)?;
+        snapshot.output_open &= !out.closed;
         snapshot.lines = out.lines;
         snapshot.dropped = out.dropped;
         snapshot.evicted = out.evicted;

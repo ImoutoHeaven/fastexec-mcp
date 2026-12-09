@@ -839,7 +839,7 @@ impl Service {
             .0
             .map_err(|error| window_read_error(error, launch, &task))?;
         metadata.refresh(&task, launch, action)?;
-        let script = script_report(&self.tasks, &task, launch, action)?;
+        let script = script_report(&self.tasks, &task, &metadata.value, launch, action)?;
         let (_, unseen, had_new_text, (workspace, permit, read), budget) = pending;
         view.max_bytes = budget;
         Ok(PreparedExec::Window(Box::new(PreparedWindow {

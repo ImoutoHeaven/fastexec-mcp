@@ -331,6 +331,7 @@ pub(crate) struct ScriptReport {
 pub(crate) fn script_report(
     tasks: &Tasks,
     task: &Task,
+    snapshot: &Snapshot,
     launch: &LaunchContext,
     action: Action,
 ) -> Result<Option<ScriptReport>, ServiceError> {
@@ -381,7 +382,11 @@ pub(crate) fn script_report(
         cancelled_calls: cancelled,
         started_tasks,
         running,
-        session,
+        session: if snapshot.state == "running" {
+            None
+        } else {
+            session
+        },
         _lease: lease,
     }))
 }

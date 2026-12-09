@@ -2539,6 +2539,7 @@ mod script_tests {
         let member_ptr = snapshot.leftovers[0].name.as_ptr();
         let kill_ptr = snapshot.kill_error.as_ref().unwrap().as_ptr();
         let old_lines = snapshot.lines;
+        snapshot.output_open = true;
         let diagnostic = |text: &str| {
             let mut value = String::with_capacity(64);
             value.push_str(text);
@@ -2546,6 +2547,7 @@ mod script_tests {
         };
         {
             let mut out = lock(&task.out);
+            out.closed = true;
             out.lines = 9;
             out.dropped = 2;
             out.log_error = Some(diagnostic("new log note"));
@@ -2570,6 +2572,7 @@ mod script_tests {
             if limit < required {
                 assert!(refreshed.is_err());
                 assert_eq!(snapshot.lines, old_lines);
+                assert!(snapshot.output_open);
                 assert!(snapshot.log_error.is_none());
                 assert!(snapshot.capture_error.is_none());
                 assert!(snapshot.input_warning.is_none());
@@ -2578,6 +2581,7 @@ mod script_tests {
             } else {
                 refreshed.unwrap();
                 assert_eq!((snapshot.lines, snapshot.dropped), (9, 2));
+                assert!(!snapshot.output_open);
                 assert_eq!(snapshot.log_error.as_deref(), Some("new log note"));
                 assert_eq!(snapshot.capture_error.as_deref(), Some("new capture note"));
                 assert_eq!(snapshot.input_warning.as_deref(), Some("new input warning"));

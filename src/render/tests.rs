@@ -1128,8 +1128,19 @@ async fn script_report_uses_control_only_for_kill_and_keeps_one_snapshot() {
         .unwrap();
     let handle = format!("{}.abcd", task.id);
     task.script().unwrap().record_started(handle.clone());
+    let snapshot = task.snapshot();
+    let mut running = snapshot.clone();
+    running.state = "running";
+    let committed = crate::tasks::script::ReplSessionReport::Committed("session12345".into());
+    task.script().unwrap().set_repl_session(committed.clone());
+    let early = script_report(&tasks, &task, &running, &session.launch, Action::Kill)
+        .unwrap()
+        .unwrap();
+    assert!(early.session.is_none());
+    assert_eq!(early.started_tasks[0].task_id, handle);
+    drop(early);
     for action in [Action::Start, Action::Poll] {
-        let error = script_report(&tasks, &task, &session.launch, action)
+        let error = script_report(&tasks, &task, &snapshot, &session.launch, action)
             .err()
             .unwrap();
         assert!(matches!(
@@ -1138,9 +1149,10 @@ async fn script_report_uses_control_only_for_kill_and_keeps_one_snapshot() {
         ));
         assert_eq!(control.used(), 0);
     }
-    let report = script_report(&tasks, &task, &session.launch, Action::Kill)
+    let report = script_report(&tasks, &task, &snapshot, &session.launch, Action::Kill)
         .unwrap()
         .unwrap();
+    assert_eq!(report.session, Some(committed));
     assert_eq!(report.started_tasks[0].task_id, handle);
     assert_eq!(report.started_tasks[0].state, "exited");
     assert!(report.running.is_empty());
