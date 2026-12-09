@@ -1110,31 +1110,20 @@ pub async fn connect_or_start(
             ));
         }
     }
-    // Everything that touches the cache and starts a process runs on a blocking worker, so the
-    // async side holds no state while it does. A worker that outlives the deadline is abandoned:
-    // the loop below still ends at the deadline.
     let root = paths.root.clone();
+    let build = identity.build.clone();
+    let exe = startup_work(deadline, "cached image preparation", move || {
+        cached_exe(&root, &build, deadline)
+            .map_err(|error| format!("cannot use the cached image: {error}"))
+    })
+    .await?;
     let namespace = identity.namespace.clone();
     let build = identity.build.clone();
     let extra = extra_args.to_vec();
-    let start = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let exe = cached_exe(&root, &build, deadline)
-            .map_err(|error| format!("cannot use the cached image: {error}"))?;
-        // A daemon started after the deadline would be one nobody waits for.
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "the daemon for namespace {namespace} was not started in time"
-            ));
-        }
+    startup_work(deadline, "daemon process creation", move || {
         spawn_daemon(&exe, &namespace, &build, &extra)
-    });
-    match tokio::time::timeout_at(deadline.into(), start).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(message))) => return Err(message),
-        Ok(Err(error)) => return Err(format!("the daemon start did not run: {error}")),
-        // Abandoned: the connect loop below ends at the deadline.
-        Err(_) => {}
-    }
+    })
+    .await?;
     loop {
         match connect_until(&paths.endpoint, deadline).await {
             Ok(client) => return Ok((client, Some(startup))),
@@ -1155,6 +1144,30 @@ pub async fn connect_or_start(
             ));
         }
         tokio::time::sleep(POLL).await;
+    }
+}
+
+// Running blocking work may continue after this wait times out.
+async fn startup_work<T: Send + 'static>(
+    deadline: Instant,
+    operation: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let worker = tokio::task::spawn_blocking(move || {
+        // A queued process start must still have time when its worker runs.
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the daemon start timed out waiting for {operation}"
+            ));
+        }
+        work()
+    });
+    match tokio::time::timeout_at(deadline.into(), worker).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(format!("cannot complete {operation}: {error}")),
+        Err(_) => Err(format!(
+            "the daemon start timed out waiting for {operation}"
+        )),
     }
 }
 
@@ -1439,6 +1452,121 @@ mod tests {
             env.push(("FASTEXEC_NAMESPACE".into(), namespace.into()));
         }
         LaunchContext::new(std::env::temp_dir(), env)
+    }
+
+    #[test]
+    fn cache_work_timeout_does_not_become_a_readiness_timeout() {
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TempRoot(std::env::temp_dir().join(format!(
+            "fastexec-startup-phase-{}",
+            crate::id::random_chars(12).unwrap()
+        )));
+        create_private_new(&root.0).unwrap();
+        let build = build_id().unwrap();
+        let identity = Identity {
+            namespace: namespace_of(&build, root.0.as_os_str().as_encoded_bytes()),
+            build,
+        };
+        #[cfg(unix)]
+        let paths = unix_paths(&root.0, &identity.namespace, &short_endpoint_dir()).unwrap();
+        #[cfg(windows)]
+        let paths = {
+            let ns = root.0.join("ns").join(&identity.namespace);
+            create_private(&ns).unwrap();
+            Paths {
+                root: root.0.clone(),
+                ns,
+                endpoint: endpoint(&identity.namespace).unwrap(),
+            }
+        };
+        let bin = root.0.join("bin");
+        prepare_cache_dir(&bin).unwrap();
+        let cache_lock = Lock::try_lock(&bin.join(CACHE_LOCK)).unwrap().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (error, startup_released) = runtime.block_on(async {
+            let error = connect_or_start(
+                &identity,
+                &paths,
+                Instant::now() + Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .err()
+            .expect("the held cache lock must prevent this start");
+            let released = Lock::try_lock(&paths.ns.join(STARTUP_LOCK))
+                .unwrap()
+                .is_some();
+            (error, released)
+        });
+        // Keep the cache locked until every abandoned worker has finished.
+        drop(runtime);
+        let cache_entries = std::fs::read_dir(&bin).unwrap().count();
+        drop(cache_lock);
+        assert!(
+            error.contains("cached image") || error.contains("image cache"),
+            "{error}"
+        );
+        assert!(!error.contains("did not answer"), "{error}");
+        assert!(startup_released, "the failed start kept its startup lock");
+        assert_eq!(cache_entries, 1, "only cache.lock should exist");
+    }
+
+    #[test]
+    fn queued_startup_work_keeps_its_deadline_and_skips_expired_work() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (entered, ready) = tokio::sync::oneshot::channel();
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = entered.send(());
+                    let _ = held.recv();
+                });
+                ready.await.unwrap();
+                let (invoked, invocation) = tokio::sync::oneshot::channel();
+                let polled = {
+                    let stage = startup_work(
+                        Instant::now() - Duration::from_secs(1),
+                        "daemon process creation",
+                        move || {
+                            let _ = invoked.send(());
+                            Ok(())
+                        },
+                    );
+                    tokio::pin!(stage);
+                    std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(std::future::Future::poll(stage.as_mut(), cx))
+                    })
+                    .await
+                };
+                drop(release);
+                let invocation = invocation.await;
+                blocker.await.unwrap();
+                let std::task::Poll::Ready(Err(error)) = polled else {
+                    panic!("an expired startup stage received a fresh wait: {polled:?}");
+                };
+                assert!(error.contains("daemon process creation"), "{error}");
+                assert!(
+                    invocation.is_err(),
+                    "the queued operation ran after its deadline"
+                );
+            })
+            .await
+            .expect("queued startup coordination must finish");
+        });
     }
 
     #[test]
