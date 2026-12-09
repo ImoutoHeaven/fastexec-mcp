@@ -292,7 +292,7 @@ where
     match *request.method() {
         Method::GET => transfer_get(version, request.headers(), admitted, memory, permit).await,
         Method::HEAD => transfer_head(version, admitted, &memory).await,
-        Method::PUT => transfer_put(request, admitted, memory, stopped).await,
+        Method::PUT => transfer_put(request, admitted, memory, stopped, permit).await,
         _ => transfer_empty(
             version,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -432,6 +432,7 @@ async fn transfer_put<B>(
     admitted: Admitted,
     memory: Arc<BytePool>,
     stopped: CancellationToken,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Reply
 where
     B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
@@ -452,6 +453,7 @@ where
     // Only an actual writer is detached: a disconnect must not drop a write before its accepted
     // bytes are flushed, or release the lock while that flush is still in flight.
     let task = tokio::spawn(async move {
+        let _permit = permit;
         write_upload(version, admitted, target, offset, body, stopped).await
     });
     match task.await {
@@ -999,24 +1001,69 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    struct StalledUpload {
+        first: Option<Bytes>,
+        waiting: CancellationToken,
+    }
+
+    impl hyper::body::Body for StalledUpload {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+            if let Some(bytes) = self.first.take() {
+                return Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))));
+            }
+            self.waiting.cancel();
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_upload_keeps_its_transfer_slot_until_the_writer_finishes() {
+        let path = std::env::temp_dir().join(format!(
+            "fastexec-upload-slot-{}",
+            crate::id::random_chars(12).unwrap()
+        ));
+        let table = Arc::new(Transfers::new());
+        let id = table.create(path.clone()).unwrap();
+        let waiting = CancellationToken::new();
+        let stopped = CancellationToken::new();
+        let request = Request::put(format!("/t/{id}"))
+            .body(StalledUpload {
+                first: Some(Bytes::from_static(b"accepted")),
+                waiting: waiting.clone(),
+            })
+            .unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&slots).try_acquire_owned().unwrap();
+        let mut handler = Box::pin(serve_transfer(
+            request,
+            table,
+            BytePool::new(1 << 20),
+            stopped.clone(),
+            Some(permit),
+        ));
+        tokio::select! {
+            _ = waiting.cancelled() => {}
+            _ = &mut handler => panic!("the upload should still be waiting for its next frame"),
+        }
+        drop(handler);
+        assert_eq!(slots.available_permits(), 0);
+        stopped.cancel();
+        let _released = tokio::time::timeout(Duration::from_secs(5), slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"accepted");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn idle_upload_flushes_accepted_prefix_and_releases_turn() {
-        use hyper::body::Frame;
-        struct Stalled(Option<Bytes>);
-        impl hyper::body::Body for Stalled {
-            type Data = Bytes;
-            type Error = Infallible;
-            fn poll_frame(
-                mut self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-            ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-                match self.0.take() {
-                    Some(bytes) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-                    None => Poll::Pending,
-                }
-            }
-        }
-
         let directory = std::env::temp_dir().join(format!(
             "fastexec-transfer-idle-{}",
             crate::id::random_chars(12).unwrap()
@@ -1027,7 +1074,10 @@ mod tests {
         let id = table.create(path.clone()).unwrap();
         let admitted = table.admit(&id).unwrap();
         let target = prepare_upload(&admitted, 0, &memory).await.unwrap();
-        let input = Stalled(Some(Bytes::from_static(b"accepted")));
+        let input = StalledUpload {
+            first: Some(Bytes::from_static(b"accepted")),
+            waiting: CancellationToken::new(),
+        };
         let response = write_upload(
             Version::HTTP_11,
             admitted,
