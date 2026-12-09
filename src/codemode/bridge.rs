@@ -286,17 +286,8 @@ pub(super) fn attach_media(
                 let (mut file, meta) = files::path::open_regular(&resolved)
                     .map_err(|err| AttachError::Type(format!("Cannot read {shown}: {err}.")))?;
                 let mut prefix = [0u8; media::SNIFF];
-                let mut sniffed = 0;
-                while sniffed < prefix.len() {
-                    match std::io::Read::read(&mut file, &mut prefix[sniffed..]) {
-                        Ok(0) => break,
-                        Ok(n) => sniffed += n,
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(err) => {
-                            return Err(AttachError::Type(format!("Cannot read {shown}: {err}.")));
-                        }
-                    }
-                }
+                let sniffed = files::read::read_upto(&mut file, &mut prefix)
+                    .map_err(|err| AttachError::Type(format!("Cannot read {shown}: {err}.")))?;
                 let Some(det) = media::detect_path(&prefix[..sniffed], Some(&resolved)) else {
                     return Err(AttachError::Type(format!(
                         "Cannot attach {shown}: file is not a supported image, audio, PDF, or video format."

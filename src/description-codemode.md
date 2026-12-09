@@ -32,10 +32,11 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   returns {action, totalCount, tasks} with treeEnded/treeUnconfirmed and Python
   replSessionId/replSessionRolledBack when set, folds children under parents, and supports
   parentTaskId. It marks only this script's tasks.
-- Text read returns path, text, line counts and truncation fields. Omit offset/limit for a strict UTF-8
-  whole-file read up to 4 MiB, or set either for a slice up to 4 MiB. Oversized whole-file reads fail
-  with LIMIT and non-UTF-8 with IO. Media read returns a descriptor (kind, path, mimeType, bytes,
-  attachable, optional note/sourceBytes). attach(value) takes a path, attachable descriptor,
+- Text read returns path, text, line counts and truncation fields. Omit offset/limit for a strict
+  whole-file read up to 4 MiB, or set either for a slice up to 4 MiB (UTF-8 default, no auto-decode;
+  optional ASCII-compatible WHATWG encoding, e.g. "gbk", "big5"). Oversized whole-file reads fail
+  with LIMIT and invalid bytes with IO. Media read returns a descriptor (kind, path, mimeType,
+  bytes, attachable, optional note/sourceBytes). attach(value) takes a path, attachable descriptor,
   current-turn nested attachment handle, MCP image/audio/resource(blob) or base64 data URL. Outer
   responses contain text and media blocks with 1-based attachment indices. Use inputless poll for
   overflow. Reattach with the bare taskId and deduplicate by index if delivery is uncertain.

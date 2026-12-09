@@ -19,7 +19,11 @@ const TARGET_DAG_ALLOWLIST: &[(&str, &[&str])] = &[
     ("term", &["lease"]),
     ("platform", &["id", "lease", "transport", "env"]),
     // S1c files and configuration (#8..#10, {transfer, config} 2x2 diagonal block)
-    ("files", &["lease", "transport", "env", "media", "platform"]),
+    // `files` reuses `term`'s encoding detection/validation helpers (`term::detect`, `term::output`).
+    (
+        "files",
+        &["lease", "transport", "env", "media", "term", "platform"],
+    ),
     ("transfer", &["id", "lease", "env", "files"]),
     ("config", &["env", "files"]),
     // S2 events, tasks, and wait (#11..#13)

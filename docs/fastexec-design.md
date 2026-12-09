@@ -176,7 +176,7 @@ execution, naming `exec` actions in lowercase.
 | --- | --- | --- |
 | `exec` | `action` plus action-specific fields | Runs bash commands as tasks. |
 | `codemode` | `code`, `language`, `sessionId`, `cwd`, `waitMs`, `returnWhen`, `killAfterMs`, `truncate`, `maxBytes` | Runs JavaScript (default) or a stateful Python turn when `FASTEXEC_CODEMODE=true`. |
-| `read` | `path`, `offset`, `limit` | Reads a text file, or attaches an image, audio, PDF, or video file. |
+| `read` | `path`, `offset`, `limit`, `encoding` | Reads a text file, or attaches an image, audio, PDF, or video file. |
 | `write` | `path`, `content` | Saves a complete replacement of a regular file. |
 | `edit` | `path`, `edits` | Applies exact text replacements to a UTF-8 file. |
 | `transfer` | `path` | Publishes one regular file at a `/t/<id>` URL when `FASTEXEC_TRANSFER=true`, returning the capability URL, path, and current byte size. |
@@ -488,12 +488,13 @@ truncated, logPath, ...}` (defaulting to `truncate: "head"`, or `"tail"` for
 `transcript`, and `maxBytes: 4194304`, keeping NUL bytes in clean output and
 waiting with no `waitMs` ceiling unless `waitMs`, `returnWhen`, or
 input/resize/keys supplies one); text `read` uses `strict_whole_file: true`
-when both `offset` and `limit` are omitted (returning the whole UTF-8 file up
-to `4` MiB or rejecting with `ToolError` when larger or non-UTF-8), and with
-`offset` or `limit` reads a slice up to `4` MiB (no line cap, marking invalid
-UTF-8 with `lossy: true`), always returning `{kind: "text", path, text,
-startLine, endLine, shownLines, totalLines, truncated, nextOffset?,
-lineTooLong?, lossy?}`; media `read` (image, audio, PDF, video) uses
+when both `offset` and `limit` are omitted (returning the whole file up to `4`
+MiB decoded as UTF-8 or the explicit `encoding`, rejecting with `ToolError`
+when larger or malformed), and with `offset` or `limit` reads a slice up to `4`
+MiB (no line cap, marking invalid bytes with `lossy: true`), with
+`auto_decode: false` (explicit `encoding` only; no automatic fallback) and
+always returning `{kind: "text", path, text, startLine, endLine, shownLines,
+totalLines, truncated, nextOffset?, lineTooLong?, lossy?}`; media `read` (image, audio, PDF, video) uses
 `MediaReadMode::DescriptorOnly`, returning `{kind, path, mimeType, bytes,
 attachable: true}` or `{kind, path, mimeType, sourceBytes?, attachable: false,
 note}` without sending base64 into QuickJS (`attach()` throws `TypeError` with
@@ -607,35 +608,46 @@ re-reads retained output and attachments from index `1` for deduplication by
 #### `read`
 
 Direct calls show up to `2000` lines and `50` KiB of a text file
-(nested `codemode` calls without `offset` or `limit` return the whole UTF-8
-file up to `4` MiB or reject with `ToolError` when larger or non-UTF-8, and
-with `offset` or `limit` read up to `4` MiB without a line cap). `offset` is a
+(nested `codemode` calls without `offset` or `limit` return the whole file up
+to `4` MiB decoded as UTF-8 or the explicit `encoding`, rejecting with
+`ToolError` when larger or malformed, and with `offset` or `limit` read up to
+`4` MiB without a line cap). `offset` is a
   non-zero integer (`1`-indexed from the start when positive, or counting from
   the end when negative with `-1` naming the last line; `0` is rejected). If the file
   changes the starting line of a negative offset during the scan, the reader
   retries once and reports an error if the starting line changes again. The
-  `limit` (`>= 1`) bounds the number of lines. Directories report `Cannot read <path>: it is a directory; list it with exec.` Line counts
+  `limit` (`>= 1`) bounds the number of lines. Optional `encoding` accepts any
+  ASCII-compatible WHATWG label (such as `"utf-8"`, `"gbk"`, `"big5"`,
+  `"shift_jis"`); non-ASCII-compatible labels such as UTF-16 are rejected before
+  I/O. Directories report `Cannot read <path>: it is a directory; list it with exec.` Line counts
   follow real `\n` / `\r\n` lines (`""` has `totalLines: 0`, `"a\n"` and `"a"`
   have `totalLines: 1`, and `offset: 1` on an empty file returns `""` with
   `startLine: 1`, `endLine: null`, `shownLines: 0`, `truncated: false`), preserving original line
-  terminators in the returned slice and emitting truncation or lossy notices
-  without leading blank lines when the body is empty. Recognized media files
+  terminators in the returned slice and emitting truncation, auto-decode, or
+  lossy notices without leading blank lines when the body is empty. Recognized media files
   (PDF, PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC/HEIF, WAV, FLAC, AIFF, Ogg
   Vorbis/Opus/FLAC/Speex, MP3, ADTS AAC, M4A, MP4, QuickTime MOV, 3GP, WebM, and
   AVI, classified from bounded `8` KiB container/brand headers) attach directly
   up to `FASTEXEC_MAX_MEDIA_BYTES` (`100` MiB default, `1` MiB to `360` MiB),
   returning verbatim bytes by default (`FASTEXEC_IMAGE_COMPRESS=false`) or
-  scaling compressible images when `FASTEXEC_IMAGE_COMPRESS=true`. Files over
-  `FASTEXEC_MAX_MEDIA_BYTES` or rejected during opt-in compression return a text
-  notice on direct calls (and `{ kind, path, mimeType, sourceBytes?, attachable:
-  false, note }` on nested `codemode` calls), while genuine I/O failures return
-  `isError: true` (or `ToolError` in `codemode`). Media reads ignore valid
-  `offset` and `limit` values. A non-regular file, and one
+  scaling compressible images when `FASTEXEC_IMAGE_COMPRESS=true`. Direct calls return a text notice if the file
+  exceeds the size limit or compression rejects it. Nested reads check the
+  source size and return a descriptor with `attachable: false` and a note for
+  oversized files. For an in-limit descriptor, `attach()` runs compression
+  when enabled and reports any compression rejection. I/O errors return
+  `isError: true` on direct calls or raise a `ToolError` on nested reads. Media reads ignore valid
+  `offset`, `limit`, and `encoding` values after validation. A non-regular file, and one
   that is not a recognized media format and has a NUL byte in its first `8` KiB, are
   refused (binary files suggest `exec`, and also `transfer` when
-  `FASTEXEC_TRANSFER=true` for that session). Slices report invalid UTF-8 with
-  replacements and a note. A nested whole-file read requires valid UTF-8
-   throughout.
+  `FASTEXEC_TRANSFER=true` for that session). Direct calls (`ReadPolicy::AGENT`,
+  `auto_decode: true`) decode as UTF-8 by default and, when `encoding` is
+  omitted and invalid UTF-8 appears in the shown slice, auto-detect a legacy
+  encoding (`chardetng`) on the slice and re-decode with a notice when
+  confidence is high and error-free; otherwise invalid bytes become U+FFFD with
+  a note naming the encoding. Nested `codemode` calls (`ReadPolicy::PROGRAM`,
+  `auto_decode: false`) never auto-detect: they decode strictly as UTF-8 unless
+  `encoding` is passed explicitly, rejecting malformed bytes on whole-file reads
+  and setting `lossy: true` on sliced reads.
 
 #### `write`
 
@@ -1131,14 +1143,16 @@ The display String uses its actual capacity; freshly constructed JSON copies are
 bounded by their encoded length. This owner covers successful replies and errors
 until the application passes the result onward.
 
-File text readers then extend the fixed read workspace to 512 KiB and reserve
-16 times the largest retained text span requested so far.
-The slice decoder reads explicit 8 KiB blocks; the fixed allowance covers its
-decoded text and replacement-position vectors, including old allocations during
-growth. Whole-file reads use the same allowance for their fixed read chunk. Each
-retained line, accumulated window, or whole-file buffer grows only after
-non-blocking admission. The workspace follows the blocking worker into its
-Outcome and tracked result, with payload fields dropped before the lease.
+File text reads have a 512 KiB fixed workspace, including the path owner's
+sniff allowance. It covers the 8 KiB slice reader, 4 KiB decoder output,
+8 KiB detection reader, 32 KiB detection sample, and 64 KiB whole-file chunk.
+Before growing a line, window, or whole-file buffer, the reader charges 16
+times the retained span on top of the fixed workspace. A candidate encoding
+scan also charges the first window's text at the same rate while it remains
+available for fallback. The result retains the largest admitted charge until
+its payload is dropped. An oversized whole-file read with an explicit non-UTF-8 encoding
+discards its decoded text and keeps only the fixed workspace while it checks
+the remaining bytes for decoding errors.
 File workers also return derived metadata and errors with their input owner,
 including after their waiter is cancelled, and move it into the final result.
 Transfer inspection likewise captures the input and owner together before the
@@ -2002,8 +2016,10 @@ reserve their owned copies before cloning and keep that budget until release.
   truncated, heartbeatMs }`), followed by `notifications/events/event` (`{
   eventId, name, timestamp, data, cursor }`), idle
   `notifications/events/heartbeat` (`{ cursor }`), or
-  `notifications/events/terminated` when the stream ends due to lag, bus
-  shutdown, or per-stream memory backpressure.
+  `notifications/events/terminated` on bus shutdown or per-stream memory
+  backpressure. A subscriber that falls behind the event bus receives a fresh
+  `active` notice with `truncated: true` and the current cursor, then continues
+  receiving new events.
 - Error codes: `InvalidParams` maps to `-32602`, `NotFound` to `-32023`,
   `Forbidden` to `-32024`, and `ResourceExhausted` to `-32025` (carrying `{
   limit, max }` in `error.data`).
@@ -2011,7 +2027,7 @@ reserve their owned copies before cloning and keep that budget until release.
 ### Stream quotas and IPC backpressure isolation (`src/daemon/events.rs`, `src/endpoint.rs`)
 
 Active streams are bounded by `MAX_EVENT_STREAMS = 64` per server or daemon
-(`limit: "global_event_streams"`) and `MAX_EVENT_STREAMS_PER_CONN = 16` per
+(`limit: "active_event_streams"`) and `MAX_EVENT_STREAMS_PER_CONN = 16` per
 daemon IPC connection (`limit: "connection_event_streams"`). Exceeding either
 cap rejects the subscription with JSON-RPC `-32025`. Stream metadata uses the
 main byte pool for the life of the subscription. If it does not fit, the control
@@ -2026,7 +2042,7 @@ stream and queues `EventWireFrame::Terminated` (`code: -32025`) using the
 control reserve without calling connection-level `closing.cancel()`, keeping
 sibling tool calls and other event streams on the shared IPC connection alive.
 
-On the endpoint side, receiving a stream overload or broadcast-lag termination
+An endpoint whose per-stream queue fills, or which receives a stream overload,
 delivers `notifications/events/terminated` (`-32025`) to that stream and exits
 cleanly without entering a zero-backoff reconnect loop. `events/list`,
 `events/poll`, and `events/stream` reconnect at most once when an idle IPC

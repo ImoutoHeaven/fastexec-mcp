@@ -202,10 +202,14 @@ pub(super) fn background<'a>(
         .map_err(|_| PreparedSnapshot::overload(launch, task))?;
     let external_room =
         FOOTER_LIMIT.saturating_sub(value.as_ref().map_or(0, |(line, _)| line.len() + 1));
+    let mut workspace = workspace.into_inner();
+    let task_bytes = workspace.bytes();
     let external_cursor = if let Some((ext_line, seq)) = service
         .event_bus()
-        .peek_external_background_summary(&ctx.session.id, external_room)
-    {
+        .peek_external_background_summary(&ctx.session.id, external_room, |bytes| {
+            let target = task_bytes.saturating_add(metadata_workspace_bytes(bytes));
+            resize_metadata_workspace(&mut workspace, target, launch, action).is_ok()
+        }) {
         match &mut value {
             Some((line, _)) => {
                 line.push('\n');
@@ -221,7 +225,7 @@ pub(super) fn background<'a>(
         value,
         external_cursor,
         event_bus: Some(Arc::clone(service.event_bus())),
-        _workspace: workspace.into_inner(),
+        _workspace: workspace,
         claim,
     })
 }
