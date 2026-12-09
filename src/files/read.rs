@@ -429,41 +429,6 @@ impl TextScanCtx<'_> {
         )
     }
 
-    fn detect_range(
-        &mut self,
-        start: u64,
-        end: u64,
-        buf: &mut [u8],
-    ) -> Result<Option<CandidateGuess>, FileError> {
-        let guess = match detect_candidate_from_reader(
-            &mut *self.file,
-            start,
-            Some(end),
-            false,
-            true,
-            buf,
-            self.cancel,
-        ) {
-            Ok(guess) => guess,
-            Err(_) => {
-                if self
-                    .cancel
-                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-                {
-                    return Err(FileError::Cancelled("Cancelled while reading file.".into()));
-                }
-                return Ok(None);
-            }
-        };
-        if self
-            .cancel
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-        {
-            return Err(FileError::Cancelled("Cancelled while reading file.".into()));
-        }
-        Ok(Some(guess))
-    }
-
     fn try_auto_decode(
         &mut self,
         orig_window: &Window,
@@ -476,14 +441,16 @@ impl TextScanCtx<'_> {
             .unwrap_or(0);
         let sample_end = orig_window.window_end_byte;
         let mut buf = [0_u8; TEXT_BLOCK];
-        let Some(mut guess) = self.detect_range(sample_start, sample_end, &mut buf)? else {
+        let Some(mut guess) =
+            detect_range(self.file, sample_start, sample_end, &mut buf, self.cancel)?
+        else {
             return Ok(None);
         };
         if guess.encoding.is_none() && !guess.saw_nul && !guess.sample_truncated {
             let fallback_end = sample_start.saturating_add(AUTO_DETECT_FALLBACK_BYTES);
             if fallback_end > sample_end {
                 let Some(fallback_guess) =
-                    self.detect_range(sample_start, fallback_end, &mut buf)?
+                    detect_range(self.file, sample_start, fallback_end, &mut buf, self.cancel)?
                 else {
                     return Ok(None);
                 };
@@ -536,6 +503,20 @@ impl TextScanCtx<'_> {
         }
         Ok(Some((cand_start, cand_window, cand)))
     }
+}
+
+fn detect_range(
+    file: &mut (impl Read + Seek),
+    start: u64,
+    end: u64,
+    buf: &mut [u8],
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<CandidateGuess>, FileError> {
+    let guess = detect_candidate_from_reader(file, start, Some(end), false, true, buf, cancel);
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(FileError::Cancelled("Cancelled while reading file.".into()));
+    }
+    Ok(guess.ok())
 }
 
 /// A successful tail slice must start at the offset implied by its own observed line count.
@@ -625,7 +606,7 @@ pub(super) fn read_whole_text(
         })?
     } else {
         let mut decoder = encoding.new_decoder_without_bom_handling();
-        let mut body = String::new();
+        let mut body = Some(String::new());
         let mut out = [0_u8; 4096];
         let mut feed = |mut input: &[u8], last: bool| -> Result<(), FileError> {
             loop {
@@ -637,16 +618,18 @@ pub(super) fn read_whole_text(
                         encoding.name()
                     )));
                 }
-                if written > 0 {
-                    let next_len = body.len().saturating_add(written);
+                if let Some(text) = &mut body {
+                    let next_len = text.len() + written;
                     if next_len > limit {
-                        return Err(FileError::Limit(format!(
-                            "Cannot read {shown_path} as a whole file: decoded text exceeds the {max_bytes} byte (4 MiB) limit; pass offset and limit to read it in slices.",
-                        )));
+                        // Keep validating through EOF so a malformed suffix reports its encoding error.
+                        body = None;
+                        workspace.lease.shrink_to(workspace.base);
+                    } else if written > 0 {
+                        workspace.reserve(next_len)?;
+                        text.push_str(
+                            std::str::from_utf8(&out[..written]).expect("decoder emits UTF-8"),
+                        );
                     }
-                    workspace.reserve(next_len)?;
-                    let text = std::str::from_utf8(&out[..written]).expect("decoder emits UTF-8");
-                    body.push_str(text);
                 }
                 input = &input[read..];
                 if matches!(res, DecoderResult::InputEmpty) {
@@ -672,7 +655,9 @@ pub(super) fn read_whole_text(
             feed(&chunk[..read], false)?;
         }
         feed(&[], true)?;
-        body
+        body.ok_or_else(|| FileError::Limit(format!(
+            "Cannot read {shown_path} as a whole file: decoded text exceeds the {max_bytes} byte (4 MiB) limit; pass offset and limit to read it in slices."
+        )))?
     };
     let total_lines =
         bytecount_lf(body.as_bytes()) + u64::from(!body.is_empty() && !body.ends_with('\n'));
@@ -1151,4 +1136,54 @@ pub(crate) fn format_size(bytes: u64) -> String {
     };
     let tenths = (bytes as u128 * 10 + scale / 2) / scale;
     format!("{}.{}{unit}", tenths / 10, tenths % 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn cancellation_while_sampling_reaches_the_file_caller() {
+        struct CancellingReader<'a> {
+            bytes: Cursor<&'a [u8]>,
+            cancel: &'a CancellationToken,
+        }
+
+        impl Read for CancellingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.cancel.cancel();
+                self.bytes.read(buf)
+            }
+        }
+
+        impl Seek for CancellingReader<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.bytes.seek(pos)
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let mut reader = CancellingReader {
+            bytes: Cursor::new(b"sample text"),
+            cancel: &cancel,
+        };
+        assert!(matches!(
+            detect_range(&mut reader, 0, 11, &mut [0; 4], Some(&cancel)),
+            Err(FileError::Cancelled(_))
+        ));
+    }
+
+    #[test]
+    fn capped_line_keeps_its_prefix_at_a_character_boundary() {
+        let mut workspace =
+            TextWorkspace::new(&BytePool::new(TEXT_FIXED_WORKSPACE + 64), 0).unwrap();
+        let mut line = Line::default();
+        for chunk in ["ab", "中", "z"] {
+            line.push(chunk, false, 3, &mut workspace).unwrap();
+        }
+        assert_eq!(line.text, "ab");
+        assert_eq!(line.length, 6);
+    }
 }

@@ -6485,6 +6485,24 @@ fn read_program_policy_explicit_encoding_and_limits() {
     .unwrap_err();
     assert!(matches!(limit_err, FileError::Limit(_)), "{limit_err:?}");
 
+    // This export crossed the decoded limit before its final GBK character was cut short.
+    big_gbk.push(0x81);
+    scratch.file("big_gbk.txt", &big_gbk);
+    let bad_tail = read_slice(
+        &ReadRequest {
+            path: "big_gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::PROGRAM,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(bad_tail, FileError::Io(_)), "{bad_tail:?}");
+    assert!(bad_tail.message().contains("not valid GBK"));
+
     // 6. PROGRAM sliced mode with explicit encoding="gbk" decodes and marks lossy on bad bytes.
     scratch.file("bad_gbk_small.txt", b"hi\n\xff\n");
     let sliced_bad_gbk = read_slice(
