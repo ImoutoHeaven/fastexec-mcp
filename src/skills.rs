@@ -827,10 +827,10 @@ fn detect_file_mime(raw: &[u8], rel_path: &str) -> (&'static str, bool) {
         return (mime, true);
     }
 
-    let prefix = &raw[..raw.len().min(media::SNIFF)];
-    if let Some(detected) = media::detect_path(prefix, Some(Path::new(rel_path))) {
+    if let Some(detected) = media::detect_path(raw, Some(Path::new(rel_path))) {
         return (detected.mime, false);
     }
+    let prefix = &raw[..raw.len().min(media::SNIFF)];
     if ext.as_deref() == Some("zip") && prefix.starts_with(b"PK\x03\x04") {
         return ("application/zip", false);
     }
@@ -1386,6 +1386,10 @@ mod tests {
             b'D', b'R',
         ];
         write_file(&skill.join("icon.png"), &png);
+        write_file(
+            &skill.join("song.mp3"),
+            &crate::media::tests::mp3_with_large_id3_tag(true),
+        );
         // Binary PDF header (standard PDF binary marker comment).
         write_file(&skill.join("doc.pdf"), b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
         // ZIP magic with NUL byte.
@@ -1411,6 +1415,12 @@ mod tests {
                 .unwrap()
                 .mime_type,
             "image/png"
+        );
+        assert_eq!(
+            cat.get_file("skill://mime-skill/song.mp3")
+                .unwrap()
+                .mime_type,
+            "audio/mpeg"
         );
         assert_eq!(
             cat.get_file("skill://mime-skill/doc.pdf")

@@ -3829,3 +3829,68 @@ fn cold_http_daemon_invalid_skills_dir_exits_without_deleting_logs_or_endpoint()
         }
     }
 }
+
+#[test]
+fn http_stateless_env_validation_and_non_http_isolation() {
+    let fixture = Fixture::new("http-stateless-cli");
+
+    // Non-HTTP daemon ignores invalid FASTEXEC_HTTP_STATELESS.
+    let non_http = fixture
+        .command(&["daemon", "start"])
+        .env("FASTEXEC_HTTP_STATELESS", "bogus")
+        .output()
+        .unwrap();
+    assert_eq!(
+        non_http.status.code(),
+        Some(0),
+        "non-HTTP daemon should ignore FASTEXEC_HTTP_STATELESS: {}",
+        String::from_utf8_lossy(&non_http.stderr)
+    );
+    let (code, _, err) = fixture.run(&["daemon", "stop"]);
+    assert_eq!(code, 0, "stop non-HTTP daemon failed: {err}");
+
+    // Cold HTTP daemon `start` and `run` fail fast on invalid FASTEXEC_HTTP_STATELESS.
+    for subcommand in ["start", "run"] {
+        let out = fixture
+            .command(&["daemon", subcommand, "--http", "127.0.0.1:0"])
+            .env("FASTEXEC_HTTP_TOKEN", "0123456789abcdef")
+            .env("FASTEXEC_HTTP_STATELESS", "bogus")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "daemon {subcommand} --http");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid FASTEXEC_HTTP_STATELESS"),
+            "daemon {subcommand} --http: {stderr:?}"
+        );
+    }
+
+    // Valid FASTEXEC_HTTP_STATELESS=true starts an HTTP daemon cleanly.
+    let started = fixture
+        .command(&["daemon", "start", "--http", "127.0.0.1:0"])
+        .env("FASTEXEC_HTTP_TOKEN", "0123456789abcdef")
+        .env("FASTEXEC_HTTP_STATELESS", "true")
+        .output()
+        .unwrap();
+    assert_eq!(
+        started.status.code(),
+        Some(0),
+        "stateless HTTP daemon start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    // Even when a daemon is already running, `daemon start --http` with invalid
+    // FASTEXEC_HTTP_STATELESS still fails fast synchronously on stderr.
+    let bad_while_running = fixture
+        .command(&["daemon", "start", "--http", "127.0.0.1:0"])
+        .env("FASTEXEC_HTTP_TOKEN", "0123456789abcdef")
+        .env("FASTEXEC_HTTP_STATELESS", "bogus")
+        .output()
+        .unwrap();
+    assert_eq!(bad_while_running.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&bad_while_running.stderr);
+    assert!(
+        stderr.contains("invalid FASTEXEC_HTTP_STATELESS"),
+        "expected fail-fast error while daemon running: {stderr:?}"
+    );
+}

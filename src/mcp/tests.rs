@@ -701,10 +701,27 @@ mod event_notification_tests {
             server
         };
 
-        // Stateless HTTP call uses the pre-built principal session without initializing OnceLock.
-        let stateless_server = make_http_server();
+        let init_params: InitializeRequestParams = serde_json::from_value(serde_json::json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "http-stateful", "version": "1.0" }
+        }))
+        .unwrap();
+
+        // Stateless initialize leaves calls on the pre-built principal session.
+        let stateless_server = make_http_server().with_stateless_http(true);
         let (tx0, _rx0) = mpsc::channel(1);
         let mut peer0 = rmcp::service::serve_directly(TestServer, PausedTransport(tx0), None);
+        stateless_server
+            .initialize(
+                init_params.clone(),
+                RequestContext::new(
+                    rmcp::model::RequestId::String("init-stateless".into()),
+                    peer0.peer().clone(),
+                ),
+            )
+            .await
+            .unwrap();
         let mut stateless_ctx = RequestContext::new(
             rmcp::model::RequestId::String("stateless".into()),
             peer0.peer().clone(),
@@ -724,12 +741,6 @@ mod event_notification_tests {
         peer0.close().await.unwrap();
 
         // Stateful HTTP initialize isolates each session's LaunchContext from shared_launch and peers.
-        let init_params: InitializeRequestParams = serde_json::from_value(serde_json::json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "http-stateful", "version": "1.0" }
-        }))
-        .unwrap();
         let stateful_a = make_http_server();
         let (txa, _rxa) = mpsc::channel(1);
         let mut peera = rmcp::service::serve_directly(TestServer, PausedTransport(txa), None);

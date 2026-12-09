@@ -37,12 +37,13 @@ impl ServerHandler for Server {
         let mut peer = request;
         peer.protocol_version = result.protocol_version.clone();
         context.peer.set_peer_info(peer);
-        if let Backend::Local {
-            service,
-            session,
-            launch,
-            ..
-        } = &self.backend
+        if !self.stateless_http
+            && let Backend::Local {
+                service,
+                session,
+                launch,
+                ..
+            } = &self.backend
         {
             let isolate_launch = self.principals.is_some();
             session

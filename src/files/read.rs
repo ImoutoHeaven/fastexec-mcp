@@ -270,7 +270,9 @@ fn read_blocking_reserved(
     let mut sniff = vec![0u8; SNIFF];
     let sniffed = read_upto(&mut file, &mut sniff)
         .map_err(|error| FileError::Io(format!("Cannot read {shown_path}: {error}.")))?;
-    if let Some(detected) = crate::media::detect_path(&sniff[..sniffed], Some(&resolved)) {
+    let detected = crate::media::detect_file(&mut file, &sniff[..sniffed], Some(&resolved))
+        .map_err(|error| FileError::Io(format!("Cannot read {shown_path}: {error}.")))?;
+    if let Some(detected) = detected {
         // Invalid media configuration may be echoed in a diagnostic. Reserve its
         // borrowed native text before the validator formats that error.
         let config_bytes = [crate::env::IMAGE_COMPRESS, crate::env::MAX_MEDIA_BYTES]

@@ -524,8 +524,8 @@ impl Endpoint {
         Ok(link)
     }
 
-    /// Connects or reuses the current link, retrying once when a stale socket fails before a
-    /// `Welcome` (without retrying local memory-budget refusals).
+    /// Connects or reuses the current link, retrying once before a `Welcome` while time remains.
+    /// Local memory-budget refusals are not retried.
     async fn link_with_retry(
         &self,
         client_name: &str,
@@ -535,6 +535,7 @@ impl Endpoint {
             Ok(link) => Ok(link),
             // No request was written before a Welcome, so one reconnect replays nothing.
             Err(SetupError::MemoryBudget) => Err(SetupError::MemoryBudget),
+            Err(error) if std::time::Instant::now() >= deadline => Err(error),
             Err(_) => self.link(client_name, deadline).await,
         }
     }
@@ -2965,6 +2966,59 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["call 1".to_owned(), "cancel 1".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_hello_timeout_preserves_the_first_error_without_retrying() {
+        let (identity, paths, mut listener, _target) = test_daemon("hello-deadline");
+        let (announced, hello_seen) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            assert!(matches!(
+                ipc::read_frame::<_, ToDaemon>(&mut conn, ipc::REQUEST_LIMIT)
+                    .await
+                    .unwrap(),
+                Some(ToDaemon::Hello { connection: 1, .. })
+            ));
+            announced.send(()).unwrap();
+            // Withhold Welcome until the deadline closes the connection.
+            assert!(
+                ipc::read_frame::<_, ToDaemon>(&mut conn, ipc::REQUEST_LIMIT)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let endpoint = Endpoint::for_test(identity, paths);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let linking = endpoint.link_with_retry("test", deadline);
+        tokio::pin!(linking);
+        let error = timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                biased;
+                seen = hello_seen => seen.unwrap(),
+                result = &mut linking => {
+                    panic!("link ended before the Hello was observed: {:?}", result.err());
+                }
+            }
+            (&mut linking)
+                .await
+                .err()
+                .expect("the unanswered Hello must time out")
+        })
+        .await
+        .expect("the link attempt must finish at its deadline");
+        assert_eq!(
+            error.to_string(),
+            "the daemon did not answer the Hello in time"
+        );
+        assert_eq!(
+            endpoint.generation.load(Ordering::Relaxed),
+            2,
+            "an expired attempt must not prepare a second Hello"
+        );
+        assert!(endpoint.link.lock().await.is_none());
+        finish(peer).await;
     }
 
     /// A connection that ends or is refused before its Welcome is retried once, under the same

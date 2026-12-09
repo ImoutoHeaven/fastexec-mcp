@@ -62,6 +62,7 @@ Set environment variables on the client server entry for stdio, or in the daemon
 | `FASTEXEC_PUBLIC_URL` | unset | External base URL (such as `https://example.com/mac/`) for `/t/` links behind a reverse proxy or on `0.0.0.0` / `[::]`. |
 | `FASTEXEC_HTTP_TOKEN` | unset | Whitespace-separated bearer tokens (each at least `16` visible ASCII characters) required for `--http`. |
 | `FASTEXEC_HTTP_ALLOW_REMOTE` | unset | Set `1` for non-loopback `--http` or `FASTEXEC_TRANSFER_ADDR` binds, or behind a reverse proxy that forwards the public `Host`. |
+| `FASTEXEC_HTTP_STATELESS` | `false` | Set `true` to serve legacy (`<= 2025-11-25`) `--http` clients without issuing `Mcp-Session-Id` headers. |
 | `FASTEXEC_SKILLS_DIR` | unset | Read-only skill directory (containing `SKILL.md`) or parent directory of skills, served on MCP `>= 2026-07-28`. |
 
 Additional options (`FASTEXEC_TRANSFER_ADDR`, `FASTEXEC_YOLO`, `FASTEXEC_IMAGE_COMPRESS`, `FASTEXEC_MAX_MEDIA_BYTES`, `FASTEXEC_INSTRUCTIONS_FILE`, `FASTEXEC_INSTRUCTIONS_TOOL`) are defined in [`src/config.rs`](src/config.rs) and [`src/env.rs`](src/env.rs).

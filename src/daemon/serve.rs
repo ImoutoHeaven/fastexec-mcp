@@ -746,6 +746,13 @@ async fn serve_daemon(
                     return 1;
                 }
             };
+            let stateless = match crate::config::http_stateless() {
+                Ok(stateless) => stateless,
+                Err(message) => {
+                    eprintln!("fastexec: {message}");
+                    return 1;
+                }
+            };
             let launch = match LaunchContext::current() {
                 Ok(launch) => Arc::new(launch.without("FASTEXEC_HTTP_TOKEN")),
                 Err(error) => {
@@ -801,6 +808,7 @@ async fn serve_daemon(
                     extra_instructions,
                     instructions_tool,
                     skills: None,
+                    stateless,
                 }),
                 None,
                 Config {

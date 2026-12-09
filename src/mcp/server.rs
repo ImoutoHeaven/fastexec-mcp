@@ -46,6 +46,8 @@ pub(crate) struct Server {
     pub(super) skills: Option<Arc<SkillCatalog>>,
     /// True once this session negotiated via legacy `initialize` or a `< 2026-07-28` HTTP request.
     pub(super) legacy_session: Arc<AtomicBool>,
+    /// True when serving HTTP in stateless mode so `initialize` skips throwaway session creation.
+    pub(super) stateless_http: bool,
 }
 
 /// Where this server's calls run: in this process, or on the namespace's daemon.
@@ -125,6 +127,7 @@ impl Server {
             stdio_leases: None,
             skills: None,
             legacy_session: Arc::new(AtomicBool::new(false)),
+            stateless_http: false,
         }
     }
 
@@ -140,6 +143,11 @@ impl Server {
 
     pub(crate) fn with_legacy_session(self, legacy: bool) -> Self {
         self.legacy_session.store(legacy, Ordering::Release);
+        self
+    }
+
+    pub(crate) fn with_stateless_http(mut self, stateless: bool) -> Self {
+        self.stateless_http = stateless;
         self
     }
 

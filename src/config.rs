@@ -10,6 +10,8 @@ pub const TRANSFER_ADDR: &str = "FASTEXEC_TRANSFER_ADDR";
 pub const PUBLIC_URL: &str = "FASTEXEC_PUBLIC_URL";
 /// Allows `--http` and `/t/` listeners to bind outside loopback when set to `1`.
 pub const HTTP_ALLOW_REMOTE: &str = "FASTEXEC_HTTP_ALLOW_REMOTE";
+/// Disables legacy HTTP session tracking (`Mcp-Session-Id`) when set to `true`.
+pub const HTTP_STATELESS: &str = "FASTEXEC_HTTP_STATELESS";
 /// Optional path to a plain UTF-8 file appended to MCP server instructions at startup.
 pub const INSTRUCTIONS_FILE: &str = "FASTEXEC_INSTRUCTIONS_FILE";
 /// Controls whether server instructions are also exposed as an MCP tool (`off`, `move`, `copy`).
@@ -187,6 +189,15 @@ pub fn transfer() -> Result<bool, String> {
     parse_bool_env(
         "FASTEXEC_TRANSFER",
         std::env::var_os("FASTEXEC_TRANSFER").as_deref(),
+        false,
+    )
+}
+
+/// Whether `--http` disables legacy session tracking (`Mcp-Session-Id`).
+pub fn http_stateless() -> Result<bool, String> {
+    parse_bool_env(
+        HTTP_STATELESS,
+        std::env::var_os(HTTP_STATELESS).as_deref(),
         false,
     )
 }
@@ -515,7 +526,8 @@ mod http_token_tests {
 #[cfg(test)]
 mod yolo_tests {
     use super::{
-        TRANSFER_ADDR, check_listen_addr, check_routable_addr, parse_bool_env, transfer_addr_of,
+        HTTP_STATELESS, TRANSFER_ADDR, check_listen_addr, check_routable_addr, parse_bool_env,
+        transfer_addr_of,
     };
     use std::ffi::OsStr;
 
@@ -561,6 +573,37 @@ mod yolo_tests {
             assert_eq!(
                 error,
                 format!("invalid FASTEXEC_YOLO {bad:?}; expected true or false")
+            );
+        }
+    }
+
+    #[test]
+    fn http_stateless_values_match_contract() {
+        assert_eq!(parse_bool_env(HTTP_STATELESS, None, false), Ok(false));
+        assert_eq!(
+            parse_bool_env(HTTP_STATELESS, Some(OsStr::new("false")), false),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_bool_env(HTTP_STATELESS, Some(OsStr::new("true")), false),
+            Ok(true)
+        );
+        for bad in ["", "on", "off", "1", "0", "TRUE", "True", " true "] {
+            let error = parse_bool_env(HTTP_STATELESS, Some(OsStr::new(bad)), false).unwrap_err();
+            assert_eq!(
+                error,
+                format!("invalid {HTTP_STATELESS} {bad:?}; expected true or false")
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let error = parse_bool_env(HTTP_STATELESS, Some(OsStr::from_bytes(b"\xff")), false)
+                .unwrap_err();
+            assert!(
+                error.starts_with(&format!("invalid {HTTP_STATELESS} "))
+                    && error.ends_with("; expected true or false"),
+                "{error}"
             );
         }
     }

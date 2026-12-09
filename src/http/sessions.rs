@@ -27,6 +27,11 @@ impl Sessions {
             limit,
         }
     }
+
+    #[cfg(test)]
+    pub(super) async fn is_empty(&self) -> bool {
+        self.inner.sessions.read().await.is_empty()
+    }
 }
 
 #[derive(Debug)]

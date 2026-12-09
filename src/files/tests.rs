@@ -5352,6 +5352,64 @@ async fn read_core_program_strict_whole_file_and_raw_slices() {
     assert_eq!(pool.used(), 0);
 }
 
+#[test]
+fn read_large_id3_mp3_preserves_inline_bytes_and_descriptor() {
+    let scratch = Scratch::new("large-id3-media");
+    let pool = BytePool::new(16 << 20);
+    let launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool));
+    for footer in [false, true] {
+        let bytes = crate::media::tests::mp3_with_large_id3_tag(footer);
+        scratch.file("song.mp3", &bytes);
+        let request = ReadRequest {
+            path: "song.mp3".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        };
+        for policy in [ReadPolicy::AGENT, ReadPolicy::PROGRAM] {
+            let result = read_blocking(&request, &launch, false, policy, None);
+            match result.value.as_ref().unwrap() {
+                FileReadData::Media(MediaPayload::Inline {
+                    kind,
+                    mime_type,
+                    encoded_base64,
+                    ..
+                }) => {
+                    assert_eq!(policy.media_mode, MediaReadMode::InlineBlock);
+                    assert_eq!(*kind, crate::media::MediaKind::Audio);
+                    assert_eq!(mime_type, "audio/mpeg");
+                    assert_eq!(
+                        base64::Engine::decode(
+                            &base64::engine::general_purpose::STANDARD,
+                            encoded_base64
+                        )
+                        .unwrap(),
+                        bytes
+                    );
+                }
+                FileReadData::Media(MediaPayload::Descriptor {
+                    kind,
+                    mime_type,
+                    bytes: size,
+                    attachable,
+                    note,
+                    ..
+                }) => {
+                    assert_eq!(policy.media_mode, MediaReadMode::DescriptorOnly);
+                    assert_eq!(*kind, crate::media::MediaKind::Audio);
+                    assert_eq!(mime_type, "audio/mpeg");
+                    assert_eq!(*size, Some(bytes.len() as u64));
+                    assert!(*attachable);
+                    assert_eq!(*note, None);
+                }
+                other => panic!("expected MP3 media, got {other:?}"),
+            }
+            drop(result);
+            assert_eq!(pool.used(), 0);
+        }
+    }
+}
+
 #[tokio::test]
 async fn read_core_media_descriptor_only_vs_inline() {
     let scratch = Scratch::new("read-core-media");

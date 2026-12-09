@@ -57,6 +57,7 @@ pub struct HttpLaunch {
     pub extra_instructions: Option<String>,
     pub instructions_tool: crate::config::InstructionsToolMode,
     pub skills: Option<Arc<crate::skills::SkillCatalog>>,
+    pub stateless: bool,
     pub service: Arc<Service>,
     pub transfers: Arc<Transfers>,
     pub memory: Arc<BytePool>,
@@ -74,6 +75,7 @@ pub(crate) struct PendingHttp {
     pub extra_instructions: Option<String>,
     pub instructions_tool: crate::config::InstructionsToolMode,
     pub skills: Option<Arc<crate::skills::SkillCatalog>>,
+    pub stateless: bool,
 }
 
 struct StopOnDrop(Arc<Daemon>);
@@ -394,6 +396,7 @@ impl Daemon {
             extra_instructions: http.extra_instructions,
             instructions_tool: http.instructions_tool,
             skills: http.skills,
+            stateless: http.stateless,
             service: self.service(),
             transfers: self.transfers(),
             memory: Arc::clone(self.memory()),

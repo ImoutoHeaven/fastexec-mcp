@@ -1,3 +1,4 @@
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Bytes inspected at the head of a file to classify media containers and brands.
@@ -37,7 +38,8 @@ enum Hint<'a> {
     Mime(&'a str),
 }
 
-/// Classifies `prefix` (bounded to 8 KiB) using `path`'s extension only as a controlled container hint.
+/// Classifies at most 8 KiB plus the MPEG header after an ID3 tag, using `path`'s extension
+/// only as a controlled container hint.
 pub fn detect_path(prefix: &[u8], path: Option<&Path>) -> Option<DetectedMedia> {
     let ext = path
         .and_then(Path::extension)
@@ -48,6 +50,39 @@ pub fn detect_path(prefix: &[u8], path: Option<&Path>) -> Option<DetectedMedia> 
         _ => Hint::None,
     };
     detect_with_hint(prefix, hint)
+}
+
+/// Classifies an open file, reading four bytes after an ID3 tag when they lie beyond `prefix`.
+/// The reader's position is restored so callers can append the rest of the file to their prefix.
+pub fn detect_file(
+    reader: &mut (impl Read + Seek),
+    prefix: &[u8],
+    path: Option<&Path>,
+) -> io::Result<Option<DetectedMedia>> {
+    if let Some(detected) = detect_path(prefix, path) {
+        return Ok(Some(detected));
+    }
+    let Some(offset) = id3_frame_offset(prefix) else {
+        return Ok(None);
+    };
+    if prefix.get(offset..).is_some_and(|rest| rest.len() >= 4) {
+        return Ok(None);
+    }
+    let position = reader.stream_position()?;
+    let result = (|| {
+        reader.seek(SeekFrom::Start(offset as u64))?;
+        let mut header = [0; 4];
+        match reader.read_exact(&mut header) {
+            Ok(()) => Ok(parse_mpeg_frame(&header).map(|_| DetectedMedia {
+                kind: MediaKind::Audio,
+                mime: "audio/mpeg",
+            })),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(error),
+        }
+    })();
+    reader.seek(SeekFrom::Start(position))?;
+    result
 }
 
 /// Classifies inline pathless bytes, allowing `declared_mime` as a controlled container hint once
@@ -152,7 +187,7 @@ fn detect_with_hint(prefix: &[u8], hint: Hint<'_>) -> Option<DetectedMedia> {
     }
 
     // 3. audio
-    if let Some(mime) = detect_audio(buf, ftyp.as_ref(), hint) {
+    if let Some(mime) = detect_audio(prefix, ftyp.as_ref(), hint) {
         return Some(DetectedMedia {
             kind: MediaKind::Audio,
             mime,
@@ -550,7 +585,8 @@ fn is_tiff(buf: &[u8]) -> bool {
     true
 }
 
-fn detect_audio<'a>(buf: &[u8], ftyp: Option<&Ftyp<'a>>, hint: Hint<'_>) -> Option<&'static str> {
+fn detect_audio<'a>(bytes: &[u8], ftyp: Option<&Ftyp<'a>>, hint: Hint<'_>) -> Option<&'static str> {
+    let buf = &bytes[..bytes.len().min(SNIFF)];
     if is_wav(buf) {
         return Some("audio/wav");
     }
@@ -563,7 +599,7 @@ fn detect_audio<'a>(buf: &[u8], ftyp: Option<&Ftyp<'a>>, hint: Hint<'_>) -> Opti
     if is_ogg_audio(buf) {
         return Some("audio/ogg");
     }
-    if is_mp3(buf) {
+    if is_mp3(bytes) {
         return Some("audio/mpeg");
     }
     if is_adts_aac(buf) {
@@ -740,24 +776,27 @@ fn parse_mpeg_frame(buf: &[u8]) -> Option<MpegFrame> {
     })
 }
 
-fn is_mp3(buf: &[u8]) -> bool {
-    if buf.len() >= 10
-        && &buf[0..3] == b"ID3"
-        && matches!(buf[3], 2..=4)
-        && buf[4] != 0xFF
-        && buf[6..10].iter().all(|b| (b & 0x80) == 0)
+fn id3_frame_offset(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 10
+        || &buf[0..3] != b"ID3"
+        || !matches!(buf[3], 2..=4)
+        || buf[4] == 0xFF
+        || buf[6..10].iter().any(|b| (b & 0x80) != 0)
     {
-        let tag_size = ((buf[6] as usize) << 21)
-            | ((buf[7] as usize) << 14)
-            | ((buf[8] as usize) << 7)
-            | (buf[9] as usize);
-        let footer = if (buf[5] & 0x10) != 0 { 10 } else { 0 };
-        let Some(frame_offset) = 10usize
-            .checked_add(tag_size)
-            .and_then(|n| n.checked_add(footer))
-        else {
-            return false;
-        };
+        return None;
+    }
+    let tag_size = ((buf[6] as usize) << 21)
+        | ((buf[7] as usize) << 14)
+        | ((buf[8] as usize) << 7)
+        | (buf[9] as usize);
+    let footer = if (buf[5] & 0x10) != 0 { 10 } else { 0 };
+    10usize
+        .checked_add(tag_size)
+        .and_then(|n| n.checked_add(footer))
+}
+
+fn is_mp3(buf: &[u8]) -> bool {
+    if let Some(frame_offset) = id3_frame_offset(buf) {
         return buf.get(frame_offset..).and_then(parse_mpeg_frame).is_some();
     }
     let Some(first) = parse_mpeg_frame(buf) else {

@@ -1,8 +1,8 @@
 //! Hidden `daemon` subcommand: starting, running, inspecting, stopping, and emitting events.
 
 use crate::config::{
-    TRANSFER_ADDR, Tools, check_listen_addr, check_routable_addr, http_addr, http_token,
-    instructions_file, instructions_tool_mode, skills_dir, transfer_addr,
+    TRANSFER_ADDR, Tools, check_listen_addr, check_routable_addr, http_addr, http_stateless,
+    http_token, instructions_file, instructions_tool_mode, skills_dir, transfer_addr,
 };
 use crate::daemon;
 use crate::endpoint;
@@ -187,6 +187,7 @@ pub(super) fn spawn_http(
         extra_instructions: launch.extra_instructions,
         instructions_tool: launch.instructions_tool,
         skills: launch.skills,
+        stateless: launch.stateless,
         service: launch.service,
         transfers: launch.transfers,
         memory: launch.memory,
@@ -677,6 +678,9 @@ async fn cli_start(
             return fail(&message);
         }
         if let Err(message) = http_token() {
+            return fail(&message);
+        }
+        if let Err(message) = http_stateless() {
             return fail(&message);
         }
         extra.push("--http".into());
