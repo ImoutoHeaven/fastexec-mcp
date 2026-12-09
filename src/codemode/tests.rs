@@ -4340,3 +4340,27 @@ async fn kill_near_bridge_limit_keeps_cancelled_polls_without_limit_rewrite() {
     bg.kill().unwrap();
     complete(&bg).await;
 }
+
+#[tokio::test]
+async fn codemode_read_explicit_encoding_and_no_auto_decode() {
+    let fixture = Fixture::new();
+    let gbk_text = "中文编码测试内容，验证codemode显式编码且不自动探测。\n";
+    let (gbk_bytes, _, had_errors) = encoding_rs::GBK.encode(gbk_text);
+    assert!(!had_errors);
+    std::fs::write(fixture.session.launch.cwd.join("legacy.gbk"), &gbk_bytes).unwrap();
+
+    let (snapshot, output) = fixture
+        .result(
+            "let noEncErr = null;\n\
+             try { await tools.read({ path: 'legacy.gbk' }); } catch (e) { noEncErr = e.message; }\n\
+             if (!noEncErr || !noEncErr.includes('not valid UTF-8')) throw new Error('expected UTF-8 error: ' + noEncErr);\n\
+             const sliced = await tools.read({ path: 'legacy.gbk', offset: 1, limit: 1 });\n\
+             if (!sliced.lossy) throw new Error('expected lossy slice without auto-decode');\n\
+             const decoded = await tools.read({ path: 'legacy.gbk', encoding: 'gbk' });\n\
+             if (decoded.lossy) throw new Error('expected clean GBK decode');\n\
+             text(decoded.text);",
+        )
+        .await;
+    assert_eq!(snapshot.exit_code, Some(0), "{output}");
+    assert_eq!(output, format!("{gbk_text}\n"));
+}

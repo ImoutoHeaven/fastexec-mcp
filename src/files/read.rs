@@ -1,11 +1,22 @@
+mod media;
+
+#[cfg(test)]
+pub(super) use media::BASE_MEDIA_FRAME_OVERHEAD;
+pub(crate) use media::{MediaBytes, MediaReadError, MediaStart, read_media_from_zero};
+pub use media::{MediaPayload, MediaReadMode};
+
+use self::media::{MediaReadCtx, SniffedMedia, action_hint, read_media_core};
 use super::path::{display_path, open_regular, resolve, with_path_workspace};
 use super::{FileError, ReadRequest};
 use crate::env::LaunchContext;
 use crate::lease::{BytePool, Lease};
-use crate::media::{self, CompressFailure, DetectedMedia, MediaKind};
+use crate::term::detect::{
+    CandidateGuess, detect_candidate_from_reader, is_raw_c0, parse_ascii_compatible_encoding,
+};
+use crate::term::output::contains_c1_control;
+use encoding_rs::{CoderResult, DecoderResult, Encoding};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(super) const MAX_LINES: u64 = 2000;
@@ -14,25 +25,19 @@ pub(super) const MAX_BYTES: u64 = 50 * 1024;
 /// The most bytes a nested codemode read shows.
 pub(super) const NESTED_MAX_BYTES: u64 = 4 << 20;
 /// How much of a file is sniffed before deciding whether it is media or text.
-pub(super) const SNIFF: usize = media::SNIFF;
-pub(super) const MEDIA_READ_CHUNK: usize = 64 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaReadMode {
-    /// Agent path: read and compress/base64-encode for a ContentBlock.
-    InlineBlock,
-    /// Program path: sniff and validate only; return a descriptor without loading base64 into JS.
-    DescriptorOnly,
-}
+pub(super) const SNIFF: usize = crate::media::SNIFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadPolicy {
     pub max_lines: u64,
     pub max_bytes: u64,
     pub media_mode: MediaReadMode,
-    /// When true and both `offset` and `limit` are omitted, read the entire file as strict UTF-8
-    /// (erroring if > max_bytes or invalid UTF-8 instead of silently truncating or lossy-replacing).
+    /// When true and both `offset` and `limit` are omitted, read the entire file strictly
+    /// (erroring if > max_bytes or invalid for the encoding instead of truncating or lossy-replacing).
     pub strict_whole_file: bool,
+    /// When true and `encoding` is omitted, auto-detect legacy encodings when UTF-8 decoding
+    /// hits invalid bytes in shown lines.
+    pub auto_decode: bool,
 }
 
 impl ReadPolicy {
@@ -41,6 +46,7 @@ impl ReadPolicy {
         max_bytes: MAX_BYTES,
         media_mode: MediaReadMode::InlineBlock,
         strict_whole_file: false,
+        auto_decode: true,
     };
 
     pub const PROGRAM: Self = Self {
@@ -48,6 +54,7 @@ impl ReadPolicy {
         max_bytes: NESTED_MAX_BYTES,
         media_mode: MediaReadMode::DescriptorOnly,
         strict_whole_file: true,
+        auto_decode: false,
     };
 
     /// How much of one line is kept while it is read: a line that fits whole, and one byte more,
@@ -70,32 +77,13 @@ pub struct TextSlice {
     pub next_offset: Option<u64>,
     pub line_too_long: bool,
     pub lossy: bool,
+    pub encoding: &'static Encoding,
+    pub auto_detected: bool,
     pub first_line_bytes: u64,
     pub stopped_on_bytes: bool,
     pub max_bytes: u64,
     pub budget_truncated: bool,
     pub lease: Lease,
-}
-
-#[derive(Debug)]
-pub enum MediaPayload {
-    Inline {
-        kind: MediaKind,
-        resolved_path: PathBuf,
-        mime_type: String,
-        encoded_base64: String,
-        summary_line: String,
-        lease: Lease,
-    },
-    Descriptor {
-        kind: MediaKind,
-        path: String,
-        mime_type: String,
-        bytes: Option<u64>,
-        source_bytes: Option<u64>,
-        attachable: bool,
-        note: Option<String>,
-    },
 }
 
 #[derive(Debug)]
@@ -134,9 +122,11 @@ pub async fn read_core(
 
 pub(super) const TEXT_BLOCK: usize = 8 * 1024;
 pub(super) const TEXT_FIXED_WORKSPACE: usize = 512 * 1024;
+const AUTO_DETECT_FALLBACK_BYTES: u64 = 256 * 1024;
 
 pub(super) struct TextWorkspace {
     base: usize,
+    pinned: usize,
     limit: usize,
     lease: Lease,
 }
@@ -156,12 +146,11 @@ impl TextWorkspace {
     }
 
     fn with_base(pool: &Arc<BytePool>, base: usize) -> Result<Self, FileError> {
-        // At most one 8 KiB block plus a three-byte UTF-8 carry is decoded.
-        // The two Strings and two replacement-position vectors, including old
-        // allocations during growth, fit (16 + 5 * sizeof(usize)) * (B + 3) + B.
-        // 512 KiB also covers sniffing, the 64 KiB whole-file chunk, and notices.
+        // 512 KiB covers sniffing, the 4 KiB decode buffer, 8 KiB detect read buffer,
+        // 32 KiB chardetng sample buffer, the 64 KiB whole-file chunk, and notices.
         let mut workspace = Self {
             base,
+            pinned: 0,
             limit: pool.limit(),
             lease: Lease::empty(pool),
         };
@@ -169,10 +158,16 @@ impl TextWorkspace {
         Ok(workspace)
     }
 
+    fn set_pinned(&mut self, pinned: usize) {
+        self.pinned = pinned;
+    }
+
     fn reserve(&mut self, retained: usize) -> Result<(), FileError> {
         // Growing source lines, output windows, and response copies coexist.
         // Charge before each growth; retain the largest admitted peak.
-        let target = self.base.saturating_add(retained.saturating_mul(16));
+        let target = self
+            .base
+            .saturating_add(self.pinned.saturating_add(retained).saturating_mul(16));
         if target > self.lease.bytes() && !self.lease.try_resize(target) {
             return Err(FileError::Overload(format!(
                 "Server active memory budget ({} bytes) is full while reading file text; retry once in-flight transfers complete.",
@@ -216,404 +211,6 @@ fn bytecount_lf(bytes: &[u8]) -> u64 {
     bytes.iter().filter(|&&b| b == b'\n').count() as u64
 }
 
-pub(crate) enum MediaStart<'a> {
-    Prefix(&'a [u8]),
-    Rewind,
-}
-
-pub(crate) enum MediaBytes {
-    Loaded { bytes: Vec<u8>, lease: Lease },
-    Oversized { exact_source_bytes: Option<u64> },
-}
-
-#[derive(Debug)]
-pub(crate) enum MediaReadError {
-    Io(io::Error),
-    Cancelled,
-    Overload,
-}
-
-pub(super) const BASE_MEDIA_FRAME_OVERHEAD: usize = 1024;
-
-pub(super) fn media_frame_overhead(path_len: usize) -> usize {
-    BASE_MEDIA_FRAME_OVERHEAD.saturating_add(path_len.saturating_mul(10))
-}
-
-pub(super) fn peak_media_lease(
-    raw_len: usize,
-    raw_capacity: usize,
-    frame_overhead: Option<usize>,
-) -> Option<usize> {
-    if let Some(overhead) = frame_overhead {
-        let b64 = raw_len.checked_add(2)?.checked_div(3)?.checked_mul(4)?;
-        let read_peak = raw_capacity.checked_add(b64)?;
-        let outbound_peak = b64.checked_mul(2)?.checked_add(overhead)?;
-        Some(read_peak.max(outbound_peak))
-    } else {
-        Some(raw_capacity)
-    }
-}
-
-/// Reads a regular file from byte 0 (either reusing an already-read prefix or rewinding via
-/// `seek(0)`), bounded to `max_media_bytes + 1` total bytes so growth past the limit is detected
-/// without loading the rest of the file.
-pub(crate) fn read_media_from_zero(
-    reader: &mut (impl Read + Seek),
-    initial_len: u64,
-    start: MediaStart<'_>,
-    max_media_bytes: u64,
-    pool: &Arc<BytePool>,
-    frame_overhead: Option<usize>,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<MediaBytes, MediaReadError> {
-    if initial_len > max_media_bytes {
-        return Ok(MediaBytes::Oversized {
-            exact_source_bytes: Some(initial_len),
-        });
-    }
-    let max = usize::try_from(max_media_bytes).unwrap_or(usize::MAX - 1);
-    let prefix_len = match start {
-        MediaStart::Prefix(prefix) => prefix.len(),
-        MediaStart::Rewind => 0,
-    };
-    if prefix_len > max {
-        return Ok(MediaBytes::Oversized {
-            exact_source_bytes: None,
-        });
-    }
-    let expected = (initial_len as usize).max(prefix_len);
-    let chunk_len = MEDIA_READ_CHUNK.min(max + 1);
-    let initial_peak = peak_media_lease(expected, expected, frame_overhead)
-        .and_then(|peak| peak.checked_add(chunk_len))
-        .ok_or(MediaReadError::Overload)?;
-    let mut lease = pool
-        .try_acquire(initial_peak)
-        .ok_or(MediaReadError::Overload)?;
-    let mut raw = Vec::with_capacity(expected);
-    let mut remaining = match start {
-        MediaStart::Prefix(prefix) => {
-            raw.extend_from_slice(prefix);
-            (max + 1) - prefix.len()
-        }
-        MediaStart::Rewind => {
-            if let Err(err) = reader.seek(SeekFrom::Start(0)) {
-                drop(raw);
-                drop(lease);
-                return Err(MediaReadError::Io(err));
-            }
-            max + 1
-        }
-    };
-    let mut chunk = vec![0_u8; chunk_len];
-    while remaining > 0 {
-        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            drop(chunk);
-            drop(raw);
-            drop(lease);
-            return Err(MediaReadError::Cancelled);
-        }
-        let want = remaining.min(chunk.len());
-        let read = match reader.read(&mut chunk[..want]) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                drop(chunk);
-                drop(raw);
-                drop(lease);
-                return Err(MediaReadError::Io(err));
-            }
-        };
-        let next_len = raw.len() + read;
-        if next_len > max {
-            drop(chunk);
-            drop(raw);
-            drop(lease);
-            return Ok(MediaBytes::Oversized {
-                exact_source_bytes: None,
-            });
-        }
-        if next_len > raw.capacity() {
-            let preferred = raw.capacity().saturating_mul(2).max(next_len).min(max);
-            let mut admitted = None;
-            for capacity in [preferred, next_len] {
-                let needed = peak_media_lease(next_len, capacity, frame_overhead)
-                    .map(|peak| peak.max(raw.capacity().saturating_add(capacity)))
-                    .and_then(|peak| peak.checked_add(chunk.capacity()));
-                if needed.is_some_and(|peak| lease.try_resize(peak)) {
-                    admitted = Some(capacity);
-                    break;
-                }
-            }
-            let Some(capacity) = admitted else {
-                drop(chunk);
-                drop(raw);
-                drop(lease);
-                return Err(MediaReadError::Overload);
-            };
-            // Both allocations remain charged during replacement.
-            let mut replacement = Vec::with_capacity(capacity);
-            replacement.extend_from_slice(&raw);
-            raw = replacement;
-        } else {
-            let needed = peak_media_lease(next_len, raw.capacity(), frame_overhead)
-                .and_then(|peak| peak.checked_add(chunk.capacity()));
-            if !needed.is_some_and(|peak| lease.try_resize(peak)) {
-                drop(chunk);
-                drop(raw);
-                drop(lease);
-                return Err(MediaReadError::Overload);
-            }
-        }
-        raw.extend_from_slice(&chunk[..read]);
-        remaining -= read;
-    }
-    drop(chunk);
-    let final_peak =
-        peak_media_lease(raw.len(), raw.capacity(), frame_overhead).unwrap_or(lease.bytes());
-    lease.shrink_to(final_peak);
-    Ok(MediaBytes::Loaded { bytes: raw, lease })
-}
-
-fn action_hint(transfer: bool) -> &'static str {
-    if transfer {
-        " Inspect it with exec or download it with transfer."
-    } else {
-        " Inspect it with exec."
-    }
-}
-
-fn oversized_note(
-    kind: MediaKind,
-    shown_path: &str,
-    mime: &str,
-    source_bytes: Option<u64>,
-    max_media_bytes: u64,
-    transfer: bool,
-) -> String {
-    let hint = action_hint(transfer);
-    match source_bytes {
-        Some(size) => format!(
-            "Cannot attach {} file {shown_path} [{mime}]: its size ({size} bytes) exceeds FASTEXEC_MAX_MEDIA_BYTES ({max_media_bytes} bytes).{hint}",
-            kind.as_str()
-        ),
-        None => format!(
-            "Cannot attach {} file {shown_path} [{mime}]: it grew past FASTEXEC_MAX_MEDIA_BYTES ({max_media_bytes} bytes) while reading.{hint}",
-            kind.as_str()
-        ),
-    }
-}
-
-struct SniffedMedia<'a> {
-    file: &'a mut File,
-    initial_len: u64,
-    prefix: &'a [u8],
-    resolved: &'a Path,
-    shown_path: String,
-    detected: DetectedMedia,
-}
-
-struct MediaReadCtx<'a> {
-    launch: &'a LaunchContext,
-    transfer: bool,
-    policy: ReadPolicy,
-    cancel: Option<&'a tokio_util::sync::CancellationToken>,
-}
-
-fn read_media_core(
-    media: SniffedMedia<'_>,
-    ctx: MediaReadCtx<'_>,
-) -> Result<MediaPayload, FileError> {
-    let SniffedMedia {
-        file,
-        initial_len,
-        prefix,
-        resolved,
-        shown_path,
-        detected,
-    } = media;
-    let MediaReadCtx {
-        launch,
-        transfer,
-        policy,
-        cancel,
-    } = ctx;
-    let max_media_bytes = launch.max_media_bytes().map_err(FileError::Validation)?;
-    let compress = launch.image_compress().map_err(FileError::Validation)?;
-    if policy.media_mode == MediaReadMode::DescriptorOnly {
-        if initial_len > max_media_bytes {
-            let exact = file
-                .metadata()
-                .ok()
-                .map(|m| m.len())
-                .filter(|&len| len == initial_len);
-            let note = oversized_note(
-                detected.kind,
-                &shown_path,
-                detected.mime,
-                exact,
-                max_media_bytes,
-                transfer,
-            );
-            return Ok(MediaPayload::Descriptor {
-                kind: detected.kind,
-                path: shown_path,
-                mime_type: detected.mime.to_owned(),
-                bytes: None,
-                source_bytes: exact,
-                attachable: false,
-                note: Some(note),
-            });
-        }
-        return Ok(MediaPayload::Descriptor {
-            kind: detected.kind,
-            path: shown_path,
-            mime_type: detected.mime.to_owned(),
-            bytes: Some(initial_len),
-            source_bytes: None,
-            attachable: true,
-            note: None,
-        });
-    }
-
-    let frame_overhead = media_frame_overhead(shown_path.len().max(resolved.as_os_str().len()));
-    let loaded = match read_media_from_zero(
-        file,
-        initial_len,
-        MediaStart::Prefix(prefix),
-        max_media_bytes,
-        launch.memory(),
-        Some(frame_overhead),
-        cancel,
-    ) {
-        Ok(MediaBytes::Loaded { bytes, lease }) => (bytes, lease),
-        Ok(MediaBytes::Oversized { exact_source_bytes }) => {
-            let exact = exact_source_bytes
-                .filter(|&len| file.metadata().ok().map(|m| m.len()) == Some(len));
-            let note = oversized_note(
-                detected.kind,
-                &shown_path,
-                detected.mime,
-                exact,
-                max_media_bytes,
-                transfer,
-            );
-            return Ok(MediaPayload::Descriptor {
-                kind: detected.kind,
-                path: shown_path,
-                mime_type: detected.mime.to_owned(),
-                bytes: None,
-                source_bytes: exact,
-                attachable: false,
-                note: Some(note),
-            });
-        }
-        Err(MediaReadError::Io(error)) => {
-            return Err(FileError::Io(format!("Cannot read {shown_path}: {error}.")));
-        }
-        Err(MediaReadError::Cancelled) => {
-            return Err(FileError::Cancelled("Cancelled while reading file.".into()));
-        }
-        Err(MediaReadError::Overload) => {
-            return Err(FileError::Overload(format!(
-                "Cannot read {shown_path}: server active memory budget ({} bytes) is full; retry once in-flight transfers complete.",
-                launch.memory().limit()
-            )));
-        }
-    };
-
-    let (raw, mut lease) = loaded;
-    if compress
-        && detected.kind == MediaKind::Image
-        && media::is_compressible_image(detected.mime, &raw)
-    {
-        let source_len = raw.len() as u64;
-        match media::compress_image(raw, detected.mime, &mut lease) {
-            Ok(compressed) => {
-                let sent_bytes = compressed.bytes.len() as u64;
-                let b64_len = compressed.bytes.len().div_ceil(3) * 4;
-                let outbound_peak = b64_len.saturating_mul(2).saturating_add(frame_overhead);
-                let needed = compressed
-                    .bytes
-                    .capacity()
-                    .saturating_add(b64_len)
-                    .max(outbound_peak);
-                if needed > lease.bytes() && !lease.try_resize(needed) {
-                    drop(compressed);
-                    drop(lease);
-                    return Err(FileError::Overload(format!(
-                        "Cannot read {shown_path}: server active memory budget ({} bytes) is full; retry once in-flight transfers complete.",
-                        launch.memory().limit()
-                    )));
-                }
-                let encoded = media::encode_base64(&compressed.bytes);
-                drop(compressed.bytes);
-                lease.shrink_to(outbound_peak);
-                let mut summary_line =
-                    format!("Read image file [{}] ({sent_bytes} B)", compressed.mime);
-                for hint in &compressed.hints {
-                    summary_line.push('\n');
-                    summary_line.push_str(hint);
-                }
-                return Ok(MediaPayload::Inline {
-                    kind: MediaKind::Image,
-                    resolved_path: resolved.to_path_buf(),
-                    mime_type: compressed.mime,
-                    encoded_base64: encoded,
-                    summary_line,
-                    lease,
-                });
-            }
-            Err(CompressFailure::Overload) => {
-                drop(lease);
-                return Err(FileError::Overload(format!(
-                    "Cannot read {shown_path}: server active memory budget ({} bytes) is full; retry once in-flight transfers complete.",
-                    launch.memory().limit()
-                )));
-            }
-            Err(CompressFailure::Rejected(reason)) => {
-                drop(lease);
-                let hint = action_hint(transfer);
-                let note = format!(
-                    "Cannot attach image file {shown_path} [{}] ({source_len} bytes): {reason}{hint}",
-                    detected.mime
-                );
-                return Ok(MediaPayload::Descriptor {
-                    kind: MediaKind::Image,
-                    path: shown_path,
-                    mime_type: detected.mime.to_owned(),
-                    bytes: None,
-                    source_bytes: Some(source_len),
-                    attachable: false,
-                    note: Some(note),
-                });
-            }
-        }
-    }
-
-    let sent_bytes = raw.len() as u64;
-    let encoded = media::encode_base64(&raw);
-    drop(raw);
-    let outbound_peak = encoded
-        .len()
-        .saturating_mul(2)
-        .saturating_add(frame_overhead);
-    lease.shrink_to(outbound_peak);
-    let summary_line = format!(
-        "Read {} file [{}] ({sent_bytes} B)",
-        detected.kind.as_str(),
-        detected.mime
-    );
-    Ok(MediaPayload::Inline {
-        kind: detected.kind,
-        resolved_path: resolved.to_path_buf(),
-        mime_type: detected.mime.to_owned(),
-        encoded_base64: encoded,
-        summary_line,
-        lease,
-    })
-}
-
 pub(crate) fn read_blocking(
     request: &ReadRequest,
     launch: &LaunchContext,
@@ -650,6 +247,12 @@ fn read_blocking_reserved(
     if request.limit == Some(0) {
         return Err(FileError::Validation("limit must be at least 1.".into()));
     }
+    let explicit_encoding = request
+        .encoding
+        .as_deref()
+        .map(parse_ascii_compatible_encoding)
+        .transpose()
+        .map_err(FileError::Validation)?;
     let mut workspace;
     let resolved = resolve(&request.path, launch).map_err(FileError::Validation)?;
     let shown_path = display_path(&resolved);
@@ -667,7 +270,7 @@ fn read_blocking_reserved(
     let mut sniff = vec![0u8; SNIFF];
     let sniffed = read_upto(&mut file, &mut sniff)
         .map_err(|error| FileError::Io(format!("Cannot read {shown_path}: {error}.")))?;
-    if let Some(detected) = media::detect_path(&sniff[..sniffed], Some(&resolved)) {
+    if let Some(detected) = crate::media::detect_path(&sniff[..sniffed], Some(&resolved)) {
         // Invalid media configuration may be echoed in a diagnostic. Reserve its
         // borrowed native text before the validator formats that error.
         let config_bytes = [crate::env::IMAGE_COMPRESS, crate::env::MAX_MEDIA_BYTES]
@@ -693,7 +296,7 @@ fn read_blocking_reserved(
             MediaReadCtx {
                 launch,
                 transfer,
-                policy,
+                media_mode: policy.media_mode,
                 cancel,
             },
         )
@@ -707,14 +310,18 @@ fn read_blocking_reserved(
         )));
     }
     workspace = TextWorkspace::after_path(launch.memory())?;
+    let initial_encoding = explicit_encoding.unwrap_or(encoding_rs::UTF_8);
     if policy.strict_whole_file && request.offset.is_none() && request.limit.is_none() {
-        let slice = read_whole_utf8(
+        let slice = read_whole_text(
             &mut file,
-            metadata.len(),
-            &sniff[..sniffed],
-            &shown_path,
-            policy.max_bytes,
-            cancel,
+            WholeTextOpts {
+                initial_len: metadata.len(),
+                prefix: &sniff[..sniffed],
+                shown_path: &shown_path,
+                max_bytes: policy.max_bytes,
+                encoding: initial_encoding,
+                cancel,
+            },
             workspace,
         )?;
         return Ok(FileReadData::Text(slice));
@@ -727,37 +334,208 @@ fn read_blocking_reserved(
     } else {
         None
     };
-    let mut scan = |start_line| {
-        file.rewind()
-            .map_err(|error| FileError::Io(format!("Cannot read {shown_path}: {error}.")))?;
-        Window::scan(
-            Source::new(BufReader::with_capacity(TEXT_BLOCK, &mut file), cancel),
-            start_line,
-            request.limit,
+    let (start_line, orig_window, cand_result) = {
+        let mut scan_ctx = TextScanCtx {
+            file: &mut file,
+            shown_path: &shown_path,
+            limit: request.limit,
             policy,
-            &mut workspace,
-        )
+            cancel,
+            workspace: &mut workspace,
+        };
+        let (start_line, orig_window) = if let Some((distance, total)) = tail {
+            scan_from_end(distance, total, &shown_path, |start_line| {
+                scan_ctx.scan(initial_encoding, start_line)
+            })?
+        } else {
+            let start = request.offset.unwrap_or(1) as u64;
+            let window = scan_ctx.scan(initial_encoding, start)?;
+            if start > 1 && start > window.total_lines {
+                return Err(FileError::Validation(format!(
+                    "Offset {start} is beyond end of file ({} lines total)",
+                    window.total_lines
+                )));
+            }
+            (start, window)
+        };
+        let cand_result = if policy.auto_decode
+            && explicit_encoding.is_none()
+            && orig_window.shown_lines > 0
+            && orig_window.shown_lossy
+            && !orig_window.shown_saw_nul
+        {
+            scan_ctx.try_auto_decode(
+                &orig_window,
+                tail.map(|(distance, _)| distance),
+                start_line,
+            )?
+        } else {
+            None
+        };
+        (start_line, orig_window, cand_result)
     };
-    let (start_line, window) = if let Some((distance, total)) = tail {
-        scan_from_end(distance, total, &shown_path, scan)?
-    } else {
-        let start = request.offset.unwrap_or(1) as u64;
-        let window = scan(start)?;
-        if start > 1 && start > window.total_lines {
-            return Err(FileError::Validation(format!(
-                "Offset {start} is beyond end of file ({} lines total)",
-                window.total_lines
-            )));
-        }
-        (start, window)
-    };
-    Ok(FileReadData::Text(window.into_slice(
-        start_line,
-        request.limit,
-        shown_path,
-        policy,
+    if let Some((cand_start, cand_window, cand)) = cand_result {
+        drop(orig_window);
+        workspace.set_pinned(0);
+        return Ok(FileReadData::Text(cand_window.into_slice(
+            SliceMeta {
+                start_line: cand_start,
+                limit: request.limit,
+                shown_path,
+                policy,
+                encoding: cand,
+                auto_detected: true,
+            },
+            workspace.lease,
+        )));
+    }
+    Ok(FileReadData::Text(orig_window.into_slice(
+        SliceMeta {
+            start_line,
+            limit: request.limit,
+            shown_path,
+            policy,
+            encoding: initial_encoding,
+            auto_detected: false,
+        },
         workspace.lease,
     )))
+}
+
+struct TextScanCtx<'a> {
+    file: &'a mut File,
+    shown_path: &'a str,
+    limit: Option<u64>,
+    policy: ReadPolicy,
+    cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    workspace: &'a mut TextWorkspace,
+}
+
+impl TextScanCtx<'_> {
+    fn scan(&mut self, encoding: &'static Encoding, start_line: u64) -> Result<Window, FileError> {
+        self.file
+            .rewind()
+            .map_err(|error| FileError::Io(format!("Cannot read {}: {error}.", self.shown_path)))?;
+        Window::scan(
+            Source::new(
+                BufReader::with_capacity(TEXT_BLOCK, &mut *self.file),
+                encoding,
+                self.cancel,
+            ),
+            start_line,
+            self.limit,
+            self.policy,
+            self.workspace,
+        )
+    }
+
+    fn detect_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        buf: &mut [u8],
+    ) -> Result<Option<CandidateGuess>, FileError> {
+        let guess = match detect_candidate_from_reader(
+            &mut *self.file,
+            start,
+            Some(end),
+            false,
+            true,
+            buf,
+            self.cancel,
+        ) {
+            Ok(guess) => guess,
+            Err(_) => {
+                if self
+                    .cancel
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                {
+                    return Err(FileError::Cancelled("Cancelled while reading file.".into()));
+                }
+                return Ok(None);
+            }
+        };
+        if self
+            .cancel
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Err(FileError::Cancelled("Cancelled while reading file.".into()));
+        }
+        Ok(Some(guess))
+    }
+
+    fn try_auto_decode(
+        &mut self,
+        orig_window: &Window,
+        tail_distance: Option<u64>,
+        orig_start_line: u64,
+    ) -> Result<Option<(u64, Window, &'static Encoding)>, FileError> {
+        let sample_start = orig_window
+            .first_non_ascii_byte
+            .or(orig_window.window_start_byte)
+            .unwrap_or(0);
+        let sample_end = orig_window.window_end_byte;
+        let mut buf = [0_u8; TEXT_BLOCK];
+        let Some(mut guess) = self.detect_range(sample_start, sample_end, &mut buf)? else {
+            return Ok(None);
+        };
+        if guess.encoding.is_none() && !guess.saw_nul && !guess.sample_truncated {
+            let fallback_end = sample_start.saturating_add(AUTO_DETECT_FALLBACK_BYTES);
+            if fallback_end > sample_end {
+                let Some(fallback_guess) =
+                    self.detect_range(sample_start, fallback_end, &mut buf)?
+                else {
+                    return Ok(None);
+                };
+                guess = fallback_guess;
+            }
+        }
+        let Some(cand) = guess.encoding.filter(|_| !guess.saw_nul) else {
+            return Ok(None);
+        };
+
+        self.workspace.set_pinned(orig_window.content.len());
+        let pass2 = if let Some(distance) = tail_distance {
+            let path = self.shown_path;
+            scan_from_end(distance, orig_window.total_lines, path, |start| {
+                self.scan(cand, start)
+            })
+        } else {
+            self.scan(cand, orig_start_line)
+                .map(|window| (orig_start_line, window))
+        };
+        let (cand_start, cand_window) = match pass2 {
+            Ok(res) => res,
+            Err(FileError::Cancelled(msg)) => {
+                self.workspace.set_pinned(0);
+                return Err(FileError::Cancelled(msg));
+            }
+            Err(FileError::Overload(_) | FileError::Io(_)) => {
+                self.workspace.set_pinned(0);
+                return Ok(None);
+            }
+            Err(other) => {
+                self.workspace.set_pinned(0);
+                return Err(other);
+            }
+        };
+
+        let valid = cand_window.shown_lines > 0
+            && cand_window.shown_has_non_ascii
+            && !cand_window.shown_lossy
+            && !cand_window.shown_saw_nul
+            && (!cand.is_single_byte()
+                || (!cand_window.shown_saw_raw_c0 && !cand_window.shown_has_c1_controls))
+            && (tail_distance.is_some()
+                || orig_start_line <= 1
+                || orig_start_line <= cand_window.total_lines);
+        if !valid {
+            drop(cand_window);
+            self.workspace.set_pinned(0);
+            return Ok(None);
+        }
+        Ok(Some((cand_start, cand_window, cand)))
+    }
 }
 
 /// A successful tail slice must start at the offset implied by its own observed line count.
@@ -782,53 +560,120 @@ pub(super) fn scan_from_end(
     )))
 }
 
-pub(super) fn read_whole_utf8(
+pub(super) struct WholeTextOpts<'a> {
+    pub(super) initial_len: u64,
+    pub(super) prefix: &'a [u8],
+    pub(super) shown_path: &'a str,
+    pub(super) max_bytes: u64,
+    pub(super) encoding: &'static Encoding,
+    pub(super) cancel: Option<&'a tokio_util::sync::CancellationToken>,
+}
+
+pub(super) fn read_whole_text(
     file: &mut File,
-    initial_len: u64,
-    prefix: &[u8],
-    shown_path: &str,
-    max_bytes: u64,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
+    opts: WholeTextOpts<'_>,
     mut workspace: TextWorkspace,
 ) -> Result<TextSlice, FileError> {
-    if initial_len > max_bytes {
-        return Err(FileError::Limit(format!(
-            "Cannot read {shown_path} as a whole file: its size ({initial_len} bytes) exceeds the {max_bytes} byte (4 MiB) limit; pass offset and limit to read it in slices.",
-        )));
-    }
+    let WholeTextOpts {
+        initial_len,
+        prefix,
+        shown_path,
+        max_bytes,
+        encoding,
+        cancel,
+    } = opts;
     let limit = max_bytes as usize;
-    let capacity = (initial_len as usize).min(limit).max(prefix.len()) + 1;
-    workspace.reserve(capacity)?;
-    let mut raw = Vec::with_capacity(capacity);
-    raw.extend_from_slice(prefix);
-    let mut chunk = vec![0_u8; 64 * 1024];
-    while raw.len() <= limit {
-        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            return Err(FileError::Cancelled("Cancelled while reading file.".into()));
+    let body = if encoding == encoding_rs::UTF_8 {
+        if initial_len > max_bytes {
+            return Err(FileError::Limit(format!(
+                "Cannot read {shown_path} as a whole file: its size ({initial_len} bytes) exceeds the {max_bytes} byte (4 MiB) limit; pass offset and limit to read it in slices.",
+            )));
         }
-        let want = (limit + 1 - raw.len()).min(chunk.len());
-        let read = file
-            .read(&mut chunk[..want])
-            .map_err(|error| FileError::Io(format!("Cannot read {shown_path}: {error}.")))?;
-        if read == 0 {
-            break;
+        let capacity = (initial_len as usize).min(limit).max(prefix.len()) + 1;
+        workspace.reserve(capacity)?;
+        let mut raw = Vec::with_capacity(capacity);
+        raw.extend_from_slice(prefix);
+        let mut chunk = vec![0_u8; 64 * 1024];
+        while raw.len() <= limit {
+            if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                return Err(FileError::Cancelled("Cancelled while reading file.".into()));
+            }
+            let want = (limit + 1 - raw.len()).min(chunk.len());
+            let read = match file.read(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(FileError::Io(format!("Cannot read {shown_path}: {error}.")));
+                }
+            };
+            workspace.reserve(raw.len().saturating_add(read))?;
+            raw.extend_from_slice(&chunk[..read]);
         }
-        workspace.reserve(raw.len().saturating_add(read))?;
-        raw.extend_from_slice(&chunk[..read]);
-    }
-    if raw.len() > limit {
-        let actual = file
-            .metadata()
-            .map_or(raw.len() as u64, |m| m.len().max(raw.len() as u64));
-        return Err(FileError::Limit(format!(
-            "Cannot read {shown_path} as a whole file: its size ({actual} bytes) exceeds the {max_bytes} byte (4 MiB) limit; pass offset and limit to read it in slices.",
-        )));
-    }
-    let body = String::from_utf8(raw).map_err(|_| {
-        FileError::Io(format!(
-            "Cannot read {shown_path} as a whole file: it is not valid UTF-8; pass offset and limit to inspect it with U+FFFD replacements, or process it with exec."
-        ))
-    })?;
+        if raw.len() > limit {
+            let actual = file
+                .metadata()
+                .map_or(raw.len() as u64, |m| m.len().max(raw.len() as u64));
+            return Err(FileError::Limit(format!(
+                "Cannot read {shown_path} as a whole file: its size ({actual} bytes) exceeds the {max_bytes} byte (4 MiB) limit; pass offset and limit to read it in slices.",
+            )));
+        }
+        String::from_utf8(raw).map_err(|_| {
+            FileError::Io(format!(
+                "Cannot read {shown_path} as a whole file: it is not valid UTF-8; pass encoding (e.g. \"gbk\", \"big5\"), pass offset and limit to inspect it with U+FFFD replacements, or process it with exec."
+            ))
+        })?
+    } else {
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        let mut body = String::new();
+        let mut out = [0_u8; 4096];
+        let mut feed = |mut input: &[u8], last: bool| -> Result<(), FileError> {
+            loop {
+                let (res, read, written) =
+                    decoder.decode_to_utf8_without_replacement(input, &mut out, last);
+                if matches!(res, DecoderResult::Malformed(_, _)) {
+                    return Err(FileError::Io(format!(
+                        "Cannot read {shown_path} as a whole file: it is not valid {}; pass offset and limit to inspect it with U+FFFD replacements, or process it with exec.",
+                        encoding.name()
+                    )));
+                }
+                if written > 0 {
+                    let next_len = body.len().saturating_add(written);
+                    if next_len > limit {
+                        return Err(FileError::Limit(format!(
+                            "Cannot read {shown_path} as a whole file: decoded text exceeds the {max_bytes} byte (4 MiB) limit; pass offset and limit to read it in slices.",
+                        )));
+                    }
+                    workspace.reserve(next_len)?;
+                    let text = std::str::from_utf8(&out[..written]).expect("decoder emits UTF-8");
+                    body.push_str(text);
+                }
+                input = &input[read..];
+                if matches!(res, DecoderResult::InputEmpty) {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        feed(prefix, false)?;
+        let mut chunk = vec![0_u8; 64 * 1024];
+        loop {
+            if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                return Err(FileError::Cancelled("Cancelled while reading file.".into()));
+            }
+            let read = match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(FileError::Io(format!("Cannot read {shown_path}: {error}.")));
+                }
+            };
+            feed(&chunk[..read], false)?;
+        }
+        feed(&[], true)?;
+        body
+    };
     let total_lines =
         bytecount_lf(body.as_bytes()) + u64::from(!body.is_empty() && !body.ends_with('\n'));
     let end_line = (total_lines > 0).then_some(total_lines);
@@ -843,6 +688,8 @@ pub(super) fn read_whole_utf8(
         next_offset: None,
         line_too_long: false,
         lossy: false,
+        encoding,
+        auto_detected: false,
         first_line_bytes: 0,
         stopped_on_bytes: false,
         max_bytes,
@@ -867,15 +714,9 @@ fn read_upto(file: &mut File, into: &mut [u8]) -> std::io::Result<usize> {
 /// while it is not.
 pub(super) struct Source<'a> {
     reader: BufReader<&'a mut File>,
+    encoding: &'static Encoding,
     cancel: Option<&'a tokio_util::sync::CancellationToken>,
-    /// Decoded text already read and not yet given to a line (`pending[pos..]`), with where each
-    /// replacement character it holds sits (`marks[mark_pos..]`).
-    pending: String,
-    pos: usize,
-    marks: Vec<usize>,
-    mark_pos: usize,
-    /// Bytes of a character the last read cut in two, carried to the next read.
-    carry: Vec<u8>,
+    raw_pos: u64,
     /// Set once every line has been answered.
     done: bool,
 }
@@ -883,16 +724,14 @@ pub(super) struct Source<'a> {
 impl<'a> Source<'a> {
     pub(super) fn new(
         reader: BufReader<&'a mut File>,
+        encoding: &'static Encoding,
         cancel: Option<&'a tokio_util::sync::CancellationToken>,
     ) -> Self {
         Self {
             reader,
+            encoding,
             cancel,
-            pending: String::new(),
-            pos: 0,
-            marks: Vec::new(),
-            mark_pos: 0,
-            carry: Vec::new(),
+            raw_pos: 0,
             done: false,
         }
     }
@@ -907,38 +746,101 @@ impl<'a> Source<'a> {
         if self.done {
             return Ok(None);
         }
-        let mut line = Line::default();
+        let mut line = Line {
+            start_byte: self.raw_pos,
+            end_byte: self.raw_pos,
+            ..Default::default()
+        };
+        let mut decoder = self.encoding.new_decoder_without_bom_handling();
+        let mut out = [0_u8; 4096];
+        let mut saw_any_byte = false;
+        let check_c1 = self.encoding.is_single_byte();
+        let decode_into_line = |decoder: &mut encoding_rs::Decoder,
+                                mut input: &[u8],
+                                last: bool,
+                                out: &mut [u8; 4096],
+                                line: &mut Line,
+                                workspace: &mut TextWorkspace|
+         -> Result<(), FileError> {
+            loop {
+                let (res, read, written, had_errors) = decoder.decode_to_utf8(input, out, last);
+                if written > 0 {
+                    let text = std::str::from_utf8(&out[..written]).expect("decoder emits UTF-8");
+                    if check_c1 && !line.has_c1_controls && contains_c1_control(text) {
+                        line.has_c1_controls = true;
+                    }
+                    line.push(text, had_errors, keep, workspace)?;
+                } else if had_errors {
+                    line.lossy = true;
+                }
+                input = &input[read..];
+                if res == CoderResult::InputEmpty {
+                    break;
+                }
+            }
+            Ok(())
+        };
         loop {
-            if let Some(rel) = self.pending[self.pos..].find('\n') {
-                let end = self.pos + rel + 1;
-                let mut lossy = false;
-                while self.mark_pos < self.marks.len() && self.marks[self.mark_pos] < end {
-                    lossy = true;
-                    self.mark_pos += 1;
+            if self
+                .cancel
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return Err(FileError::Cancelled("Cancelled while reading file.".into()));
+            }
+            let available = match self.reader.fill_buf() {
+                Ok(available) => available,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(FileError::Io(format!("Cannot read the file: {error}.")));
                 }
-                line.push(&self.pending[self.pos..end], lossy, keep, workspace)?;
-                self.pos = end;
-                if self.pos == self.pending.len() {
-                    self.clear_pending();
+            };
+            if available.is_empty() {
+                self.done = true;
+                if saw_any_byte {
+                    decode_into_line(&mut decoder, &[], true, &mut out, &mut line, workspace)?;
+                    line.end_byte = self.raw_pos;
+                    return Ok(Some(line));
                 }
+                return Ok(None);
+            }
+            saw_any_byte = true;
+            let nl = available.iter().position(|&byte| byte == b'\n');
+            let take = match nl {
+                Some(at) => at + 1,
+                None => available.len(),
+            };
+            let chunk_start = self.raw_pos;
+            let chunk = &available[..take];
+            for (i, &byte) in chunk.iter().enumerate() {
+                if byte == 0x00 {
+                    line.saw_nul = true;
+                } else if is_raw_c0(byte) {
+                    line.saw_raw_c0 = true;
+                } else if byte >= 0x80 {
+                    line.has_non_ascii = true;
+                    if line.first_non_ascii_byte.is_none() {
+                        line.first_non_ascii_byte = Some(chunk_start + i as u64);
+                    }
+                }
+            }
+            if let Some(at) = nl {
+                decode_into_line(
+                    &mut decoder,
+                    &chunk[..at],
+                    true,
+                    &mut out,
+                    &mut line,
+                    workspace,
+                )?;
+                line.push("\n", false, keep, workspace)?;
+                self.reader.consume(take);
+                self.raw_pos += take as u64;
+                line.end_byte = self.raw_pos;
                 return Ok(Some(line));
             }
-            // No line end here, so all of it belongs to this line.
-            if self.pos < self.pending.len() {
-                let lossy = self.mark_pos < self.marks.len();
-                line.push(&self.pending[self.pos..], lossy, keep, workspace)?;
-                self.clear_pending();
-            }
-            if self.fill()? {
-                // The end: the flushed unfinished character is the rest of this line.
-                if self.pos < self.pending.len() {
-                    let lossy = self.mark_pos < self.marks.len();
-                    line.push(&self.pending[self.pos..], lossy, keep, workspace)?;
-                    self.clear_pending();
-                }
-                self.done = true;
-                return Ok((line.length > 0).then_some(line));
-            }
+            decode_into_line(&mut decoder, chunk, false, &mut out, &mut line, workspace)?;
+            self.reader.consume(take);
+            self.raw_pos += take as u64;
         }
     }
 
@@ -947,21 +849,7 @@ impl<'a> Source<'a> {
         if self.done {
             return Ok(None);
         }
-        if let Some(rel) = self.pending[self.pos..].find('\n') {
-            let len = rel + 1;
-            let end = self.pos + len;
-            while self.mark_pos < self.marks.len() && self.marks[self.mark_pos] < end {
-                self.mark_pos += 1;
-            }
-            self.pos = end;
-            if self.pos == self.pending.len() {
-                self.clear_pending();
-            }
-            return Ok(Some(len as u64));
-        }
-        let mut length = (self.pending.len() - self.pos) as u64 + self.carry.len() as u64;
-        self.clear_pending();
-        self.carry.clear();
+        let mut length = 0_u64;
         loop {
             if self
                 .cancel
@@ -972,6 +860,7 @@ impl<'a> Source<'a> {
             let (end, read) = {
                 let available = match self.reader.fill_buf() {
                     Ok(available) => available,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         return Err(FileError::Io(format!("Cannot read the file: {error}.")));
                     }
@@ -985,69 +874,19 @@ impl<'a> Source<'a> {
             }
             match end {
                 Some(at) => {
-                    length += (at + 1) as u64;
-                    self.reader.consume(at + 1);
+                    let take = at + 1;
+                    length += take as u64;
+                    self.raw_pos += take as u64;
+                    self.reader.consume(take);
                     return Ok(Some(length));
                 }
                 None => {
                     length += read as u64;
+                    self.raw_pos += read as u64;
                     self.reader.consume(read);
                 }
             }
         }
-    }
-
-    /// Reads one part of the file into `pending`, and answers whether the file ended.
-    fn fill(&mut self) -> Result<bool, FileError> {
-        if self
-            .cancel
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-        {
-            return Err(FileError::Cancelled("Cancelled while reading file.".into()));
-        }
-        let (data, read) = {
-            let available = match self.reader.fill_buf() {
-                Ok(available) => available,
-                Err(error) => {
-                    return Err(FileError::Io(format!("Cannot read the file: {error}.")));
-                }
-            };
-            if available.is_empty() {
-                // The end: what the carry holds is the last, unfinished character.
-                if !self.carry.is_empty() {
-                    let carry = std::mem::take(&mut self.carry);
-                    let (text, marks) = decode_lossy(&carry);
-                    self.hold(&text, &marks);
-                }
-                return Ok(true);
-            }
-            let mut data = std::mem::take(&mut self.carry);
-            data.extend_from_slice(available);
-            (data, available.len())
-        };
-        self.reader.consume(read);
-        let unfinished = unfinished_tail(&data);
-        let (decoded, rest) = data.split_at(data.len() - unfinished);
-        self.carry = rest.to_vec();
-        let (text, marks) = decode_lossy(decoded);
-        self.hold(&text, &marks);
-        Ok(false)
-    }
-
-    /// Adds decoded text to `pending`, moving the marks it carries with it.
-    fn hold(&mut self, text: &str, marks: &[usize]) {
-        let base = self.pending.len();
-        self.pending.push_str(text);
-        for mark in marks {
-            self.marks.push(base + mark);
-        }
-    }
-
-    fn clear_pending(&mut self) {
-        self.pending.clear();
-        self.pos = 0;
-        self.marks.clear();
-        self.mark_pos = 0;
     }
 }
 
@@ -1058,6 +897,15 @@ pub(super) struct Window {
     pub(super) content: String,
     /// Whether decoding a kept line replaced bytes with U+FFFD.
     pub(super) lossy: bool,
+    /// Whether decoding a shown line (fitting the byte budget) replaced bytes with U+FFFD.
+    pub(super) shown_lossy: bool,
+    pub(super) shown_saw_nul: bool,
+    pub(super) shown_saw_raw_c0: bool,
+    pub(super) shown_has_c1_controls: bool,
+    pub(super) shown_has_non_ascii: bool,
+    pub(super) window_start_byte: Option<u64>,
+    pub(super) first_non_ascii_byte: Option<u64>,
+    pub(super) window_end_byte: u64,
     /// Real lines in the file (`\n`-ended segments plus a non-empty final segment).
     pub(super) total_lines: u64,
     /// The first selected line's length in decoded bytes, for the too-long notice.
@@ -1117,7 +965,7 @@ impl Window {
             self.first_line_bytes = line.length;
         }
         // A line too large to show is still a line that was decoded, so its replacement
-        // characters are known and reported.
+        // characters are known and reported for non-auto-detected reads.
         self.lossy |= line.lossy;
         if self.window_bytes > policy.max_bytes {
             self.stopped_on_bytes = true;
@@ -1127,6 +975,18 @@ impl Window {
         workspace.reserve(self.content.len().saturating_add(line.text.len()))?;
         self.content.push_str(&line.text);
         self.shown_lines += 1;
+        self.shown_lossy |= line.lossy;
+        self.shown_saw_nul |= line.saw_nul;
+        self.shown_saw_raw_c0 |= line.saw_raw_c0;
+        self.shown_has_c1_controls |= line.has_c1_controls;
+        self.shown_has_non_ascii |= line.has_non_ascii;
+        if self.window_start_byte.is_none() {
+            self.window_start_byte = Some(line.start_byte);
+        }
+        if self.first_non_ascii_byte.is_none() {
+            self.first_non_ascii_byte = line.first_non_ascii_byte;
+        }
+        self.window_end_byte = line.end_byte;
         if self.shown_lines >= policy.max_lines {
             *deciding = false;
         }
@@ -1147,14 +1007,15 @@ impl Window {
     }
 
     /// Builds the pure domain `TextSlice` without notices or JSON wrappers.
-    pub(super) fn into_slice(
-        self,
-        start_line: u64,
-        limit: Option<u64>,
-        shown_path: String,
-        policy: ReadPolicy,
-        lease: Lease,
-    ) -> TextSlice {
+    pub(super) fn into_slice(self, meta: SliceMeta, lease: Lease) -> TextSlice {
+        let SliceMeta {
+            start_line,
+            limit,
+            shown_path,
+            policy,
+            encoding,
+            auto_detected,
+        } = meta;
         let start = start_line.saturating_sub(1);
         let start_display = start + 1;
         let shown = self.shown_lines;
@@ -1180,6 +1041,11 @@ impl Window {
             (self.content, shown)
         };
         let end_line = (shown_lines > 0).then_some(start_display + shown_lines - 1);
+        let lossy = if auto_detected {
+            self.shown_lossy
+        } else {
+            self.lossy
+        };
         TextSlice {
             path: shown_path,
             text,
@@ -1190,7 +1056,9 @@ impl Window {
             truncated,
             next_offset,
             line_too_long,
-            lossy: self.lossy,
+            lossy,
+            encoding,
+            auto_detected,
             first_line_bytes: self.first_line_bytes,
             stopped_on_bytes: self.stopped_on_bytes,
             max_bytes: policy.max_bytes,
@@ -1198,6 +1066,15 @@ impl Window {
             lease,
         }
     }
+}
+
+pub(super) struct SliceMeta {
+    pub(super) start_line: u64,
+    pub(super) limit: Option<u64>,
+    pub(super) shown_path: String,
+    pub(super) policy: ReadPolicy,
+    pub(super) encoding: &'static Encoding,
+    pub(super) auto_detected: bool,
 }
 
 /// One line while it is read: its whole decoded length, and the bytes of it that are kept.
@@ -1209,6 +1086,15 @@ struct Line {
     length: u64,
     /// Whether decoding replaced bytes of this line.
     pub(super) lossy: bool,
+    /// Once `text` hits the `keep` ceiling, stop appending subsequent chunks.
+    capped: bool,
+    saw_nul: bool,
+    saw_raw_c0: bool,
+    has_c1_controls: bool,
+    has_non_ascii: bool,
+    start_byte: u64,
+    first_non_ascii_byte: Option<u64>,
+    end_byte: u64,
 }
 
 impl Line {
@@ -1221,64 +1107,35 @@ impl Line {
         workspace: &mut TextWorkspace,
     ) -> Result<(), FileError> {
         if bytes.is_empty() {
+            self.lossy |= lossy;
             return Ok(());
         }
         self.length += bytes.len() as u64;
         self.lossy |= lossy;
-        if self.text.len() >= keep {
+        if self.capped {
             return Ok(());
         }
-        let room = keep - self.text.len();
-        let take = bytes.len().min(room);
-        // A character cut by the cap leaves this line over the budget, so it is never shown and
-        // the whole character is dropped rather than half of it kept.
-        if bytes.is_char_boundary(take) {
+        let room = keep.saturating_sub(self.text.len());
+        if bytes.len() <= room {
+            workspace.reserve(self.text.len().saturating_add(bytes.len()))?;
+            self.text.push_str(bytes);
+            if self.text.len() >= keep {
+                self.capped = true;
+            }
+            return Ok(());
+        }
+        // Floor to a UTF-8 char boundary and cap the line so later chunks never splice tail bytes.
+        let mut take = room;
+        while take > 0 && !bytes.is_char_boundary(take) {
+            take -= 1;
+        }
+        if take > 0 {
             workspace.reserve(self.text.len().saturating_add(take))?;
             self.text.push_str(&bytes[..take]);
         }
+        self.capped = true;
         Ok(())
     }
-}
-
-/// Decodes UTF-8 the way a lossy decode does, naming where each replacement character lands.
-fn decode_lossy(data: &[u8]) -> (String, Vec<usize>) {
-    let mut text = String::with_capacity(data.len());
-    let mut marks = Vec::new();
-    let mut rest = data;
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(valid) => {
-                text.push_str(valid);
-                break;
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                if let Ok(prefix) = std::str::from_utf8(&rest[..valid]) {
-                    text.push_str(prefix);
-                }
-                let skip = error.error_len().unwrap_or(rest.len() - valid);
-                marks.push(text.len());
-                text.push('\u{fffd}');
-                rest = &rest[valid + skip..];
-            }
-        }
-    }
-    (text, marks)
-}
-
-/// How many trailing bytes of `data` begin a character that the next bytes would finish.
-fn unfinished_tail(data: &[u8]) -> usize {
-    for take in 1..=3.min(data.len()) {
-        match std::str::from_utf8(&data[data.len() - take..]) {
-            Ok(_) => return 0,
-            Err(error) => {
-                if error.valid_up_to() == 0 && error.error_len().is_none() {
-                    return take;
-                }
-            }
-        }
-    }
-    0
 }
 
 /// Bytes as the reference implementation shows them: whole bytes, and one decimal of a kilobyte

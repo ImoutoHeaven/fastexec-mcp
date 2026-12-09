@@ -6,8 +6,10 @@
 </picture>
 
 `fastexec` is an MCP server for bash tasks and host files. Run commands with
-`exec`, or use `read`, `write`, and `edit` for files. Tasks run with the
-server account's permissions and have no sandbox.
+`exec`, or use `read`, `write`, and `edit` for files. Text `read` calls decode
+as UTF-8 by default with automatic legacy encoding fallback, and accept an
+explicit `encoding` override. Tasks run with the server account's permissions
+and have no sandbox.
 
 ## MCP compatibility
 
@@ -150,9 +152,10 @@ Nested `tools.exec`, `tools.read`, `tools.write`, and `tools.edit` calls return
 typed JavaScript objects directly, keeping `output` and `text` free of status
 lines, footers, or inline truncation markers; diagnostics appear in explicit
 fields (`truncated`, `omittedRange`, `cutLines`, `nextOffset`, `warnings`).
-Failed tool calls reject with `ToolError` (`VALIDATION`, `NOT_FOUND`,
-`OVERLOAD`, `LIMIT`, `CANCELLED`, `EDIT_FAILED`, or `IO`) and partial `result`
-data when available.
+`tools.read` accepts an explicit `encoding` label and does not auto-detect
+encodings. Failed tool calls reject with `ToolError` (`VALIDATION`,
+`NOT_FOUND`, `OVERLOAD`, `LIMIT`, `CANCELLED`, `EDIT_FAILED`, or `IO`) and
+partial `result` data when available.
 
 `attach` adds a media file, `read` descriptor, inline media block, or nested
 task attachment to the outer response. Poll or kill the script with `exec`;

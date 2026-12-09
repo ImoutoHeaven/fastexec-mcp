@@ -488,12 +488,13 @@ truncated, logPath, ...}` (defaulting to `truncate: "head"`, or `"tail"` for
 `transcript`, and `maxBytes: 4194304`, keeping NUL bytes in clean output and
 waiting with no `waitMs` ceiling unless `waitMs`, `returnWhen`, or
 input/resize/keys supplies one); text `read` uses `strict_whole_file: true`
-when both `offset` and `limit` are omitted (returning the whole UTF-8 file up
-to `4` MiB or rejecting with `ToolError` when larger or non-UTF-8), and with
-`offset` or `limit` reads a slice up to `4` MiB (no line cap, marking invalid
-UTF-8 with `lossy: true`), always returning `{kind: "text", path, text,
-startLine, endLine, shownLines, totalLines, truncated, nextOffset?,
-lineTooLong?, lossy?}`; media `read` (image, audio, PDF, video) uses
+when both `offset` and `limit` are omitted (returning the whole file up to `4`
+MiB decoded as UTF-8 or the explicit `encoding`, rejecting with `ToolError`
+when larger or malformed), and with `offset` or `limit` reads a slice up to `4`
+MiB (no line cap, marking invalid bytes with `lossy: true`), with
+`auto_decode: false` (explicit `encoding` only; no automatic fallback) and
+always returning `{kind: "text", path, text, startLine, endLine, shownLines,
+totalLines, truncated, nextOffset?, lineTooLong?, lossy?}`; media `read` (image, audio, PDF, video) uses
 `MediaReadMode::DescriptorOnly`, returning `{kind, path, mimeType, bytes,
 attachable: true}` or `{kind, path, mimeType, sourceBytes?, attachable: false,
 note}` without sending base64 into QuickJS (`attach()` throws `TypeError` with
@@ -607,19 +608,23 @@ re-reads retained output and attachments from index `1` for deduplication by
 #### `read`
 
 Direct calls show up to `2000` lines and `50` KiB of a text file
-(nested `codemode` calls without `offset` or `limit` return the whole UTF-8
-file up to `4` MiB or reject with `ToolError` when larger or non-UTF-8, and
-with `offset` or `limit` read up to `4` MiB without a line cap). `offset` is a
+(nested `codemode` calls without `offset` or `limit` return the whole file up
+to `4` MiB decoded as UTF-8 or the explicit `encoding`, rejecting with
+`ToolError` when larger or malformed, and with `offset` or `limit` read up to
+`4` MiB without a line cap). `offset` is a
   non-zero integer (`1`-indexed from the start when positive, or counting from
   the end when negative with `-1` naming the last line; `0` is rejected). If the file
   changes the starting line of a negative offset during the scan, the reader
   retries once and reports an error if the starting line changes again. The
-  `limit` (`>= 1`) bounds the number of lines. Directories report `Cannot read <path>: it is a directory; list it with exec.` Line counts
+  `limit` (`>= 1`) bounds the number of lines. Optional `encoding` accepts any
+  ASCII-compatible WHATWG label (such as `"utf-8"`, `"gbk"`, `"big5"`,
+  `"shift_jis"`); non-ASCII-compatible labels such as UTF-16 are rejected before
+  I/O. Directories report `Cannot read <path>: it is a directory; list it with exec.` Line counts
   follow real `\n` / `\r\n` lines (`""` has `totalLines: 0`, `"a\n"` and `"a"`
   have `totalLines: 1`, and `offset: 1` on an empty file returns `""` with
   `startLine: 1`, `endLine: null`, `shownLines: 0`, `truncated: false`), preserving original line
-  terminators in the returned slice and emitting truncation or lossy notices
-  without leading blank lines when the body is empty. Recognized media files
+  terminators in the returned slice and emitting truncation, auto-decode, or
+  lossy notices without leading blank lines when the body is empty. Recognized media files
   (PDF, PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC/HEIF, WAV, FLAC, AIFF, Ogg
   Vorbis/Opus/FLAC/Speex, MP3, ADTS AAC, M4A, MP4, QuickTime MOV, 3GP, WebM, and
   AVI, classified from bounded `8` KiB container/brand headers) attach directly
@@ -630,12 +635,18 @@ with `offset` or `limit` read up to `4` MiB without a line cap). `offset` is a
   notice on direct calls (and `{ kind, path, mimeType, sourceBytes?, attachable:
   false, note }` on nested `codemode` calls), while genuine I/O failures return
   `isError: true` (or `ToolError` in `codemode`). Media reads ignore valid
-  `offset` and `limit` values. A non-regular file, and one
+  `offset`, `limit`, and `encoding` values after validation. A non-regular file, and one
   that is not a recognized media format and has a NUL byte in its first `8` KiB, are
   refused (binary files suggest `exec`, and also `transfer` when
-  `FASTEXEC_TRANSFER=true` for that session). Slices report invalid UTF-8 with
-  replacements and a note. A nested whole-file read requires valid UTF-8
-   throughout.
+  `FASTEXEC_TRANSFER=true` for that session). Direct calls (`ReadPolicy::AGENT`,
+  `auto_decode: true`) decode as UTF-8 by default and, when `encoding` is
+  omitted and invalid UTF-8 appears in the shown slice, auto-detect a legacy
+  encoding (`chardetng`) on the slice and re-decode with a notice when
+  confidence is high and error-free; otherwise invalid bytes become U+FFFD with
+  a note naming the encoding. Nested `codemode` calls (`ReadPolicy::PROGRAM`,
+  `auto_decode: false`) never auto-detect: they decode strictly as UTF-8 unless
+  `encoding` is passed explicitly, rejecting malformed bytes on whole-file reads
+  and setting `lossy: true` on sliced reads.
 
 #### `write`
 

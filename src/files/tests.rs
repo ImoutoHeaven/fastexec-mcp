@@ -228,6 +228,7 @@ fn whole(path: &str, launch: &LaunchContext, transfer: bool) -> Result<String, S
             path: path.to_owned(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         launch,
         transfer,
@@ -247,6 +248,7 @@ fn window(
             path: path.to_owned(),
             offset,
             limit,
+            encoding: None,
         },
         launch,
         false,
@@ -548,6 +550,7 @@ fn read_counts_selected_empty_lines_before_the_end_of_file() {
                 path: scratch.path("three.txt"),
                 offset: Some(offset),
                 limit: Some(limit),
+                encoding: None,
             },
             &launch,
             false,
@@ -565,6 +568,7 @@ fn read_counts_selected_empty_lines_before_the_end_of_file() {
             path: scratch.path("empty.txt"),
             offset: None,
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -616,6 +620,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: path.clone(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -636,6 +641,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: nested_many_path,
             offset: None,
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -656,6 +662,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: scratch.path("one-mib-plus.txt"),
             offset: None,
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -674,6 +681,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: over_nested_path.clone(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -690,6 +698,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: over_nested_path.clone(),
             offset: Some(1),
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -707,6 +716,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: inv_path.clone(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -725,6 +735,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: inv_path,
             offset: Some(1),
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -745,6 +756,7 @@ fn read_cuts_at_the_line_and_byte_budgets() {
             path: scratch.path("five-mib.txt"),
             offset: Some(1),
             limit: Some(100),
+            encoding: None,
         },
         &launch,
         false,
@@ -3019,6 +3031,7 @@ fn read_answers_a_png_with_its_bytes_and_its_mime_type() {
             path,
             offset: Some(5),
             limit: Some(10),
+            encoding: None,
         },
         &launch,
         false,
@@ -3071,6 +3084,7 @@ fn read_attaches_animated_png_by_default_and_passes_through_under_compress_mode(
                 path: path.clone(),
                 offset: None,
                 limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -3280,7 +3294,8 @@ fn multimodal_read_enforces_zero_guards_nested_descriptors_and_output_modes() {
             &ReadRequest {
                 path: scratch.path("doc.pdf"),
                 offset: Some(0),
-                limit: None
+                limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -3293,7 +3308,8 @@ fn multimodal_read_enforces_zero_guards_nested_descriptors_and_output_modes() {
             &ReadRequest {
                 path: scratch.path("doc.pdf"),
                 offset: None,
-                limit: Some(0)
+                limit: Some(0),
+                encoding: None,
             },
             &launch,
             false,
@@ -3313,6 +3329,7 @@ fn multimodal_read_enforces_zero_guards_nested_descriptors_and_output_modes() {
                 path: scratch.path(file),
                 offset: Some(-5),
                 limit: Some(2),
+                encoding: None,
             },
             &launch,
             true,
@@ -3337,6 +3354,7 @@ fn multimodal_read_enforces_zero_guards_nested_descriptors_and_output_modes() {
                 path: scratch.path(file),
                 offset: None,
                 limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -3374,6 +3392,7 @@ fn read_real_line_table_pagination_and_empty_offsets() {
                 path: name.clone(),
                 offset: Some(1),
                 limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -3396,6 +3415,7 @@ fn read_real_line_table_pagination_and_empty_offsets() {
                         path: name.clone(),
                         offset: Some(off),
                         limit: Some(1),
+                        encoding: None,
                     },
                     &launch,
                     false,
@@ -3831,6 +3851,7 @@ async fn path_workspace_admits_missing_file_errors_and_keeps_their_owner() {
                 path: path.into(),
                 offset: None,
                 limit: None,
+                encoding: None,
             },
             Arc::new(context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool))),
             false,
@@ -3872,6 +3893,7 @@ async fn path_workspace_media_and_binary_errors_do_not_require_text_workspace() 
                 path: path.into(),
                 offset: None,
                 limit: None,
+                encoding: None,
             },
             Arc::new(context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool))),
             false,
@@ -4433,6 +4455,7 @@ fn text_buffer_reads_admit_before_copy_and_keep_the_result_owned() {
             path: "small.txt".into(),
             offset: None,
             limit: selected,
+            encoding: None,
         };
         let peak = path_workspace_bytes(&request.path, &context(&scratch.0, &scratch.0), SNIFF)
             + TEXT_FIXED_WORKSPACE
@@ -4479,7 +4502,18 @@ fn text_buffer_growth_uses_nonblocking_admission() {
         let pool = BytePool::new(TEXT_FIXED_WORKSPACE + 32 * "small.txt".len() + 16 * kept);
         let workspace = TextWorkspace::new(&pool, "small.txt".len()).unwrap();
         let mut file = File::open(&path).unwrap();
-        let result = read_whole_utf8(&mut file, 0, &[], "small.txt", 64, None, workspace);
+        let result = read_whole_text(
+            &mut file,
+            WholeTextOpts {
+                initial_len: 0,
+                prefix: &[],
+                shown_path: "small.txt",
+                max_bytes: 64,
+                encoding: encoding_rs::UTF_8,
+                cancel: None,
+            },
+            workspace,
+        );
         assert_eq!(result.is_ok(), fits);
         if fits {
             assert_eq!(result.as_ref().unwrap().text, "hello\n");
@@ -4514,6 +4548,7 @@ async fn text_buffer_worker_retains_output_after_its_waiter_is_dropped() {
                 path: "small.txt".into(),
                 offset: None,
                 limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -4603,6 +4638,7 @@ fn read_supports_negative_offsets_across_sizes_empty_files_and_line_endings() {
                 path: "thousand.txt".into(),
                 offset: Some(-50),
                 limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -4628,6 +4664,7 @@ fn read_supports_negative_offsets_across_sizes_empty_files_and_line_endings() {
             path: "hundred_k.txt".into(),
             offset: Some(-90_000),
             limit: Some(2),
+            encoding: None,
         },
         &launch,
         false,
@@ -4650,6 +4687,7 @@ fn read_supports_negative_offsets_across_sizes_empty_files_and_line_endings() {
                 path: "ten.txt".into(),
                 offset: Some(neg),
                 limit: Some(3),
+                encoding: None,
             },
             &launch,
             false,
@@ -4667,6 +4705,7 @@ fn read_supports_negative_offsets_across_sizes_empty_files_and_line_endings() {
             path: "empty.txt".into(),
             offset: Some(-1),
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -4678,6 +4717,7 @@ fn read_supports_negative_offsets_across_sizes_empty_files_and_line_endings() {
             path: "empty.txt".into(),
             offset: Some(1),
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -4698,6 +4738,7 @@ fn read_supports_negative_offsets_across_sizes_empty_files_and_line_endings() {
                 path: "mixed.txt".into(),
                 offset: Some(neg),
                 limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -4709,6 +4750,7 @@ fn read_supports_negative_offsets_across_sizes_empty_files_and_line_endings() {
                 path: "mixed.txt".into(),
                 offset: Some(pos),
                 limit: None,
+                encoding: None,
             },
             &launch,
             false,
@@ -4734,7 +4776,11 @@ fn a_tail_slice_rechecks_its_own_line_count_after_growth_or_shrinkage() {
         let (observed, window) = scan_from_end(2, initial, "changes.txt", |from| {
             file.rewind().unwrap();
             Window::scan(
-                Source::new(BufReader::with_capacity(TEXT_BLOCK, &mut file), None),
+                Source::new(
+                    BufReader::with_capacity(TEXT_BLOCK, &mut file),
+                    encoding_rs::UTF_8,
+                    None,
+                ),
                 from,
                 None,
                 ReadPolicy::AGENT,
@@ -4744,10 +4790,14 @@ fn a_tail_slice_rechecks_its_own_line_count_after_growth_or_shrinkage() {
         .unwrap();
         assert_eq!(observed, start);
         let result = window.into_slice(
-            observed,
-            None,
-            "changes.txt".into(),
-            ReadPolicy::AGENT,
+            SliceMeta {
+                start_line: observed,
+                limit: None,
+                shown_path: "changes.txt".into(),
+                policy: ReadPolicy::AGENT,
+                encoding: encoding_rs::UTF_8,
+                auto_detected: false,
+            },
             Lease::empty(crate::lease::process_pool()),
         );
         assert_eq!(result.text, expected);
@@ -4965,13 +5015,16 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
     multibyte_over_4m.push('中'); // 4_194_303 + 3 = 4_194_306 bytes
     std::fs::write(&grown, &multibyte_over_4m).unwrap();
     let mut f = File::open(&grown).unwrap();
-    let grown_err = read_whole_utf8(
+    let grown_err = read_whole_text(
         &mut f,
-        0, // simulates initial metadata.len() <= 4 MiB before concurrent append
-        &[],
-        "grown.txt",
-        NESTED_MAX_BYTES,
-        None,
+        WholeTextOpts {
+            initial_len: 0, // simulates initial metadata.len() <= 4 MiB before concurrent append
+            prefix: &[],
+            shown_path: "grown.txt",
+            max_bytes: NESTED_MAX_BYTES,
+            encoding: encoding_rs::UTF_8,
+            cancel: None,
+        },
         TextWorkspace::new(crate::lease::process_pool(), "grown.txt".len()).unwrap(),
     )
     .err()
@@ -4994,6 +5047,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
             path: "bad_single_2m.txt".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -5015,6 +5069,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
             path: "many_lossy.txt".into(),
             offset: Some(1),
             limit: None,
+            encoding: None,
         },
         &launch,
         false,
@@ -5147,6 +5202,7 @@ async fn read_core_program_strict_whole_file_and_raw_slices() {
             path: "sample.txt".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         Arc::clone(&launch),
         false,
@@ -5179,6 +5235,7 @@ async fn read_core_program_strict_whole_file_and_raw_slices() {
             path: "sample.txt".into(),
             offset: Some(1),
             limit: Some(2),
+            encoding: None,
         },
         Arc::clone(&launch),
         false,
@@ -5213,6 +5270,7 @@ async fn read_core_program_strict_whole_file_and_raw_slices() {
             path: "over4m.txt".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         Arc::clone(&launch),
         false,
@@ -5235,6 +5293,7 @@ async fn read_core_program_strict_whole_file_and_raw_slices() {
             path: "bad_utf8.txt".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         Arc::clone(&launch),
         false,
@@ -5257,6 +5316,7 @@ async fn read_core_program_strict_whole_file_and_raw_slices() {
             path: "does-not-exist.txt".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         Arc::clone(&launch),
         false,
@@ -5290,6 +5350,7 @@ async fn read_core_media_descriptor_only_vs_inline() {
             path: "pixel.png".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         Arc::clone(&launch),
         false,
@@ -5341,6 +5402,7 @@ async fn read_core_media_descriptor_only_vs_inline() {
             path: "big.png".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         small_cap,
         false,
@@ -5375,6 +5437,7 @@ async fn read_core_media_descriptor_only_vs_inline() {
             path: "pixel.png".into(),
             offset: None,
             limit: None,
+            encoding: None,
         },
         launch,
         false,
@@ -5645,4 +5708,799 @@ async fn write_and_edit_tracked_propagate_overload_when_pool_exhausted() {
     assert_eq!(edit_res.result.is_error, Some(true));
     assert!(edit_res.result.structured_content.is_none());
     assert!(edit_res.overload, "{:?}", edit_res.result);
+}
+
+fn read_slice(
+    request: &ReadRequest,
+    launch: &LaunchContext,
+    policy: ReadPolicy,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<TextSlice, FileError> {
+    let owned = read_blocking(request, launch, false, policy, cancel);
+    match owned.run(|read| read)? {
+        FileReadData::Text(slice) => Ok(slice),
+        FileReadData::Media(_) => panic!("expected text slice"),
+    }
+}
+
+#[test]
+fn read_encoding_validation_and_media_ignore() {
+    let scratch = Scratch::new("encoding-validation");
+    let launch = context(&scratch.0, &scratch.0);
+    let png = [
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    scratch.file("tiny.png", &png);
+    scratch.file("plain.txt", b"hello\n");
+
+    for bad in ["not-an-encoding", "utf-16le", "utf-16be", "iso-2022-jp"] {
+        for path in ["does-not-exist.txt", "tiny.png"] {
+            let err = read_blocking(
+                &ReadRequest {
+                    path: path.into(),
+                    offset: None,
+                    limit: None,
+                    encoding: Some(bad.into()),
+                },
+                &launch,
+                false,
+                ReadPolicy::AGENT,
+                None,
+            )
+            .run(|read| read)
+            .unwrap_err();
+            assert!(
+                matches!(err, FileError::Validation(_)),
+                "bad={bad} path={path} err={err:?}"
+            );
+        }
+    }
+
+    for (label, expected) in [
+        (" GBK ", encoding_rs::GBK),
+        ("Big5", encoding_rs::BIG5),
+        ("Shift_JIS", encoding_rs::SHIFT_JIS),
+        ("utf-8", encoding_rs::UTF_8),
+    ] {
+        let slice = read_slice(
+            &ReadRequest {
+                path: "plain.txt".into(),
+                offset: None,
+                limit: None,
+                encoding: Some(label.into()),
+            },
+            &launch,
+            ReadPolicy::AGENT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(slice.encoding, expected);
+        assert_eq!(slice.text, "hello\n");
+    }
+
+    // Valid encoding label is ignored on media files.
+    let media = read_blocking(
+        &ReadRequest {
+            path: "tiny.png".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        false,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .run(|read| read)
+    .unwrap();
+    assert!(matches!(
+        media,
+        FileReadData::Media(MediaPayload::Inline { .. })
+    ));
+}
+
+#[test]
+fn read_agent_auto_decode_legacy_encodings_and_overrides() {
+    let scratch = Scratch::new("agent-auto-decode");
+    let launch = context(&scratch.0, &scratch.0);
+
+    let cases: &[(&str, &'static encoding_rs::Encoding, &str)] = &[
+        (
+            "gbk.txt",
+            encoding_rs::GBK,
+            "中文编码自动检测测试，确保多字节内容能够准确识别并干净解码。\n第二行中文日志记录正常完成。\n",
+        ),
+        (
+            "big5.txt",
+            encoding_rs::BIG5,
+            "繁體中文編碼自動偵測測試，確保系統能準確辨識並輸出正確文字內容。\n第二行繁體中文記錄正常完成。\n",
+        ),
+        (
+            "sjis.txt",
+            encoding_rs::SHIFT_JIS,
+            "日本語シフトJISエンコーディングの自動検出テストです。正しく復号されることを確認します。\n二行目の日本語ログ出力も正常です。\n",
+        ),
+        (
+            "win1252.txt",
+            encoding_rs::WINDOWS_1252,
+            "Café résumé naïve façade über Straße déjà vu cliché jalapeño piñata fiancé résumé.\n",
+        ),
+    ];
+
+    for &(name, enc, utf8_text) in cases {
+        let (encoded, _, had_errors) = enc.encode(utf8_text);
+        assert!(!had_errors, "failed to encode {name}");
+        scratch.file(name, &encoded);
+
+        let slice = read_slice(
+            &ReadRequest {
+                path: name.into(),
+                offset: None,
+                limit: None,
+                encoding: None,
+            },
+            &launch,
+            ReadPolicy::AGENT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(slice.encoding, enc, "{name}");
+        assert!(slice.auto_detected, "{name}");
+        assert!(!slice.lossy, "{name}");
+        assert_eq!(slice.text, utf8_text, "{name}");
+        let formatted = format_text_slice(&slice);
+        assert!(
+            formatted.contains(&format!(
+                "[Auto-decoded as {}; pass encoding=\"utf-8\" to override.]",
+                enc.name()
+            )),
+            "{formatted}"
+        );
+        assert!(!formatted.contains("U+FFFD"), "{formatted}");
+    }
+
+    // Valid UTF-8 and pure ASCII stay UTF-8 with no auto-decode notice.
+    for (name, content) in [("utf8.txt", "你好世界\n"), ("ascii.txt", "plain ascii\n")] {
+        scratch.file(name, content.as_bytes());
+        let slice = read_slice(
+            &ReadRequest {
+                path: name.into(),
+                offset: None,
+                limit: None,
+                encoding: None,
+            },
+            &launch,
+            ReadPolicy::AGENT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(slice.encoding, encoding_rs::UTF_8);
+        assert!(!slice.auto_detected);
+        assert!(!slice.lossy);
+        assert_eq!(format_text_slice(&slice), content);
+    }
+
+    // Explicit encoding="utf-8" disables auto-decode on a GBK file.
+    let forced_utf8 = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("utf-8".into()),
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(forced_utf8.encoding, encoding_rs::UTF_8);
+    assert!(!forced_utf8.auto_detected);
+    assert!(forced_utf8.lossy);
+    assert!(forced_utf8.text.contains('\u{fffd}'));
+    let formatted_forced = format_text_slice(&forced_utf8);
+    assert!(formatted_forced.contains("[Invalid UTF-8 was replaced with U+FFFD.]"));
+    assert!(!formatted_forced.contains("Auto-decoded"));
+
+    // Explicit encoding="gbk" decodes cleanly without auto-decoded notice.
+    let explicit_gbk = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(explicit_gbk.encoding, encoding_rs::GBK);
+    assert!(!explicit_gbk.auto_detected);
+    assert!(!explicit_gbk.lossy);
+    assert!(!format_text_slice(&explicit_gbk).contains("Auto-decoded"));
+
+    // Explicit encoding="gbk" with invalid GBK bytes reports encoding-specific lossy notice.
+    scratch.file("bad_gbk.txt", b"ok\n\xff\n");
+    let bad_gbk = read_slice(
+        &ReadRequest {
+            path: "bad_gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(bad_gbk.encoding, encoding_rs::GBK);
+    assert!(!bad_gbk.auto_detected);
+    assert!(bad_gbk.lossy);
+    assert_eq!(bad_gbk.text, "ok\n\u{fffd}\n");
+    assert!(format_text_slice(&bad_gbk).contains("[Invalid GBK bytes were replaced with U+FFFD.]"));
+}
+
+#[test]
+fn read_agent_auto_decode_window_sampling_fallback_and_nul_isolation() {
+    let scratch = Scratch::new("window-sampling");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // 1. >32 KiB valid UTF-8 prefix followed by GBK at offset 501 still auto-detects GBK.
+    let mut mixed = Vec::new();
+    for i in 1..=500 {
+        mixed.extend_from_slice(
+            format!("line {i:03} valid utf-8 prefix 你好世界 padding padding padding padding\n")
+                .as_bytes(),
+        );
+    }
+    assert!(mixed.len() > 32 * 1024);
+    let gbk_body = "第五百零一行中文编码检测内容，确保跳过前缀后依然能准确识别。\n";
+    let (gbk_bytes, _, _) = encoding_rs::GBK.encode(gbk_body);
+    mixed.extend_from_slice(&gbk_bytes);
+    scratch.file("utf8_then_gbk.txt", &mixed);
+
+    let slice = read_slice(
+        &ReadRequest {
+            path: "utf8_then_gbk.txt".into(),
+            offset: Some(501),
+            limit: Some(5),
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(slice.encoding, encoding_rs::GBK);
+    assert!(slice.auto_detected);
+    assert_eq!(slice.text, gbk_body);
+
+    // 2. Short limit=1 GBK window expands forward up to 256 KiB and detects cleanly.
+    let short_first = "中文\n";
+    let mut short_then_many = Vec::new();
+    short_then_many.extend_from_slice(&encoding_rs::GBK.encode(short_first).0);
+    for _ in 0..40 {
+        short_then_many.extend_from_slice(&gbk_bytes);
+    }
+    scratch.file("short_first_gbk.txt", &short_then_many);
+
+    let short_slice = read_slice(
+        &ReadRequest {
+            path: "short_first_gbk.txt".into(),
+            offset: Some(1),
+            limit: Some(1),
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(short_slice.encoding, encoding_rs::GBK);
+    assert!(short_slice.auto_detected);
+    assert_eq!(short_slice.text, short_first);
+
+    // 3. Out-of-window NUL (past the 8 KiB binary sniff) does not poison an earlier clean window.
+    let mut with_late_nul = Vec::new();
+    for _ in 0..200 {
+        with_late_nul.extend_from_slice(&gbk_bytes);
+    }
+    assert!(with_late_nul.len() > SNIFF);
+    with_late_nul.push(0x00);
+    with_late_nul.extend_from_slice(b"trailing\n");
+    scratch.file("late_nul_gbk.txt", &with_late_nul);
+
+    let clean_window = read_slice(
+        &ReadRequest {
+            path: "late_nul_gbk.txt".into(),
+            offset: Some(1),
+            limit: Some(3),
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(clean_window.encoding, encoding_rs::GBK);
+    assert!(clean_window.auto_detected);
+    assert_eq!(clean_window.shown_lines, 3);
+}
+
+#[test]
+fn read_agent_auto_decode_unshown_overflow_and_line_too_long_guards() {
+    let scratch = Scratch::new("overflow-guards");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // 1. Pure-ASCII shown lines followed by an unshown overflowing GBK line: no Auto-decoded notice.
+    let mut ascii_then_overflow_gbk = b"a".repeat(100);
+    ascii_then_overflow_gbk.push(b'\n');
+    let gbk_chunk = encoding_rs::GBK
+        .encode("这是一段很长的中文内容用于触发字节上限截断。")
+        .0;
+    while ascii_then_overflow_gbk.len() <= MAX_BYTES as usize + 1024 {
+        ascii_then_overflow_gbk.extend_from_slice(&gbk_chunk);
+    }
+    ascii_then_overflow_gbk.push(b'\n');
+    scratch.file("ascii_overflow_gbk.txt", &ascii_then_overflow_gbk);
+
+    let slice = read_slice(
+        &ReadRequest {
+            path: "ascii_overflow_gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(slice.encoding, encoding_rs::UTF_8);
+    assert!(!slice.auto_detected);
+    assert!(slice.stopped_on_bytes);
+    assert_eq!(slice.shown_lines, 1);
+    assert!(!format_text_slice(&slice).contains("Auto-decoded"));
+
+    // 2. Valid GBK shown lines followed by an unshown overflowing line with an invalid GBK byte:
+    // auto-decodes cleanly with lossy=false (no contradictory lossy notice).
+    let gbk_line = encoding_rs::GBK
+        .encode("中文编码自动检测测试行，确保前几行能正常显示并识别。\n")
+        .0;
+    let mut gbk_then_bad_overflow = Vec::new();
+    for _ in 0..5 {
+        gbk_then_bad_overflow.extend_from_slice(&gbk_line);
+    }
+    gbk_then_bad_overflow.extend(std::iter::repeat_n(b'x', MAX_BYTES as usize));
+    gbk_then_bad_overflow.push(0xff);
+    gbk_then_bad_overflow.push(b'\n');
+    scratch.file("gbk_bad_overflow.txt", &gbk_then_bad_overflow);
+
+    let gbk_overflow = read_slice(
+        &ReadRequest {
+            path: "gbk_bad_overflow.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gbk_overflow.encoding, encoding_rs::GBK);
+    assert!(gbk_overflow.auto_detected);
+    assert!(!gbk_overflow.lossy);
+    assert!(gbk_overflow.stopped_on_bytes);
+    let formatted_overflow = format_text_slice(&gbk_overflow);
+    assert!(
+        formatted_overflow.contains("[Auto-decoded as GBK; pass encoding=\"utf-8\" to override.]")
+    );
+    assert!(
+        !formatted_overflow.contains("U+FFFD"),
+        "{formatted_overflow}"
+    );
+
+    // 3. line_too_long (shown_lines == 0) does NOT emit Auto-decoded notice.
+    let mut huge_gbk_line = Vec::new();
+    while huge_gbk_line.len() <= MAX_BYTES as usize + 1024 {
+        huge_gbk_line.extend_from_slice(&gbk_chunk);
+    }
+    huge_gbk_line.push(b'\n');
+    scratch.file("huge_gbk_line.txt", &huge_gbk_line);
+
+    let too_long = read_slice(
+        &ReadRequest {
+            path: "huge_gbk_line.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert!(too_long.line_too_long);
+    assert_eq!(too_long.shown_lines, 0);
+    assert!(!too_long.auto_detected);
+    assert!(!format_text_slice(&too_long).contains("Auto-decoded"));
+}
+
+#[test]
+fn read_streaming_edge_cases_lone_lead_byte_and_multichunk_cap() {
+    let scratch = Scratch::new("streaming-edges");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // Trailing lone multibyte lead byte at EOF without '\n' emits a lossy U+FFFD line.
+    scratch.file("lone_lead.gbk", &[0x81]);
+    let lone = read_slice(
+        &ReadRequest {
+            path: "lone_lead.gbk".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(lone.shown_lines, 1);
+    assert_eq!(lone.total_lines, 1);
+    assert!(lone.lossy);
+    assert_eq!(lone.text, "\u{fffd}");
+
+    // Multi-chunk oversized line (> max_bytes) where a multibyte char straddles keep=max_bytes+1
+    // must not splice later chunks into Line.text and must report the exact decoded length.
+    let mut long_line = "a".repeat(MAX_BYTES as usize);
+    long_line.push('中'); // straddles keep = MAX_BYTES + 1
+    long_line.push_str(&"z".repeat(TEXT_BLOCK + 32));
+    long_line.push('\n');
+    let path = scratch.file("multichunk_cap.txt", long_line.as_bytes());
+    let mut file = File::open(&path).unwrap();
+    let mut workspace =
+        TextWorkspace::new(crate::lease::process_pool(), "multichunk_cap.txt".len()).unwrap();
+    let window = Window::scan(
+        Source::new(
+            BufReader::with_capacity(TEXT_BLOCK, &mut file),
+            encoding_rs::UTF_8,
+            None,
+        ),
+        1,
+        None,
+        ReadPolicy::AGENT,
+        &mut workspace,
+    )
+    .unwrap();
+    assert!(window.stopped_on_bytes);
+    assert_eq!(window.shown_lines, 0);
+    assert_eq!(window.first_line_bytes, long_line.len() as u64);
+}
+
+#[test]
+fn read_auto_decode_tight_pool_fallback_and_cancellation() {
+    let scratch = Scratch::new("pool-and-cancel");
+    let gbk_text = "中文编码自动检测测试内容，用于验证内存预算紧张时安全回退到原始UTF-8视图。\n";
+    let (gbk_bytes, _, _) = encoding_rs::GBK.encode(gbk_text);
+    scratch.file("gbk.txt", &gbk_bytes);
+
+    // Measure Pass 1 UTF-8 lossy retained length.
+    let baseline_launch = context(&scratch.0, &scratch.0);
+    let utf8_lossy = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("utf-8".into()),
+        },
+        &baseline_launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    let pass1_retained = utf8_lossy.text.len();
+
+    // Budget fits Pass 1 exactly, leaving no room for Pass 2 with orig_window pinned.
+    let tight_budget =
+        path_workspace_bytes("gbk.txt", &baseline_launch, SNIFF) + TEXT_FIXED_WORKSPACE - SNIFF
+            + 16 * pass1_retained;
+    let pool = BytePool::new(tight_budget);
+    let tight_launch = baseline_launch.with_memory(Arc::clone(&pool));
+    let fallback = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &tight_launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fallback.encoding, encoding_rs::UTF_8);
+    assert!(!fallback.auto_detected);
+    assert!(fallback.lossy);
+    drop(fallback);
+    assert_eq!(pool.used(), 0);
+
+    // Pre-cancelled token returns FileError::Cancelled.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let err = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &context(&scratch.0, &scratch.0),
+        ReadPolicy::AGENT,
+        Some(&cancel),
+    )
+    .unwrap_err();
+    assert!(matches!(err, FileError::Cancelled(_)), "{err:?}");
+}
+
+#[test]
+fn read_auto_decode_single_byte_guards() {
+    let scratch = Scratch::new("single-byte-guards");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // 1. Fewer than 12 non-ASCII bytes in Windows-1252 is rejected.
+    let short_latin = encoding_rs::WINDOWS_1252.encode("Café résumé naïve\n").0;
+    assert!(short_latin.iter().filter(|&&b| b >= 0x80).count() < 12);
+    scratch.file("short_latin.txt", &short_latin);
+    let short_res = read_slice(
+        &ReadRequest {
+            path: "short_latin.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(short_res.encoding, encoding_rs::UTF_8);
+    assert!(!short_res.auto_detected);
+    assert!(short_res.lossy);
+
+    // 2. Raw C0 control byte in Windows-1252 text is rejected.
+    let mut with_c0 = encoding_rs::WINDOWS_1252
+        .encode("Café résumé naïve façade über Straße déjà vu cliché jalapeño piñata fiancé.\n")
+        .0
+        .into_owned();
+    with_c0.push(0x07);
+    with_c0.push(b'\n');
+    scratch.file("latin_c0.txt", &with_c0);
+    let c0_res = read_slice(
+        &ReadRequest {
+            path: "latin_c0.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(c0_res.encoding, encoding_rs::UTF_8);
+    assert!(!c0_res.auto_detected);
+    assert!(c0_res.lossy);
+
+    // 3. C1 control (0x81 -> U+0081 in Windows-1252) in single-byte text is rejected.
+    let mut with_c1 = encoding_rs::WINDOWS_1252
+        .encode("Café résumé naïve façade über Straße déjà vu cliché jalapeño piñata fiancé.\n")
+        .0
+        .into_owned();
+    with_c1.push(0x81);
+    with_c1.push(b'\n');
+    scratch.file("latin_c1.txt", &with_c1);
+    let c1_res = read_slice(
+        &ReadRequest {
+            path: "latin_c1.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::AGENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(c1_res.encoding, encoding_rs::UTF_8);
+    assert!(!c1_res.auto_detected);
+    assert!(c1_res.lossy);
+}
+
+#[test]
+fn read_legacy_encoding_pagination_and_tail_reads() {
+    let scratch = Scratch::new("legacy-pagination");
+    let launch = context(&scratch.0, &scratch.0);
+
+    let lines = [
+        "第一行中文编码分页测试内容，确保自动识别准确。\n",
+        "第二行中文编码分页测试内容，确保偏移读取准确。\n",
+        "第三行中文编码分页测试内容，确保尾部读取准确。\n",
+        "第四行中文编码分页测试内容，确保最后一行完整。\n",
+    ];
+    let mut raw = Vec::new();
+    for line in lines {
+        raw.extend_from_slice(&encoding_rs::GBK.encode(line).0);
+    }
+    scratch.file("lines.gbk", &raw);
+
+    // Positive offset + limit with auto-decode and explicit encoding.
+    for (enc, expect_auto) in [(None, true), (Some("gbk".to_owned()), false)] {
+        let mid = read_slice(
+            &ReadRequest {
+                path: "lines.gbk".into(),
+                offset: Some(2),
+                limit: Some(2),
+                encoding: enc.clone(),
+            },
+            &launch,
+            ReadPolicy::AGENT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(mid.encoding, encoding_rs::GBK);
+        assert_eq!(mid.auto_detected, expect_auto);
+        assert_eq!(mid.start_line, 2);
+        assert_eq!(mid.end_line, Some(3));
+        assert_eq!(mid.total_lines, 4);
+        assert_eq!(mid.next_offset, Some(4));
+        assert_eq!(mid.text, format!("{}{}", lines[1], lines[2]));
+
+        // Negative offset tail read.
+        let tail = read_slice(
+            &ReadRequest {
+                path: "lines.gbk".into(),
+                offset: Some(-2),
+                limit: None,
+                encoding: enc,
+            },
+            &launch,
+            ReadPolicy::AGENT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(tail.encoding, encoding_rs::GBK);
+        assert_eq!(tail.auto_detected, expect_auto);
+        assert_eq!(tail.start_line, 3);
+        assert_eq!(tail.end_line, Some(4));
+        assert_eq!(tail.total_lines, 4);
+        assert_eq!(tail.text, format!("{}{}", lines[2], lines[3]));
+    }
+}
+
+#[test]
+fn read_program_policy_explicit_encoding_and_limits() {
+    let scratch = Scratch::new("program-encoding");
+    let launch = context(&scratch.0, &scratch.0);
+
+    let gbk_text = "中文编码程序模式测试内容，验证显式编码与禁用自动检测。\n";
+    let (gbk_bytes, _, _) = encoding_rs::GBK.encode(gbk_text);
+    scratch.file("gbk.txt", &gbk_bytes);
+
+    // 1. PROGRAM without encoding: whole-file fails with Io mentioning pass encoding.
+    let whole_err = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::PROGRAM,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(whole_err, FileError::Io(_)), "{whole_err:?}");
+    assert!(
+        whole_err.message().contains("not valid UTF-8")
+            && whole_err.message().contains("pass encoding"),
+        "{whole_err}"
+    );
+
+    // 2. PROGRAM without encoding: sliced mode returns lossy UTF-8 without auto-decode.
+    let sliced_utf8 = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: Some(1),
+            limit: None,
+            encoding: None,
+        },
+        &launch,
+        ReadPolicy::PROGRAM,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sliced_utf8.encoding, encoding_rs::UTF_8);
+    assert!(!sliced_utf8.auto_detected);
+    assert!(sliced_utf8.lossy);
+
+    // 3. PROGRAM with explicit encoding="gbk": whole-file decodes cleanly.
+    let whole_gbk = read_slice(
+        &ReadRequest {
+            path: "gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::PROGRAM,
+        None,
+    )
+    .unwrap();
+    assert_eq!(whole_gbk.encoding, encoding_rs::GBK);
+    assert!(!whole_gbk.auto_detected);
+    assert!(!whole_gbk.lossy);
+    assert_eq!(whole_gbk.text, gbk_text);
+
+    // 4. Invalid GBK bytes whose lossy U+FFFD expansion would exceed 4 MiB report Io, not Limit.
+    scratch.file("bad_gbk_2m.txt", &vec![0xff_u8; 2_000_000]);
+    let bad_err = read_slice(
+        &ReadRequest {
+            path: "bad_gbk_2m.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::PROGRAM,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(bad_err, FileError::Io(_)), "{bad_err:?}");
+    assert!(bad_err.message().contains("not valid GBK"), "{bad_err}");
+
+    // 5. Valid GBK file <= 4 MiB raw whose decoded UTF-8 exceeds 4 MiB reports Limit.
+    let gbk_char = encoding_rs::GBK.encode("中").0; // 2 bytes GBK -> 3 bytes UTF-8
+    let mut big_gbk = Vec::with_capacity(3_000_000);
+    for _ in 0..1_500_000 {
+        big_gbk.extend_from_slice(&gbk_char);
+    }
+    assert!(big_gbk.len() < NESTED_MAX_BYTES as usize);
+    scratch.file("big_gbk.txt", &big_gbk);
+    let limit_err = read_slice(
+        &ReadRequest {
+            path: "big_gbk.txt".into(),
+            offset: None,
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::PROGRAM,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(limit_err, FileError::Limit(_)), "{limit_err:?}");
+
+    // 6. PROGRAM sliced mode with explicit encoding="gbk" decodes and marks lossy on bad bytes.
+    scratch.file("bad_gbk_small.txt", b"hi\n\xff\n");
+    let sliced_bad_gbk = read_slice(
+        &ReadRequest {
+            path: "bad_gbk_small.txt".into(),
+            offset: Some(1),
+            limit: None,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+        ReadPolicy::PROGRAM,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sliced_bad_gbk.encoding, encoding_rs::GBK);
+    assert!(!sliced_bad_gbk.auto_detected);
+    assert!(sliced_bad_gbk.lossy);
+    assert_eq!(sliced_bad_gbk.text, "hi\n\u{fffd}\n");
 }

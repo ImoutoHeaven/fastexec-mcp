@@ -173,8 +173,21 @@ pub(crate) fn format_text_slice(slice: &TextSlice) -> String {
             "[{remaining} more lines in file. Use offset={next} to continue.]"
         ));
     }
+    if slice.auto_detected {
+        notices.push(format!(
+            "[Auto-decoded as {}; pass encoding=\"utf-8\" to override.]",
+            slice.encoding.name()
+        ));
+    }
     if slice.lossy {
-        notices.push("[Invalid UTF-8 was replaced with U+FFFD.]".to_owned());
+        if slice.encoding == encoding_rs::UTF_8 {
+            notices.push("[Invalid UTF-8 was replaced with U+FFFD.]".to_owned());
+        } else {
+            notices.push(format!(
+                "[Invalid {} bytes were replaced with U+FFFD.]",
+                slice.encoding.name()
+            ));
+        }
     }
     let notice_block = notices.join("\n\n");
     if slice.line_too_long || slice.text.is_empty() {

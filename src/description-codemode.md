@@ -32,13 +32,15 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   returns {action, totalCount, tasks} with treeEnded/treeUnconfirmed and Python
   replSessionId/replSessionRolledBack when set, folds children under parents, and supports
   parentTaskId. It marks only this script's tasks.
-- Text read returns path, text, line counts and truncation fields. Omit offset/limit for a strict UTF-8
-  whole-file read up to 4 MiB, or set either for a slice up to 4 MiB. Oversized whole-file reads fail
-  with LIMIT and non-UTF-8 with IO. Media read returns a descriptor (kind, path, mimeType, bytes,
-  attachable, optional note/sourceBytes). attach(value) takes a path, attachable descriptor,
-  current-turn nested attachment handle, MCP image/audio/resource(blob) or base64 data URL. Outer
-  responses contain text and media blocks with 1-based attachment indices. Use inputless poll for
-  overflow. Reattach with the bare taskId and deduplicate by index if delivery is uncertain.
+- Text read returns path, text, line counts and truncation fields. Omit offset/limit for a strict
+  whole-file read up to 4 MiB (UTF-8 by default), or set either for a slice up to 4 MiB. Pass
+  optional encoding (an ASCII-compatible WHATWG label, e.g. "gbk" or "big5"; codemode does not
+  auto-detect encoding) for both whole-file strict reads and sliced reads. Oversized whole-file reads
+  fail with LIMIT and invalid encoded bytes with IO. Media read returns a descriptor (kind, path,
+  mimeType, bytes, attachable, optional note/sourceBytes). attach(value) takes a path, attachable
+  descriptor, current-turn nested attachment handle, MCP image/audio/resource(blob) or base64 data
+  URL. Outer responses contain text and media blocks with 1-based attachment indices. Use inputless
+  poll for overflow. Reattach with the bare taskId and deduplicate by index if delivery is uncertain.
 - waitMs and returnWhen end the caller's wait. Use exec poll to continue, or kill to stop. Ending
   cancels pending calls. Completed file operations stand and started tasks keep running. Uncaught
   errors exit 1 with "Script error:". Limits per script include 256 KiB code, 256 MiB VM memory, 8
