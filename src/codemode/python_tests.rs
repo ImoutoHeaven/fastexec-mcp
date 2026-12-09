@@ -700,19 +700,32 @@ s = sh
     let cmds2: Value = serde_json::from_str(body2).unwrap();
     assert_eq!(cmds1, cmds2);
 
-    // Execute both commands through real GNU bash and assert verbatim round-trip.
+    // Execute both commands through the platform POSIX shell (Git Bash on Windows,
+    // `/system/bin/sh` on Android, GNU bash or `/bin/sh` on other Unix platforms)
+    // and assert verbatim round-trip.
     let expected = format!("{}\n", args.join("\n"));
-    let bash = if std::path::Path::new("/bin/bash").is_file() {
-        "/bin/bash"
+    let (shell, prefix_args): (std::path::PathBuf, &[&str]) =
+        match crate::platform::bash::resolve(&f.session.launch) {
+            Ok(bash) => (bash, &["--noprofile", "--norc", "-c"]),
+            #[cfg(unix)]
+            Err(_) => (std::path::PathBuf::from(crate::platform::TEST_SH), &["-c"]),
+            #[cfg(not(unix))]
+            Err(err) => panic!("failed to resolve GNU bash: {err}"),
+        };
+    let locale = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
     } else {
-        "bash"
+        "C.UTF-8"
     };
     for key in ["sh_cmd", "shlex_cmd"] {
         let cmd = cmds1[key].as_str().unwrap();
-        let output = std::process::Command::new(bash)
-            .args(["--noprofile", "--norc", "-c", cmd])
+        let output = std::process::Command::new(&shell)
+            .args(prefix_args)
+            .arg(cmd)
+            .env("LANG", locale)
+            .env("LC_ALL", locale)
             .output()
-            .unwrap_or_else(|e| panic!("failed to run bash for {key}: {e}"));
+            .unwrap_or_else(|e| panic!("failed to run {} for {key}: {e}", shell.display()));
         assert!(
             output.status.success(),
             "{key} failed: {}",
