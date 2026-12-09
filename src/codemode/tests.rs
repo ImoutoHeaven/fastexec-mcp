@@ -1193,6 +1193,46 @@ async fn nested_attachment_registry_reuses_handles_and_rolls_back_owners() {
 }
 
 #[tokio::test]
+async fn attach_large_id3_mp3_preserves_path_descriptor_and_inline_bytes() {
+    let fixture = Fixture::new();
+    for footer in [false, true] {
+        let bytes = crate::media::tests::mp3_with_large_id3_tag(footer);
+        std::fs::write(fixture.dir.join("song.mp3"), &bytes).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let code = format!(
+            r#"
+            const descriptor = await tools.read({{path: "song.mp3"}});
+            if (descriptor.kind !== "audio" || descriptor.mimeType !== "audio/mpeg" ||
+                descriptor.attachable !== true || descriptor.bytes !== {length}) {{
+                throw new Error("MP3 descriptor: " + JSON.stringify(descriptor));
+            }}
+            const sources = ["song.mp3", descriptor, "data:audio/mpeg;base64," + {encoded:?}];
+            for (const [index, source] of sources.entries()) {{
+                const item = attach(source);
+                if (item.index !== index + 1 || item.kind !== "audio" ||
+                    item.mimeType !== "audio/mpeg" || item.bytes !== {length}) {{
+                    throw new Error("MP3 attachment: " + JSON.stringify(item));
+                }}
+            }}
+            return "mp3-ok";
+            "#,
+            length = bytes.len(),
+        );
+        let ((task, _, _), _) = fixture.start(&code, Some(5000));
+        complete(&task).await;
+        let output = std::fs::read_to_string(&task.log_path).unwrap();
+        assert_eq!(task.snapshot().exit_code, Some(0), "{output}");
+        assert_eq!(output, "mp3-ok\n");
+        for index in 1..=3 {
+            assert_eq!(
+                std::fs::read(task.attachment_path(index, "audio/mpeg")).unwrap(),
+                bytes
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn attach_covers_r4_4_inline_and_paths_opaque_handles_and_lease_cleanup() {
     let fixture = Fixture::new();
     let mut png_bytes = Vec::new();

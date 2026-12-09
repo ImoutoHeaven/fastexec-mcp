@@ -288,7 +288,9 @@ pub(super) fn attach_media(
                 let mut prefix = [0u8; media::SNIFF];
                 let sniffed = files::read::read_upto(&mut file, &mut prefix)
                     .map_err(|err| AttachError::Type(format!("Cannot read {shown}: {err}.")))?;
-                let Some(det) = media::detect_path(&prefix[..sniffed], Some(&resolved)) else {
+                let Some(det) = media::detect_file(&mut file, &prefix[..sniffed], Some(&resolved))
+                    .map_err(|err| AttachError::Type(format!("Cannot read {shown}: {err}.")))?
+                else {
                     return Err(AttachError::Type(format!(
                         "Cannot attach {shown}: file is not a supported image, audio, PDF, or video format."
                     )));

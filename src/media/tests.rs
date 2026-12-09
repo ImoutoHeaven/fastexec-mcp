@@ -12,7 +12,7 @@ use crate::lease::BytePool;
 use base64::Engine;
 use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 fn make_ftyp(major: &[u8; 4], compat: &[&[u8; 4]]) -> Vec<u8> {
@@ -49,6 +49,126 @@ fn make_mp3_frame() -> Vec<u8> {
     frame[2] = 0x90; // 128 kbps (idx 9), 44100 Hz (idx 0), padding 0
     frame[3] = 0x00;
     frame
+}
+
+pub(crate) fn mp3_with_large_id3_tag(footer: bool) -> Vec<u8> {
+    let synchsafe = |size: usize| {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    };
+    let mut notes = vec![b'n'; 16 * 1024];
+    notes[..7].copy_from_slice(b"\0notes\0");
+    let mut bytes = vec![b'I', b'D', b'3', 4, 0, if footer { 0x10 } else { 0 }];
+    bytes.extend_from_slice(&synchsafe(10 + notes.len()));
+    bytes.extend_from_slice(b"TXXX");
+    bytes.extend_from_slice(&synchsafe(notes.len()));
+    bytes.extend_from_slice(&[0, 0]);
+    bytes.extend_from_slice(&notes);
+    if footer {
+        let mut footer = bytes[..10].to_vec();
+        footer[..3].copy_from_slice(b"3DI");
+        bytes.extend_from_slice(&footer);
+    }
+    bytes.extend_from_slice(&make_mp3_frame());
+    bytes.extend_from_slice(&make_mp3_frame());
+    bytes
+}
+
+#[test]
+fn mp3_large_id3_tags_detect_from_complete_bytes() {
+    for footer in [false, true] {
+        let bytes = mp3_with_large_id3_tag(footer);
+        let expected = DetectedMedia {
+            kind: MediaKind::Audio,
+            mime: "audio/mpeg",
+        };
+        assert_eq!(detect_path(&bytes, None), Some(expected));
+        assert_eq!(detect_inline(&bytes, None), Ok(expected));
+        assert_eq!(detect_inline(&bytes, Some("audio/mpeg")), Ok(expected));
+        assert_eq!(
+            detect_path(&bytes[..SNIFF], Some(Path::new("song.mp3"))),
+            None
+        );
+    }
+}
+
+#[test]
+fn mp3_file_probe_reads_four_bytes_and_restores_position() {
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Complete,
+        Eof,
+        ReadError,
+        SeekError,
+    }
+    struct Probe {
+        data: Cursor<Vec<u8>>,
+        outcome: Outcome,
+        read: usize,
+    }
+    impl Read for Probe {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            assert!(buffer.len() <= 4);
+            if matches!(self.outcome, Outcome::ReadError) {
+                return Err(io::Error::other("frame read failed"));
+            }
+            let read = self.data.read(buffer)?;
+            self.read += read;
+            Ok(read)
+        }
+    }
+    impl Seek for Probe {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            if matches!(self.outcome, Outcome::SeekError)
+                && let SeekFrom::Start(offset) = position
+                && offset != SNIFF as u64
+            {
+                self.data.set_position(offset);
+                return Err(io::Error::other("frame seek failed"));
+            }
+            self.data.seek(position)
+        }
+    }
+    for footer in [false, true] {
+        for outcome in [
+            Outcome::Complete,
+            Outcome::Eof,
+            Outcome::ReadError,
+            Outcome::SeekError,
+        ] {
+            let mut bytes = mp3_with_large_id3_tag(footer);
+            let prefix = bytes[..SNIFF].to_vec();
+            if matches!(outcome, Outcome::Eof) {
+                bytes.truncate(bytes.len() - 2 * make_mp3_frame().len() + 2);
+            }
+            let mut probe = Probe {
+                data: Cursor::new(bytes),
+                outcome,
+                read: 0,
+            };
+            probe.data.set_position(SNIFF as u64);
+            let result = detect_file(&mut probe, &prefix, None);
+            assert_eq!(probe.data.position(), SNIFF as u64, "{outcome:?}");
+            match outcome {
+                Outcome::Complete => {
+                    assert_eq!(result.unwrap().unwrap().mime, "audio/mpeg");
+                    assert_eq!(probe.read, 4);
+                }
+                Outcome::Eof => {
+                    assert_eq!(result.unwrap(), None);
+                    assert_eq!(probe.read, 2);
+                }
+                Outcome::ReadError | Outcome::SeekError => {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+                    assert_eq!(probe.read, 0);
+                }
+            }
+        }
+    }
 }
 
 /// MPEG-4 ADTS AAC LC 44100 Hz stereo frame of 16 bytes.
