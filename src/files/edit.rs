@@ -43,6 +43,21 @@ pub struct FileEditData {
     pub edits: Vec<EditMatch>,
 }
 
+impl FileEditData {
+    // The domain result stays live while the renderer fills its output buffer.
+    pub(crate) fn text_capacity(&self) -> Option<usize> {
+        let header = self.path.len().checked_add(64)?;
+        self.edits.iter().try_fold(header, |bytes, item| {
+            // A listed line needs at most 20 digits and a separator.
+            let entry = match &item.lines {
+                None => 72,
+                Some(lines) => 128usize.checked_add(lines.len().checked_mul(22)?)?,
+            };
+            bytes.checked_add(entry)
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditProblem {
@@ -404,6 +419,7 @@ fn edit_retained_bytes(result: &Result<FileEditData, EditError>) -> Option<usize
                     .capacity()
                     .checked_mul(std::mem::size_of::<EditMatch>())?,
                 lines_bytes,
+                data.text_capacity()?,
             ])
         }
         Err(err) => {
@@ -593,22 +609,21 @@ impl ReplaceAllSummary {
 
 fn push_matched<'a>(
     matched: &mut Vec<Matched<'a>>,
-    matched_reserved: &mut usize,
     item: Matched<'a>,
     workspace: &mut EditWorkspace<'_>,
 ) -> Result<(), EditError> {
-    if matched.len() == *matched_reserved {
-        let new_cap = matched_reserved
+    let old_cap = matched.capacity();
+    if matched.len() == old_cap {
+        let new_cap = old_cap
             .checked_mul(2)
             .map(|cap| cap.max(16))
             .ok_or_else(|| edit_memory_error(workspace.limit))?;
         let delta = new_cap
-            .checked_sub(*matched_reserved)
+            .checked_sub(old_cap)
             .and_then(|n| n.checked_mul(std::mem::size_of::<Matched<'_>>()))
             .and_then(|bytes| bytes.checked_mul(4));
         workspace.retain(delta)?;
         matched.reserve_exact(new_cap - matched.len());
-        *matched_reserved = new_cap;
     }
     matched.push(item);
     Ok(())
@@ -779,7 +794,6 @@ pub(super) fn apply_edits_budgeted(
 
     let mut problems: Vec<Option<EntryProblem>> = (0..total).map(|_| None).collect();
     let mut matched: Vec<Matched<'_>> = Vec::with_capacity(total);
-    let mut matched_reserved = matched.capacity();
     let mut edit_matches: Vec<EditMatch> = vec![
         EditMatch {
             line: 0,
@@ -796,6 +810,32 @@ pub(super) fn apply_edits_budgeted(
         let min_line = edit_spec.start_line.unwrap_or(1);
         let max_line = edit_spec.end_line.unwrap_or(u64::MAX);
         let in_line_range = |line: usize| (line as u64) >= min_line && (line as u64) <= max_line;
+        let mut last_raw_end = 0;
+        let mut record_match = |at: usize,
+                                len: usize,
+                                workspace: &mut EditWorkspace<'_>|
+         -> Result<usize, EditError> {
+            let raw_at = normalized.original(at);
+            let raw_end = normalized.original(at + len);
+            debug_assert!(raw_at >= last_raw_end);
+            last_raw_end = raw_end;
+            let new_text = if normalized.text[at..at + len] == *new {
+                &content[raw_at..raw_end]
+            } else {
+                &inserted[index]
+            };
+            push_matched(
+                &mut matched,
+                Matched {
+                    index,
+                    at: raw_at,
+                    len: raw_end - raw_at,
+                    new_text,
+                },
+                workspace,
+            )?;
+            Ok(raw_at)
+        };
 
         if edit_spec.replace_all {
             let mut summary = ReplaceAllSummary::new();
@@ -815,24 +855,7 @@ pub(super) fn apply_edits_budgeted(
                     continue;
                 }
                 next_allowed = at + old.len();
-                let (raw_at, raw_end) =
-                    (normalized.original(at), normalized.original(at + old.len()));
-                let new_text = if normalized.text[at..at + old.len()] == *new {
-                    &content[raw_at..raw_end]
-                } else {
-                    &inserted[index]
-                };
-                push_matched(
-                    &mut matched,
-                    &mut matched_reserved,
-                    Matched {
-                        index,
-                        at: raw_at,
-                        len: raw_end - raw_at,
-                        new_text,
-                    },
-                    workspace,
-                )?;
+                record_match(at, old.len(), workspace)?;
                 summary.record(line);
             }
             if summary.count >= 1 {
@@ -894,7 +917,6 @@ pub(super) fn apply_edits_budgeted(
                 continue;
             };
             let mut next_fuzzy_allowed = 0usize;
-            let mut last_raw_end = 0usize;
             for pos in matching_starts(haystack, &needle) {
                 if !in_line_range(line_at_fuzzy(pos)) || pos < next_fuzzy_allowed {
                     continue;
@@ -902,26 +924,8 @@ pub(super) fn apply_edits_budgeted(
                 let Some((at, len)) = m.span(pos, pos + needle.len()) else {
                     continue;
                 };
-                let (raw_at, raw_end) = (normalized.original(at), normalized.original(at + len));
-                debug_assert!(raw_at >= last_raw_end);
-                last_raw_end = raw_end;
+                let raw_at = record_match(at, len, workspace)?;
                 next_fuzzy_allowed = pos + needle.len();
-                let new_text = if normalized.text[at..at + len] == *new {
-                    &content[raw_at..raw_end]
-                } else {
-                    &inserted[index]
-                };
-                push_matched(
-                    &mut matched,
-                    &mut matched_reserved,
-                    Matched {
-                        index,
-                        at: raw_at,
-                        len: raw_end - raw_at,
-                        new_text,
-                    },
-                    workspace,
-                )?;
                 summary.record(line_at_raw(raw_at));
             }
             if summary.count == 0 {
@@ -945,31 +949,7 @@ pub(super) fn apply_edits_budgeted(
         let needle = normalize_for_fuzzy_match(old);
         if needle.is_empty() {
             if let Some(&at) = exact.in_starts.first() {
-                let (raw_at, raw_end) =
-                    (normalized.original(at), normalized.original(at + old.len()));
-                let new_text = if normalized.text[at..at + old.len()] == *new {
-                    &content[raw_at..raw_end]
-                } else {
-                    &inserted[index]
-                };
-                push_matched(
-                    &mut matched,
-                    &mut matched_reserved,
-                    Matched {
-                        index,
-                        at: raw_at,
-                        len: raw_end - raw_at,
-                        new_text,
-                    },
-                    workspace,
-                )?;
-                edit_matches[index] = EditMatch {
-                    line: line_at_raw(raw_at),
-                    fuzzy: false,
-                    count: None,
-                    lines: None,
-                    more: None,
-                };
+                edit_matches[index].line = line_at_raw(record_match(at, old.len(), workspace)?);
             } else {
                 let out_lines = exact
                     .out_starts
@@ -1024,33 +1004,7 @@ pub(super) fn apply_edits_budgeted(
                 problems[index] = Some(EntryProblem::Ambiguous { count, lines });
                 continue;
             }
-            let (raw_at, raw_end) = (
-                normalized.original(exact_at),
-                normalized.original(exact_at + old.len()),
-            );
-            let new_text = if normalized.text[exact_at..exact_at + old.len()] == *new {
-                &content[raw_at..raw_end]
-            } else {
-                &inserted[index]
-            };
-            push_matched(
-                &mut matched,
-                &mut matched_reserved,
-                Matched {
-                    index,
-                    at: raw_at,
-                    len: raw_end - raw_at,
-                    new_text,
-                },
-                workspace,
-            )?;
-            edit_matches[index] = EditMatch {
-                line: line_at_raw(raw_at),
-                fuzzy: false,
-                count: None,
-                lines: None,
-                more: None,
-            };
+            edit_matches[index].line = line_at_raw(record_match(exact_at, old.len(), workspace)?);
             continue;
         }
 
@@ -1102,30 +1056,8 @@ pub(super) fn apply_edits_budgeted(
             problems[index] = Some(not_found_outside());
             continue;
         };
-        let (raw_at, raw_end) = (normalized.original(at), normalized.original(at + len));
-        let new_text = if normalized.text[at..at + len] == *new {
-            &content[raw_at..raw_end]
-        } else {
-            &inserted[index]
-        };
-        push_matched(
-            &mut matched,
-            &mut matched_reserved,
-            Matched {
-                index,
-                at: raw_at,
-                len: raw_end - raw_at,
-                new_text,
-            },
-            workspace,
-        )?;
-        edit_matches[index] = EditMatch {
-            line: line_at_raw(raw_at),
-            fuzzy: true,
-            count: None,
-            lines: None,
-            more: None,
-        };
+        edit_matches[index].line = line_at_raw(record_match(at, len, workspace)?);
+        edit_matches[index].fuzzy = true;
     }
 
     matched.sort_by_key(|edit| (edit.at, edit.index));

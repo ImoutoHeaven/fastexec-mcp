@@ -11,6 +11,7 @@ use crate::files::{EditRequest, FileError, ReadRequest, WriteRequest};
 use crate::transfer::{self, Transfers, inspect_transfer_request};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
+use std::fmt::Write;
 use std::sync::Arc;
 
 /// Runs one file tool from raw arguments, the way a daemon receives them, with the same
@@ -227,42 +228,45 @@ pub async fn write_tracked(
 }
 
 pub(crate) fn format_edit_data(data: &FileEditData) -> String {
-    let mut text = format!(
+    let capacity = data
+        .text_capacity()
+        .expect("edit diagnostics were admitted");
+    let mut text = String::with_capacity(capacity);
+    write!(
+        text,
         "Successfully replaced {} block(s) in {}.",
         data.replacements, data.path
-    );
+    )
+    .unwrap();
     for (index, item) in data.edits.iter().enumerate() {
-        match item.count {
-            None => {
-                text.push_str(&format!("\nedits[{index}]: line {}", item.line));
+        write!(text, "\nedits[{index}]: ").unwrap();
+        if let Some(count) = item.count {
+            let rep_noun = if count == 1 {
+                "replacement"
+            } else {
+                "replacements"
+            };
+            let lines = item.lines.as_deref().unwrap_or(&[]);
+            let line_noun = if lines.len() == 1 { "line" } else { "lines" };
+            write!(text, "{count} {rep_noun} at {line_noun} ").unwrap();
+            for (i, line) in lines.iter().enumerate() {
+                if i != 0 {
+                    text.push_str(", ");
+                }
+                write!(text, "{line}").unwrap();
             }
-            Some(count) => {
-                let rep_noun = if count == 1 {
-                    "replacement"
-                } else {
-                    "replacements"
-                };
-                let lines = item.lines.as_deref().unwrap_or(&[]);
-                let line_noun = if lines.len() == 1 { "line" } else { "lines" };
-                let list = lines
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let extra = match item.more {
-                    Some(1) => " (and 1 more line)".to_owned(),
-                    Some(more) => format!(" (and {more} more lines)"),
-                    None => String::new(),
-                };
-                text.push_str(&format!(
-                    "\nedits[{index}]: {count} {rep_noun} at {line_noun} {list}{extra}"
-                ));
+            if let Some(more) = item.more {
+                let noun = if more == 1 { "line" } else { "lines" };
+                write!(text, " (and {more} more {noun})").unwrap();
             }
+        } else {
+            write!(text, "line {}", item.line).unwrap();
         }
         if item.fuzzy {
             text.push_str(" (fuzzy match)");
         }
     }
+    debug_assert_eq!(text.capacity(), capacity);
     text
 }
 
