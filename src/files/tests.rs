@@ -6765,6 +6765,27 @@ fn edit_replace_all_line_ranges_and_out_of_range_diagnostics() {
         json!([{ "line": 3, "fuzzy": false, "count": 1, "lines": [3] }])
     );
 
+    scratch.file("end.txt", "it’s\nit’s\nit's\n".as_bytes());
+    let (_, structured) = edit_outcome(
+        &EditRequest {
+            path: "end.txt".into(),
+            edits: vec![Edit {
+                old_text: "it's".into(),
+                new_text: "it is".into(),
+                start_line: None,
+                end_line: Some(2),
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(scratch.read("end.txt"), b"it is\nit is\nit's\n");
+    assert_eq!(
+        structured["edits"],
+        json!([{ "line": 1, "fuzzy": true, "count": 2, "lines": [1, 2] }])
+    );
+
     // Zero in-range matches report exact out-of-range lines in NotFound.
     scratch.file("outside_exact.txt", b"tok\nkeep\nkeep\ntok\n");
     let (msg, err_structured) = edit_outcome(
@@ -6962,8 +6983,6 @@ fn edit_replace_all_mixed_batch_disjoint_and_overlap() {
 
 #[test]
 fn edit_replace_all_high_count_overlap_returns_overlap_not_overload() {
-    // 4000 overlapping pairs under a tight BytePool must return Overlap, not Overload.
-    let content = "abc\n".repeat(4000);
     let request = EditRequest {
         path: "stress.txt".into(),
         edits: vec![
@@ -6983,15 +7002,24 @@ fn edit_replace_all_high_count_overlap_returns_overlap_not_overload() {
             },
         ],
     };
-    let pool = Arc::new(BytePool::new(4 * 1024 * 1024));
-    let mut lease = Lease::empty(&pool);
-    let err = apply_edits_budgeted(
-        &content,
-        &request,
-        "stress.txt",
-        &mut EditWorkspace::new(&mut lease, pool.limit()),
-    )
-    .unwrap_err();
+    // Both inputs have 8000 matches. Only the number of overlaps changes.
+    let run = |content: &str, limit| {
+        let pool = BytePool::new(limit);
+        let mut lease = Lease::empty(&pool);
+        let err = apply_edits_budgeted(
+            content,
+            &request,
+            "stress.txt",
+            &mut EditWorkspace::new(&mut lease, pool.limit()),
+        )
+        .unwrap_err();
+        (err, lease.bytes())
+    };
+    let one_overlap = format!("abc.\n{}", "abbc\n".repeat(3999));
+    let (baseline, budget) = run(&one_overlap, 4 * 1024 * 1024);
+    let (err, used) = run(&"abc.\n".repeat(4000), budget);
+    assert_eq!(err, baseline);
+    assert_eq!(used, budget);
     assert!(
         matches!(err.error, FileError::Validation(_)),
         "expected Overlap validation error, got {:?}",
@@ -7242,7 +7270,25 @@ fn edit_replace_all_no_change_crlf_and_bom_preservation() {
     assert_eq!(err_structured.unwrap()["failures"], json!([]));
     assert_eq!(scratch.read("noop.txt"), b"a\na\n");
 
-    // CRLF + UTF-8 BOM preserved across all replacements (including a match touching byte 0).
+    scratch.file("bom.txt", "\u{feff}foo\r\n".as_bytes());
+    let (msg, details) = edit_outcome(
+        &EditRequest {
+            path: "bom.txt".into(),
+            edits: vec![Edit {
+                old_text: "\u{feff}foo".into(),
+                new_text: "foo".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap_err();
+    assert!(msg.contains("identical content"), "{msg}");
+    assert_eq!(details.unwrap()["failures"], json!([]));
+    assert_eq!(scratch.read("bom.txt"), "\u{feff}foo\r\n".as_bytes());
+
     let mut bom_crlf = b"\xef\xbb\xbf".to_vec();
     bom_crlf.extend_from_slice(b"foo\r\nbar\r\nfoo\r\n");
     scratch.file("bom_crlf.txt", &bom_crlf);
@@ -7263,6 +7309,44 @@ fn edit_replace_all_no_change_crlf_and_bom_preservation() {
     let mut expected = b"\xef\xbb\xbf".to_vec();
     expected.extend_from_slice(b"x\r\ny\r\nbar\r\nx\r\ny\r\n");
     assert_eq!(scratch.read("bom_crlf.txt"), expected);
+}
+
+#[test]
+fn edit_replace_all_lease_covers_matches_and_rendered_text_together() {
+    let scratch = Scratch::new("replace-all-render");
+    let pool = BytePool::new(4 << 20);
+    let launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool));
+    let request = EditRequest {
+        path: "render.txt".into(),
+        edits: (0..100)
+            .map(|i| Edit {
+                old_text: format!("k{i:02}"),
+                new_text: String::new(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            })
+            .collect(),
+    };
+    let mut row = String::new();
+    for edit in &request.edits {
+        row.push_str(&edit.old_text);
+    }
+    row.push('\n');
+    scratch.file(&request.path, row.repeat(21).as_bytes());
+    let owned = edit_blocking(&request, &launch);
+    let data = owned.value.as_ref().unwrap();
+    assert_eq!(data.replacements, 2100);
+    let text = format_edit_data(data);
+    assert_eq!(text.matches("(and 1 more line)").count(), 100);
+    let mut bytes = data.path.capacity() + data.edits.capacity() * size_of::<EditMatch>();
+    for item in &data.edits {
+        bytes += item.lines.as_ref().unwrap().capacity() * size_of::<usize>();
+    }
+    assert!(pool.used() >= bytes + text.capacity());
+    drop(text);
+    drop(owned);
+    assert_eq!(pool.used(), 0);
 }
 
 #[test]
