@@ -122,6 +122,7 @@ pub struct Edit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u64>,
     /// Replace every non-overlapping match in the file (or within startLine..=endLine) instead of requiring a unique match.
+    #[schemars(extend("default" = false))]
     #[serde(default, skip_serializing_if = "is_false")]
     pub replace_all: bool,
 }

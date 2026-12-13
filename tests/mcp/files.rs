@@ -1082,6 +1082,15 @@ fn p0_p1_p2_schemas_windows_reads_edits_and_tolerances_hold_end_to_end() {
     assert!(edit_item.get("prefixItems").is_none());
     assert_eq!(edit_item["properties"]["startLine"]["minimum"], 1);
     assert_eq!(edit_item["properties"]["endLine"]["minimum"], 1);
+    assert_eq!(edit_item["properties"]["replaceAll"]["type"], "boolean");
+    assert_eq!(edit_item["properties"]["replaceAll"]["default"], false);
+    assert!(
+        !edit_item["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("replaceAll")),
+        "replaceAll must be optional: {edit_item}"
+    );
 
     // P0-1: maxBytes 4194304 accepted with all 3 placements; 4194305 and truncate "none" rejected.
     for placement in ["head_tail", "head", "tail"] {
@@ -1276,5 +1285,79 @@ fn p0_p1_p2_schemas_windows_reads_edits_and_tolerances_hold_end_to_end() {
     assert!(
         cm_killed_text.contains("cancelled 1 pending call(s): sleep"),
         "{cm_killed_text}"
+    );
+}
+
+#[test]
+fn edit_replace_all_renders_counts_and_respects_line_range() {
+    let dir = Scratch::new("edit-replace-all");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir);
+    });
+    #[cfg(unix)]
+    let base_dir = std::fs::canonicalize(&*dir).unwrap();
+    #[cfg(windows)]
+    let base_dir = dir.to_path_buf();
+
+    // Scoped multi-hit (plural) + single-hit (singular) in one batch.
+    let scoped = dir.join("scoped.txt");
+    std::fs::write(&scoped, "foo\nfoo foo\nkeep\nfoo\nfoo\n").unwrap();
+    let shown_scoped = base_dir
+        .join("scoped.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (text, error) = server.file(
+        "edit",
+        json!({
+            "path": "scoped.txt",
+            "edits": [
+                {"oldText": "foo", "newText": "bar", "startLine": 2, "endLine": 4, "replaceAll": true},
+                {"oldText": "foo", "newText": "baz", "startLine": 5, "endLine": 5, "replaceAll": true}
+            ]
+        }),
+    );
+    assert!(!error, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "Successfully replaced 4 block(s) in {shown_scoped}.\nedits[0]: 3 replacements at lines 2, 4\nedits[1]: 1 replacement at line 5"
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(&scoped).unwrap(),
+        "foo\nbar bar\nkeep\nbar\nbaz\n"
+    );
+
+    // Fuzzy fallback under replaceAll: true with startLine/endLine appends (fuzzy match).
+    let fuzzy = dir.join("fuzzy.txt");
+    std::fs::write(
+        &fuzzy,
+        "it\u{2019}s one\nit\u{2019}s two\nit\u{2019}s three\n",
+    )
+    .unwrap();
+    let shown_fuzzy = base_dir
+        .join("fuzzy.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (text, error) = server.file(
+        "edit",
+        json!({
+            "path": "fuzzy.txt",
+            "edits": [
+                {"oldText": "it's", "newText": "it is", "startLine": 2, "endLine": 3, "replaceAll": true}
+            ]
+        }),
+    );
+    assert!(!error, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "Successfully replaced 2 block(s) in {shown_fuzzy}.\nedits[0]: 2 replacements at lines 2, 3 (fuzzy match)"
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fuzzy).unwrap(),
+        "it\u{2019}s one\nit is two\nit is three\n"
     );
 }
