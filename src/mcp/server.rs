@@ -502,7 +502,7 @@ impl Server {
         }
     }
 
-    #[doc = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file (or start within startLine..=endLine). Merge changes touching the same block or nearby lines instead of emitting overlapping edits, and avoid large unchanged bridges. Unmatched bytes are preserved. Saving requires a writable parent directory and a single-link regular file."]
+    #[doc = "Edit a single file using exact text replacement. Every edits[].oldText matches a unique, non-overlapping region of the original file (or starts within startLine..=endLine), or every non-overlapping match when replaceAll is true. Merge nearby changes instead of emitting overlapping edits, and avoid large unchanged bridges. Unmatched bytes are preserved. Saving requires a writable parent directory and a single-link regular file."]
     #[tool(
         name = "edit",
         annotations(title = "Edit file", destructive_hint = true, idempotent_hint = false)

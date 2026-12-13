@@ -180,16 +180,7 @@ fn edit_owned_outcome(
     let owner = owned.owner.clone();
     let value = owned.run(|res| match res {
         Ok(data) => {
-            let mut text = format!(
-                "Successfully replaced {} block(s) in {}.",
-                data.replacements, data.path
-            );
-            for (index, item) in data.edits.iter().enumerate() {
-                text.push_str(&format!("\nedits[{index}]: line {}", item.line));
-                if item.fuzzy {
-                    text.push_str(" (fuzzy match)");
-                }
-            }
+            let text = format_edit_data(&data);
             let structured = json!({
                 "path": data.path,
                 "replacements": data.replacements,
@@ -276,6 +267,7 @@ fn change(path: &str, edits: &[(&str, &str)], launch: &LaunchContext) -> Result<
                     new_text: (*new).to_owned(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 })
                 .collect(),
         },
@@ -2426,12 +2418,14 @@ fn edit_reports_original_lines_after_deletion_and_bom_restoration() {
                     new_text: "LAST".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "\u{feff}before\n".into(),
                     new_text: String::new(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
             ],
         },
@@ -2932,6 +2926,7 @@ fn the_mutation_lock_keeps_every_edit_of_one_file() {
                             new_text: format!("worker-{worker}={}", round + 1),
                             start_line: None,
                             end_line: None,
+                            replace_all: false,
                         }],
                     };
                     edit_text(&request, launch)
@@ -3453,30 +3448,35 @@ fn edit_collects_all_failures_containment_overlaps_nfkc_cr_lines_and_caps() {
                     new_text: "D".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "missing".into(),
                     new_text: "M".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "abcdef".into(),
                     new_text: "X".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "bc".into(),
                     new_text: "Y".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "ef".into(),
                     new_text: "Z".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
             ],
         },
@@ -3506,6 +3506,7 @@ fn edit_collects_all_failures_containment_overlaps_nfkc_cr_lines_and_caps() {
                 new_text: "F".into(),
                 start_line: None,
                 end_line: None,
+                replace_all: false,
             }],
         },
         &launch,
@@ -3525,6 +3526,7 @@ fn edit_collects_all_failures_containment_overlaps_nfkc_cr_lines_and_caps() {
         new_text: "ALL".into(),
         start_line: None,
         end_line: None,
+        replace_all: false,
     }];
     for i in 0..22 {
         ov_edits.push(Edit {
@@ -3532,6 +3534,7 @@ fn edit_collects_all_failures_containment_overlaps_nfkc_cr_lines_and_caps() {
             new_text: "T".into(),
             start_line: None,
             end_line: None,
+            replace_all: false,
         });
     }
     let ov_err = edit_outcome(
@@ -3557,6 +3560,7 @@ fn edit_counts_exact_matches_absorbed_by_normalization_and_partial_fuzzy_copies(
             new_text: "E".into(),
             start_line: None,
             end_line: None,
+            replace_all: false,
         }],
     };
     for (sample, lines) in [
@@ -3584,6 +3588,7 @@ fn edit_counts_exact_matches_absorbed_by_normalization_and_partial_fuzzy_copies(
             new_text: "X".into(),
             start_line: None,
             end_line: None,
+            replace_all: false,
         }],
     };
     let failures = apply_edits("a\u{301}\u{341}", &mark_request, "marks.txt")
@@ -3605,6 +3610,7 @@ fn edit_counts_exact_matches_absorbed_by_normalization_and_partial_fuzzy_copies(
             new_text: "E".into(),
             start_line: None,
             end_line: None,
+            replace_all: false,
         }],
     };
     assert_eq!(
@@ -4841,6 +4847,7 @@ fn outside_range_hints_count_exact_and_editable_fuzzy_sources_once() {
                 new_text: "updated".into(),
                 start_line: Some(line),
                 end_line: Some(line),
+                replace_all: false,
             }],
         };
         apply_edits(source, &request, "sources.txt")
@@ -4890,6 +4897,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 new_text: "value = 2;".into(),
                 start_line: None,
                 end_line: None,
+                replace_all: false,
             }],
         },
         &launch,
@@ -4908,6 +4916,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 new_text: "value = 2;".into(),
                 start_line: Some(20),
                 end_line: Some(30),
+                replace_all: false,
             }],
         },
         &launch,
@@ -4927,6 +4936,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 new_text: "value = 2;".into(),
                 start_line: Some(50),
                 end_line: None,
+                replace_all: false,
             }],
         },
         &launch,
@@ -4945,6 +4955,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 new_text: "value = 2;".into(),
                 start_line: Some(60),
                 end_line: Some(50),
+                replace_all: false,
             }],
         },
         &launch,
@@ -4962,12 +4973,14 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                     new_text: "value = 2;".into(),
                     start_line: Some(45),
                     end_line: Some(55),
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "line 49\nvalue = 1;\nline 51".into(),
                     new_text: "block".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
             ],
         },
@@ -4988,6 +5001,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 new_text: "value = 2;\nline 51".into(),
                 start_line: Some(45),
                 end_line: Some(50),
+                replace_all: false,
             }],
         },
         &launch,
@@ -5014,6 +5028,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 new_text: "picked".into(),
                 start_line: Some(3),
                 end_line: Some(3),
+                replace_all: false,
             }],
         },
         &launch,
@@ -5112,6 +5127,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 new_text: "E".into(),
                 start_line: Some(2),
                 end_line: Some(2),
+                replace_all: false,
             }],
         },
         &launch,
@@ -5597,12 +5613,14 @@ async fn edit_core_returns_matches_and_structured_failures() {
                     new_text: "LINE1".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "\"quoted\"".into(),
                     new_text: "\"QUOTED\"".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
             ],
         },
@@ -5621,10 +5639,16 @@ async fn edit_core_returns_matches_and_structured_failures() {
             EditMatch {
                 line: 1,
                 fuzzy: false,
+                count: None,
+                lines: None,
+                more: None,
             },
             EditMatch {
                 line: 2,
                 fuzzy: true,
+                count: None,
+                lines: None,
+                more: None,
             },
         ]
     );
@@ -5642,24 +5666,28 @@ async fn edit_core_returns_matches_and_structured_failures() {
                     new_text: "x".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "dup".into(),
                     new_text: "y".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "abcd".into(),
                     new_text: "1".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
                 Edit {
                     old_text: "cdef".into(),
                     new_text: "2".into(),
                     start_line: None,
                     end_line: None,
+                    replace_all: false,
                 },
             ],
         },
@@ -5726,6 +5754,7 @@ async fn edit_core_returns_matches_and_structured_failures() {
                 new_text: "b".into(),
                 start_line: None,
                 end_line: None,
+                replace_all: false,
             }],
         },
         launch,
@@ -5773,6 +5802,7 @@ async fn write_and_edit_tracked_propagate_overload_when_pool_exhausted() {
                 new_text: "hi".into(),
                 start_line: None,
                 end_line: None,
+                replace_all: false,
             }],
         },
         launch,
@@ -6595,4 +6625,798 @@ fn read_program_policy_explicit_encoding_and_limits() {
     assert!(!sliced_bad_gbk.auto_detected);
     assert!(sliced_bad_gbk.lossy);
     assert_eq!(sliced_bad_gbk.text, "hi\n\u{fffd}\n");
+}
+
+#[test]
+fn edit_replace_all_whole_file_multi_single_and_not_found() {
+    let scratch = Scratch::new("replace-all-whole");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // Multiple hits across lines.
+    scratch.file("multi.txt", b"foo one\nbar\nfoo two\nfoo three\n");
+    let (text, structured) = edit_outcome(
+        &EditRequest {
+            path: "multi.txt".into(),
+            edits: vec![Edit {
+                old_text: "foo".into(),
+                new_text: "baz".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(
+        scratch.read("multi.txt"),
+        b"baz one\nbar\nbaz two\nbaz three\n"
+    );
+    assert_eq!(
+        text,
+        format!(
+            "Successfully replaced 3 block(s) in {}.\nedits[0]: 3 replacements at lines 1, 3, 4",
+            scratch.path("multi.txt")
+        )
+    );
+    assert_eq!(structured["replacements"], 3);
+    assert_eq!(
+        structured["edits"],
+        json!([{ "line": 1, "fuzzy": false, "count": 3, "lines": [1, 3, 4] }])
+    );
+
+    // Single hit with replaceAll: true still reports count/lines and singular nouns.
+    scratch.file("single.txt", b"alpha\nbeta\ngamma\n");
+    let (text, structured) = edit_outcome(
+        &EditRequest {
+            path: "single.txt".into(),
+            edits: vec![Edit {
+                old_text: "beta".into(),
+                new_text: "BETA".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(scratch.read("single.txt"), b"alpha\nBETA\ngamma\n");
+    assert_eq!(
+        text,
+        format!(
+            "Successfully replaced 1 block(s) in {}.\nedits[0]: 1 replacement at line 2",
+            scratch.path("single.txt")
+        )
+    );
+    assert_eq!(
+        structured["edits"],
+        json!([{ "line": 2, "fuzzy": false, "count": 1, "lines": [2] }])
+    );
+
+    // Zero hits -> NotFound, file untouched.
+    let (_msg, err_structured) = edit_outcome(
+        &EditRequest {
+            path: "single.txt".into(),
+            edits: vec![Edit {
+                old_text: "missing".into(),
+                new_text: "x".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_structured.unwrap()["failures"],
+        json!([{ "index": 0, "problem": "not_found" }])
+    );
+    assert_eq!(scratch.read("single.txt"), b"alpha\nBETA\ngamma\n");
+}
+
+#[test]
+fn edit_replace_all_line_ranges_and_out_of_range_diagnostics() {
+    let scratch = Scratch::new("replace-all-ranges");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // startLine..=endLine replaces only in-range matches; out-of-range untouched.
+    scratch.file("range.txt", b"x 1\nx 2\nx 3\nx 4\nx 5\n");
+    let (_, structured) = edit_outcome(
+        &EditRequest {
+            path: "range.txt".into(),
+            edits: vec![Edit {
+                old_text: "x".into(),
+                new_text: "Y".into(),
+                start_line: Some(2),
+                end_line: Some(4),
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(scratch.read("range.txt"), b"x 1\nY 2\nY 3\nY 4\nx 5\n");
+    assert_eq!(
+        structured["edits"],
+        json!([{ "line": 2, "fuzzy": false, "count": 3, "lines": [2, 3, 4] }])
+    );
+
+    // Out-of-range match starting on line 2 must NOT shadow an in-range match starting on line 3.
+    scratch.file("shadow.txt", b"head\na\na\na\ntail\n");
+    let (_, structured) = edit_outcome(
+        &EditRequest {
+            path: "shadow.txt".into(),
+            edits: vec![Edit {
+                old_text: "a\na".into(),
+                new_text: "B".into(),
+                start_line: Some(3),
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(scratch.read("shadow.txt"), b"head\na\nB\ntail\n");
+    assert_eq!(
+        structured["edits"],
+        json!([{ "line": 3, "fuzzy": false, "count": 1, "lines": [3] }])
+    );
+
+    scratch.file("end.txt", "it’s\nit’s\nit's\n".as_bytes());
+    let (_, structured) = edit_outcome(
+        &EditRequest {
+            path: "end.txt".into(),
+            edits: vec![Edit {
+                old_text: "it's".into(),
+                new_text: "it is".into(),
+                start_line: None,
+                end_line: Some(2),
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(scratch.read("end.txt"), b"it is\nit is\nit's\n");
+    assert_eq!(
+        structured["edits"],
+        json!([{ "line": 1, "fuzzy": true, "count": 2, "lines": [1, 2] }])
+    );
+
+    // Zero in-range matches report exact out-of-range lines in NotFound.
+    scratch.file("outside_exact.txt", b"tok\nkeep\nkeep\ntok\n");
+    let (msg, err_structured) = edit_outcome(
+        &EditRequest {
+            path: "outside_exact.txt".into(),
+            edits: vec![Edit {
+                old_text: "tok".into(),
+                new_text: "TOK".into(),
+                start_line: Some(2),
+                end_line: Some(3),
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap_err();
+    assert!(msg.contains("outside that range"), "{msg}");
+    assert_eq!(
+        err_structured.unwrap()["failures"],
+        json!([{ "index": 0, "problem": "not_found", "lines": [1, 4] }])
+    );
+
+    // Zero in-range matches report fuzzy out-of-range lines (and pre-admit FuzzyMap).
+    let pool = Arc::new(BytePool::new(4 * 1024 * 1024));
+    let metered = launch.with_memory(Arc::clone(&pool));
+    scratch.file(
+        "outside_fuzzy.txt",
+        "\u{201c}hi\u{201d}\nkeep\nkeep\n\u{201c}hi\u{201d}\n".as_bytes(),
+    );
+    let owned = edit_owned_outcome(
+        &EditRequest {
+            path: "outside_fuzzy.txt".into(),
+            edits: vec![Edit {
+                old_text: "\"hi\"".into(),
+                new_text: "\"HI\"".into(),
+                start_line: Some(2),
+                end_line: Some(3),
+                replace_all: true,
+            }],
+        },
+        &metered,
+    );
+    let (msg, err_structured) = owned.run(|o| o).unwrap_err();
+    assert!(msg.contains("outside that range"), "{msg}");
+    assert_eq!(
+        err_structured.unwrap()["failures"],
+        json!([{ "index": 0, "problem": "not_found", "lines": [1, 4] }])
+    );
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn edit_replace_all_greedy_non_overlapping_vs_single_ambiguous() {
+    let (written, matches) = apply_edits(
+        "aaa",
+        &EditRequest {
+            path: "a.txt".into(),
+            edits: vec![Edit {
+                old_text: "aa".into(),
+                new_text: "b".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        "a.txt",
+    )
+    .unwrap();
+    assert_eq!(written, "ba");
+    assert_eq!(
+        matches,
+        vec![EditMatch {
+            line: 1,
+            fuzzy: false,
+            count: Some(1),
+            lines: Some(vec![1]),
+            more: None,
+        }]
+    );
+
+    let (written2, matches2) = apply_edits(
+        "aaaa",
+        &EditRequest {
+            path: "a.txt".into(),
+            edits: vec![Edit {
+                old_text: "aa".into(),
+                new_text: "b".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        "a.txt",
+    )
+    .unwrap();
+    assert_eq!(written2, "bb");
+    assert_eq!(matches2[0].count, Some(2));
+    assert_eq!(matches2[0].lines, Some(vec![1]));
+
+    // replaceAll: false still rejects overlapping occurrences as Ambiguous.
+    let err = apply_edits(
+        "aaa",
+        &EditRequest {
+            path: "a.txt".into(),
+            edits: vec![Edit {
+                old_text: "aa".into(),
+                new_text: "b".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+        },
+        "a.txt",
+    )
+    .unwrap_err();
+    assert_eq!(err.failures.unwrap()[0].problem, EditProblem::Ambiguous);
+}
+
+#[test]
+fn edit_replace_all_mixed_batch_disjoint_and_overlap() {
+    let scratch = Scratch::new("replace-all-mixed");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // Disjoint mixed batch: replaceAll: true + replaceAll: false.
+    scratch.file("mixed.txt", b"foo a\nunique\nfoo b\nfoo c\n");
+    let (text, structured) = edit_outcome(
+        &EditRequest {
+            path: "mixed.txt".into(),
+            edits: vec![
+                Edit {
+                    old_text: "foo".into(),
+                    new_text: "bar".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: true,
+                },
+                Edit {
+                    old_text: "unique".into(),
+                    new_text: "UNIQUE".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: false,
+                },
+            ],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(scratch.read("mixed.txt"), b"bar a\nUNIQUE\nbar b\nbar c\n");
+    assert_eq!(structured["replacements"], 4);
+    assert_eq!(structured["edits"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        text,
+        format!(
+            "Successfully replaced 4 block(s) in {}.\nedits[0]: 3 replacements at lines 1, 3, 4\nedits[1]: line 2",
+            scratch.path("mixed.txt")
+        )
+    );
+    // replaceAll: false entry omits count/lines/more.
+    assert_eq!(structured["edits"][1], json!({ "line": 2, "fuzzy": false }));
+
+    // Overlapping mixed batch: fails atomically, file untouched.
+    let (_msg, err_structured) = edit_outcome(
+        &EditRequest {
+            path: "mixed.txt".into(),
+            edits: vec![
+                Edit {
+                    old_text: "bar".into(),
+                    new_text: "baz".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: true,
+                },
+                Edit {
+                    old_text: "bar b".into(),
+                    new_text: "BAR B".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: false,
+                },
+            ],
+        },
+        &launch,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_structured.unwrap()["failures"],
+        json!([
+            { "index": 0, "problem": "overlap", "with": [1] },
+            { "index": 1, "problem": "overlap", "with": [0] },
+        ])
+    );
+    assert_eq!(scratch.read("mixed.txt"), b"bar a\nUNIQUE\nbar b\nbar c\n");
+}
+
+#[test]
+fn edit_replace_all_high_count_overlap_returns_overlap_not_overload() {
+    let request = EditRequest {
+        path: "stress.txt".into(),
+        edits: vec![
+            Edit {
+                old_text: "ab".into(),
+                new_text: "XY".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            },
+            Edit {
+                old_text: "bc".into(),
+                new_text: "ZW".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            },
+        ],
+    };
+    // Both inputs have 8000 matches. Only the number of overlaps changes.
+    let run = |content: &str, limit| {
+        let pool = BytePool::new(limit);
+        let mut lease = Lease::empty(&pool);
+        let err = apply_edits_budgeted(
+            content,
+            &request,
+            "stress.txt",
+            &mut EditWorkspace::new(&mut lease, pool.limit()),
+        )
+        .unwrap_err();
+        (err, lease.bytes())
+    };
+    let one_overlap = format!("abc.\n{}", "abbc\n".repeat(3999));
+    let (baseline, budget) = run(&one_overlap, 4 * 1024 * 1024);
+    let (err, used) = run(&"abc.\n".repeat(4000), budget);
+    assert_eq!(err, baseline);
+    assert_eq!(used, budget);
+    assert!(
+        matches!(err.error, FileError::Validation(_)),
+        "expected Overlap validation error, got {:?}",
+        err.error
+    );
+    let failures = err.failures.unwrap();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0].problem, EditProblem::Overlap);
+    assert_eq!(failures[0].with, Some(vec![1]));
+    assert_eq!(failures[1].problem, EditProblem::Overlap);
+    assert_eq!(failures[1].with, Some(vec![0]));
+}
+
+#[test]
+fn edit_replace_all_exact_first_fuzzy_fallback_and_unmappable_edges() {
+    // Exact-first: file with both exact and curly-quote hits replaces ONLY exact hits.
+    let (written, matches) = apply_edits(
+        "\"hi\"\n\u{201c}hi\u{201d}\n\"hi\"\n",
+        &EditRequest {
+            path: "exact_first.txt".into(),
+            edits: vec![Edit {
+                old_text: "\"hi\"".into(),
+                new_text: "\"bye\"".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        "exact_first.txt",
+    )
+    .unwrap();
+    assert_eq!(written, "\"bye\"\n\u{201c}hi\u{201d}\n\"bye\"\n");
+    assert_eq!(
+        matches,
+        vec![EditMatch {
+            line: 1,
+            fuzzy: false,
+            count: Some(2),
+            lines: Some(vec![1, 3]),
+            more: None,
+        }]
+    );
+
+    // Fuzzy-fallback: only curly-quote / trailing-space hits -> replaces all fuzzy hits.
+    let (written, matches) = apply_edits(
+        "\u{201c}hi\u{201d}   \nkeep\n\u{201c}hi\u{201d}\n",
+        &EditRequest {
+            path: "fuzzy_all.txt".into(),
+            edits: vec![Edit {
+                old_text: "\"hi\"".into(),
+                new_text: "\"bye\"".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        "fuzzy_all.txt",
+    )
+    .unwrap();
+    assert_eq!(written, "\"bye\"   \nkeep\n\"bye\"\n");
+    assert_eq!(
+        matches,
+        vec![EditMatch {
+            line: 1,
+            fuzzy: true,
+            count: Some(2),
+            lines: Some(vec![1, 3]),
+            more: None,
+        }]
+    );
+
+    // Unmappable ligature half-match (U+FB01 "fi") is skipped safely.
+    let err = apply_edits(
+        "\u{fb01}\n",
+        &EditRequest {
+            path: "lig_only.txt".into(),
+            edits: vec![Edit {
+                old_text: "f".into(),
+                new_text: "F".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        "lig_only.txt",
+    )
+    .unwrap_err();
+    assert_eq!(err.failures.unwrap()[0].problem, EditProblem::NotFound);
+
+    // Unmappable ligature half-match before a mappable fuzzy match does not block it.
+    let (written, matches) = apply_edits(
+        "\u{fb01}\n\u{ff46}\n",
+        &EditRequest {
+            path: "lig_and_fuzzy.txt".into(),
+            edits: vec![Edit {
+                old_text: "f".into(),
+                new_text: "F".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        "lig_and_fuzzy.txt",
+    )
+    .unwrap();
+    assert_eq!(written, "\u{fb01}\nF\n");
+    assert_eq!(
+        matches,
+        vec![EditMatch {
+            line: 2,
+            fuzzy: true,
+            count: Some(1),
+            lines: Some(vec![2]),
+            more: None,
+        }]
+    );
+
+    // FuzzyMap::new == None (>32 combining marks splitting a composition) falls back to NotFound.
+    let long_marks = format!("Z{}\u{0323}\n\u{201c}hi\u{201d}\n", "\u{0301}".repeat(36));
+    let err = apply_edits(
+        &long_marks,
+        &EditRequest {
+            path: "marks.txt".into(),
+            edits: vec![Edit {
+                old_text: "\"hi\"".into(),
+                new_text: "\"HI\"".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        "marks.txt",
+    )
+    .unwrap_err();
+    assert_eq!(err.failures.unwrap()[0].problem, EditProblem::NotFound);
+}
+
+#[test]
+fn edit_replace_all_same_line_dedup_and_truncation() {
+    let scratch = Scratch::new("replace-all-dedup");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // 25 matches on line 5 -> count: 25, lines: [5], more: None.
+    let content = format!("1\n2\n3\n4\n{}\n", "x ".repeat(25));
+    scratch.file("same_line.txt", content.as_bytes());
+    let (text, structured) = edit_outcome(
+        &EditRequest {
+            path: "same_line.txt".into(),
+            edits: vec![Edit {
+                old_text: "x".into(),
+                new_text: "y".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "Successfully replaced 25 block(s) in {}.\nedits[0]: 25 replacements at line 5",
+            scratch.path("same_line.txt")
+        )
+    );
+    assert_eq!(
+        structured["edits"],
+        json!([{ "line": 5, "fuzzy": false, "count": 25, "lines": [5] }])
+    );
+
+    // Matches across 25 distinct lines -> lines.len() == 20, more: Some(5).
+    scratch.file("many_lines.txt", "x\n".repeat(25).as_bytes());
+    let (text, structured) = edit_outcome(
+        &EditRequest {
+            path: "many_lines.txt".into(),
+            edits: vec![Edit {
+                old_text: "x".into(),
+                new_text: "y".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert!(
+        text.ends_with("(and 5 more lines)"),
+        "expected '(and 5 more lines)', got {text}"
+    );
+    assert_eq!(
+        structured["edits"],
+        json!([{
+            "line": 1,
+            "fuzzy": false,
+            "count": 25,
+            "lines": (1..=20).collect::<Vec<_>>(),
+            "more": 5,
+        }])
+    );
+
+    // Matches across 21 distinct lines -> singular "(and 1 more line)".
+    scratch.file("twenty_one.txt", "x\n".repeat(21).as_bytes());
+    let (text, structured) = edit_outcome(
+        &EditRequest {
+            path: "twenty_one.txt".into(),
+            edits: vec![Edit {
+                old_text: "x".into(),
+                new_text: "y".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    assert!(
+        text.ends_with("(and 1 more line)"),
+        "expected '(and 1 more line)', got {text}"
+    );
+    assert_eq!(structured["edits"][0]["more"], 1);
+}
+
+#[test]
+fn edit_replace_all_no_change_crlf_and_bom_preservation() {
+    let scratch = Scratch::new("replace-all-misc");
+    let launch = context(&scratch.0, &scratch.0);
+
+    // No-change returns edit_no_change, file untouched.
+    scratch.file("noop.txt", b"a\na\n");
+    let (msg, err_structured) = edit_outcome(
+        &EditRequest {
+            path: "noop.txt".into(),
+            edits: vec![Edit {
+                old_text: "a".into(),
+                new_text: "a".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap_err();
+    assert!(msg.contains("identical content"), "{msg}");
+    assert_eq!(err_structured.unwrap()["failures"], json!([]));
+    assert_eq!(scratch.read("noop.txt"), b"a\na\n");
+
+    scratch.file("bom.txt", "\u{feff}foo\r\n".as_bytes());
+    let (msg, details) = edit_outcome(
+        &EditRequest {
+            path: "bom.txt".into(),
+            edits: vec![Edit {
+                old_text: "\u{feff}foo".into(),
+                new_text: "foo".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap_err();
+    assert!(msg.contains("identical content"), "{msg}");
+    assert_eq!(details.unwrap()["failures"], json!([]));
+    assert_eq!(scratch.read("bom.txt"), "\u{feff}foo\r\n".as_bytes());
+
+    let mut bom_crlf = b"\xef\xbb\xbf".to_vec();
+    bom_crlf.extend_from_slice(b"foo\r\nbar\r\nfoo\r\n");
+    scratch.file("bom_crlf.txt", &bom_crlf);
+    edit_outcome(
+        &EditRequest {
+            path: "bom_crlf.txt".into(),
+            edits: vec![Edit {
+                old_text: "foo".into(),
+                new_text: "x\ny".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .unwrap();
+    let mut expected = b"\xef\xbb\xbf".to_vec();
+    expected.extend_from_slice(b"x\r\ny\r\nbar\r\nx\r\ny\r\n");
+    assert_eq!(scratch.read("bom_crlf.txt"), expected);
+}
+
+#[test]
+fn edit_replace_all_lease_covers_matches_and_rendered_text_together() {
+    let scratch = Scratch::new("replace-all-render");
+    let pool = BytePool::new(4 << 20);
+    let launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool));
+    let request = EditRequest {
+        path: "render.txt".into(),
+        edits: (0..100)
+            .map(|i| Edit {
+                old_text: format!("k{i:02}"),
+                new_text: String::new(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            })
+            .collect(),
+    };
+    let mut row = String::new();
+    for edit in &request.edits {
+        row.push_str(&edit.old_text);
+    }
+    row.push('\n');
+    scratch.file(&request.path, row.repeat(21).as_bytes());
+    let owned = edit_blocking(&request, &launch);
+    let data = owned.value.as_ref().unwrap();
+    assert_eq!(data.replacements, 2100);
+    let text = format_edit_data(data);
+    assert_eq!(text.matches("(and 1 more line)").count(), 100);
+    let mut bytes = data.path.capacity() + data.edits.capacity() * size_of::<EditMatch>();
+    for item in &data.edits {
+        bytes += item.lines.as_ref().unwrap().capacity() * size_of::<usize>();
+    }
+    assert!(pool.used() >= bytes + text.capacity());
+    drop(text);
+    drop(owned);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn edit_replace_all_memory_lease_overload_leaves_file_untouched() {
+    let scratch = Scratch::new("replace-all-overload");
+    let content = "a".repeat(2000);
+    scratch.file("boom.txt", content.as_bytes());
+    let pool = Arc::new(BytePool::new(512 * 1024));
+    let launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool));
+    let res = edit_blocking(
+        &EditRequest {
+            path: "boom.txt".into(),
+            edits: vec![Edit {
+                old_text: "a".into(),
+                new_text: "X".repeat(1024),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+        },
+        &launch,
+    )
+    .run(|r| r);
+    assert!(
+        matches!(
+            res,
+            Err(EditError {
+                error: FileError::Overload(_),
+                ..
+            })
+        ),
+        "expected Overload, got {res:?}"
+    );
+    assert_eq!(scratch.read("boom.txt"), content.as_bytes());
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn edit_replace_all_serde_validation() {
+    // Explicit null must be rejected.
+    let err = serde_json::from_value::<Edit>(json!({
+        "oldText": "a",
+        "newText": "b",
+        "replaceAll": null,
+    }))
+    .unwrap_err();
+    assert!(err.to_string().contains("boolean"), "{err}");
+
+    // Omitted replaceAll defaults to false and is omitted when re-serialized.
+    let parsed: Edit = serde_json::from_value(json!({
+        "oldText": "a",
+        "newText": "b",
+    }))
+    .unwrap();
+    assert!(!parsed.replace_all);
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap(),
+        json!({ "oldText": "a", "newText": "b" })
+    );
+
+    // True is preserved on serialization.
+    let parsed_true: Edit = serde_json::from_value(json!({
+        "oldText": "a",
+        "newText": "b",
+        "replaceAll": true,
+    }))
+    .unwrap();
+    assert!(parsed_true.replace_all);
+    assert_eq!(
+        serde_json::to_value(&parsed_true).unwrap(),
+        json!({ "oldText": "a", "newText": "b", "replaceAll": true })
+    );
 }

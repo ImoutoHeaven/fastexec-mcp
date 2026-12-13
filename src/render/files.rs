@@ -2,7 +2,7 @@
 
 use super::types::{TrackedResult, media_content_block};
 use crate::env::LaunchContext;
-use crate::files::edit::{EditError, edit_core};
+use crate::files::edit::{EditError, FileEditData, edit_core};
 use crate::files::read::{
     FileReadData, MediaPayload, ReadPolicy, TextSlice, format_size, read_core,
 };
@@ -11,6 +11,7 @@ use crate::files::{EditRequest, FileError, ReadRequest, WriteRequest};
 use crate::transfer::{self, Transfers, inspect_transfer_request};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
+use std::fmt::Write;
 use std::sync::Arc;
 
 /// Runs one file tool from raw arguments, the way a daemon receives them, with the same
@@ -226,6 +227,49 @@ pub async fn write_tracked(
     }
 }
 
+pub(crate) fn format_edit_data(data: &FileEditData) -> String {
+    let capacity = data
+        .text_capacity()
+        .expect("edit diagnostics were admitted");
+    let mut text = String::with_capacity(capacity);
+    write!(
+        text,
+        "Successfully replaced {} block(s) in {}.",
+        data.replacements, data.path
+    )
+    .unwrap();
+    for (index, item) in data.edits.iter().enumerate() {
+        write!(text, "\nedits[{index}]: ").unwrap();
+        if let Some(count) = item.count {
+            let rep_noun = if count == 1 {
+                "replacement"
+            } else {
+                "replacements"
+            };
+            let lines = item.lines.as_deref().unwrap_or(&[]);
+            let line_noun = if lines.len() == 1 { "line" } else { "lines" };
+            write!(text, "{count} {rep_noun} at {line_noun} ").unwrap();
+            for (i, line) in lines.iter().enumerate() {
+                if i != 0 {
+                    text.push_str(", ");
+                }
+                write!(text, "{line}").unwrap();
+            }
+            if let Some(more) = item.more {
+                let noun = if more == 1 { "line" } else { "lines" };
+                write!(text, " (and {more} more {noun})").unwrap();
+            }
+        } else {
+            write!(text, "line {}", item.line).unwrap();
+        }
+        if item.fuzzy {
+            text.push_str(" (fuzzy match)");
+        }
+    }
+    debug_assert_eq!(text.capacity(), capacity);
+    text
+}
+
 /// Applies targeted replacements to one file.
 pub async fn edit_tracked(
     request: EditRequest,
@@ -235,22 +279,10 @@ pub async fn edit_tracked(
     let outcome = edit_core(request, launch, None, input_owner).await;
     let owner = outcome.owner.clone();
     let (result, overload) = outcome.run(|res| match res {
-        Ok(data) => {
-            let mut text = format!(
-                "Successfully replaced {} block(s) in {}.",
-                data.replacements, data.path
-            );
-            for (index, item) in data.edits.iter().enumerate() {
-                text.push_str(&format!("\nedits[{index}]: line {}", item.line));
-                if item.fuzzy {
-                    text.push_str(" (fuzzy match)");
-                }
-            }
-            (
-                CallToolResult::success(vec![ContentBlock::text(text)]),
-                false,
-            )
-        }
+        Ok(data) => (
+            CallToolResult::success(vec![ContentBlock::text(format_edit_data(&data))]),
+            false,
+        ),
         Err(EditError {
             error: FileError::Overload(message),
             ..

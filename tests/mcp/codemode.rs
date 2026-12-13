@@ -3029,3 +3029,149 @@ return {
     assert_eq!(out["sh_lines"], out["expected"], "{out}");
     assert_eq!(out["shlex_lines"], out["expected"], "{out}");
 }
+
+#[test]
+fn codemode_js_edit_replace_all_reports_structured_shape_and_truncation() {
+    let dir = Scratch::new("codemode-js-edit-replace-all");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_CODEMODE", "true");
+    });
+    let code = r#"
+const lines = ["tok tok"];
+for (let i = 2; i <= 25; i++) lines.push(`line${i} tok`);
+lines.push("tail");
+await tools.write({ path: "many.txt", content: lines.join("\n") + "\n" });
+
+const res = await tools.edit({
+    path: "many.txt",
+    edits: [
+        { oldText: "tok", newText: "TOK", replaceAll: true },
+        { oldText: "tail", newText: "TAIL", replaceAll: false },
+    ],
+});
+if (typeof res.path !== "string" || !res.path.endsWith("/many.txt")) {
+    throw new Error("unexpected path: " + JSON.stringify(res));
+}
+if (res.replacements !== 27 || !Array.isArray(res.edits) || res.edits.length !== 2) {
+    throw new Error("unexpected summary: " + JSON.stringify(res));
+}
+const [e0, e1] = res.edits;
+const expectedLines = Array.from({ length: 20 }, (_, i) => i + 1);
+if (
+    e0.line !== 1
+    || e0.fuzzy !== false
+    || e0.count !== 26
+    || JSON.stringify(e0.lines) !== JSON.stringify(expectedLines)
+    || e0.more !== 5
+) {
+    throw new Error("replaceAll entry mismatch: " + JSON.stringify(e0));
+}
+if (
+    e1.line !== 26
+    || e1.fuzzy !== false
+    || "count" in e1
+    || "lines" in e1
+    || "more" in e1
+) {
+    throw new Error("replaceAll=false entry must omit count/lines/more: " + JSON.stringify(e1));
+}
+
+// Scoped replaceAll with <= 20 lines omits `more`.
+const scoped = await tools.edit({
+    path: "many.txt",
+    edits: [
+        { oldText: "TOK", newText: "DONE", startLine: 1, endLine: 2, replaceAll: true },
+    ],
+});
+const s0 = scoped.edits[0];
+if (
+    scoped.replacements !== 3
+    || s0.line !== 1
+    || s0.fuzzy !== false
+    || s0.count !== 3
+    || JSON.stringify(s0.lines) !== JSON.stringify([1, 2])
+    || "more" in s0
+) {
+    throw new Error("scoped replaceAll mismatch: " + JSON.stringify(scoped));
+}
+
+const after = await tools.read({ path: "many.txt" });
+const outLines = after.text.trimEnd().split("\n");
+if (outLines[0] !== "DONE DONE" || outLines[1] !== "line2 DONE" || outLines[2] !== "line3 TOK" || outLines[25] !== "TAIL") {
+    throw new Error("file contents mismatch: " + JSON.stringify([outLines[0], outLines[1], outLines[2], outLines[25]]));
+}
+return "js-replace-all-ok";
+"#;
+    let res = code_result(&mut server, json!({ "code": code }));
+    let text = code_text(&res);
+    assert!(text.contains("[exited 0]"), "{res}");
+    assert_eq!(body_of(text), "js-replace-all-ok", "{res}");
+}
+
+#[test]
+fn codemode_python_edit_replace_all_reports_structured_shape() {
+    let dir = Scratch::new("codemode-py-edit-replace-all");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_CODEMODE", "true");
+    });
+    let code = r#"
+await tools.write({
+    "path": "py.txt",
+    "content": "alpha\nalpha alpha\nkeep\nalpha\nomega\n",
+})
+res = await tools.edit({
+    "path": "py.txt",
+    "edits": [
+        {
+            "oldText": "alpha",
+            "newText": "BETA",
+            "startLine": 2,
+            "endLine": 4,
+            "replaceAll": True,
+        },
+        {
+            "oldText": "omega",
+            "newText": "OMEGA",
+        },
+    ],
+})
+after = await tools.read({"path": "py.txt"})
+return {
+    "res": res,
+    "text": after["text"],
+}
+"#;
+    let res = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": code,
+        }),
+    );
+    let text = code_text(&res);
+    assert!(text.contains("[exited 0]"), "{res}");
+    let out: Value = serde_json::from_str(body_of(text)).expect("valid JSON output");
+    let edit_res = &out["res"];
+    assert!(
+        edit_res["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("/py.txt")),
+        "{edit_res}"
+    );
+    assert_eq!(edit_res["replacements"], json!(4), "{edit_res}");
+    assert_eq!(
+        edit_res["edits"],
+        json!([
+            {"line": 2, "fuzzy": false, "count": 3, "lines": [2, 4]},
+            {"line": 5, "fuzzy": false}
+        ]),
+        "{edit_res}"
+    );
+    assert_eq!(
+        out["text"],
+        json!("alpha\nBETA BETA\nkeep\nBETA\nOMEGA\n"),
+        "{out}"
+    );
+}

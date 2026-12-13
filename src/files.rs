@@ -102,12 +102,16 @@ pub struct EditRequest {
     pub edits: Vec<Edit>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Edit {
-    /// Exact text for one targeted replacement. It must be unique in the original file (or within startLine..=endLine) and must not overlap with any other edits[].oldText in the same call.
+    /// Exact text to replace. Must match uniquely (or within startLine..=endLine) unless replaceAll is true, and must not overlap other edits.
     pub old_text: String,
-    /// Replacement text for this targeted edit.
+    /// Replacement text for this edit.
     pub new_text: String,
     /// Optional 1-based line range the match must start in (inclusive first line); use it to pick one of several identical matches.
     #[schemars(range(min = 1))]
@@ -117,4 +121,8 @@ pub struct Edit {
     #[schemars(range(min = 1))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u64>,
+    /// Replace every non-overlapping match in the file (or within startLine..=endLine) instead of requiring a unique match.
+    #[schemars(extend("default" = false))]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_all: bool,
 }
