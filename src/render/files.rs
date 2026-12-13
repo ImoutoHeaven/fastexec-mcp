@@ -2,7 +2,7 @@
 
 use super::types::{TrackedResult, media_content_block};
 use crate::env::LaunchContext;
-use crate::files::edit::{EditError, edit_core};
+use crate::files::edit::{EditError, FileEditData, edit_core};
 use crate::files::read::{
     FileReadData, MediaPayload, ReadPolicy, TextSlice, format_size, read_core,
 };
@@ -226,6 +226,46 @@ pub async fn write_tracked(
     }
 }
 
+pub(crate) fn format_edit_data(data: &FileEditData) -> String {
+    let mut text = format!(
+        "Successfully replaced {} block(s) in {}.",
+        data.replacements, data.path
+    );
+    for (index, item) in data.edits.iter().enumerate() {
+        match item.count {
+            None => {
+                text.push_str(&format!("\nedits[{index}]: line {}", item.line));
+            }
+            Some(count) => {
+                let rep_noun = if count == 1 {
+                    "replacement"
+                } else {
+                    "replacements"
+                };
+                let lines = item.lines.as_deref().unwrap_or(&[]);
+                let line_noun = if lines.len() == 1 { "line" } else { "lines" };
+                let list = lines
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let extra = match item.more {
+                    Some(1) => " (and 1 more line)".to_owned(),
+                    Some(more) => format!(" (and {more} more lines)"),
+                    None => String::new(),
+                };
+                text.push_str(&format!(
+                    "\nedits[{index}]: {count} {rep_noun} at {line_noun} {list}{extra}"
+                ));
+            }
+        }
+        if item.fuzzy {
+            text.push_str(" (fuzzy match)");
+        }
+    }
+    text
+}
+
 /// Applies targeted replacements to one file.
 pub async fn edit_tracked(
     request: EditRequest,
@@ -235,22 +275,10 @@ pub async fn edit_tracked(
     let outcome = edit_core(request, launch, None, input_owner).await;
     let owner = outcome.owner.clone();
     let (result, overload) = outcome.run(|res| match res {
-        Ok(data) => {
-            let mut text = format!(
-                "Successfully replaced {} block(s) in {}.",
-                data.replacements, data.path
-            );
-            for (index, item) in data.edits.iter().enumerate() {
-                text.push_str(&format!("\nedits[{index}]: line {}", item.line));
-                if item.fuzzy {
-                    text.push_str(" (fuzzy match)");
-                }
-            }
-            (
-                CallToolResult::success(vec![ContentBlock::text(text)]),
-                false,
-            )
-        }
+        Ok(data) => (
+            CallToolResult::success(vec![ContentBlock::text(format_edit_data(&data))]),
+            false,
+        ),
         Err(EditError {
             error: FileError::Overload(message),
             ..
