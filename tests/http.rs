@@ -2621,7 +2621,7 @@ fn yolo_overrides_all_http_tools_and_rejects_invalid_values() {
             initialized["instructions"].as_str().unwrap(),
             legacy_tools.as_array().unwrap(),
         );
-        assert!(words <= 3500, "{words} advertised words exceed 3500");
+        assert!(words <= 4000, "{words} advertised words exceed 4000");
 
         for tools_value in [&modern_listed["tools"], &legacy_tools] {
             let tools = tools_value.as_array().unwrap();

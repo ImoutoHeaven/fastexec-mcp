@@ -19,7 +19,6 @@ use self::runtime::Work;
 use crate::env::LaunchContext;
 use crate::id;
 use crate::service::core::{RenderSlot, ServiceError};
-use crate::service::schema::{self as service_schema, ExecPolicy};
 use crate::service::{ExecContext, PreparedExec, Service};
 use crate::tasks::script::ScriptControl;
 use crate::tasks::session::Session;
@@ -130,10 +129,8 @@ pub(crate) async fn prepare_script(
 ) -> Result<PreparedExec, ServiceError> {
     service.tasks().prune_entries(ctx.session);
     let base_launch = ctx.launch();
-    let (start, resolved_cwd) =
+    let (start, view, resolved_cwd) =
         control::validate(&request, base_launch).map_err(ServiceError::Validation)?;
-    let view =
-        service_schema::validate(&start, ExecPolicy::AGENT).map_err(ServiceError::Validation)?;
     let launch = match resolved_cwd {
         None => Arc::clone(base_launch),
         Some(dir) => Arc::new(base_launch.with_cwd(dir)),

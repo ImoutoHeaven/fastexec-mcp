@@ -1015,7 +1015,7 @@ fn server_instructions_and_tool_descriptions_stay_within_their_word_budget() {
     };
     for (mut server, enabled, limit) in [
         (Server::start(), false, disabled_limit),
-        (codemode_server(), true, 3500),
+        (codemode_server(), true, 4000),
         (
             Server::start_with(|command| {
                 command
@@ -1024,7 +1024,7 @@ fn server_instructions_and_tool_descriptions_stay_within_their_word_budget() {
                     .env("FASTEXEC_INSTRUCTIONS_TOOL", "move");
             }),
             true,
-            3500,
+            4000,
         ),
     ] {
         let init = server.request("initialize", stdio_init_params());

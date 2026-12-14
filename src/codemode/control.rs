@@ -32,7 +32,7 @@ pub enum Language {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Request {
-    /// Script source, up to 256 KiB. Async JS function body by default, or Python snippet when language is "python".
+    /// Script source, up to 256 KiB. Async JS function body by default, or Python snippet when language is "python". Literal NUL bytes (U+0000) are rejected; use \0 (JS) or \x00 (Python).
     pub code: String,
     /// Script language: "js" (default, stateless) or "python" (stateful REPL).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,7 +92,14 @@ impl Request {
 pub fn validate(
     request: &Request,
     launch: &LaunchContext,
-) -> Result<(service_schema::Request, Option<std::path::PathBuf>), String> {
+) -> Result<
+    (
+        service_schema::Request,
+        service_schema::View,
+        Option<std::path::PathBuf>,
+    ),
+    String,
+> {
     match request.language.unwrap_or_default() {
         Language::Js => {
             if request.session_id.is_some() {
@@ -104,9 +111,7 @@ pub fn validate(
             if request.code.len() > MAX_CODE {
                 return Err("code exceeds the 256 KiB limit.".into());
             }
-            if request.code.contains('\0') {
-                return Err("code must not contain NUL bytes; use a JavaScript \\0 escape.".into());
-            }
+            check_nul(&request.code, Language::Js)?;
         }
         Language::Python => {
             if request.code.trim().is_empty() {
@@ -115,9 +120,7 @@ pub fn validate(
             if request.code.len() > MAX_CODE {
                 return Err("code exceeds the 256 KiB limit.".into());
             }
-            if request.code.contains('\0') {
-                return Err("code must not contain NUL bytes; use a Python \\x00 escape.".into());
-            }
+            check_nul(&request.code, Language::Python)?;
             if let Some(id) = &request.session_id
                 && (id.len() != 12 || !id.bytes().all(|b| crate::id::ALPHABET.contains(&b)))
             {
@@ -130,8 +133,109 @@ pub fn validate(
         None => None,
     };
     let start = request.as_exec()?;
-    service_schema::validate(&start, service_schema::ExecPolicy::AGENT)?;
-    Ok((start, resolved_cwd))
+    let view = service_schema::validate(&start, service_schema::ExecPolicy::AGENT)?;
+    Ok((start, view, resolved_cwd))
+}
+
+const NUL_CONTEXT_CHARS: usize = 24;
+
+fn push_escaped_context_char(out: &mut String, c: char) {
+    match c {
+        '\0' => out.push_str("<NUL>"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if c.is_control()
+            || matches!(
+                c,
+                '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{200B}'
+                    | '\u{FEFF}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            ) =>
+        {
+            use std::fmt::Write;
+            let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+        }
+        c => out.push(c),
+    }
+}
+
+fn check_nul(code: &str, language: Language) -> Result<(), String> {
+    let Some(first_byte) = code.find('\0') else {
+        return Ok(());
+    };
+    let count = 1 + code[first_byte + 1..].bytes().filter(|&b| b == 0).count();
+    let before = &code[..first_byte];
+    let after = &code[first_byte + 1..];
+
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for c in before.chars() {
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+
+    let mut before_iter = before.char_indices().rev();
+    let mut before_start = before.len();
+    for _ in 0..NUL_CONTEXT_CHARS {
+        let Some((idx, _)) = before_iter.next() else {
+            break;
+        };
+        before_start = idx;
+    }
+    let before_truncated = before_iter.next().is_some();
+
+    let mut after_iter = after.char_indices();
+    let mut after_end = after.len();
+    let mut after_truncated = false;
+    for _ in 0..NUL_CONTEXT_CHARS {
+        if after_iter.next().is_none() {
+            break;
+        }
+    }
+    if let Some((idx, _)) = after_iter.next() {
+        after_end = idx;
+        after_truncated = true;
+    }
+
+    let mut snippet = String::new();
+    if before_truncated {
+        snippet.push_str("...");
+    }
+    for c in before[before_start..].chars() {
+        push_escaped_context_char(&mut snippet, c);
+    }
+    snippet.push_str("<NUL>");
+    for c in after[..after_end].chars() {
+        push_escaped_context_char(&mut snippet, c);
+    }
+    if after_truncated {
+        snippet.push_str("...");
+    }
+
+    let hint = match language {
+        Language::Js => r"JavaScript \0 escape (\\0 in JSON)",
+        Language::Python => r"Python \x00 escape (\\x00 in JSON)",
+    };
+    if count == 1 {
+        Err(format!(
+            "code must not contain NUL bytes (1 found at line {line}, col {col}); use a {hint} or remove it. Context: \"{snippet}\""
+        ))
+    } else {
+        Err(format!(
+            "code must not contain NUL bytes ({count} found; first at line {line}, col {col}); use a {hint} or remove them. Context: \"{snippet}\""
+        ))
+    }
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -47,3 +47,4 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   MiB output, 4096 starts and 1024 attachments. The 4 GiB disk quota is shared. JS attach throws
   TypeError for an unattachable descriptor and RangeError at quota. Up to 4 scripts run locally or 8 in
   daemon/HTTP. An oversized result can fail after a tool runs. Check effects before retrying.
+  Literal NUL bytes in code are rejected; use \0 (JS) or \x00 (Python).
