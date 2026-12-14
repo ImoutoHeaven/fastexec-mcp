@@ -3175,3 +3175,47 @@ return {
         "{out}"
     );
 }
+
+#[test]
+fn codemode_advertises_nul_rejection_and_returns_contextual_diagnostic() {
+    let mut server = codemode_server();
+
+    let listed = server.request("tools/list", json!({}));
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "codemode")
+        .unwrap_or_else(|| panic!("no codemode in {listed}"));
+    let tool_desc = tool["description"].as_str().unwrap();
+    assert!(
+        tool_desc
+            .contains(r"Literal NUL bytes in code are rejected; use \0 (JS) or \x00 (Python)."),
+        "{tool_desc}"
+    );
+    let code_desc = tool["inputSchema"]["properties"]["code"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        code_desc
+            .contains(r"Literal NUL bytes (U+0000) are rejected; use \0 (JS) or \x00 (Python)."),
+        "{code_desc}"
+    );
+
+    for (args, expected) in [
+        (
+            json!({"code": "const a = 1;\nreturn 'x\0y';"}),
+            r#"code must not contain NUL bytes (1 found at line 2, col 10); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "const a = 1;\nreturn 'x<NUL>y';""#,
+        ),
+        (
+            json!({"language": "python", "code": "x = 1\ny = 'a\0b\0c'"}),
+            r#"code must not contain NUL bytes (2 found; first at line 2, col 7); use a Python \x00 escape (\\x00 in JSON) or remove them. Context: "x = 1\ny = 'a<NUL>b<NUL>c'""#,
+        ),
+    ] {
+        let res = code_result(&mut server, args);
+        assert_eq!(res["isError"], true, "{res}");
+        assert_eq!(code_text(&res), expected, "{res}");
+        let tasks = server.ok(json!({"action": "list"}));
+        assert!(tasks.contains("No tasks."), "{tasks}");
+    }
+}

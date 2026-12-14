@@ -599,7 +599,12 @@ fn validates_code_and_only_script_options() {
     }
     let request: Request =
         serde_json::from_value(json!({"code": "x".repeat(MAX_CODE + 1)})).unwrap();
-    assert!(validate(&request, &launch).unwrap_err().contains("256 KiB"));
+    assert!(
+        validate(&request, &launch)
+            .err()
+            .unwrap()
+            .contains("256 KiB")
+    );
     for extra in [
         json!({"cwd":"definitely-missing-relative-dir-fastexec"}),
         json!({"pty":true}),
@@ -622,6 +627,136 @@ fn validates_code_and_only_script_options() {
     )
     .unwrap();
     assert!(validate(&request, &launch).is_ok());
+}
+
+#[test]
+fn nul_diagnostic_reports_location_count_language_hint_and_context() {
+    let launch = LaunchContext::current().unwrap();
+    let check = |code: &str, language: Option<&str>| {
+        let value = match language {
+            Some(lang) => json!({"code": code, "language": lang}),
+            None => json!({"code": code}),
+        };
+        let request: Request = serde_json::from_value(value).unwrap();
+        validate(&request, &launch).err().unwrap()
+    };
+
+    // Single NUL in JS and Python (exact count, line, col, hint, singular "remove it").
+    assert_eq!(
+        check("text('a\0b')", None),
+        r#"code must not contain NUL bytes (1 found at line 1, col 8); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "text('a<NUL>b')""#
+    );
+    assert_eq!(
+        check("print('a\0b')", Some("python")),
+        r#"code must not contain NUL bytes (1 found at line 1, col 9); use a Python \x00 escape (\\x00 in JSON) or remove it. Context: "print('a<NUL>b')""#
+    );
+
+    // Multiple NULs: total count (including beyond 24-char window), first position,
+    // additional <NUL> rendered in right window, plural "remove them".
+    let many_tail = format!("ab\0cd\0{}\0z", "x".repeat(30));
+    assert_eq!(
+        check(&many_tail, Some("js")),
+        format!(
+            r#"code must not contain NUL bytes (3 found; first at line 1, col 3); use a JavaScript \0 escape (\\0 in JSON) or remove them. Context: "ab<NUL>cd<NUL>{}...""#,
+            "x".repeat(21)
+        )
+    );
+    assert_eq!(
+        check("x\0y\0", Some("python")),
+        r#"code must not contain NUL bytes (2 found; first at line 1, col 2); use a Python \x00 escape (\\x00 in JSON) or remove them. Context: "x<NUL>y<NUL>""#
+    );
+
+    // NUL-only input reaches check_nul rather than empty-code rejection.
+    assert_eq!(
+        check("\0", None),
+        r#"code must not contain NUL bytes (1 found at line 1, col 1); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "<NUL>""#
+    );
+    assert_eq!(
+        check("\0", Some("python")),
+        r#"code must not contain NUL bytes (1 found at line 1, col 1); use a Python \x00 escape (\\x00 in JSON) or remove it. Context: "<NUL>""#
+    );
+
+    // Multiline LF, CRLF, and bare CR line/col tracking.
+    assert_eq!(
+        check("line1\nline2\nab\0cd", None),
+        r#"code must not contain NUL bytes (1 found at line 3, col 3); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "line1\nline2\nab<NUL>cd""#
+    );
+    assert_eq!(
+        check("line1\r\nline2\r\nab\0cd", None),
+        r#"code must not contain NUL bytes (1 found at line 3, col 3); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "line1\r\nline2\r\nab<NUL>cd""#
+    );
+    assert_eq!(
+        check("a\rb\0", None),
+        r#"code must not contain NUL bytes (1 found at line 1, col 4); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "a\rb<NUL>""#
+    );
+}
+
+#[test]
+fn nul_diagnostic_escapes_controls_invisibles_and_handles_utf8_and_boundaries() {
+    let launch = LaunchContext::current().unwrap();
+    let check = |code: &str| {
+        let request: Request = serde_json::from_value(json!({"code": code})).unwrap();
+        validate(&request, &launch).err().unwrap()
+    };
+
+    // Multibyte UTF-8 (CJK and emoji) adjacent to NUL: col counts Unicode scalars,
+    // printable non-ASCII stays verbatim, and 24-char truncation is UTF-8 safe.
+    assert_eq!(
+        check("你好🚀\0世界🎉"),
+        r#"code must not contain NUL bytes (1 found at line 1, col 4); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "你好🚀<NUL>世界🎉""#
+    );
+    let long_utf8 = format!("{}\0{}", "你".repeat(25), "🚀".repeat(25));
+    assert_eq!(
+        check(&long_utf8),
+        format!(
+            r#"code must not contain NUL bytes (1 found at line 1, col 26); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "...{}<NUL>{}...""#,
+            "你".repeat(24),
+            "🚀".repeat(24)
+        )
+    );
+
+    // Control characters (\n, \r, \t, C0, C1), Unicode line/paragraph separators,
+    // and bidi/zero-width invisibles escape to single-line readable form.
+    let controls = "\t\x01\x1b\x7f\u{0085}\u{009f}\0\u{2028}\u{2029}\u{202E}\u{200B}\u{FEFF}\u{200E}\u{200F}\u{061C}\u{202A}\u{2066}\u{2069}";
+    let err = check(controls);
+    assert!(!err.contains('\n') && !err.contains('\r'));
+    assert_eq!(
+        err,
+        r#"code must not contain NUL bytes (1 found at line 1, col 7); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "\t\u{0001}\u{001b}\u{007f}\u{0085}\u{009f}<NUL>\u{2028}\u{2029}\u{202e}\u{200b}\u{feff}\u{200e}\u{200f}\u{061c}\u{202a}\u{2066}\u{2069}""#
+    );
+
+    // Boundary positions: index 0, end of string, exact 24-char vs 25-char truncation,
+    // and leading/trailing spaces inside Context: "...".
+    assert_eq!(
+        check("\0abc"),
+        r#"code must not contain NUL bytes (1 found at line 1, col 1); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "<NUL>abc""#
+    );
+    assert_eq!(
+        check("abc\0"),
+        r#"code must not contain NUL bytes (1 found at line 1, col 4); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "abc<NUL>""#
+    );
+    let exact_24 = format!("{}\0{}", "a".repeat(24), "b".repeat(24));
+    assert_eq!(
+        check(&exact_24),
+        format!(
+            r#"code must not contain NUL bytes (1 found at line 1, col 25); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "{}<NUL>{}""#,
+            "a".repeat(24),
+            "b".repeat(24)
+        )
+    );
+    let over_24 = format!("x{}\0{}y", "a".repeat(24), "b".repeat(24));
+    assert_eq!(
+        check(&over_24),
+        format!(
+            r#"code must not contain NUL bytes (1 found at line 1, col 26); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "...{}<NUL>{}...""#,
+            "a".repeat(24),
+            "b".repeat(24)
+        )
+    );
+    assert_eq!(
+        check("  \0  "),
+        r#"code must not contain NUL bytes (1 found at line 1, col 3); use a JavaScript \0 escape (\\0 in JSON) or remove it. Context: "  <NUL>  ""#
+    );
 }
 
 #[tokio::test]

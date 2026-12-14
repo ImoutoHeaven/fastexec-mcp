@@ -253,14 +253,20 @@ fn wait_task(job: WaitWork) {
         ender,
     } = job;
     let (exit_code, forced_end) = child.wait(task.root.process());
-    let killed = task.kill_requested.load(Ordering::SeqCst);
-    let expired = task.expired.load(Ordering::SeqCst);
+    // Sample both flags under request_kill's lock before deciding whether to keep the tree.
+    let (killed, expired) = {
+        let _end = lock(&task.end);
+        (
+            task.is_kill_requested(),
+            task.expired.load(Ordering::SeqCst),
+        )
+    };
     let listed = if killed {
         Some(Vec::new())
     } else {
         task.root.members()
     };
-    let preserve = task.keep && !killed && !expired;
+    let preserve = task.keep && !killed;
     let (mut leftovers, mut kept, kill_error) =
         root_leftovers(preserve, listed, || task.root.kill());
     if let Some(error) = kill_error {

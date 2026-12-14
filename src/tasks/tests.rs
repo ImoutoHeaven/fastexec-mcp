@@ -4079,6 +4079,30 @@ mod script_tests {
     }
 
     #[test]
+    fn deadline_during_script_completion_publishes_a_killed_result() {
+        let (_runtime, tasks, session) = fixture(Limits::OFF);
+        let (task, _) = make_synthetic_task(&tasks, &session, "script", None, None, false);
+        let (eof, captured) = mpsc::channel();
+        eof.send(()).unwrap();
+        std::thread::scope(|scope| {
+            // Pause the tree notification just before the script publishes its result.
+            let _hold = task.tree_done.borrow();
+            scope.spawn(|| tasks.finish_script(&task, Some(0), captured));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while task.tree_ended_at.get().is_none() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(task.start_kill(true).is_none());
+        });
+        let snapshot = task.snapshot();
+        assert!(snapshot.expired);
+        assert_eq!(snapshot.state, "killed");
+        assert_eq!(snapshot.exit_code, None);
+        tasks.shutdown();
+    }
+
+    #[test]
     fn a_kill_waiter_can_leave_while_snapshot_publication_finishes() {
         let (runtime, tasks, session) = fixture(Limits::OFF);
         let (task, _) = make_synthetic_task(&tasks, &session, "script", None, None, false);

@@ -533,10 +533,11 @@ impl Tasks {
     ) {
         let output_open = drain(task, &captured, false);
         let mut registry = lock(&self.registry);
-        let killed = task.kill_requested.load(Ordering::SeqCst);
         let _ = task.tree_ended_at.set(Instant::now());
         task.tree_done.send_replace(true);
-        *lock(&task.end) = Some(Final {
+        let mut end = lock(&task.end);
+        let killed = task.is_kill_requested();
+        *end = Some(Final {
             exit_code: if killed { None } else { exit_code },
             killed,
             expired: task.expired.load(Ordering::SeqCst),
@@ -546,6 +547,7 @@ impl Tasks {
             leftovers: Vec::new(),
             kept: false,
         });
+        drop(end);
         let retired = self.retire_finished(&mut registry);
         self.emit_task_exited(task);
         drop(registry);

@@ -24,7 +24,7 @@ const LIST_LIMIT_RANGE: std::ops::RangeInclusive<u64> = 1..=500;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExecPolicy {
-    /// When true, waitMs omits a default deadline unless returnWhen (30s) or input/keys/resize (2s) applies.
+    /// When true, wait until exit by default unless returnWhen (30s) or poll with input/keys/resize (2s) applies.
     pub unbounded_default_wait: bool,
     /// Upper bound on waitMs (Some(240_000) for Agent, None for Program).
     pub max_wait_ms: Option<u64>,

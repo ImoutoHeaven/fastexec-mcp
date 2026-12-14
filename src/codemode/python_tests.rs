@@ -544,7 +544,7 @@ async fn python_validation_and_concurrent_session_boundaries() {
             truncate: None,
             max_bytes: None,
         };
-        let err = validate(&req, launch).unwrap_err();
+        let err = validate(&req, launch).err().unwrap();
         assert_eq!(err, "Invalid sessionId.", "bad={bad}");
     }
 
@@ -562,7 +562,8 @@ async fn python_validation_and_concurrent_session_boundaries() {
     };
     assert!(
         validate(&js_with_sid, launch)
-            .unwrap_err()
+            .err()
+            .unwrap()
             .contains("only supported when language is \"python\"")
     );
 
