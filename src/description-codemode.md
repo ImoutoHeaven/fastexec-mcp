@@ -27,8 +27,9 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   maxBytes/truncate. Clean output keeps NUL. raw preserves ANSI and line endings. encoding overrides
   auto-detection. detectedEncoding, encodingErrors, omittedLines, omittedRange, cutLines and
   omittedRows describe the window. Invalid decoded bytes become replacement characters. Read logPath
-  for captured bytes. Without waitMs, start/poll wait until exit (2000 ms with resize/input/keys, 30000
-  with returnWhen). For a PTY, start with pty and returnWhen, then poll with input or keys. list
+  for captured bytes. With no waitMs or returnWhen, start waits until exit even with input. Poll
+  waits until exit too, except with resize/input/keys (2000 ms). With returnWhen, waitMs defaults
+  to 30000 for both. For a PTY, start with pty and returnWhen, then poll with input or keys. list
   returns {action, totalCount, tasks} with treeEnded/treeUnconfirmed and Python
   replSessionId/replSessionRolledBack when set, folds children under parents, and supports
   parentTaskId. It marks only this script's tasks.
