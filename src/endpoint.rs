@@ -352,7 +352,7 @@ impl Endpoint {
             Err(problem) => return plain_err(format!("cannot serialize the call: {problem}")),
         }
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
-        let deadline = std::time::Instant::now() + runtime::START_WAIT;
+        let deadline = std::time::Instant::now() + runtime::startup_wait();
         let link = tokio::select! {
             biased;
             _ = cancel.cancelled() => return plain_err("Cancelled before the call was sent.".into()),
@@ -593,7 +593,7 @@ impl Endpoint {
         crate::lease::Owned<crate::events::EventsListResult>,
         crate::lease::Owned<ipc::IpcEventError>,
     > {
-        let deadline = std::time::Instant::now() + runtime::START_WAIT;
+        let deadline = std::time::Instant::now() + runtime::startup_wait();
         let link = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(self.event_link_error("events/list cancelled")),
@@ -671,7 +671,7 @@ impl Endpoint {
         crate::lease::Owned<crate::events::PollResponse>,
         crate::lease::Owned<ipc::IpcEventError>,
     > {
-        let deadline = std::time::Instant::now() + runtime::START_WAIT;
+        let deadline = std::time::Instant::now() + runtime::startup_wait();
         let link = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(self.event_link_error("events/poll cancelled")),
@@ -753,7 +753,7 @@ impl Endpoint {
         ),
         crate::lease::Owned<ipc::IpcEventError>,
     > {
-        let deadline = std::time::Instant::now() + runtime::START_WAIT;
+        let deadline = std::time::Instant::now() + runtime::startup_wait();
         let link = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(self.event_link_error("events/stream cancelled")),

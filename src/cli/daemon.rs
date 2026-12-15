@@ -214,7 +214,12 @@ async fn cli(action: &str, flags: DaemonFlags) -> i32 {
         return cli_emit(&identity, &paths, flags).await;
     }
     // One deadline bounds each daemon control exchange.
-    let deadline = std::time::Instant::now() + runtime::START_WAIT;
+    let wait = if action == "start" {
+        runtime::startup_wait()
+    } else {
+        runtime::START_WAIT
+    };
+    let deadline = std::time::Instant::now() + wait;
     match action {
         "start" => cli_start(&identity, &paths, &launch, deadline, flags).await,
         "status" => cli_status(&identity, &paths, &launch, deadline).await,

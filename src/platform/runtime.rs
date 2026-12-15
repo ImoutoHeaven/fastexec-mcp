@@ -45,8 +45,19 @@ pub fn is_alive(pid: u32) -> bool {
     }
 }
 
-/// How long a start waits for a daemon to answer, from the first connect to the last.
+/// Default deadline budget for a daemon control exchange.
 pub const START_WAIT: Duration = Duration::from_secs(10);
+
+/// Windows integration tests launch a fresh copy of the debug executable in each
+/// private runtime. Hosted runners can hit the deadline during process creation.
+pub fn startup_wait() -> Duration {
+    if cfg!(windows) && test_root().is_some() {
+        Duration::from_secs(30)
+    } else {
+        START_WAIT
+    }
+}
+
 /// How often a waiting start looks again.
 const POLL: Duration = Duration::from_millis(50);
 /// The lock files a namespace directory keeps, which a sweep never deletes.
@@ -1139,7 +1150,7 @@ pub async fn connect_or_start(
             return Err(format!(
                 "the daemon for namespace {} did not answer within {} s; see {}",
                 identity.namespace,
-                START_WAIT.as_secs(),
+                startup_wait().as_secs(),
                 paths.ns.join("daemon.log").display()
             ));
         }
