@@ -48,8 +48,10 @@ enum EscState {
     #[default]
     Text,
     Esc,
+    Intermediate,
     Csi,
     Osc,
+    ControlString,
 }
 
 /// Per-task cleaning state carried between windows so sequences split across reads stay intact.
@@ -72,14 +74,22 @@ pub(crate) enum Step {
 }
 
 impl Cleaner {
-    /// Advances the ANSI CSI/OSC parser; returns true when `byte` belongs to a sequence.
+    /// Advances the ANSI escape parser; returns true when `byte` belongs to a sequence.
     fn escape(&mut self, byte: u8) -> bool {
         self.escape = match (self.escape, byte) {
-            (_, 0x1b) => EscState::Esc, // ESC also restarts an interrupted CSI or OSC.
+            (_, 0x1b) => EscState::Esc, // ST ends a string via ESC followed by a backslash.
             (EscState::Text, _) => return false,
             (_, 0x18 | 0x1a) => EscState::Text, // CAN and SUB cancel the sequence.
             (EscState::Esc, b'[') => EscState::Csi,
             (EscState::Esc, b']') => EscState::Osc,
+            (EscState::Esc, b'P' | b'X' | b'^' | b'_') => EscState::ControlString,
+            (EscState::Esc | EscState::Intermediate, 0x20..=0x2f) => EscState::Intermediate,
+            (EscState::Intermediate, 0x30..=0x7e) => EscState::Text,
+            (EscState::Intermediate, _) => {
+                self.escape = EscState::Text;
+                return false;
+            }
+            (EscState::ControlString, _) => EscState::ControlString,
             (EscState::Esc, _) | (EscState::Csi, 0x40..=0x7e) => EscState::Text,
             (EscState::Csi, _) => EscState::Csi,
             (EscState::Osc, 0x07) => EscState::Text,
@@ -1767,8 +1777,62 @@ mod tests {
     }
 
     #[test]
+    fn charset_and_control_strings_stay_hidden_across_reads() {
+        for sequence in [
+            b"\x1b(B\x1b[m".as_slice(),
+            b"\x1b$(B",
+            b"\x1bPqhidden\x07more\x1b\\",
+            b"\x1bXhidden\x1b\\",
+            b"\x1b^hidden\x1b\\",
+            b"\x1b_hidden\x1b\\",
+        ] {
+            let bytes = [sequence, b"ready"].concat();
+            let chunks: Vec<_> = bytes.chunks(1).collect();
+            assert_eq!(
+                window(&chunks, Truncate::Head, LARGE_BUDGET, false).text,
+                "ready"
+            );
+            assert_eq!(
+                window(&chunks, Truncate::Head, LARGE_BUDGET, true)
+                    .text
+                    .as_bytes(),
+                bytes
+            );
+            for split in 1..sequence.len() {
+                let mut cleaner = Cleaner::default();
+                let spec = WindowSpec {
+                    truncate: Truncate::Head,
+                    budget: LARGE_BUDGET,
+                    raw: false,
+                    clean: true,
+                    keep_nul: false,
+                    include_markers: true,
+                    encoding: encoding_rs::UTF_8,
+                    source: "log",
+                };
+                let mut first = WindowBuilder::new(spec, &mut cleaner, 1, u64::MAX);
+                first.push(&bytes[..split]);
+                assert!(first.finish().is_empty());
+                let mut m = regex_matcher(
+                    &["hidden".to_owned()],
+                    &["^ready$"],
+                    encoding_rs::UTF_8,
+                    Some(cleaner),
+                );
+                m.push(&bytes[split..]);
+                assert_eq!(m.finish(), Some(MatchHit::Regex(0)));
+            }
+        }
+    }
+
+    #[test]
     fn interrupted_ansi_sequences_release_following_text_in_windows_and_matches() {
-        for prefix in [b"\x1b]title".as_slice(), b"\x1b[123;"] {
+        for prefix in [
+            b"\x1b]title".as_slice(),
+            b"\x1b[123;",
+            b"\x1b(",
+            b"\x1bPqdata",
+        ] {
             for terminator in [b"\x18".as_slice(), b"\x1a", b"\x1b[31m", b"\x1b\\"] {
                 let chunks = [prefix, terminator, b"visible"];
                 let clean = window(&chunks, Truncate::Head, LARGE_BUDGET, false);

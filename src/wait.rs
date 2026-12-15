@@ -32,7 +32,7 @@ const QUIET_MS: std::ops::RangeInclusive<u64> = 10..=60_000;
 pub struct ReturnWhen {
     /// Match a substring within one unseen line, including text before carriage-return rewrites. Bash lines are cleaned. Codemode lines are unchanged.
     output_contains: Option<Vec<String>>,
-    /// Match a Rust regex within one unseen line (anchors ^/$ match line start/end; no lookaround or backreferences). Bash lines are cleaned; codemode lines are unchanged.
+    /// Match a Rust regex within one unseen line (anchors ^/$ match line start/end; no lookaround or backreferences). Bash lines are cleaned. Codemode lines are unchanged. Lines exceeding 64 KiB of decoded UTF-8 are skipped. Use outputContains for longer lines.
     output_matches: Option<Vec<String>>,
     /// PTY only: a row of the screen contains one of the texts now.
     screen_contains: Option<Vec<String>>,
