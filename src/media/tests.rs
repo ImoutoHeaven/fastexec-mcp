@@ -694,6 +694,46 @@ fn compression_exemptions_scan_past_the_classification_prefix() {
 }
 
 #[test]
+fn compression_exempts_gif_frames_beyond_comments_and_local_palettes() {
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec();
+    gif.extend_from_slice(&[0x2c; 6]);
+    let frame =
+        b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x80\x2c\x2c\x2c\xff\xff\xff\x02\x02\x44\x01\x00";
+    gif.extend_from_slice(frame);
+    gif.extend_from_slice(&[0x21, 0xfe]);
+    for _ in 0..40 {
+        gif.push(255);
+        gif.extend_from_slice(&[0x2c; 255]);
+    }
+    gif.extend_from_slice(&[0, 0x3b]);
+    assert!(is_compressible_image("image/gif", &gif));
+    gif.pop();
+    let second = gif.len();
+    gif.extend_from_slice(frame);
+    gif.push(0x3b);
+    assert!(!is_compressible_image("image/gif", &gif));
+    for len in 0..second + 10 {
+        assert!(is_compressible_image("image/gif", &gif[..len]));
+    }
+}
+
+#[test]
+fn compression_exempts_only_webp_with_the_extended_animation_flag() {
+    let mut header =
+        b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            .to_vec();
+    for len in 0..header.len() {
+        assert!(is_compressible_image("image/webp", &header[..len]));
+    }
+    assert!(!is_compressible_image("image/webp", &header));
+    header[20] = 0x10;
+    assert!(is_compressible_image("image/webp", &header));
+    header[20] = 0x02;
+    header[4] = 4;
+    assert!(is_compressible_image("image/webp", &header));
+}
+
+#[test]
 fn compression_png_truncated_ihdr_is_rejected_at_every_prefix() {
     let raw = encoded_img(8, 6, ImageFormat::Png);
     for len in 0..33 {

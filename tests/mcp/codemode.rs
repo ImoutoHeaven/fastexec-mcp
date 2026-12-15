@@ -3219,3 +3219,45 @@ fn codemode_advertises_nul_rejection_and_returns_contextual_diagnostic() {
         assert!(tasks.contains("No tasks."), "{tasks}");
     }
 }
+
+#[test]
+fn image_compression_preserves_animation_on_read_and_attach() {
+    let dir = Scratch::new("animated-gif");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for red in [0, 255] {
+            let pixels = image::RgbaImage::from_pixel(2001, 1, image::Rgba([red, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::new(pixels)).unwrap();
+        }
+    }
+    std::fs::write(dir.join("wide.gif"), &gif).unwrap();
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &gif);
+    let mut server = Server::start_with(|command| {
+        command
+            .current_dir(&*dir)
+            .env("FASTEXEC_CODEMODE", "true")
+            .env("FASTEXEC_IMAGE_COMPRESS", "true");
+    });
+    let read = server.request(
+        "tools/call",
+        json!({"name":"read","arguments":{"path":"wide.gif"}}),
+    );
+    let attached = code_result(
+        &mut server,
+        json!({"code": format!("attach('data:image/gif;base64,{data}')")}),
+    );
+    let by_path = code_result(&mut server, json!({"code":"attach('wide.gif')"}));
+    for result in [&read["result"], &attached, &by_path] {
+        assert_eq!(image_count(result), 1, "{result}");
+        let block = result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["type"] == "image")
+            .unwrap();
+        assert_eq!(block["mimeType"], "image/gif");
+        assert_eq!(block["data"], data);
+    }
+}

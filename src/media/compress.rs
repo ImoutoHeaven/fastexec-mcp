@@ -1,6 +1,6 @@
 use super::detect::{
-    PNG_SIGNATURE, is_animated_png, is_jpeg_ls, is_png, normalize_mime, read_u16_le, read_u32_be,
-    read_u32_le,
+    PNG_SIGNATURE, is_animated_gif, is_animated_png, is_animated_webp, is_jpeg_ls, is_png,
+    normalize_mime, read_u16_le, read_u32_be, read_u32_le,
 };
 use crate::lease::Lease;
 use base64::Engine;
@@ -30,7 +30,9 @@ pub fn is_compressible_image(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/png" => !is_animated_png(bytes),
         "image/jpeg" => !is_jpeg_ls(bytes),
-        "image/gif" | "image/webp" | "image/bmp" => true,
+        "image/gif" => !is_animated_gif(bytes),
+        "image/webp" => !is_animated_webp(bytes),
+        "image/bmp" => true,
         _ => false,
     }
 }

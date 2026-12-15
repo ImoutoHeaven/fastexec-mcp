@@ -507,18 +507,62 @@ fn is_gif(buf: &[u8]) -> bool {
     if width == 0 || height == 0 {
         return false;
     }
-    let packed = buf[10];
-    let gct_bytes = if (packed & 0x80) != 0 {
-        3usize * (1usize << ((packed & 0x07) + 1))
-    } else {
-        0
-    };
-    let after_gct = 13 + gct_bytes;
+    let after_gct = 13 + gif_palette_bytes(buf[10]);
     if let Some(&introducer) = buf.get(after_gct) {
         matches!(introducer, 0x21 | 0x2C | 0x3B)
     } else {
         true
     }
+}
+
+fn gif_palette_bytes(packed: u8) -> usize {
+    if packed & 0x80 == 0 {
+        0
+    } else {
+        3usize << ((packed & 7) + 1)
+    }
+}
+
+/// Walk block boundaries because palettes, comments and compressed pixels can contain 0x2c.
+pub(crate) fn is_animated_gif(buf: &[u8]) -> bool {
+    if !is_gif(buf) {
+        return false;
+    }
+    let mut pos = 13 + gif_palette_bytes(buf[10]);
+    let mut saw_image = false;
+    while let Some(&tag) = buf.get(pos) {
+        match tag {
+            0x21 => pos += 2, // Extension introducer and label.
+            0x2c => {
+                let Some(&packed) = buf.get(pos + 9) else {
+                    return false;
+                };
+                if saw_image {
+                    return true;
+                }
+                saw_image = true;
+                pos += 10 + gif_palette_bytes(packed) + 1; // Descriptor, palette and LZW code size.
+            }
+            _ => return false,
+        }
+        while let Some(&size) = buf.get(pos) {
+            pos += 1 + usize::from(size);
+            if size == 0 {
+                break;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_animated_webp(buf: &[u8]) -> bool {
+    // VP8X is the first chunk in an extended WebP. Its animation flag is bit 1.
+    is_webp(buf)
+        && buf.len() >= 30
+        && &buf[12..16] == b"VP8X"
+        && (22..=buf.len() - 8).contains(&(read_u32_le(buf, 4) as usize))
+        && read_u32_le(buf, 16) == 10
+        && buf[20] & 0x02 != 0
 }
 
 fn is_webp(buf: &[u8]) -> bool {
