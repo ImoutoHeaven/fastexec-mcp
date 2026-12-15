@@ -95,11 +95,15 @@ fn task_handle_of(result: &CallToolResult) -> String {
 }
 
 async fn list_fixture() -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntry>) {
+    finished_script("return undefined;").await
+}
+
+async fn finished_script(code: &str) -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntry>) {
     let (service, tasks, session) = script_fixture();
     let ((task, entry, _), _) = crate::codemode::spawn_script(
         &tasks,
         crate::codemode::ScriptSpawnArgs {
-            code: "return undefined;".into(),
+            code: code.into(),
             language: crate::codemode::control::Language::Js,
             session_id: None,
             launch: Arc::clone(&session.launch),
@@ -2197,6 +2201,86 @@ async fn capacity_refusals_mark_agent_results_as_overload() {
 }
 
 #[tokio::test]
+async fn render_queue_delivers_once_or_yields_to_same_reader_kill() {
+    let (service, tasks, session, entry) = finished_script("text('ready-once');").await;
+    let task = tasks.all().pop().unwrap();
+    let slots = Arc::new(Semaphore::new(2));
+    let kill_slots = Arc::new(Semaphore::new(1));
+    tokio::time::pause();
+    for kill in [false, true] {
+        let reader = entry.reader(None).unwrap();
+        let handle = reader.handle(&task.id);
+        let mut held = slots.acquire_many(2).await.unwrap();
+        let request = |action: &str, slot| {
+            exec_agent_json(
+                &service,
+                if action == "poll" {
+                    json!({"action": action, "taskId": handle, "waitMs": 0})
+                } else {
+                    json!({"action": action, "taskId": handle})
+                },
+                script_ctx(&session),
+                AgentDelivery {
+                    daemon_ipc: Some(DaemonDelivery {
+                        slot,
+                        ipc_body_overhead: crate::ipc::result_body_overhead(1),
+                    }),
+                    ..Default::default()
+                },
+            )
+        };
+        let ordinary = [RenderSlot::new(&slots), RenderSlot::new(&slots)];
+        let mut first = Box::pin(request("poll", &ordinary[0]));
+        let mut second = Box::pin(request("poll", &ordinary[1]));
+        for poll in [&mut first, &mut second]
+            .into_iter()
+            .take(if kill { 2 } else { 1 })
+        {
+            assert!(
+                poll.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert!(reader.read_gate().try_lock_owned().is_err());
+        assert!(reader.is_fresh());
+        if kill {
+            let lane = RenderSlot::new(&kill_slots);
+            let started = tokio::time::Instant::now();
+            let (_, killed) = tokio::join!(
+                async {
+                    for poll in [first, second] {
+                        assert!(poll.await.overload);
+                    }
+                    assert_eq!(started.elapsed(), Duration::ZERO);
+                },
+                request("kill", &lane)
+            );
+            assert_eq!(killed.result.is_error, Some(false), "{:?}", killed.result);
+            assert_eq!(text_of(&killed.result).matches("ready-once").count(), 1);
+        } else {
+            drop(held.split(1).unwrap());
+            let delivered = first.await;
+            assert_eq!(
+                delivered.result.is_error,
+                Some(false),
+                "{:?}",
+                delivered.result
+            );
+            assert_eq!(text_of(&delivered.result).matches("ready-once").count(), 1);
+            let cursor = reader.read_gate().lock_owned().await.cursor;
+            assert!(cursor > 0);
+            drop(held);
+            let next = second.await;
+            assert_eq!(next.result.is_error, Some(false), "{:?}", next.result);
+            assert!(!text_of(&next.result).contains("ready-once"));
+            assert_eq!(reader.read_gate().lock_owned().await.cursor, cursor);
+        }
+    }
+    tasks.shutdown();
+}
+
+#[tokio::test]
 async fn busy_renderer_preserves_overload_and_task_recovery_metadata() {
     let (service, tasks, session, entry) = list_fixture().await;
     let task = tasks.all().pop().unwrap();
@@ -2290,7 +2374,7 @@ async fn three_render_slot_pools_prevent_busy_ordinary_renders_from_starving_kil
     assert!(poll_refused.overload, "{:?}", poll_refused.result);
     assert!(
         reader.read_gate().try_lock_owned().is_ok(),
-        "try_hold() failure must immediately release the reader gate for kill"
+        "render timeout must release the reader gate for kill"
     );
 
     // Independent list pool succeeds without waiting on ordinary render slots.

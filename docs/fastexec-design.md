@@ -23,6 +23,8 @@ Across both frontends, a non-zero command exit code is a normal result (`isError
 
 `fastexec` divides application-owned payload memory into two pools (`src/lease.rs`): a large main active-byte pool for ordinary traffic (file reads, media, terminal output, IPC frames, event streams, and skill responses) and a small independent control reserve. The split prevents control-plane operations (`list`, short `kill` receipts, progress notifications, and overload errors) from stalling behind slow readers, large media transfers, or saturated event streams.
 
+Daemon IPC shares two ordinary render slots. Once task output is ready, a start, poll or transcript can wait up to 100 ms for a slot in addition to the task wait (`waitMs`). It keeps the reader cursor locked and yields that queue wait if a kill needs the same reader. A timeout or yield leaves the cursor unchanged and returns a recovery handle. Poll for output only or repeat the transcript. Replaying a start or resending input can duplicate side effects.
+
 State commits follow an admission-first invariant: reader output cursors, attachment watermarks, reported-task flags, and session event cursors advance only after the response payload has been measured, admitted to memory, and prepared for delivery. If admission fails or a wait is cancelled before delivery, unseen output and pending notices stay available for the next poll. When an operation already ran (such as `start` or `poll` input) and only the reply fails admission, the error returns the task handle and log path so the caller can read output without repeating the action.
 
 Two allocation boundaries are explicitly WONT FIX and sit outside `fastexec`'s byte pools:

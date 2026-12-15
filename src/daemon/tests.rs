@@ -1104,6 +1104,64 @@ async fn held_render_slots_leave_a_receipt_and_do_not_block_kill_or_list() {
     drop(held);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn render_timeout_preserves_pipe_input_and_terminal_views() {
+    let fixture = fixture();
+    let daemon = &fixture.daemon;
+    let mut client = connect(daemon).await;
+    client.welcome("sessviews", 1).await;
+    client
+        .send(&call(
+            1,
+            json!({
+                "action":"start", "command":"cat", "eof":false, "waitMs":0
+            }),
+        ))
+        .await;
+    let pipe = task_handle_of(&client.result(1).await);
+    client
+        .send(&call(
+            2,
+            json!({
+                "action":"start", "command":"printf visible-marker", "pty":true, "waitMs":20000
+            }),
+        ))
+        .await;
+    let pty = task_handle_of(&client.result(2).await);
+    let held = daemon
+        .render
+        .acquire_many(RENDER_SLOTS as u32)
+        .await
+        .unwrap();
+    let screen = json!({"action":"poll", "taskId":pty, "screen":true, "waitMs":0});
+    let transcript = json!({"action":"transcript", "taskId":pty});
+    for (id, request) in [
+        (
+            3,
+            json!({"action":"poll", "taskId":pipe, "input":"sent-once\n", "eof":true, "waitMs":20000}),
+        ),
+        (4, screen.clone()),
+        (5, transcript.clone()),
+    ] {
+        client.send(&call(id, request)).await;
+        let result = client.result(id).await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = text_of(&result);
+        assert!(text.contains("daemon is rendering other results"), "{text}");
+    }
+    drop(held);
+    let output = poll(&mut client, 6, &pipe).await;
+    assert_eq!(output.matches("sent-once").count(), 1, "{output}");
+    assert!(!poll(&mut client, 7, &pipe).await.contains("sent-once"));
+    for (id, request) in [(8, screen), (9, transcript)] {
+        client.send(&call(id, request)).await;
+        let result = client.result(id).await;
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        assert!(text_of(&result).contains("visible-marker"), "{result:?}");
+    }
+}
+
 #[tokio::test]
 async fn cancelling_waiting_file_work_does_not_dispatch_it() {
     let fixture = fixture();

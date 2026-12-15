@@ -6,6 +6,7 @@ use crate::id::random_chars;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::watch;
 
 /// Serializes a session's final synchronous render and commit of its outside-task count.
 /// Hold only after the last await; dropping an uncommitted claim leaves the count due.
@@ -234,6 +235,16 @@ pub struct Reader {
     pub read: Arc<tokio::sync::Mutex<ReadState>>,
     reported: AtomicBool,
     fresh: AtomicBool,
+    pending_kills: watch::Sender<usize>,
+}
+
+#[must_use]
+pub(crate) struct PendingKill<'a>(&'a watch::Sender<usize>);
+
+impl Drop for PendingKill<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 impl Reader {
@@ -243,7 +254,17 @@ impl Reader {
             read: Arc::default(),
             reported: AtomicBool::new(false),
             fresh: AtomicBool::new(fresh),
+            pending_kills: watch::Sender::new(0),
         }
+    }
+
+    pub(crate) fn register_kill(&self) -> PendingKill<'_> {
+        self.pending_kills.send_modify(|count| *count += 1);
+        PendingKill(&self.pending_kills)
+    }
+
+    pub(crate) fn pending_kills(&self) -> watch::Receiver<usize> {
+        self.pending_kills.subscribe()
     }
 
     pub fn handle(&self, task_id: &str) -> String {

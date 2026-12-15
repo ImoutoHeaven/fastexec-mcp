@@ -622,3 +622,66 @@ async fn window_line_refusal_is_overload_and_kill_retries_the_control_pool() {
     assert_eq!(reader.read_gate().lock_owned().await.cursor, 0);
     tasks.shutdown();
 }
+
+#[tokio::test]
+async fn render_wait_is_reader_local_and_counts_each_pending_kill() {
+    let (_service, tasks, _session, entry) = list_fixture().await;
+    let task = tasks.all().pop().unwrap();
+    let reader = entry.reader(Some("abcd")).unwrap();
+    let other = entry.reader(None).unwrap();
+    let pool = Arc::new(Semaphore::new(0));
+    let slot = RenderSlot::new(&pool);
+    let cancel = CancellationToken::new();
+    tokio::time::pause();
+
+    let first = reader.register_kill();
+    let second = reader.register_kill();
+    drop(first);
+    let start = tokio::time::Instant::now();
+    for _ in 0..3 {
+        assert!(matches!(
+            task_render_permit(Some(&slot), &cancel, Action::Poll, &task, &reader).await,
+            Err(ServiceError::Overload(_, Some(_)))
+        ));
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    drop(second);
+
+    let _unrelated = other.register_kill();
+    let err = task_render_permit(Some(&slot), &cancel, Action::Transcript, &task, &reader)
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("Repeat transcript"));
+    assert!((RENDER_WAIT..=RENDER_WAIT + Duration::from_millis(1)).contains(&start.elapsed()));
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn cancelling_queued_render_releases_reader_and_permit_without_commit() {
+    let (_service, tasks, _session, entry) = list_fixture().await;
+    let task = tasks.all().pop().unwrap();
+    let reader = entry.reader(None).unwrap();
+    let pool = Arc::new(Semaphore::new(0));
+    let slot = RenderSlot::new(&pool);
+    let cancel = CancellationToken::new();
+    tokio::time::pause();
+    let mut waiting = Box::pin(async {
+        let _gate = read_gate(&reader, &cancel).await?;
+        task_render_permit(Some(&slot), &cancel, Action::Start, &task, &reader).await
+    });
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(reader.read.try_lock().is_err());
+    pool.add_permits(1);
+    cancel.cancel();
+    assert!(matches!(waiting.await, Err(ServiceError::Cancelled(_))));
+    assert_eq!(pool.available_permits(), 1);
+    assert_eq!(reader.read.try_lock().unwrap().cursor, 0);
+    assert!(reader.is_fresh());
+    assert!(!entry.is_reported());
+    tasks.shutdown();
+}

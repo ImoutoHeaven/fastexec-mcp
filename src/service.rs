@@ -37,6 +37,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
+const RENDER_WAIT: Duration = Duration::from_millis(100);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const DEFAULT_LIST_LIMIT: u64 = 20;
 /// Screen reads only need stream decoding diagnostics and the updated cursor.
@@ -651,7 +652,10 @@ impl Service {
                         }
                     }
                 }
-                let state = read_gate(&task_reader, &ctx.cancel).await?;
+                let state = {
+                    let _pending = task_reader.register_kill();
+                    read_gate(&task_reader, &ctx.cancel).await?
+                };
                 read_result(
                     &ctx.cancel,
                     self.prepare_window_or_screen(
@@ -1243,24 +1247,34 @@ async fn task_render_permit(
     if action == Action::Kill {
         return render_permit(render_slot, cancel).await;
     }
-    // Do not wait on ordinary output while holding a reader that kill may need.
-    slot.try_hold().map(Some).ok_or_else(|| {
-        let recovery = match action {
-            Action::Poll => {
-                "Poll the same task for output only. Do not resend input, keys, or resize."
-            }
-            Action::Transcript => "Repeat transcript for the same task or read its log.",
-            _ => "Poll the task or read its log. Do not replay the original operation.",
-        };
-        task_error(
-            tasks::TaskError::Overload(format!(
-                "The task exists and may still be running. Its output was not read because the daemon is rendering other results.\ntaskId: {}\nlogPath: {}\n{recovery}",
-                reader.handle(&task.id),
-                files::path::display_path(&task.log_path),
-            )),
-            task,
-        )
-    })
+    if let Some(permit) = slot.try_hold() {
+        return Ok(Some(permit));
+    }
+    // Keep the cursor transaction intact, but yield to kill on this reader
+    // so queued polls cannot each add a render timeout to its wait.
+    let mut kills = reader.pending_kills();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ServiceError::Cancelled(
+            "Cancelled while reading output; use poll to continue.".into(),
+        )),
+        _ = kills.wait_for(|count| *count > 0) => {}
+        _ = tokio::time::sleep(RENDER_WAIT) => {}
+        permit = slot.hold() => return Ok(Some(permit)),
+    }
+    let recovery = match action {
+        Action::Poll => "Poll the same task for output only. Do not resend input, keys, or resize.",
+        Action::Transcript => "Repeat transcript for the same task or read its log.",
+        _ => "Poll the task or read its log. Do not replay the original operation.",
+    };
+    Err(task_error(
+        tasks::TaskError::Overload(format!(
+            "The task exists and may still be running. Its output was not read because the daemon is rendering other results.\ntaskId: {}\nlogPath: {}\n{recovery}",
+            reader.handle(&task.id),
+            files::path::display_path(&task.log_path),
+        )),
+        task,
+    ))
 }
 
 /// Writes each key on its own after `input`, pausing `delay` after the program's stdin has
