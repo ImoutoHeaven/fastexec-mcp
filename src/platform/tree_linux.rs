@@ -342,24 +342,25 @@ pub fn kill(host: i32) -> io::Result<()> {
 }
 
 #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+fn legacy_reaper_exited(host: i32, start: Option<u64>) -> io::Result<bool> {
+    // On lifeline EOF an empty scan can race orphan adoption. Our waitpid loop,
+    // not this watcher, decides when the host has no children left.
+    if host == std::process::id() as i32 {
+        return Ok(false);
+    }
+    match start {
+        None => Ok(true),
+        Some(start) => Ok(entry(host)?.is_none_or(|entry| entry.start != start || entry.zombie)),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "legacy-linux"))]
 fn kill_legacy(host: i32) -> io::Result<()> {
     let host_start = entry(host)?.filter(|e| !e.zombie).map(|e| e.start);
     for _ in 0..200 {
         let (host_present, entries) =
             snapshot_reserved(host, false, &mut MemberBudget::unlimited())?;
-        // On lifeline EOF an empty scan can race orphan adoption. Our waitpid loop,
-        // not this watcher, decides when the host has no children left.
-        let reaper_exited = if host == std::process::id() as i32 {
-            false
-        } else {
-            match host_start {
-                None => true,
-                Some(start) => match entry(host)? {
-                    Some(e) => e.start != start || e.zombie,
-                    None => true,
-                },
-            }
-        };
+        let reaper_exited = legacy_reaper_exited(host, host_start)?;
         if !host_present && !reaper_exited {
             return Err(io::Error::other("the task host is absent from /proc"));
         }
@@ -508,6 +509,15 @@ mod tests {
                 .raw_os_error(),
             Some(libc::EPERM)
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+    #[test]
+    fn legacy_lifeline_watcher_cannot_declare_its_own_host_exited() {
+        let own = std::process::id() as i32;
+        let observed = entry(own).unwrap().unwrap();
+        assert!(!legacy_reaper_exited(own, Some(observed.start)).unwrap());
+        assert!(!legacy_reaper_exited(own, None).unwrap());
     }
 
     #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
