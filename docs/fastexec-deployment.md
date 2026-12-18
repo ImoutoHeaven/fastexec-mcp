@@ -31,7 +31,7 @@ $env:FASTEXEC_YY_THUNKS_OBJ = "C:\path\to\objs\x64\YY_Thunks_for_Win7.obj"
 cargo build --release --locked --features legacy-windows
 ```
 
-`legacy-windows` disables `pty: true` (returning `Unsupported`, because ConPTY requires Windows 10 1809+) and falls back to breakaway or ToolHelp32 PID cleanup if a Windows 7 parent Job forbids nested Jobs.
+`legacy-windows` disables `pty: true` (returning `Unsupported`, because ConPTY requires Windows 10 1809+) and falls back to breakaway or ToolHelp32 PID cleanup if a Windows 7 parent Job forbids nested Jobs. The PID fallback cannot guarantee Job-style kill-on-close or track every grandchild after its parent exits. Run outside that restrictive Job when complete tree ownership matters.
 
 Hosted CI does not boot CentOS 7 or Windows 7. The Linux job runs the musl tests and a non-root smoke on a modern kernel: [the seccomp profile](../scripts/ci/seccomp-linux-3.10.json) makes nine newer syscalls return `ENOSYS` and `TIOCGPTPEER` return `ENOTTY`. It leaves `statx` available for container startup. The Windows job checks the release executable’s PE headers and imports against the Win7 export list, then tests on a modern Windows runner under SYSTEM, not a standard user.
 
