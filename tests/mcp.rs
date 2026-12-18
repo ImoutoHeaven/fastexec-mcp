@@ -16,7 +16,7 @@ mod exec;
 mod files;
 #[path = "mcp/protocol.rs"]
 mod protocol;
-#[cfg(not(feature = "legacy-windows"))]
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[path = "mcp/pty.rs"]
 mod pty;
 #[path = "mcp/skills.rs"]

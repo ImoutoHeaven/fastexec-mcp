@@ -1183,7 +1183,7 @@ fn codemode_preserves_long_json_raw_text_nested_windows_waits_and_sh_quote() {
                     throw new Error("sh.join mismatch: " + JSON.stringify(rtJoin.output));
                 }
                 return "all-nested-checks-ok";
-            "#.replace("/*PTY_RUN*/", if cfg!(feature = "legacy-windows") { "false" } else { "true" })
+            "#.replace("/*PTY_RUN*/", if cfg!(all(windows, feature = "legacy-windows")) { "false" } else { "true" })
         }),
     );
     assert!(code_text(&nested).contains("[exited 0]"), "{nested}");
@@ -1224,9 +1224,9 @@ fn codemode_preserves_long_json_raw_text_nested_windows_waits_and_sh_quote() {
     assert!(polled_text.contains("long-wait-resolved"), "{polled_text}");
 }
 
-#[cfg(not(feature = "legacy-windows"))]
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
-fn completed_screen_and_empty_codemode_lines_follow_the_rendered_body() {
+fn completed_screen_follows_the_rendered_body() {
     let mut server = codemode_server();
     let text = server.ok(json!({
         "action":"start", "command":"printf %0220d 0", "loginShell":false,
@@ -1236,7 +1236,11 @@ fn completed_screen_and_empty_codemode_lines_follow_the_rendered_body() {
     assert_eq!(body_of(&text).matches('0').count(), 220, "{text}");
     assert!(!text.contains(" · log "), "{text}");
     assert!(body_of(&text).len() <= 360, "{text}");
+}
 
+#[test]
+fn empty_codemode_lines_follow_the_rendered_body() {
+    let mut server = codemode_server();
     let blank = code_result(&mut server, json!({"code":"text('')"}));
     assert!(
         code_text(&blank).starts_with("\n\n["),
@@ -2427,7 +2431,7 @@ fn program_channel_emits_pure_data_keeps_nul_and_enforces_program_validation() {
             }
         }
         return "program-channel-ok";
-    "#.replace("/*PTY_RUN*/", if cfg!(feature = "legacy-windows") { "false" } else { "true" });
+    "#.replace("/*PTY_RUN*/", if cfg!(all(windows, feature = "legacy-windows")) { "false" } else { "true" });
     let res = code_result(&mut server, json!({"code": code}));
     assert!(code_text(&res).contains("[exited 0]"), "{res}");
     assert_eq!(body_of(code_text(&res)), "program-channel-ok", "{res}");
@@ -2569,7 +2573,7 @@ fn program_tool_errors_file_shapes_and_outer_attached_summary() {
     );
 }
 
-#[cfg(not(feature = "legacy-windows"))]
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn codemode_keep_tree_dtos_cover_lifecycle_and_omit_defaults() {
     let (dir, _) = scratch("keep-tree-dtos");

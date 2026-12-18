@@ -143,9 +143,9 @@ fn a_server_restores_waitable_child_statuses_before_starting_tasks() {
                 Ok(())
             });
         });
-        #[cfg(not(feature = "legacy-windows"))]
+        #[cfg(not(all(windows, feature = "legacy-windows")))]
         let modes = [false, true];
-        #[cfg(feature = "legacy-windows")]
+        #[cfg(all(windows, feature = "legacy-windows"))]
         let modes = [false];
         for pty in modes {
             let text = server.ok(json!({
@@ -176,9 +176,9 @@ fn short_command_returns_its_final_result_in_one_call() {
     );
     let text = server.ok(json!({"action": "start", "command": "true"}));
     assert!(text.starts_with("(no new output)"), "{text}");
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = [false, true];
-    #[cfg(feature = "legacy-windows")]
+    #[cfg(all(windows, feature = "legacy-windows"))]
     let modes = [false];
     for pty in modes {
         let text = server.ok(json!({"action": "start", "command": "kill -INT $$", "pty": pty}));
@@ -486,7 +486,7 @@ fn a_hundred_byte_result_keeps_the_whole_task_handle() {
     server.ok(json!({"action": "kill", "taskId": id}));
 }
 
-#[cfg(not(feature = "legacy-windows"))]
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn tiny_stream_and_transcript_windows_keep_requested_ends_and_truthful_omissions() {
     let mut server = Server::start();
@@ -770,9 +770,9 @@ fn return_when_ends_a_wait_on_unseen_output_text_or_quiet() {
 fn kill_and_root_exit_end_the_whole_process_tree() {
     // Scratch guards are declared before the server so they outlive it, also when unwinding:
     // the server stops its writers before the files are removed.
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = [false, true];
-    #[cfg(feature = "legacy-windows")]
+    #[cfg(all(windows, feature = "legacy-windows"))]
     let modes = [false];
     let files: Vec<_> = modes
         .iter()
@@ -950,7 +950,7 @@ fn a_startup_exit_trap_keeps_its_own_cleanup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(not(feature = "legacy-windows"))]
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn kept_pty_stdin_stays_open_after_root_exit() {
     kept_stdin_stays_open_after_root_exit(true);
@@ -994,9 +994,9 @@ fn kept_stdin_stays_open_after_root_exit(pty: bool) {
 
 #[test]
 fn keep_tree_keeps_what_bash_leaves_until_kill_or_deadline() {
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = [false, true];
-    #[cfg(feature = "legacy-windows")]
+    #[cfg(all(windows, feature = "legacy-windows"))]
     let modes = [false];
     let files: Vec<_> = modes
         .iter()
@@ -1074,19 +1074,24 @@ fn keep_tree_keeps_what_bash_leaves_until_kill_or_deadline() {
 
 /// The total log limit evicts finished logs only: a task that keeps processes keeps its log and
 /// transcript until they end. The debug build takes a 1 MiB limit for the test.
-#[cfg(all(debug_assertions, not(feature = "legacy-windows")))]
+#[cfg(debug_assertions)]
 #[test]
 fn log_eviction_spares_tasks_that_keep_processes() {
     let mut server = Server::start_with(|command| {
         command.env("FASTEXEC_TEST_TOTAL_LOG_LIMIT", "1048576");
     });
     let marker = "KEPT-MARKER";
-    for pty in [false, true] {
+    let modes: &[bool] = if cfg!(all(windows, feature = "legacy-windows")) {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &pty in modes {
         let command = format!("sleep 300 & echo {marker}");
         let text = server.ok(json!({"action": "start", "command": command, "pty": pty, "keepTree": true, "loginShell": false, "waitMs": 60000}));
         assert!(text.contains("keeps "), "pty={pty}: {text}");
     }
-    let (pipe, pty) = (server.id(1), server.id(2));
+    let kept: Vec<_> = (1..=modes.len()).map(|id| server.id(id)).collect();
     let write = |bytes: u32| format!("head -c {bytes} /dev/zero | tr '\\0' x");
     let status = |server: &mut Server, id: &str| {
         server.ok(json!({"action": "poll", "taskId": id, "waitMs": 0}))
@@ -1099,16 +1104,18 @@ fn log_eviction_spares_tasks_that_keep_processes() {
         (text, log, transcript)
     };
     let assert_kept = |server: &mut Server| {
-        for id in [&pipe, &pty] {
+        for id in &kept {
             let (text, log, _) = files(server, id);
             assert!(!text.contains("log evicted"), "{text}");
             let log = std::fs::read_to_string(log.unwrap()).unwrap();
             assert!(log.contains(marker), "{id}: {log}");
         }
-        assert!(
-            files(server, &pty).2.unwrap().exists(),
-            "the transcript is gone"
-        );
+        if let Some(pty) = kept.get(1) {
+            assert!(
+                files(server, pty).2.unwrap().exists(),
+                "the transcript is gone"
+            );
+        }
     };
 
     // Nothing can be evicted: the running writer's excess is dropped, and the kept logs stay.
@@ -1117,7 +1124,7 @@ fn log_eviction_spares_tasks_that_keep_processes() {
         text.contains("bytes past the log limit were not stored"),
         "{text}"
     );
-    let full = server.id(3);
+    let full = server.id(modes.len() + 1);
     assert_kept(&mut server);
 
     // A finished log goes in their place.
@@ -1131,20 +1138,26 @@ fn log_eviction_spares_tasks_that_keep_processes() {
 
     // Once their processes end, they are finished too. Their end is the newest one, so the log
     // that ended before them goes first and the next writer's log pays for reaching them.
-    let pipe_log = files(&mut server, &pipe).1.unwrap();
-    let pty_log = files(&mut server, &pty).1.unwrap();
-    let pty_transcript = pty_log.with_extension("transcript.txt");
-    for id in [&pipe, &pty] {
+    let logs: Vec<_> = kept
+        .iter()
+        .map(|id| files(&mut server, id).1.unwrap())
+        .collect();
+    for id in &kept {
         server.ok(json!({"action": "kill", "taskId": id}));
     }
     for _ in 0..2 {
         server.ok(json!({"action": "start", "command": write(614_400), "loginShell": false, "waitMs": 60000}));
     }
-    for (id, log) in [(&pipe, &pipe_log), (&pty, &pty_log)] {
+    for (id, log) in kept.iter().zip(&logs) {
         let text = status(&mut server, id);
         assert!(text.contains("log evicted") && !log.exists(), "{text}");
     }
-    assert!(!pty_transcript.exists(), "the transcript remains");
+    if let Some(pty_log) = logs.get(1) {
+        assert!(
+            !pty_log.with_extension("transcript.txt").exists(),
+            "the transcript remains"
+        );
+    }
 }
 
 /// A task that keeps processes finishes when they end, so it is not the first to be retired
@@ -1840,7 +1853,7 @@ fn output_window_respects_max_bytes_and_points_at_the_log() {
     assert_eq!(body_of(&text).len(), 70000);
     assert!(!text.contains("line cut at "), "{text}");
 
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         // Small body budgets still preserve status and background footer outside maxBytes.
         let pty = server.ok(json!({"action": "start", "command": "true", "pty": true}));
@@ -1963,9 +1976,9 @@ fn pty_and_pipe_tasks_inherit_the_server_path() {
             .env("MSYS2_PATH_TYPE", "inherit")
             .env_remove("ORIGINAL_PATH");
     });
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = [false, true];
-    #[cfg(feature = "legacy-windows")]
+    #[cfg(all(windows, feature = "legacy-windows"))]
     let modes = [false];
     for pty in modes {
         let text = server.ok(json!({
@@ -2378,9 +2391,9 @@ fn reader_handles_keep_independent_cursors_with_bare_id_attaches() {
 fn fresh_reader_notice_survives_kill_and_fits_every_result_mode() {
     let mut server = Server::start();
     server.ok(json!({"action": "start", "command": "sleep 60", "loginShell": false, "waitMs": 0}));
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = ["stream", "screen", "transcript"];
-    #[cfg(feature = "legacy-windows")]
+    #[cfg(all(windows, feature = "legacy-windows"))]
     let modes = ["stream"];
     for mode in modes {
         let text = server.ok(json!({
@@ -2676,7 +2689,6 @@ fn kill_waits_for_output_closure_and_reports_unconfirmed_capture() {
     assert_eq!(body_of(&after), "(no new output)", "{after}");
 }
 
-#[cfg(not(feature = "legacy-windows"))]
 #[test]
 fn cancelled_start_leaves_the_login_probe_warning_for_the_next_delivery() {
     let home = Scratch::new("login-warning-cancel");
@@ -2702,8 +2714,10 @@ fn cancelled_start_leaves_the_login_probe_warning_for_the_next_delivery() {
     let ended = code_result(&mut server, json!({"code": code}));
     assert!(code_text(&ended).contains("[exited 0]"), "{ended}");
     assert_eq!(body_of(code_text(&ended)), "registered", "{ended}");
-    let text =
-        server.ok(json!({"action": "start", "command": "true", "pty": true, "screen": true}));
+    let terminal = !cfg!(all(windows, feature = "legacy-windows"));
+    let text = server.ok(json!({
+        "action": "start", "command": "true", "pty": terminal, "screen": terminal
+    }));
     assert!(text.contains("Login environment probe failed"), "{text}");
     let once = server.ok(json!({"action": "start", "command": "true"}));
     assert!(!once.contains("Login environment probe failed"), "{once}");
@@ -2798,7 +2812,7 @@ fn p1_1_login_environment_snapshot_bash_cache_and_fallbacks() {
 
     let pipe_term = s2.ok(json!({"action": "start", "command": "printf '%s' \"$TERM\""}));
     assert_eq!(body_of(&pipe_term), "dumb", "{pipe_term}");
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         let pty_term = s2.ok(json!({
             "action": "start",
@@ -2952,9 +2966,9 @@ fn task_exit_events_count_kept_children_until_the_tree_ends() {
 
 #[test]
 fn rejected_start_result_preserves_the_login_probe_warning() {
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = [false, true];
-    #[cfg(feature = "legacy-windows")]
+    #[cfg(all(windows, feature = "legacy-windows"))]
     let modes = [false];
     for screen in modes {
         let home = Scratch::new(if screen {

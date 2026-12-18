@@ -963,7 +963,7 @@ fn the_daemon_leaves_the_directory_it_was_started_from() {
     );
 }
 
-#[cfg(not(feature = "legacy-windows"))]
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn two_sessions_send_their_input_whole() {
     let fixture = Fixture::new("e2e-input");
@@ -1023,7 +1023,7 @@ fn two_sessions_send_their_input_whole() {
     second.close();
 }
 
-#[cfg(not(feature = "legacy-windows"))]
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn a_pending_watch_sees_another_sessions_resize() {
     let fixture = Fixture::new("e2e-watch-resize");

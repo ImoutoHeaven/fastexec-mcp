@@ -904,7 +904,7 @@ fn paths_read_edit_list_false_null_and_cli_contracts_hold_end_to_end() {
         "{true_msg}"
     );
 
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         let pty_scr = server.ok(json!({
             "action": "start",
@@ -1234,7 +1234,7 @@ fn p0_p1_p2_schemas_windows_reads_edits_and_tolerances_hold_end_to_end() {
         "{lone_delay_text}"
     );
 
-    #[cfg(not(feature = "legacy-windows"))]
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         let pty_task = server.ok(json!({
             "action": "start",
