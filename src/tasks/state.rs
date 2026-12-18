@@ -1466,6 +1466,8 @@ impl Task {
                     written
                 } else if encoding == encoding_rs::UTF_8 {
                     readable
+                } else if (spec.clean && !spec.raw) || encoding.is_single_byte() {
+                    written
                 } else {
                     written - legacy_holdback(&self.log_path, start, written, encoding)?
                 };

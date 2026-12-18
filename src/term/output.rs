@@ -1295,15 +1295,20 @@ pub fn incomplete_utf8_suffix(tail: &[u8]) -> usize {
     }
 }
 
-/// Bytes still held by the decoder at a live window boundary. Earlier malformed sequences
-/// were already emitted as replacements and do not affect a later unfinished character.
-pub fn incomplete_legacy_suffix_reader(
+/// Raw bytes to leave for the next poll, starting at the first byte of an unfinished
+/// character. Escape syntax between or after its bytes counts toward the raw distance.
+pub(crate) fn incomplete_suffix_reader(
     mut reader: impl std::io::Read,
-    encoding: &'static encoding_rs::Encoding,
-) -> std::io::Result<usize> {
+    encoding: &'static Encoding,
+    mut clean: Option<(Cleaner, bool)>,
+) -> std::io::Result<u64> {
     let mut decoder = encoding.new_decoder_without_bom_handling();
     let mut source = [0; 4096];
     let mut decoded = [0; 4096];
+    let mut raw = 0_u64;
+    // encoding_rs can report up to six consumed bytes for an unfinished sequence.
+    let mut offsets = [0_u64; 8];
+    let mut next = 0;
     loop {
         let count = match reader.read(&mut source) {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1312,7 +1317,32 @@ pub fn incomplete_legacy_suffix_reader(
         if count == 0 {
             break;
         }
-        let mut input = &source[..count];
+        let visible = if let Some((cleaner, keep_nul)) = &mut clean {
+            let mut len = 0;
+            let mut reset = false;
+            for i in 0..count {
+                let byte = source[i];
+                let (clear, step) = cleaner.step(byte, *keep_nul);
+                if clear || matches!(step, Step::EndLine) {
+                    len = 0;
+                    reset = true;
+                }
+                if matches!(step, Step::Append) {
+                    offsets[next] = raw + i as u64;
+                    next = (next + 1) % offsets.len();
+                    source[len] = byte;
+                    len += 1;
+                }
+            }
+            if reset {
+                decoder = encoding.new_decoder_without_bom_handling();
+            }
+            len
+        } else {
+            count
+        };
+        raw += count as u64;
+        let mut input = &source[..visible];
         loop {
             let (result, consumed, _, _) = decoder.decode_to_utf8(input, &mut decoded, false);
             input = &input[consumed..];
@@ -1326,15 +1356,22 @@ pub fn incomplete_legacy_suffix_reader(
             .decode_to_utf8_without_replacement(&[], &mut decoded, true)
             .0
         {
-            encoding_rs::DecoderResult::Malformed(len, _) => usize::from(len),
+            encoding_rs::DecoderResult::Malformed(len, after) => {
+                if clean.is_some() {
+                    let held = usize::from(len) + usize::from(after);
+                    raw - offsets[(next + offsets.len() - held) % offsets.len()]
+                } else {
+                    u64::from(len)
+                }
+            }
             _ => 0,
         },
     )
 }
 
 #[cfg(test)]
-fn incomplete_legacy_suffix(line: &[u8], encoding: &'static encoding_rs::Encoding) -> usize {
-    incomplete_legacy_suffix_reader(line, encoding).unwrap()
+fn incomplete_legacy_suffix(line: &[u8], encoding: &'static Encoding) -> usize {
+    incomplete_suffix_reader(line, encoding, None).unwrap() as usize
 }
 
 #[cfg(test)]
@@ -1460,8 +1497,8 @@ mod tests {
                     interrupt: true,
                 };
                 assert_eq!(
-                    incomplete_legacy_suffix_reader(reader, encoding_rs::GB18030).unwrap(),
-                    held
+                    incomplete_suffix_reader(reader, encoding_rs::GB18030, None).unwrap(),
+                    held as u64
                 );
             }
         }
@@ -2865,6 +2902,7 @@ mod tests {
     fn program_raw_windows_preserve_bytes_and_cleaner_state_across_polls() {
         let sequences: &[&[(bool, &[u8], &str)]] = &[
             &[(true, b"a", "a"), (true, b"\n", "\n")],
+            &[(false, b"\x07\x7f", ""), (false, b"\nnext", "\nnext")],
             &[
                 (false, b"first\r", "first"),
                 (true, b"\n", "\n"),

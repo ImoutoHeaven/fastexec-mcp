@@ -1514,6 +1514,75 @@ mod auto_encoding_tests {
     }
 
     #[test]
+    fn live_cleaned_windows_hold_whole_encoded_characters_at_raw_offsets() {
+        let (_runtime, tasks, task) = make_finished_task();
+        let mut workspace = crate::lease::Lease::empty(crate::lease::process_pool());
+        let mut read = |state: &mut ReadState, encoding, raw| {
+            task.read_window_with_markers(
+                state,
+                auto_spec(256, raw),
+                Some(encoding),
+                None,
+                &mut workspace,
+            )
+            .unwrap()
+        };
+        let dcs = b"\x1bPqx\x9c\xd6\xd0";
+        for (encoding, first, next, cursor, before, after) in [
+            (
+                encoding_rs::GBK,
+                dcs.as_slice(),
+                b"\nnext".as_slice(),
+                dcs.len(),
+                "中",
+                "next",
+            ),
+            (encoding_rs::GBK, &dcs[..4], &dcs[4..], 4, "", "中"),
+            (
+                encoding_rs::GBK,
+                b"mark\xd6\x1b[0m",
+                b"\xd0",
+                4,
+                "mark",
+                "中",
+            ),
+            (
+                encoding_rs::GB18030,
+                b"\x94\x1b[0m9\x07\xfc\x1b(B",
+                b"6",
+                0,
+                "",
+                "😀",
+            ),
+        ] {
+            let mut state = ReadState::default();
+            write_test_log(&task, first, false);
+            let a = read(&mut state, encoding, false);
+            assert_eq!(
+                (a.text.as_str(), a.bad_lines, state.cursor),
+                (before, 0, cursor as u64)
+            );
+            let both = [first, next].concat();
+            write_test_log(&task, &both, false);
+            let b = read(&mut state, encoding, false);
+            assert_eq!(
+                (b.text.as_str(), b.bad_lines, state.cursor),
+                (after, 0, both.len() as u64)
+            );
+        }
+
+        let mut state = ReadState::default();
+        write_test_log(&task, dcs, false);
+        let raw = read(&mut state, encoding_rs::GBK, true);
+        let (raw_text, errors) =
+            encoding_rs::GBK.decode_without_bom_handling(&dcs[..dcs.len() - 1]);
+        assert!(!errors);
+        assert_eq!(raw.text, raw_text);
+        assert_eq!(state.cursor as usize, dcs.len() - 1);
+        tasks.shutdown();
+    }
+
+    #[test]
     fn auto_encoding_sticky_multi_poll_holdback_non_spam_and_utf8_self_heal() {
         let (_runtime, tasks, task) = make_finished_task();
 

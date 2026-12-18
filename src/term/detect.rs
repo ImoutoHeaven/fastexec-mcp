@@ -2,7 +2,7 @@
 
 use super::output::{
     Cleaner, DETECT_SAMPLE_BYTES, MATCH_SCAN_BYTES, MatchHit, Matcher, Step, Window, WindowBuilder,
-    WindowSpec, contains_c1_control, incomplete_legacy_suffix_reader,
+    WindowSpec, contains_c1_control, incomplete_suffix_reader,
 };
 use encoding_rs::Encoding;
 use std::io::{Read, Seek, SeekFrom};
@@ -74,34 +74,55 @@ pub(crate) struct AutoReadOutcome {
 }
 
 fn decode_file_range(
-    log_path: &std::path::Path,
-    start: u64,
-    end: u64,
+    req: &LogRead<'_>,
     spec: WindowSpec,
-    base_cleaner: &Cleaner,
-    first_line: u64,
-    max_lines: u64,
-) -> std::io::Result<(Window, Cleaner, ScanMeta)> {
-    let mut cleaner = base_cleaner.clone();
-    let mut builder = WindowBuilder::new(spec, &mut cleaner, first_line, max_lines);
-    let mut meta = ScanMeta::default();
-    if end > start {
-        let mut file = std::fs::File::open(log_path)?;
-        file.seek(SeekFrom::Start(start))?;
-        let mut offset = start;
-        let mut remaining = end - start;
+    mut end: u64,
+) -> std::io::Result<(Window, Cleaner, ScanMeta, u64)> {
+    let mut check_suffix = spec.clean
+        && !spec.raw
+        && spec.encoding != encoding_rs::UTF_8
+        && !spec.encoding.is_single_byte()
+        && (!req.closed || end < req.written);
+    loop {
+        let mut cleaner = req.base_cleaner.clone();
+        let mut builder = WindowBuilder::new(spec, &mut cleaner, req.first_line, req.max_lines);
+        let mut meta = ScanMeta::default();
+        if end <= req.start {
+            return Ok((builder.finish(), cleaner, meta, end));
+        }
+        let mut file = std::fs::File::open(req.log_path)?;
+        file.seek(SeekFrom::Start(req.start))?;
+        let mut offset = req.start;
         let mut buffer = vec![0_u8; MATCH_SCAN_BYTES];
-        while remaining > 0 {
-            let want = remaining.min(buffer.len() as u64) as usize;
+        while offset < end {
+            let want = (end - offset).min(buffer.len() as u64) as usize;
             file.read_exact(&mut buffer[..want])?;
             let slice = &buffer[..want];
             meta.observe(offset, slice);
             builder.push(slice);
             offset += want as u64;
-            remaining -= want as u64;
         }
+        let window = builder.finish();
+        if check_suffix && window.bad_lines > 0 {
+            // Stripping controls can change which bytes form the last character.
+            file.seek(SeekFrom::Start(req.start))?;
+            let mut range = file.take(end - req.start);
+            let held = incomplete_suffix_reader(
+                &mut range,
+                spec.encoding,
+                Some((req.base_cleaner.clone(), spec.keep_nul)),
+            )?;
+            if range.limit() != 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if held != 0 {
+                end -= held;
+                check_suffix = false;
+                continue;
+            }
+        }
+        return Ok((window, cleaner, meta, end));
     }
-    Ok((builder.finish(), cleaner, meta))
 }
 
 pub(crate) struct CandidateGuess {
@@ -344,15 +365,8 @@ fn detect_and_redecode(
     }
     let mut cand_spec = req.spec;
     cand_spec.encoding = cand;
-    let (cand_window, cand_cleaner, cand_meta) = decode_file_range(
-        req.log_path,
-        req.start,
-        end_cand,
-        cand_spec,
-        req.base_cleaner,
-        req.first_line,
-        req.max_lines,
-    )?;
+    let (cand_window, cand_cleaner, cand_meta, end_cand) =
+        decode_file_range(req, cand_spec, end_cand)?;
     if cand_window.is_empty() || cand_window.bad_lines > 0 || cand_meta.saw_nul {
         return Ok(None);
     }
@@ -809,15 +823,7 @@ pub(crate) fn read_log_window(
     if let Some(enc) = explicit_encoding {
         spec.encoding = enc;
         let end = end_for(enc)?;
-        let (window, cleaner, _) = decode_file_range(
-            req.log_path,
-            req.start,
-            end,
-            spec,
-            req.base_cleaner,
-            req.first_line,
-            req.max_lines,
-        )?;
+        let (window, cleaner, _, end) = decode_file_range(&req, spec, end)?;
         return Ok(AutoReadOutcome {
             window,
             cleaner,
@@ -829,15 +835,8 @@ pub(crate) fn read_log_window(
     if let Some(sticky) = sticky_encoding {
         spec.encoding = sticky;
         let end_sticky = end_for(sticky)?;
-        let (mut sticky_window, sticky_cleaner, meta) = decode_file_range(
-            req.log_path,
-            req.start,
-            end_sticky,
-            spec,
-            req.base_cleaner,
-            req.first_line,
-            req.max_lines,
-        )?;
+        let (mut sticky_window, sticky_cleaner, meta, end_sticky) =
+            decode_file_range(&req, spec, end_sticky)?;
         let sticky_valid = sticky_window.bad_lines == 0
             && !meta.saw_nul
             && (!sticky.is_single_byte() || (!meta.saw_raw_c0 && !sticky_window.has_c1_controls));
@@ -854,15 +853,7 @@ pub(crate) fn read_log_window(
 
     spec.encoding = encoding_rs::UTF_8;
     let end_utf8 = end_for(encoding_rs::UTF_8)?;
-    let (utf8_window, utf8_cleaner, meta) = decode_file_range(
-        req.log_path,
-        req.start,
-        end_utf8,
-        spec,
-        req.base_cleaner,
-        req.first_line,
-        req.max_lines,
-    )?;
+    let (utf8_window, utf8_cleaner, meta, end_utf8) = decode_file_range(&req, spec, end_utf8)?;
     if utf8_window.bad_lines > 0
         && !meta.saw_nul
         && let Some((mut cand_window, cand_cleaner, end_cand, cand)) =
@@ -909,7 +900,7 @@ pub(crate) fn legacy_holdback(
         from = chunk_start;
     }
     file.seek(SeekFrom::Start(from))?;
-    incomplete_legacy_suffix_reader(file.take(end - from), encoding).map(|held| held as u64)
+    incomplete_suffix_reader(file.take(end - from), encoding, None)
 }
 
 #[cfg(test)]
