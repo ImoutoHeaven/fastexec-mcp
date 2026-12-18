@@ -81,16 +81,27 @@ fn check_android_pidfd_api(sdk: &str) -> io::Result<()> {
     }
 }
 
+fn probe_pidfd() -> io::Result<()> {
+    Pinned::open(std::process::id() as i32)?.signal(0)
+}
+
+#[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+fn pidfd_available(probe: io::Result<()>) -> io::Result<bool> {
+    match probe {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Verify both pidfd syscalls before a task can create children that require safe cleanup.
 pub fn acquire() -> io::Result<()> {
     #[cfg(target_os = "android")]
     require_android_pidfd_api()?;
-    match Pinned::open(std::process::id() as i32).and_then(|pinned| pinned.signal(0)) {
-        Ok(()) => {}
-        #[cfg(feature = "legacy-linux")]
-        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {}
-        Err(error) => return Err(error),
-    }
+    #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+    pidfd_available(probe_pidfd())?;
+    #[cfg(not(all(target_os = "linux", feature = "legacy-linux")))]
+    probe_pidfd()?;
     // SAFETY: this process has not spawned children yet, and the flag is inherited by none of them.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
         return Err(io::Error::last_os_error());
@@ -263,12 +274,14 @@ pub fn members(host: i32, budget: &mut MemberBudget<'_>) -> io::Result<Vec<Membe
 }
 
 pub fn kill(host: i32) -> io::Result<()> {
+    #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+    if !pidfd_available(probe_pidfd())? {
+        return kill_legacy(host);
+    }
     let reaper = match Pinned::open(host) {
         Ok(reaper) => Some(reaper),
         // The host exits only after waitpid confirms ECHILD; ESRCH means it already exited.
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => None,
-        #[cfg(feature = "legacy-linux")]
-        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => return kill_legacy(host),
         Err(error) => return Err(error),
     };
     for _ in 0..200 {
@@ -328,16 +341,15 @@ pub fn kill(host: i32) -> io::Result<()> {
     ))
 }
 
-#[cfg(feature = "legacy-linux")]
+#[cfg(all(target_os = "linux", feature = "legacy-linux"))]
 fn kill_legacy(host: i32) -> io::Result<()> {
     let host_start = entry(host)?.filter(|e| !e.zombie).map(|e| e.start);
     for _ in 0..200 {
         let (host_present, entries) =
             snapshot_reserved(host, false, &mut MemberBudget::unlimited())?;
+        // On lifeline EOF an empty scan can race orphan adoption. Our waitpid loop,
+        // not this watcher, decides when the host has no children left.
         let reaper_exited = if host == std::process::id() as i32 {
-            if entries.is_empty() {
-                return Ok(());
-            }
             false
         } else {
             match host_start {
@@ -368,11 +380,12 @@ fn kill_legacy(host: i32) -> io::Result<()> {
             }
         }
         let inside = owned(host, current.iter());
-        // shortcut: legacy-linux kill(2) without pidfd has a narrow TOCTOU window if a PID is reused within the same kernel clock tick; upgrade to kernel 5.3+ for pidfd pinning.
+        // shortcut: /proc and kill(2) cannot pin a PID between the last read and signal;
+        // use Linux 5.3+ with pidfds for atomic identity.
         let mut denied = None;
         for entry in current {
             if inside.contains(&entry.pid)
-                // SAFETY: entry.pid is a live descendant verified by start time; SIGKILL terminates it.
+                // SAFETY: kill takes a numeric PID and signal, with no pointer arguments.
                 && unsafe { libc::kill(entry.pid, libc::SIGKILL) } < 0
             {
                 let error = io::Error::last_os_error();
@@ -460,19 +473,15 @@ mod tests {
         if require_android_pidfd_api().is_err() {
             return;
         }
+        #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+        if !pidfd_available(probe_pidfd()).unwrap() {
+            return;
+        }
         let mut first = std::process::Command::new(crate::platform::TEST_SH)
             .args(["-c", "exit 0"])
             .spawn()
             .unwrap();
-        let pinned = match Pinned::open(first.id() as i32) {
-            Ok(pinned) => pinned,
-            #[cfg(feature = "legacy-linux")]
-            Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
-                let _ = first.wait();
-                return;
-            }
-            Err(error) => panic!("unexpected pidfd_open failure: {error}"),
-        };
+        let pinned = Pinned::open(first.id() as i32).unwrap();
         first.wait().unwrap();
         let mut second = std::process::Command::new(crate::platform::TEST_SH)
             .args(["-c", "exec sleep 30"])
@@ -488,7 +497,20 @@ mod tests {
         second.wait().unwrap();
     }
 
-    #[cfg(feature = "legacy-linux")]
+    #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+    #[test]
+    fn only_unavailable_pidfd_calls_select_legacy_cleanup() {
+        assert!(pidfd_available(Ok(())).unwrap());
+        assert!(!pidfd_available(Err(io::Error::from_raw_os_error(libc::ENOSYS))).unwrap());
+        assert_eq!(
+            pidfd_available(Err(io::Error::from_raw_os_error(libc::EPERM)))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
     #[test]
     fn kill_legacy_cleans_up_live_children_and_exited_or_zombie_hosts() {
         let mut live_host = std::process::Command::new(crate::platform::TEST_SH)
