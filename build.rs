@@ -40,9 +40,11 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // YY_Thunks_for_Win7.obj leaves `CoTaskMemAlloc` unresolved (`U __imp_CoTaskMemAlloc`) and
         // embeds `/DEFAULTLIB:"Ole32.lib"`. Newer Windows 10/11 SDK `Ole32.lib` resolves
-        // `CoTaskMemAlloc` to Win8+ `combase.dll`, which does not exist on Windows 7. Supplying a
-        // minimal import library for `ole32.dll` on the linker command line resolves it to
-        // `ole32.dll` before `/DEFAULTLIB` is searched.
+        // `CoTaskMemAlloc` to Win8+ `combase.dll`, which does not exist on Windows 7. Passing a
+        // minimal import library for `ole32.dll` via `/WHOLEARCHIVE:` forces `link.exe` to load
+        // its single short import member before searching normal `.lib` archives
+        // (`windows.0.52.0.lib` / `/DEFAULTLIB:"Ole32.lib"`), so `__imp_CoTaskMemAlloc` resolves
+        // to `ole32.dll` rather than `combase.dll`.
         if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
             let out_dir = Path::new(
                 &env::var_os("OUT_DIR").expect("OUT_DIR is set by Cargo for build scripts"),
@@ -54,7 +56,7 @@ fn main() {
             let compat_str = compat_lib.to_str().unwrap_or_else(|| {
                 panic!("OUT_DIR path is not valid UTF-8: {}", compat_lib.display())
             });
-            println!("cargo:rustc-link-arg={compat_str}");
+            println!("cargo:rustc-link-arg=/WHOLEARCHIVE:{compat_str}");
         }
         println!("cargo:rustc-link-arg=/SUBSYSTEM:CONSOLE,6.01");
     }
