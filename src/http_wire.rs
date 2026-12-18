@@ -615,8 +615,12 @@ fn offset_of(query: Option<&str>) -> Result<u64, ()> {
     Ok(offset)
 }
 
-/// The one `Range` a request asks for, or `None` when several were sent.
+/// The one unconditional `Range` a request asks for, or `None` to send the whole file.
 fn ranges(headers: &HeaderMap) -> Option<String> {
+    // Transfer URLs do not provide validators, so If-Range cannot match.
+    if headers.contains_key(header::IF_RANGE) {
+        return None;
+    }
     let mut values = headers.get_all(header::RANGE).iter();
     let first = values.next()?;
     if values.next().is_some() {

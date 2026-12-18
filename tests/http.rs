@@ -1910,9 +1910,12 @@ fn ranges_offsets_and_unknown_ids_answer_as_specified() {
         "Range: bytes=0-1\r\nRange: bytes=3-4\r\n",
         "Range: nonsense\r\n",
         "Range: bytes=0-18446744073709551616\r\n",
+        "Range: bytes=2-5\r\nIf-Range: \"old-representation\"\r\n",
+        "Range: bytes=11-\r\nIf-Range: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
     ] {
         let get = send(addr, "GET", &target, header, b"");
         assert_eq!(get.status, 200, "{header}");
+        assert_eq!(get.header("content-range"), None, "{header}");
         assert_eq!(get.bytes, b"hello world", "{header}");
     }
     // An unknown id and a path that is not an id are both absent, whatever the method is: an
