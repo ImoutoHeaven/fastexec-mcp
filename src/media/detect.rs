@@ -605,28 +605,18 @@ fn is_tiff(buf: &[u8]) -> bool {
     if buf.len() < 8 {
         return false;
     }
-    let (little, ifd_offset) = if &buf[0..4] == b"II*\0" {
-        (true, read_u32_le(buf, 4))
+    let ifd_offset = if &buf[0..4] == b"II*\0" {
+        read_u32_le(buf, 4)
     } else if &buf[0..4] == b"MM\0*" {
-        (false, read_u32_be(buf, 4))
+        read_u32_be(buf, 4)
     } else {
         return false;
     };
     if ifd_offset < 8 {
         return false;
     }
-    let off = ifd_offset as usize;
-    if off + 2 <= buf.len() {
-        let entries = if little {
-            read_u16_le(buf, off)
-        } else {
-            read_u16_be(buf, off)
-        };
-        if entries == 0 {
-            return false;
-        }
-    }
-    true
+    buf.get(ifd_offset as usize..)
+        .is_none_or(|ifd| !ifd.starts_with(&[0, 0]))
 }
 
 fn detect_audio<'a>(bytes: &[u8], ftyp: Option<&Ftyp<'a>>, hint: Hint<'_>) -> Option<&'static str> {
@@ -661,30 +651,30 @@ fn detect_audio<'a>(bytes: &[u8], ftyp: Option<&Ftyp<'a>>, hint: Hint<'_>) -> Op
     None
 }
 
+fn skip_padded_chunk(body: &[u8], size: u32) -> Option<&[u8]> {
+    let size = usize::try_from(size).ok()?;
+    body.get(size..)?.get((size & 1)..)
+}
+
 fn is_wav(buf: &[u8]) -> bool {
     if buf.len() < 36 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
         return false;
     }
-    let mut offset = 12usize;
-    while offset + 8 <= buf.len() {
-        let id = &buf[offset..offset + 4];
-        let size = read_u32_le(buf, offset + 4) as usize;
-        if id == b"fmt " {
-            if size < 16 || offset + 24 > buf.len() {
+    let mut chunks = &buf[12..];
+    while let Some((header, body)) = chunks.split_first_chunk::<8>() {
+        let size = read_u32_le(header, 4);
+        if &header[..4] == b"fmt " {
+            if size < 16 || body.len() < 16 {
                 return false;
             }
-            let channels = read_u16_le(buf, offset + 10);
-            let sample_rate = read_u32_le(buf, offset + 12);
+            let channels = read_u16_le(body, 2);
+            let sample_rate = read_u32_le(body, 4);
             return channels >= 1 && sample_rate >= 1;
         }
-        let padded = size.checked_add(size & 1);
-        let Some(next) = padded.and_then(|s| offset.checked_add(8 + s)) else {
+        let Some(next) = skip_padded_chunk(body, size) else {
             return false;
         };
-        if next <= offset {
-            return false;
-        }
-        offset = next;
+        chunks = next;
     }
     false
 }
@@ -702,25 +692,19 @@ fn is_aiff(buf: &[u8]) -> bool {
     if buf.len() < 38 || &buf[0..4] != b"FORM" || !matches!(&buf[8..12], b"AIFF" | b"AIFC") {
         return false;
     }
-    let mut offset = 12usize;
-    while offset + 8 <= buf.len() {
-        let id = &buf[offset..offset + 4];
-        let size = read_u32_be(buf, offset + 4) as usize;
-        if id == b"COMM" {
-            if size < 18 || offset + 26 > buf.len() {
+    let mut chunks = &buf[12..];
+    while let Some((header, body)) = chunks.split_first_chunk::<8>() {
+        let size = read_u32_be(header, 4);
+        if &header[..4] == b"COMM" {
+            if size < 18 || body.len() < 18 {
                 return false;
             }
-            let channels = read_u16_be(buf, offset + 8);
-            return channels >= 1;
+            return read_u16_be(body, 0) >= 1;
         }
-        let padded = size.checked_add(size & 1);
-        let Some(next) = padded.and_then(|s| offset.checked_add(8 + s)) else {
+        let Some(next) = skip_padded_chunk(body, size) else {
             return false;
         };
-        if next <= offset {
-            return false;
-        }
-        offset = next;
+        chunks = next;
     }
     false
 }
@@ -994,21 +978,16 @@ fn is_avi(buf: &[u8]) -> bool {
     if buf.len() < 24 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"AVI " {
         return false;
     }
-    let mut offset = 12usize;
-    while offset + 8 <= buf.len() {
-        let id = &buf[offset..offset + 4];
-        let size = read_u32_le(buf, offset + 4) as usize;
-        if id == b"LIST" && offset + 12 <= buf.len() && &buf[offset + 8..offset + 12] == b"hdrl" {
+    let mut chunks = &buf[12..];
+    while let Some((header, body)) = chunks.split_first_chunk::<8>() {
+        let size = read_u32_le(header, 4);
+        if &header[..4] == b"LIST" && body.starts_with(b"hdrl") {
             return true;
         }
-        let padded = size.checked_add(size & 1);
-        let Some(next) = padded.and_then(|s| offset.checked_add(8 + s)) else {
+        let Some(next) = skip_padded_chunk(body, size) else {
             return false;
         };
-        if next <= offset {
-            return false;
-        }
-        offset = next;
+        chunks = next;
     }
     false
 }
@@ -1050,4 +1029,57 @@ fn read_u64_be(buf: &[u8], offset: usize) -> u64 {
         buf[offset + 6],
         buf[offset + 7],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_chunk_skip_requires_both_payload_and_padding() {
+        assert_eq!(skip_padded_chunk(b"x\0next", 1), Some(b"next".as_slice()));
+        assert_eq!(skip_padded_chunk(b"abnext", 2), Some(b"next".as_slice()));
+        assert_eq!(skip_padded_chunk(b"next", 0), Some(b"next".as_slice()));
+        assert_eq!(skip_padded_chunk(b"x", 1), None);
+        assert_eq!(skip_padded_chunk(b"x", 2), None);
+        assert_eq!(skip_padded_chunk(b"x", u32::MAX), None);
+        assert_eq!(skip_padded_chunk(b"x", u32::MAX - 1), None);
+    }
+
+    #[test]
+    fn chunked_media_allow_an_odd_padded_chunk_before_the_format_header() {
+        let wav = [
+            b"RIFF\x26\0\0\0WAVEJUNK\x01\0\0\0x\0".as_slice(),
+            b"fmt \x10\0\0\0\x01\0\x02\0\x44\xac\0\0\x10\xb1\x02\0\x04\0\x10\0",
+        ]
+        .concat();
+        let aiff = [
+            b"FORM\0\0\0\x28AIFFANNO\0\0\0\x01x\0".as_slice(),
+            b"COMM\0\0\0\x12\0\x02\0\0\0\x01\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0",
+        ]
+        .concat();
+        let avi = b"RIFF\x20\0\0\0AVI JUNK\x01\0\0\0x\0LIST\x0c\0\0\0hdrl";
+        for (bytes, mime) in [
+            (wav.as_slice(), "audio/wav"),
+            (&aiff, "audio/aiff"),
+            (avi, "video/avi"),
+        ] {
+            assert_eq!(detect_path(bytes, None).map(|media| media.mime), Some(mime));
+            assert_eq!(detect_path(&bytes[..bytes.len() - 1], None), None);
+        }
+    }
+
+    #[test]
+    fn tiff_needs_a_nonzero_ifd_count_only_when_it_fits_the_prefix() {
+        for (header, count) in [
+            (b"II*\0\x08\0\0\0", b"\x01\0"),
+            (b"MM\0*\0\0\0\x08", b"\0\x01"),
+        ] {
+            assert!(is_tiff(header));
+            assert!(is_tiff(&[header.as_slice(), b"\0"].concat()));
+            assert!(is_tiff(&[header.as_slice(), count].concat()));
+            assert!(!is_tiff(&[header.as_slice(), b"\0\0"].concat()));
+        }
+        assert!(is_tiff(b"II*\0\0\x30\0\0"));
+    }
 }
