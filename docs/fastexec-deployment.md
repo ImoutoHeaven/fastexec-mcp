@@ -22,7 +22,7 @@ For Linux kernel 3.10+ (such as CentOS 7 with glibc 2.17), build a static musl b
 cargo build --release --locked --features legacy-linux --target x86_64-unknown-linux-musl
 ```
 
-When `pidfd` syscalls or `TIOCGPTPEER` return `ENOSYS` or `ENOTTY`, `legacy-linux` falls back to `/proc/<pid>/stat` + `kill(2)` (with a narrow PID-reuse window within one clock tick) and `ptsname_r`, and probes `locale -a` instead of assuming `C.UTF-8`.
+The legacy build still prefers pidfds. Without them, Fastexec rechecks process ancestry and start time in `/proc` before calling `kill(2)`. PID reuse between that check and the signal remains possible. Without `TIOCGPTPEER`, it opens the PTY slave by name. It probes `locale -a` instead of assuming `C.UTF-8`.
 
 For Windows 7 SP1, 8, and 8.1 x64, install [Git for Windows 2.46.x](https://github.com/git-for-windows/git/releases) (the last series supporting Windows 7) and link against `YY_Thunks_for_Win7.obj` from [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks/releases):
 
@@ -32,6 +32,8 @@ cargo build --release --locked --features legacy-windows
 ```
 
 `legacy-windows` disables `pty: true` (returning `Unsupported`, because ConPTY requires Windows 10 1809+) and falls back to breakaway or ToolHelp32 PID cleanup if a Windows 7 parent Job forbids nested Jobs.
+
+Hosted CI does not boot CentOS 7 or Windows 7. The Linux job runs the musl tests and a non-root smoke on a modern kernel: [the seccomp profile](../scripts/ci/seccomp-linux-3.10.json) makes nine newer syscalls return `ENOSYS` and `TIOCGPTPEER` return `ENOTTY`. It leaves `statx` available for container startup. The Windows job checks the release executable’s PE headers and imports against the Win7 export list, then tests on a modern Windows runner under SYSTEM, not a standard user.
 
 To smoke-test a Windows 7 VMware guest from a host with `vmrun`:
 

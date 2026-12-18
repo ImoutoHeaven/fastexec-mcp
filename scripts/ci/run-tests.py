@@ -8,7 +8,7 @@ all of them even after one fails, so one log names every failure. Ignored tests 
 the reason their attribute states, and `--note` states what a platform does not compile at all.
 
     scripts/ci/run-tests.py [--timeout SECONDS] [--only STEM] [--sudo] [--env KEY=VALUE]
-                            [--features FEATURES] [--target TARGET]
+                            [--features FEATURES] [--target TARGET] [--prebuilt CARGO_JSONL]
                             [--assert-outside-job] [--note TEXT] [-- TEST ARGS...]
 """
 
@@ -36,7 +36,7 @@ def say(line, handle):
 
 def test_executables(handle, features=None, target=None):
     """Every executable of a `profile.test` artifact the suite built."""
-    command = ["cargo", "test", "--locked", "--no-run", "--message-format=json"]
+    command = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
     if features:
         command += ["--features", features]
     if target:
@@ -46,22 +46,29 @@ def test_executables(handle, features=None, target=None):
     if build.returncode != 0:
         say("FAIL: the test suite does not build", handle)
         sys.exit(1)
-    executables = []
-    for line in build.stdout.splitlines():
+    return artifact_executables(build.stdout.splitlines())
+
+
+def artifact_executables(lines):
+    executables = {}
+    complete = False
+    for line in lines:
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if message.get("reason") == "build-finished":
+            complete = message["success"]
         if (
             message.get("reason") == "compiler-artifact"
             and (message.get("profile") or {}).get("test") is True
             and message.get("executable")
-            and message["executable"] not in executables
         ):
-            executables.append(message["executable"])
+            executables[message["executable"]] = message["target"]["kind"]
+    if not complete:
+        raise SystemExit("FAIL: missing successful Cargo build-finished message")
     if not executables:
-        say("FAIL: no compiler-artifact message carries profile.test", handle)
-        sys.exit(1)
+        raise SystemExit("FAIL: no test executable in Cargo compiler-artifact messages")
     return executables
 
 
@@ -177,6 +184,8 @@ def main():
     parser.add_argument("--only", action="append", default=[], help="run only this name stem")
     parser.add_argument("--sudo", action="store_true", help="run each executable as root")
     parser.add_argument("--env", action="append", default=[], help="KEY=VALUE per executable")
+    parser.add_argument("--prebuilt", metavar="CARGO_JSONL",
+                        help="run the full suite from an existing cargo test --no-run JSON log")
     parser.add_argument("--features", help="Cargo features for cargo test --no-run")
     parser.add_argument("--target", help="Cargo target triple for cargo test --no-run")
     parser.add_argument("--assert-outside-job", action="store_true",
@@ -194,7 +203,13 @@ def main():
             say(f"not run here: {note}", handle)
         if options.assert_outside_job:
             outside_job(handle)
-        every = test_executables(handle, features=options.features, target=options.target)
+        if options.prebuilt:
+            if options.features or options.target or options.tests or options.only:
+                parser.error("--prebuilt takes an unfiltered test build and runs the full suite")
+            with open(options.prebuilt, encoding="utf-8") as manifest:
+                every = artifact_executables(manifest)
+        else:
+            every = test_executables(handle, features=options.features, target=options.target)
         chosen = [path for path in every
                   if not options.only or any(stem_of(path).startswith(stem)
                                              for stem in options.only)]
@@ -212,10 +227,16 @@ def main():
             elif status != 0:
                 failures.append(f"{os.path.basename(path)} exit {status}")
         named = []
+        passed_kinds = set()
         for path, log_path in logs.items():
             with open(log_path, errors="replace") as log:
-                named += [line.strip() for line in log
-                          if re.search(r"\btest \S+ \.\.\. ignored\b", line)]
+                for line in log:
+                    if re.search(r"\btest \S+ \.\.\. ignored\b", line):
+                        named.append(line.strip())
+                    if re.match(r"^test result: ok\. [1-9][0-9]* passed;", line):
+                        passed_kinds.update(every[path])
+        if options.prebuilt and not {"bin", "test"} <= passed_kinds:
+            failures.append("prebuilt suite must pass nonzero binary unit and integration tests")
         say(f"ignored tests on {sys.platform}: {len(named)}", handle)
         for line in named:
             say(f"  {line}", handle)

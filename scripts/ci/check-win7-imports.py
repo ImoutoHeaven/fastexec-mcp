@@ -91,7 +91,9 @@ def parse_pe64(path):
         raise ValueError("missing PE signature")
 
     coff_off = lfanew + 4
-    _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, coff_off)
+    machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, coff_off)
+    if machine != 0x8664:
+        raise ValueError(f"expected AMD64 machine (0x8664), got {machine:#x}")
     opt_off = coff_off + 20
     if opt_size < 112 or len(data) < opt_off + opt_size:
         raise ValueError("truncated PE optional header")
@@ -168,9 +170,9 @@ def check(pe_path, allowlist_path):
     allow = parse_allowlist(allowlist_path)
     errors = []
 
-    if os_ver > (6, 1):
+    if os_ver[0] != 6 or os_ver[1] > 1:
         errors.append(
-            f"OperatingSystemVersion {os_ver[0]}.{os_ver[1]} exceeds 6.1 (Windows 7)"
+            f"OperatingSystemVersion {os_ver[0]}.{os_ver[1]} must be 6.0 or 6.1 (Windows 7)"
         )
     if sub_ver[0] != 6 or sub_ver[1] > 1:
         errors.append(

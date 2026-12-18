@@ -408,7 +408,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --features legacy-linux --target x86_64-unknown-linux-musl
-          cargo test --locked --no-run --features legacy-linux --target x86_64-unknown-linux-musl --message-format=json > ci-legacy-linux-artifacts.json
+          cargo test --locked --no-run --features legacy-linux --target x86_64-unknown-linux-musl --message-format=json-render-diagnostics > ci-legacy-linux-artifacts.json
 
       - name: run tests and smoke under seccomp-linux-3.10
         run: |
@@ -419,33 +419,13 @@ jobs:
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
             -e FASTEXEC_SMOKE_VERSION="$version" \
             alpine:3.23 sh -ec '
-              apk add --no-cache bash python3 build-base perl
-              python3 - << "PY"
-          import json, subprocess
-
-          exes = []
-          with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as f:
-              for line in f:
-                  try:
-                      msg = json.loads(line)
-                  except json.JSONDecodeError:
-                      continue
-                  if msg.get("reason") == "compiler-artifact" and (msg.get("profile") or {}).get("test") and msg.get("executable"):
-                      p = msg["executable"]
-                      if p not in exes:
-                          exes.append(p)
-
-          assert exes, "no test executables found"
-          unit = [p for p in exes if "/fastexec-" in p]
-          assert unit, f"missing fastexec unit test binary in {exes}"
-          for exe in unit:
-              for filt in ("tree_linux", "unix_pty", "select_locale"):
-                  subprocess.run([exe, filt], check=True)
-          for exe in exes:
-              if "/fastexec-" not in exe:
-                  subprocess.run([exe], check=True)
-          PY
-              python3 scripts/ci/smoke-release.py target/x86_64-unknown-linux-musl/debug/fastexec "$FASTEXEC_SMOKE_VERSION"
+              apk add --no-cache bash python3 build-base perl su-exec
+              python3 scripts/ci/run-tests.py --prebuilt ci-legacy-linux-artifacts.json --timeout 1200
+              python3 scripts/ci/test-tier3-ci.py
+              python3 scripts/ci/test-win7-smoke.py
+              adduser -D smoke
+              su-exec smoke env HOME=/home/smoke python3 scripts/ci/smoke-release.py \
+                target/x86_64-unknown-linux-musl/debug/fastexec "$FASTEXEC_SMOKE_VERSION"
             '
 
   legacy-windows:
@@ -522,7 +502,12 @@ jobs:
           set PATH=$cargoHome\bin;$env:PATH
           cd /d $env:GITHUB_WORKSPACE
           "$((Get-Command python).Source)" scripts\ci\run-tests.py --timeout 1200 --features legacy-windows --assert-outside-job > "$log" 2>&1
-          echo %ERRORLEVEL% > "$done"
+          set "rc=%ERRORLEVEL%"
+          if not "%rc%"=="0" goto done
+          "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/smoke-win7-guest.sh target/release/fastexec.exe >> "$log" 2>&1
+          set "rc=%ERRORLEVEL%"
+          :done
+          echo %rc% > "$done"
           "@ | Set-Content -Encoding ASCII $cmd
           schtasks /create /tn fastexec-ci-legacy /tr "$cmd" /sc once /st 00:00 /ru SYSTEM /f | Out-Null
           try {
