@@ -2,6 +2,8 @@
 
 #[cfg(not(feature = "legacy-windows"))]
 use super::types::PtyControl;
+#[cfg(feature = "legacy-windows")]
+use super::types::TreeBackend;
 use super::types::{
     Child, Launch, Spawned, Tree, bash_args, environment, lock, normalize_members, pipe_output,
 };
@@ -92,12 +94,6 @@ impl Child {
         *lock(&tree.root) = None;
         true
     }
-}
-
-#[cfg(feature = "legacy-windows")]
-pub(super) enum TreeBackend {
-    Job(OwnedHandle),
-    PidFallback { root_pid: u32, root_start_time: u64 },
 }
 
 impl Tree {
@@ -388,7 +384,8 @@ pub(super) struct Suspended {
 }
 
 #[cfg(feature = "legacy-windows")]
-fn spawn_pty(_launch: &Launch<'_>) -> std::io::Result<Spawned> {
+fn spawn_pty(launch: &Launch<'_>) -> std::io::Result<Spawned> {
+    let _ = (launch.cols, launch.rows);
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "PTY tasks are not supported in legacy-windows builds (Windows 7/8/8.1 lack ConPTY); run without pty: true",

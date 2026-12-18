@@ -89,9 +89,7 @@ pub struct Launch<'a> {
     /// Whether a pipe task gets a writable stdin pipe rather than `/dev/null` (`NUL`).
     pub pipe_stdin: bool,
     /// The terminal's size: columns, then screen rows.
-    #[cfg_attr(all(windows, feature = "legacy-windows"), allow(dead_code))]
     pub cols: u16,
-    #[cfg_attr(all(windows, feature = "legacy-windows"), allow(dead_code))]
     pub rows: u16,
     /// Where a Windows ConPTY root's script writes its exit status, so a root that never
     /// terminates still ends its task. `None` for pipe roots and other platforms.
@@ -231,12 +229,18 @@ pub(super) enum TreeState {
     Unconfirmed,
 }
 
+#[cfg(all(windows, feature = "legacy-windows"))]
+pub(super) enum TreeBackend {
+    Job(std::os::windows::io::OwnedHandle),
+    PidFallback { root_pid: u32, root_start_time: u64 },
+}
+
 /// The process tree of one task.
 pub struct Tree {
     #[cfg(all(windows, not(feature = "legacy-windows")))]
     pub(super) job: std::os::windows::io::OwnedHandle,
     #[cfg(all(windows, feature = "legacy-windows"))]
-    pub(super) backend: super::windows::TreeBackend,
+    pub(super) backend: TreeBackend,
     /// The original root identity stays queryable by every observer until the tree ends.
     #[cfg(windows)]
     pub(super) root: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>,

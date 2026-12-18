@@ -871,6 +871,7 @@ mod tests {
     }
 
     /// The permanent state a failed native resize leaves: the size is unknown from then on.
+    #[cfg(not(feature = "legacy-windows"))]
     fn size_unknown(error: &str) -> bool {
         error.contains("size is unknown")
     }

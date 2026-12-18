@@ -416,15 +416,13 @@ jobs:
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           docker run --rm --init \
             --security-opt seccomp="$GITHUB_WORKSPACE/scripts/ci/seccomp-linux-3.10.json" \
-            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
-            -e HOST_WORKSPACE="$GITHUB_WORKSPACE" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
             -e FASTEXEC_SMOKE_VERSION="$version" \
             alpine:3.23 sh -ec '
               apk add --no-cache bash python3 build-base perl
               python3 - << "PY"
-          import json, os, subprocess
+          import json, subprocess
 
-          host_ws = os.environ["HOST_WORKSPACE"]
           exes = []
           with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as f:
               for line in f:
@@ -433,7 +431,7 @@ jobs:
                   except json.JSONDecodeError:
                       continue
                   if msg.get("reason") == "compiler-artifact" and (msg.get("profile") or {}).get("test") and msg.get("executable"):
-                      p = msg["executable"].replace(host_ws, "/workspace", 1)
+                      p = msg["executable"]
                       if p not in exes:
                           exes.append(p)
 
