@@ -9,7 +9,7 @@
 
 ## Quick start
 
-Install GNU bash on Linux, macOS, or FreeBSD, or [Git for Windows](https://git-scm.com/downloads) on Windows. Linux requires kernel `5.3` or newer, readable `/proc`, and pidfd syscalls. Set `FASTEXEC_BASH` to an absolute path if bash is not on `PATH`.
+Install GNU bash on Linux, macOS, or FreeBSD, or [Git for Windows](https://git-scm.com/downloads) on Windows. The default Linux build requires kernel `5.3` or newer, readable `/proc`, and pidfd syscalls. Set `FASTEXEC_BASH` to an absolute path if bash is not on `PATH`.
 
 Download an archive from [Releases](https://github.com/ImoutoHeaven/fastexec-mcp/releases), verify it against `SHA256SUMS`, and extract `fastexec` (`fastexec.exe` on Windows). See [platform prerequisites](docs/fastexec-deployment.md#platform-prerequisites) for Alpine, Android, FreeBSD, and macOS quarantine notes, or [Tier 3 legacy platforms](docs/fastexec-deployment.md#tier-3-legacy-platforms) for `legacy-linux` and `legacy-windows` source builds.
 
