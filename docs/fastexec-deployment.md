@@ -12,6 +12,8 @@ macOS release binaries are unsigned. After verifying `SHA256SUMS`, clear the qua
 xattr -d com.apple.quarantine fastexec
 ```
 
+On macOS, stop a foreground `fastexec daemon run` before replacing or removing its executable. It starts task helpers from that path. Restart the daemon after installing the new binary.
+
 ## Tier 3 legacy platforms
 
 Opt-in Cargo features `legacy-linux` and `legacy-windows` support older operating systems from source without changing default builds or shipping release archives.
