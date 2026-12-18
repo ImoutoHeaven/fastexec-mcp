@@ -904,15 +904,18 @@ fn paths_read_edit_list_false_null_and_cli_contracts_hold_end_to_end() {
         "{true_msg}"
     );
 
-    let pty_scr = server.ok(json!({
-        "action": "start",
-        "pty": true,
-        "loginShell": false,
-        "command": "printf hi",
-        "screen": true,
-        "raw": false
-    }));
-    assert!(pty_scr.contains("cursor row "), "{pty_scr}");
+    #[cfg(not(feature = "legacy-windows"))]
+    {
+        let pty_scr = server.ok(json!({
+            "action": "start",
+            "pty": true,
+            "loginShell": false,
+            "command": "printf hi",
+            "screen": true,
+            "raw": false
+        }));
+        assert!(pty_scr.contains("cursor row "), "{pty_scr}");
+    }
 
     let cm_done = code_result(&mut server, json!({"code": "return 'cm-ok';"}));
     let cm_id = task_id_of(code_text(&cm_done)).to_owned();
@@ -1231,37 +1234,40 @@ fn p0_p1_p2_schemas_windows_reads_edits_and_tolerances_hold_end_to_end() {
         "{lone_delay_text}"
     );
 
-    let pty_task = server.ok(json!({
-        "action": "start",
-        "pty": true,
-        "command": "printf 'pty-ready\\n'; sleep 30",
-        "returnWhen": {"outputContains": ["pty-ready"]}
-    }));
-    let pty_id = task_id_of(&pty_task).to_owned();
-    let t0 = Instant::now();
-    let pty_poll = server.ok(json!({
-        "action": "poll",
-        "taskId": &pty_id,
-        "keys": [],
-        "keyDelayMs": 500,
-        "waitMs": 50
-    }));
-    assert!(pty_poll.contains("[running]"), "{pty_poll}");
-    assert!(t0.elapsed() < Duration::from_millis(1500));
+    #[cfg(not(feature = "legacy-windows"))]
+    {
+        let pty_task = server.ok(json!({
+            "action": "start",
+            "pty": true,
+            "command": "printf 'pty-ready\\n'; sleep 30",
+            "returnWhen": {"outputContains": ["pty-ready"]}
+        }));
+        let pty_id = task_id_of(&pty_task).to_owned();
+        let t0 = Instant::now();
+        let pty_poll = server.ok(json!({
+            "action": "poll",
+            "taskId": &pty_id,
+            "keys": [],
+            "keyDelayMs": 500,
+            "waitMs": 50
+        }));
+        assert!(pty_poll.contains("[running]"), "{pty_poll}");
+        assert!(t0.elapsed() < Duration::from_millis(1500));
 
-    let t_tr = Instant::now();
-    let tr_out = server.ok(json!({
-        "action": "transcript",
-        "taskId": &pty_id,
-        "waitMs": 5000
-    }));
-    assert!(
-        t_tr.elapsed() < Duration::from_millis(1500),
-        "transcript must ignore waitMs: {:?}",
-        t_tr.elapsed()
-    );
-    assert!(tr_out.contains("pty-ready"), "{tr_out}");
-    server.ok(json!({"action": "kill", "taskId": &pty_id}));
+        let t_tr = Instant::now();
+        let tr_out = server.ok(json!({
+            "action": "transcript",
+            "taskId": &pty_id,
+            "waitMs": 5000
+        }));
+        assert!(
+            t_tr.elapsed() < Duration::from_millis(1500),
+            "transcript must ignore waitMs: {:?}",
+            t_tr.elapsed()
+        );
+        assert!(tr_out.contains("pty-ready"), "{tr_out}");
+        server.ok(json!({"action": "kill", "taskId": &pty_id}));
+    }
 
     let cm_running = code_result(
         &mut server,

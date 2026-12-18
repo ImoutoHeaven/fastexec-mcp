@@ -7,7 +7,11 @@
 //! The launcher uses the exact module loaded from the verified extracted image. A failed
 //! extraction falls back to the system API without searching the working directory or PATH.
 
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    windows,
+    not(feature = "legacy-windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod bundled {
     #[cfg(target_arch = "x86_64")]
     macro_rules! arch {
@@ -195,7 +199,11 @@ mod bundled {
     }
 }
 
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    windows,
+    not(feature = "legacy-windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn loaded() -> &'static Result<usize, String> {
     static LOADED: std::sync::OnceLock<Result<usize, String>> = std::sync::OnceLock::new();
     LOADED.get_or_init(|| {
@@ -210,21 +218,30 @@ fn loaded() -> &'static Result<usize, String> {
 /// The verified module's actual handle. Looking it up again by its basename could pick an
 /// unrelated DLL already loaded into the process, so the handle returned by LoadLibraryExW
 /// is kept for the process lifetime.
-#[cfg(windows)]
+#[cfg(all(
+    windows,
+    not(feature = "legacy-windows"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) fn module() -> Option<windows_sys::Win32::Foundation::HMODULE> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    return loaded().as_ref().ok().map(|&handle| handle as _);
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    return None;
+    loaded().as_ref().ok().map(|&handle| handle as _)
 }
 
 /// Loads the bundled ConPTY once, before the first PTY starts. Returns why PTY tasks use the
 /// system ConPTY instead, on Windows; `None` elsewhere.
 pub fn load() -> Option<&'static str> {
-    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        windows,
+        not(feature = "legacy-windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     return loaded().as_ref().err().map(String::as_str);
-    #[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(all(
+        windows,
+        not(feature = "legacy-windows"),
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     return Some("this build bundles no ConPTY for its architecture; using the system ConPTY");
-    #[cfg(unix)]
+    #[cfg(any(unix, feature = "legacy-windows"))]
     return None;
 }

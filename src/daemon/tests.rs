@@ -1104,7 +1104,7 @@ async fn held_render_slots_leave_a_receipt_and_do_not_block_kill_or_list() {
     drop(held);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 #[tokio::test]
 async fn render_timeout_preserves_pipe_input_and_terminal_views() {
     let fixture = fixture();

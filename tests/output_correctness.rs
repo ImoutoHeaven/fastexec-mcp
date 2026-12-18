@@ -226,6 +226,7 @@ fn return_when_scanning_rejects_a_short_log() {
     );
 }
 
+#[cfg(not(feature = "legacy-windows"))]
 #[test]
 fn a_short_transcript_fails_without_advancing_its_reader() {
     let mut server = Server::start();
@@ -302,34 +303,37 @@ fn encoding_warnings_survive_small_output_budget() {
         assert_encoding_warning(&server.exec(arguments));
     }
 
-    // ConPTY can normalize invalid program bytes; corrupt the retained files instead.
-    let started = server.exec(json!({"action": "start", "pty": true,
-        "command": "printf 'ADATA\\n'; seq 1 200", "maxBytes": 300, "waitMs": 10000}));
-    assert_ne!(started["isError"], true, "{}", text(&started));
-    let (handle, path) = task_location(&started);
-    let task_id = handle.split_once('.').unwrap().0;
-    let mut log = std::fs::read(&path).unwrap();
-    assert!(!log.is_empty());
-    assert!(std::str::from_utf8(&log).is_ok());
-    let payload = log
-        .windows(b"ADATA".len())
-        .rposition(|part| part == b"ADATA")
-        .expect("the PTY log contains the displayed payload");
-    log[payload] = 0xff;
-    assert!(std::str::from_utf8(&log).is_err());
-    std::fs::write(&path, log).unwrap();
-    let screen = server.exec(json!({"action": "poll", "taskId": task_id,
-        "screen": true, "waitMs": 0, "maxBytes": 100}));
-    assert_encoding_warning(&screen);
+    #[cfg(not(feature = "legacy-windows"))]
+    {
+        // ConPTY can normalize invalid program bytes; corrupt the retained files instead.
+        let started = server.exec(json!({"action": "start", "pty": true,
+            "command": "printf 'ADATA\\n'; seq 1 200", "maxBytes": 300, "waitMs": 10000}));
+        assert_ne!(started["isError"], true, "{}", text(&started));
+        let (handle, path) = task_location(&started);
+        let task_id = handle.split_once('.').unwrap().0;
+        let mut log = std::fs::read(&path).unwrap();
+        assert!(!log.is_empty());
+        assert!(std::str::from_utf8(&log).is_ok());
+        let payload = log
+            .windows(b"ADATA".len())
+            .rposition(|part| part == b"ADATA")
+            .expect("the PTY log contains the displayed payload");
+        log[payload] = 0xff;
+        assert!(std::str::from_utf8(&log).is_err());
+        std::fs::write(&path, log).unwrap();
+        let screen = server.exec(json!({"action": "poll", "taskId": task_id,
+            "screen": true, "waitMs": 0, "maxBytes": 100}));
+        assert_encoding_warning(&screen);
 
-    let path = path.with_extension("transcript.txt");
-    let mut bytes = std::fs::read(&path).unwrap();
-    assert!(bytes.starts_with(b"ADATA\n"));
-    bytes[0] = 0xff;
-    std::fs::write(&path, bytes).unwrap();
-    let result = server.exec(json!({"action": "transcript", "taskId": task_id,
-                                   "maxBytes": 100}));
-    assert_encoding_warning(&result);
+        let path = path.with_extension("transcript.txt");
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"ADATA\n"));
+        bytes[0] = 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        let result = server.exec(json!({"action": "transcript", "taskId": task_id,
+                                       "maxBytes": 100}));
+        assert_encoding_warning(&result);
+    }
 }
 
 #[test]
@@ -730,40 +734,43 @@ fn auto_encoding_end_to_end_direct_codemode_pty_and_multi_poll() {
     assert!(p4_text.contains("中文恢复正常！"), "{p4_text}");
     assert!(!p4_text.contains("Warning:"), "{p4_text}");
 
-    // 5. PTY task with default encoding creates transcript.txt and prepare_screen stays locked to UTF-8.
-    let pty_started = server.exec(json!({
-        "action": "start",
-        "pty": true,
-        "command": "printf 'PTY_OK\\n'; seq 1 200",
-        "maxBytes": 300,
-        "waitMs": 10000
-    }));
-    assert_ne!(pty_started["isError"], true, "{}", text(&pty_started));
-    let (pty_handle, pty_log) = task_location(&pty_started);
-    let pty_bare = pty_handle.split_once('.').unwrap().0;
-    assert!(
-        pty_log.with_extension("transcript.txt").exists(),
-        "default-encoding PTY task must create transcript.txt"
-    );
-    // Replace log prefix with valid GBK bytes (preserving log length) and verify screen: true
-    // stays locked to UTF-8 (never auto-decodes).
-    let mut pty_log_bytes = std::fs::read(&pty_log).unwrap();
-    let gbk_encoded = encoding_rs::GBK.encode(gbk_text).0;
-    assert!(pty_log_bytes.len() >= gbk_encoded.len());
-    pty_log_bytes[..gbk_encoded.len()].copy_from_slice(&gbk_encoded);
-    std::fs::write(&pty_log, &pty_log_bytes).unwrap();
-    let pty_screen = server.exec(json!({
-        "action": "poll",
-        "taskId": pty_bare,
-        "screen": true,
-        "waitMs": 0
-    }));
-    assert_encoding_warning(&pty_screen);
-    assert!(
-        !text(&pty_screen).contains("output auto-decoded as"),
-        "{}",
-        text(&pty_screen)
-    );
+    #[cfg(not(feature = "legacy-windows"))]
+    {
+        // 5. PTY task with default encoding creates transcript.txt and prepare_screen stays locked to UTF-8.
+        let pty_started = server.exec(json!({
+            "action": "start",
+            "pty": true,
+            "command": "printf 'PTY_OK\\n'; seq 1 200",
+            "maxBytes": 300,
+            "waitMs": 10000
+        }));
+        assert_ne!(pty_started["isError"], true, "{}", text(&pty_started));
+        let (pty_handle, pty_log) = task_location(&pty_started);
+        let pty_bare = pty_handle.split_once('.').unwrap().0;
+        assert!(
+            pty_log.with_extension("transcript.txt").exists(),
+            "default-encoding PTY task must create transcript.txt"
+        );
+        // Replace log prefix with valid GBK bytes (preserving log length) and verify screen: true
+        // stays locked to UTF-8 (never auto-decodes).
+        let mut pty_log_bytes = std::fs::read(&pty_log).unwrap();
+        let gbk_encoded = encoding_rs::GBK.encode(gbk_text).0;
+        assert!(pty_log_bytes.len() >= gbk_encoded.len());
+        pty_log_bytes[..gbk_encoded.len()].copy_from_slice(&gbk_encoded);
+        std::fs::write(&pty_log, &pty_log_bytes).unwrap();
+        let pty_screen = server.exec(json!({
+            "action": "poll",
+            "taskId": pty_bare,
+            "screen": true,
+            "waitMs": 0
+        }));
+        assert_encoding_warning(&pty_screen);
+        assert!(
+            !text(&pty_screen).contains("output auto-decoded as"),
+            "{}",
+            text(&pty_screen)
+        );
+    }
 
     // 6. Codemode exec exposes detectedEncoding and warnings[].
     let cm = server.codemode(json!({
@@ -1029,41 +1036,44 @@ fn return_when_auto_encoding_mid_stream_switch_and_screen_utf8_lock() {
     );
     let _ = server.exec(json!({"action": "kill", "taskId": handle}));
 
-    // 2. screen: true with outputContains stays locked to UTF-8 (matching prepare_screen).
-    let pty_start = server.exec(json!({
-        "action": "start",
-        "pty": true,
-        "command": "printf '%0100d\\n%0100d_READY\\n' 0 0; IFS= read -r _",
-        "returnWhen": { "outputContains": ["_READY"] },
-        "waitMs": 10000
-    }));
-    assert_ne!(pty_start["isError"], true, "{}", text(&pty_start));
-    let (pty_handle, pty_log) = task_location(&pty_start);
-    let pty_bare = pty_handle.split_once('.').unwrap().0;
-    let mut pty_log_bytes = std::fs::read(&pty_log).unwrap();
-    assert!(pty_log_bytes.len() >= gbk_encoded.len());
-    pty_log_bytes[..gbk_encoded.len()].copy_from_slice(&gbk_encoded);
-    std::fs::write(&pty_log, &pty_log_bytes).unwrap();
+    #[cfg(not(feature = "legacy-windows"))]
+    {
+        // 2. screen: true with outputContains stays locked to UTF-8 (matching prepare_screen).
+        let pty_start = server.exec(json!({
+            "action": "start",
+            "pty": true,
+            "command": "printf '%0100d\\n%0100d_READY\\n' 0 0; IFS= read -r _",
+            "returnWhen": { "outputContains": ["_READY"] },
+            "waitMs": 10000
+        }));
+        assert_ne!(pty_start["isError"], true, "{}", text(&pty_start));
+        let (pty_handle, pty_log) = task_location(&pty_start);
+        let pty_bare = pty_handle.split_once('.').unwrap().0;
+        let mut pty_log_bytes = std::fs::read(&pty_log).unwrap();
+        assert!(pty_log_bytes.len() >= gbk_encoded.len());
+        pty_log_bytes[..gbk_encoded.len()].copy_from_slice(&gbk_encoded);
+        std::fs::write(&pty_log, &pty_log_bytes).unwrap();
 
-    let pty_screen = server.exec(json!({
-        "action": "poll",
-        "taskId": pty_bare,
-        "screen": true,
-        "returnWhen": { "outputContains": ["\u{FFFD}"] },
-        "waitMs": 2000
-    }));
-    assert_ne!(pty_screen["isError"], true, "{}", text(&pty_screen));
-    let pty_screen_text = text(&pty_screen);
-    assert!(
-        status_line(&pty_screen_text).contains("wait: output matched \"\u{FFFD}\""),
-        "screen: true must stay locked to UTF-8 during returnWhen: {pty_screen_text}"
-    );
-    assert_encoding_warning(&pty_screen);
-    assert!(
-        !pty_screen_text.contains("output auto-decoded as"),
-        "{pty_screen_text}"
-    );
-    let _ = server.exec(json!({"action": "kill", "taskId": pty_handle}));
+        let pty_screen = server.exec(json!({
+            "action": "poll",
+            "taskId": pty_bare,
+            "screen": true,
+            "returnWhen": { "outputContains": ["\u{FFFD}"] },
+            "waitMs": 2000
+        }));
+        assert_ne!(pty_screen["isError"], true, "{}", text(&pty_screen));
+        let pty_screen_text = text(&pty_screen);
+        assert!(
+            status_line(&pty_screen_text).contains("wait: output matched \"\u{FFFD}\""),
+            "screen: true must stay locked to UTF-8 during returnWhen: {pty_screen_text}"
+        );
+        assert_encoding_warning(&pty_screen);
+        assert!(
+            !pty_screen_text.contains("output auto-decoded as"),
+            "{pty_screen_text}"
+        );
+        let _ = server.exec(json!({"action": "kill", "taskId": pty_handle}));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

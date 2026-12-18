@@ -12,6 +12,34 @@ macOS release binaries are unsigned. After verifying `SHA256SUMS`, clear the qua
 xattr -d com.apple.quarantine fastexec
 ```
 
+## Tier 3 legacy platforms
+
+Opt-in Cargo features `legacy-linux` and `legacy-windows` support older operating systems from source without changing default builds or shipping release archives.
+
+For Linux kernel 3.10+ (such as CentOS 7 with glibc 2.17), build a static musl binary:
+
+```bash
+cargo build --release --locked --features legacy-linux --target x86_64-unknown-linux-musl
+```
+
+When `pidfd` syscalls or `TIOCGPTPEER` return `ENOSYS` or `ENOTTY`, `legacy-linux` falls back to `/proc/<pid>/stat` + `kill(2)` (with a narrow PID-reuse window within one clock tick) and `ptsname_r`, and probes `locale -a` instead of assuming `C.UTF-8`.
+
+For Windows 7 SP1, 8, and 8.1 x64, install [Git for Windows 2.46.x](https://github.com/git-for-windows/git/releases) (the last series supporting Windows 7) and link against `YY_Thunks_for_Win7.obj` from [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks/releases):
+
+```powershell
+$env:FASTEXEC_YY_THUNKS_OBJ = "C:\path\to\objs\x64\YY_Thunks_for_Win7.obj"
+cargo build --release --locked --features legacy-windows
+```
+
+`legacy-windows` disables `pty: true` (returning `Unsupported`, because ConPTY requires Windows 10 1809+) and falls back to breakaway or ToolHelp32 PID cleanup if a Windows 7 parent Job forbids nested Jobs.
+
+To smoke-test a Windows 7 VMware guest from a host with `vmrun`:
+
+```bash
+WIN7_VMX=/path/to/win7.vmx WIN7_SNAPSHOT=clean WIN7_GUEST_USER=user WIN7_GUEST_PASS=pass \
+  python3 scripts/ci/run-win7-vm-smoke.py target/release/fastexec.exe
+```
+
 ## Running HTTP under a service manager
 
 A systemd user unit shares `XDG_RUNTIME_DIR` with the user's shells, so `fastexec daemon status` and `fastexec daemon stop` reach the managed daemon:

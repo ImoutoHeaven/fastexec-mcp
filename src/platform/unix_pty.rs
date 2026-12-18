@@ -52,11 +52,23 @@ pub(crate) fn open_observed(
                 libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
             )
         };
-        if slave == -1 {
-            return Err(io::Error::last_os_error());
+        if slave != -1 {
+            // SAFETY: the successful ioctl returned this descriptor, owned only here.
+            unsafe { File::from_raw_fd(slave) }
+        } else {
+            let error = io::Error::last_os_error();
+            #[cfg(feature = "legacy-linux")]
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTTY | libc::EINVAL | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) {
+                open_slave_by_name(master.as_raw_fd())?
+            } else {
+                return Err(error);
+            }
+            #[cfg(not(feature = "legacy-linux"))]
+            return Err(error);
         }
-        // SAFETY: the successful ioctl returned this descriptor, owned only here.
-        unsafe { File::from_raw_fd(slave) }
     };
     #[cfg(target_os = "android")]
     let slave = {
@@ -99,7 +111,7 @@ pub(crate) fn open_observed(
     Ok((master, slave))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), feature = "legacy-linux"))]
 fn open_slave_by_name(master: RawFd) -> io::Result<File> {
     use std::ffi::{CStr, OsStr};
     use std::fs::OpenOptions;
@@ -208,5 +220,22 @@ mod tests {
                 assert_eq!(error.raw_os_error(), Some(code));
             }
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+    #[test]
+    fn open_slave_by_name_opens_a_valid_tty_on_linux() {
+        // SAFETY: posix_openpt has no pointer arguments and returns a new descriptor.
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        assert_ne!(master, -1);
+        // SAFETY: the successful call returned this descriptor, owned only here.
+        let master = unsafe { File::from_raw_fd(master) };
+        // SAFETY: master is a live PTY master owned by this test.
+        assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+        // SAFETY: master is a live PTY master owned by this test.
+        assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+        let slave = open_slave_by_name(master.as_raw_fd()).unwrap();
+        // SAFETY: slave is a live file descriptor owned by this test.
+        assert_eq!(unsafe { libc::isatty(slave.as_raw_fd()) }, 1);
     }
 }

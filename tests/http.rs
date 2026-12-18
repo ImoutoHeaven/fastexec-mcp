@@ -1064,7 +1064,11 @@ fn sessionless_exit_reporting_is_local_to_each_reader() {
 fn invalid_http_requests_create_no_reader_and_change_no_task_state() {
     let fixture = Fixture::new("invalid-reader");
     let mut client = Client::new(fixture.addr, fixture.tokens[0].clone());
-    for pty in [false, true] {
+    #[cfg(not(feature = "legacy-windows"))]
+    let modes = [false, true];
+    #[cfg(feature = "legacy-windows")]
+    let modes = [false];
+    for pty in modes {
         let mut arguments = json!({
             "action": "start", "pty": pty, "loginShell": false,
             "command": "printf 'READY\\n'; while IFS= read -r line; do printf 'GOT_%s\\n' \"$line\"; done",

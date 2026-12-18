@@ -378,7 +378,7 @@ pub(super) fn run_vm(
     let worker_path = resolve_worker_path()?;
 
     runtime.block_on(async move {
-        let mut child = {
+        let spawn_worker = |breakaway: bool| -> Result<tokio::process::Child, String> {
             let mut cmd = Command::new(&worker_path);
             cmd.arg(WORKER_FLAG)
                 .stdin(Stdio::piped())
@@ -391,21 +391,85 @@ pub(super) fn run_vm(
             #[cfg(windows)]
             {
                 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-                cmd.creation_flags(CREATE_NO_WINDOW);
+                let mut flags = CREATE_NO_WINDOW;
+                #[cfg(feature = "legacy-windows")]
+                if breakaway {
+                    flags |= windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+                }
+                #[cfg(not(feature = "legacy-windows"))]
+                let _ = breakaway;
+                cmd.creation_flags(flags);
             }
+            #[cfg(not(windows))]
+            let _ = breakaway;
             #[cfg(target_os = "macos")]
             let _spawn_guard = crate::platform::macos_spawn_guard();
             cmd.spawn()
-                .map_err(|error| format!("Cannot spawn Python worker: {error}"))?
+                .map_err(|error| format!("Cannot spawn Python worker: {error}"))
         };
+        let mut child = spawn_worker(false)?;
         #[cfg(windows)]
-        let _job = match child.raw_handle().ok_or_else(|| io::Error::other("worker exited before Job assignment"))
-            .and_then(crate::platform::process::Tree::adopt)
-        {
-            Ok(job) => job,
-            Err(error) => {
-                kill_and_reap(&mut child).await;
-                return Err(format!("Cannot supervise Python worker: {error}"));
+        let _job = {
+            let adopted = child
+                .raw_handle()
+                .ok_or_else(|| io::Error::other("worker exited before Job assignment"))
+                .and_then(crate::platform::process::Tree::adopt);
+            match adopted {
+                Ok(job) => job,
+                #[cfg(feature = "legacy-windows")]
+                Err(error)
+                    if error.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
+                        && crate::platform::runtime::in_job().unwrap_or(false) =>
+                {
+                    let fallback = |child: &tokio::process::Child| {
+                        child
+                            .raw_handle()
+                            .ok_or_else(|| {
+                                io::Error::other("worker exited before Job assignment")
+                            })
+                            .and_then(crate::platform::process::Tree::adopt_pid_fallback)
+                    };
+                    if let Ok(mut breakaway_child) = spawn_worker(true) {
+                        let breakaway_adopted = breakaway_child
+                            .raw_handle()
+                            .ok_or_else(|| {
+                                io::Error::other("worker exited before Job assignment")
+                            })
+                            .and_then(crate::platform::process::Tree::adopt);
+                        match breakaway_adopted {
+                            Ok(job) => {
+                                kill_and_reap(&mut child).await;
+                                child = breakaway_child;
+                                job
+                            }
+                            Err(_) => {
+                                kill_and_reap(&mut breakaway_child).await;
+                                match fallback(&child) {
+                                    Ok(job) => job,
+                                    Err(err) => {
+                                        kill_and_reap(&mut child).await;
+                                        return Err(format!(
+                                            "Cannot supervise Python worker: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match fallback(&child) {
+                            Ok(job) => job,
+                            Err(err) => {
+                                kill_and_reap(&mut child).await;
+                                return Err(format!("Cannot supervise Python worker: {err}"));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    kill_and_reap(&mut child).await;
+                    return Err(format!("Cannot supervise Python worker: {error}"));
+                }
             }
         };
 

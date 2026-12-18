@@ -472,7 +472,7 @@ mod windows_tests {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 mod pty_tests {
     use super::super::types::{Launch, PTY_COLS, PTY_ROWS};
     use super::super::windows::create_in_job;
@@ -523,5 +523,83 @@ mod pty_tests {
         // SAFETY: undoes the count above, leaving the root suspended as it was.
         unsafe { ResumeThread(suspended.thread.as_raw_handle()) };
         let _ = suspended.tree.kill();
+    }
+}
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+mod legacy_windows_tests {
+    use super::super::types::{Launch, PTY_COLS, PTY_ROWS, Tree, lock};
+    use super::super::windows::spawn;
+    use crate::env::LaunchContext;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn pty_spawn_returns_unsupported() {
+        let context = LaunchContext::current().expect("this process's context");
+        let bash = crate::platform::bash::resolve(&context).expect("bash for this context");
+        let cwd = std::env::current_dir().expect("a working directory");
+        let launch = Launch {
+            bash: &bash,
+            command: "echo hi",
+            script: None,
+            cwd: &cwd,
+            base_env: &context.env,
+            used_snapshot: false,
+            login: false,
+            pty: true,
+            pipe_stdin: false,
+            cols: PTY_COLS,
+            rows: PTY_ROWS,
+            exit_status: None,
+        };
+        let err = match spawn(&launch) {
+            Ok(_) => panic!("PTY spawn must fail under legacy-windows"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn pid_fallback_adopts_lists_members_kills_and_drops() {
+        let context = LaunchContext::current().expect("this process's context");
+        let bash = crate::platform::bash::resolve(&context).expect("bash for this context");
+        let mut child = Command::new(&bash)
+            .args(["--noprofile", "--norc", "-c", "sleep 30 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bash");
+
+        let tree = Tree::adopt_pid_fallback(child.as_raw_handle()).expect("adopt_pid_fallback");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_member = false;
+        while std::time::Instant::now() < deadline {
+            if tree.members().is_some_and(|m| !m.is_empty()) {
+                saw_member = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(saw_member, "PidFallback::members should report descendant");
+
+        tree.kill().expect("PidFallback::kill");
+        let _ = child.wait();
+        *lock(&tree.root) = None;
+        assert_eq!(tree.members(), Some(Vec::new()));
+
+        let mut drop_child = Command::new(&bash)
+            .args(["--noprofile", "--norc", "-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bash for drop test");
+        let drop_tree =
+            Tree::adopt_pid_fallback(drop_child.as_raw_handle()).expect("adopt_pid_fallback");
+        drop(drop_tree);
+        let status = drop_child.wait().expect("wait after drop");
+        assert!(!status.success(), "Drop should terminate PidFallback root");
     }
 }

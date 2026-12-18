@@ -8,6 +8,7 @@ all of them even after one fails, so one log names every failure. Ignored tests 
 the reason their attribute states, and `--note` states what a platform does not compile at all.
 
     scripts/ci/run-tests.py [--timeout SECONDS] [--only STEM] [--sudo] [--env KEY=VALUE]
+                            [--features FEATURES] [--target TARGET]
                             [--assert-outside-job] [--note TEXT] [-- TEST ARGS...]
 """
 
@@ -33,9 +34,13 @@ def say(line, handle):
     handle.flush()
 
 
-def test_executables(handle):
+def test_executables(handle, features=None, target=None):
     """Every executable of a `profile.test` artifact the suite built."""
     command = ["cargo", "test", "--locked", "--no-run", "--message-format=json"]
+    if features:
+        command += ["--features", features]
+    if target:
+        command += ["--target", target]
     say(f"$ {' '.join(command)}", handle)
     build = subprocess.run(command, stdout=subprocess.PIPE, text=True, errors="replace")
     if build.returncode != 0:
@@ -172,6 +177,8 @@ def main():
     parser.add_argument("--only", action="append", default=[], help="run only this name stem")
     parser.add_argument("--sudo", action="store_true", help="run each executable as root")
     parser.add_argument("--env", action="append", default=[], help="KEY=VALUE per executable")
+    parser.add_argument("--features", help="Cargo features for cargo test --no-run")
+    parser.add_argument("--target", help="Cargo target triple for cargo test --no-run")
     parser.add_argument("--assert-outside-job", action="store_true",
                         help="fail when this process is inside a Job")
     parser.add_argument("--note", action="append", default=[],
@@ -187,7 +194,7 @@ def main():
             say(f"not run here: {note}", handle)
         if options.assert_outside_job:
             outside_job(handle)
-        every = test_executables(handle)
+        every = test_executables(handle, features=options.features, target=options.target)
         chosen = [path for path in every
                   if not options.only or any(stem_of(path).startswith(stem)
                                              for stem in options.only)]

@@ -2,7 +2,7 @@
 
 pub(crate) mod bash;
 pub(crate) mod conpty;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 pub(crate) mod conpty_native;
 pub(crate) mod dirfd;
 #[cfg(target_os = "freebsd")]

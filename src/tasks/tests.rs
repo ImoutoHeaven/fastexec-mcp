@@ -785,7 +785,11 @@ mod tests {
         };
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         // A pipe task and a PTY task see the same environment and the same default directory.
-        for pty in [false, true] {
+        #[cfg(not(feature = "legacy-windows"))]
+        let modes = [false, true];
+        #[cfg(feature = "legacy-windows")]
+        let modes = [false];
+        for pty in modes {
             let result = runtime
                 .block_on(crate::render::exec_agent_json(
                     &service,
@@ -826,6 +830,7 @@ mod tests {
     /// ended, was retired, and every owner dropped. A stored answer sender kept the writer
     /// thread's receiver connected, and the writer thread held the task: the weak reference
     /// never expired.
+    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_finished_pty_task_is_released() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -872,6 +877,7 @@ mod tests {
 
     /// A resize racing a kill: the two run concurrently, every resize either applies or is
     /// refused with the reason the terminal gives, and a resize after the end always refuses.
+    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_resize_racing_a_kill_applies_or_refuses_and_never_breaks_the_task() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -959,6 +965,7 @@ mod tests {
     /// only the resize can wake it: the wake carries the reflowed screen, where a shrunk terminal
     /// no longer shows the rows that scrolled out. Dropping the resize's own wake leaves the wait
     /// asleep and this fails on the deadline.
+    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_resize_wakes_a_wait_with_the_reflowed_screen() {
         let _one_at_a_time = lock(&ONE_TASKS);

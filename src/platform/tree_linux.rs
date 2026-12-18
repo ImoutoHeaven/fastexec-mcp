@@ -85,7 +85,12 @@ fn check_android_pidfd_api(sdk: &str) -> io::Result<()> {
 pub fn acquire() -> io::Result<()> {
     #[cfg(target_os = "android")]
     require_android_pidfd_api()?;
-    Pinned::open(std::process::id() as i32)?.signal(0)?;
+    match Pinned::open(std::process::id() as i32).and_then(|pinned| pinned.signal(0)) {
+        Ok(()) => {}
+        #[cfg(feature = "legacy-linux")]
+        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {}
+        Err(error) => return Err(error),
+    }
     // SAFETY: this process has not spawned children yet, and the flag is inherited by none of them.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
         return Err(io::Error::last_os_error());
@@ -262,6 +267,8 @@ pub fn kill(host: i32) -> io::Result<()> {
         Ok(reaper) => Some(reaper),
         // The host exits only after waitpid confirms ECHILD; ESRCH means it already exited.
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => None,
+        #[cfg(feature = "legacy-linux")]
+        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => return kill_legacy(host),
         Err(error) => return Err(error),
     };
     for _ in 0..200 {
@@ -308,6 +315,70 @@ pub fn kill(host: i32) -> io::Result<()> {
                 && error.raw_os_error() != Some(libc::ESRCH)
             {
                 denied = Some(error);
+            }
+        }
+        if let Some(error) = denied {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "descendants remain after SIGKILL; the task host stays alive",
+    ))
+}
+
+#[cfg(feature = "legacy-linux")]
+fn kill_legacy(host: i32) -> io::Result<()> {
+    let host_start = entry(host)?.filter(|e| !e.zombie).map(|e| e.start);
+    for _ in 0..200 {
+        let (host_present, entries) =
+            snapshot_reserved(host, false, &mut MemberBudget::unlimited())?;
+        let reaper_exited = if host == std::process::id() as i32 {
+            if entries.is_empty() {
+                return Ok(());
+            }
+            false
+        } else {
+            match host_start {
+                None => true,
+                Some(start) => match entry(host)? {
+                    Some(e) => e.start != start || e.zombie,
+                    None => true,
+                },
+            }
+        };
+        if !host_present && !reaper_exited {
+            return Err(io::Error::other("the task host is absent from /proc"));
+        }
+        if entries.is_empty() {
+            if reaper_exited {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        let mut current = Vec::with_capacity(entries.len());
+        for old in entries {
+            if let Some(entry) = entry(old.pid)?
+                && entry.start == old.start
+                && !entry.zombie
+            {
+                current.push(entry);
+            }
+        }
+        let inside = owned(host, current.iter());
+        // shortcut: legacy-linux kill(2) without pidfd has a narrow TOCTOU window if a PID is reused within the same kernel clock tick; upgrade to kernel 5.3+ for pidfd pinning.
+        let mut denied = None;
+        for entry in current {
+            if inside.contains(&entry.pid)
+                // SAFETY: entry.pid is a live descendant verified by start time; SIGKILL terminates it.
+                && unsafe { libc::kill(entry.pid, libc::SIGKILL) } < 0
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    denied = Some(error);
+                }
             }
         }
         if let Some(error) = denied {
@@ -393,7 +464,15 @@ mod tests {
             .args(["-c", "exit 0"])
             .spawn()
             .unwrap();
-        let pinned = Pinned::open(first.id() as i32).unwrap();
+        let pinned = match Pinned::open(first.id() as i32) {
+            Ok(pinned) => pinned,
+            #[cfg(feature = "legacy-linux")]
+            Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
+                let _ = first.wait();
+                return;
+            }
+            Err(error) => panic!("unexpected pidfd_open failure: {error}"),
+        };
         first.wait().unwrap();
         let mut second = std::process::Command::new(crate::platform::TEST_SH)
             .args(["-c", "exec sleep 30"])
@@ -407,5 +486,42 @@ mod tests {
         assert!(second.try_wait().unwrap().is_none());
         second.kill().unwrap();
         second.wait().unwrap();
+    }
+
+    #[cfg(feature = "legacy-linux")]
+    #[test]
+    fn kill_legacy_cleans_up_live_children_and_exited_or_zombie_hosts() {
+        let mut live_host = std::process::Command::new(crate::platform::TEST_SH)
+            .args(["-c", "sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let host_pid = live_host.id() as i32;
+        for _ in 0..50 {
+            if !snapshot_reserved(host_pid, false, &mut MemberBudget::unlimited())
+                .unwrap()
+                .1
+                .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        kill_legacy(host_pid).unwrap();
+        live_host.wait().unwrap();
+
+        let mut zombie_host = std::process::Command::new(crate::platform::TEST_SH)
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let zombie_pid = zombie_host.id() as i32;
+        for _ in 0..50 {
+            if matches!(entry(zombie_pid).unwrap(), Some(e) if e.zombie) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        kill_legacy(zombie_pid).unwrap();
+        zombie_host.wait().unwrap();
+        kill_legacy(zombie_pid).unwrap();
     }
 }

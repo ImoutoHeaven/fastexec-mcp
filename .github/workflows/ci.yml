@@ -384,3 +384,185 @@ jobs:
           arch: x86_64
           disable-linux-hw-accel: false
           script: bash scripts/ci/android-runtime.sh target/x86_64-linux-android/debug/fastexec "$FASTEXEC_ANDROID_TEST_BIN"
+
+  legacy-linux:
+    name: test (legacy-linux-3.10-musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: cargo clippy -D warnings (legacy-linux)
+        run: cargo clippy --locked --all-targets --features legacy-linux -- -D warnings
+
+      - name: build legacy-linux musl binary and tests
+        run: |
+          set -euo pipefail
+          cargo build --locked --features legacy-linux --target x86_64-unknown-linux-musl
+          cargo test --locked --no-run --features legacy-linux --target x86_64-unknown-linux-musl --message-format=json > ci-legacy-linux-artifacts.json
+
+      - name: run tests and smoke under seccomp-linux-3.10
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          docker run --rm --init \
+            --security-opt seccomp="$GITHUB_WORKSPACE/scripts/ci/seccomp-linux-3.10.json" \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -e HOST_WORKSPACE="$GITHUB_WORKSPACE" \
+            -e FASTEXEC_SMOKE_VERSION="$version" \
+            alpine:3.23 sh -ec '
+              apk add --no-cache bash python3 perl
+              python3 - << "PY"
+          import json, os, subprocess
+
+          host_ws = os.environ["HOST_WORKSPACE"]
+          exes = []
+          with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as f:
+              for line in f:
+                  try:
+                      msg = json.loads(line)
+                  except json.JSONDecodeError:
+                      continue
+                  if msg.get("reason") == "compiler-artifact" and (msg.get("profile") or {}).get("test") and msg.get("executable"):
+                      p = msg["executable"].replace(host_ws, "/workspace", 1)
+                      if p not in exes:
+                          exes.append(p)
+
+          assert exes, "no test executables found"
+          unit = [p for p in exes if "/fastexec-" in p]
+          assert unit, f"missing fastexec unit test binary in {exes}"
+          for exe in unit:
+              for filt in ("tree_linux", "unix_pty", "select_locale"):
+                  subprocess.run([exe, filt], check=True)
+          for exe in exes:
+              if "/fastexec-" not in exe:
+                  subprocess.run([exe], check=True)
+          PY
+              python3 scripts/ci/smoke-release.py target/x86_64-unknown-linux-musl/debug/fastexec "$FASTEXEC_SMOKE_VERSION"
+            '
+
+  legacy-windows:
+    name: test (legacy-windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: download and verify YY-Thunks v1.2.3
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\YY-Thunks-Objs.zip"
+          $dest = "$env:RUNNER_TEMP\yy-thunks"
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-Objs.zip" -OutFile $zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "4dc68ec8784e0afed7284e4393aec672873608161c3a5ae52faf618875d95b81") {
+            throw "YY-Thunks SHA-256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $obj = Join-Path $dest "objs\x64\YY_Thunks_for_Win7.obj"
+          $cfg = Join-Path $dest "Config\x64\6.1.7600.txt"
+          if (-not (Test-Path $obj)) { throw "missing $obj" }
+          if (-not (Test-Path $cfg)) { throw "missing $cfg" }
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_OBJ_PATH=$obj"
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_WIN7_CFG=$cfg"
+
+      - name: cargo clippy -D warnings (legacy-windows)
+        run: cargo clippy --locked --all-targets --features legacy-windows -- -D warnings
+
+      - name: build release and verify Win7 IAT
+        shell: pwsh
+        run: |
+          $env:FASTEXEC_YY_THUNKS_OBJ = $env:YY_THUNKS_OBJ_PATH
+          cargo build --release --locked --features legacy-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/check-win7-imports.py target/release/fastexec.exe "$env:YY_THUNKS_WIN7_CFG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: test (legacy-windows)
+        timeout-minutes: 50
+        shell: pwsh
+        run: |
+          $log = "$env:RUNNER_TEMP\windows-legacy-test.log"
+          $done = "$env:RUNNER_TEMP\windows-legacy-test.exit"
+          $cmd = "$env:RUNNER_TEMP\windows-legacy-test.cmd"
+          $seenLines = @{}
+          function Show-TestLogs {
+            $paths = @($log) + @(Get-ChildItem "$env:GITHUB_WORKSPACE\ci-*.log" -ErrorAction SilentlyContinue | ForEach-Object FullName)
+            foreach ($path in $paths) {
+              if (-not (Test-Path $path)) { continue }
+              $lines = @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)
+              $seen = [int]$seenLines[$path]
+              if ($lines.Count -lt $seen) { $seen = 0 }
+              if ($lines.Count -gt $seen) {
+                Write-Host "--- $path ---"
+                $lines | Select-Object -Skip $seen
+                $seenLines[$path] = $lines.Count
+              }
+            }
+          }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          @"
+          @echo off
+          set CI=true
+          set RUSTUP_HOME=$rustupHome
+          set CARGO_HOME=$cargoHome
+          set FASTEXEC_YY_THUNKS_OBJ=$env:YY_THUNKS_OBJ_PATH
+          set PATH=$cargoHome\bin;$env:PATH
+          cd /d $env:GITHUB_WORKSPACE
+          "$((Get-Command python).Source)" scripts\ci\run-tests.py --timeout 1200 --features legacy-windows --assert-outside-job > "$log" 2>&1
+          echo %ERRORLEVEL% > "$done"
+          "@ | Set-Content -Encoding ASCII $cmd
+          schtasks /create /tn fastexec-ci-legacy /tr "$cmd" /sc once /st 00:00 /ru SYSTEM /f | Out-Null
+          try {
+            schtasks /run /tn fastexec-ci-legacy | Out-Null
+            for ($waited = 0; -not (Test-Path "$env:GITHUB_WORKSPACE\ci-test.log") -and $waited -lt 120; $waited += 5) {
+              Show-TestLogs
+              Start-Sleep 5
+            }
+            if (-not (Test-Path "$env:GITHUB_WORKSPACE\ci-test.log")) {
+              schtasks /query /tn fastexec-ci-legacy /v /fo list
+              throw 'the scheduled test run did not start'
+            }
+            for ($waited = 0; -not (Test-Path $done) -and $waited -lt 2400; $waited += 5) {
+              Show-TestLogs
+              Start-Sleep 5
+            }
+            Show-TestLogs
+            if (-not (Test-Path $done)) { throw 'the scheduled test run did not finish' }
+            exit [int](Get-Content $done)
+          } finally {
+            Show-TestLogs
+            foreach ($arguments in @('/end /tn fastexec-ci-legacy', '/delete /tn fastexec-ci-legacy /f')) {
+              $cleanup = Start-Process schtasks -ArgumentList $arguments -PassThru -NoNewWindow
+              if (-not $cleanup.WaitForExit(15000)) {
+                $cleanup.Kill()
+                Write-Warning "scheduled-task cleanup exceeded 15s: $arguments"
+              }
+            }
+          }
+
+      - name: test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-legacy-windows
+          path: |
+            ci-test.log
+            ci-*.log
+            ${{ runner.temp }}/windows-legacy-test.log
+            ${{ runner.temp }}/windows-legacy-test.exit
+          if-no-files-found: ignore

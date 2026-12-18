@@ -143,7 +143,11 @@ fn a_server_restores_waitable_child_statuses_before_starting_tasks() {
                 Ok(())
             });
         });
-        for pty in [false, true] {
+        #[cfg(not(feature = "legacy-windows"))]
+        let modes = [false, true];
+        #[cfg(feature = "legacy-windows")]
+        let modes = [false];
+        for pty in modes {
             let text = server.ok(json!({
                 "action": "start", "command": "printf child-status; exit 17",
                 "pty": pty, "waitMs": 10000
@@ -172,7 +176,11 @@ fn short_command_returns_its_final_result_in_one_call() {
     );
     let text = server.ok(json!({"action": "start", "command": "true"}));
     assert!(text.starts_with("(no new output)"), "{text}");
-    for pty in [false, true] {
+    #[cfg(not(feature = "legacy-windows"))]
+    let modes = [false, true];
+    #[cfg(feature = "legacy-windows")]
+    let modes = [false];
+    for pty in modes {
         let text = server.ok(json!({"action": "start", "command": "kill -INT $$", "pty": pty}));
         assert!(
             text.contains("[exited 130]"),
@@ -478,6 +486,7 @@ fn a_hundred_byte_result_keeps_the_whole_task_handle() {
     server.ok(json!({"action": "kill", "taskId": id}));
 }
 
+#[cfg(not(feature = "legacy-windows"))]
 #[test]
 fn tiny_stream_and_transcript_windows_keep_requested_ends_and_truthful_omissions() {
     let mut server = Server::start();
@@ -761,16 +770,21 @@ fn return_when_ends_a_wait_on_unseen_output_text_or_quiet() {
 fn kill_and_root_exit_end_the_whole_process_tree() {
     // Scratch guards are declared before the server so they outlive it, also when unwinding:
     // the server stops its writers before the files are removed.
-    let files = [false, true].map(|pty| {
-        (
-            scratch(&format!("killed-{pty}")),
-            scratch(&format!("leaked-{pty}")),
-        )
-    });
+    #[cfg(not(feature = "legacy-windows"))]
+    let modes = [false, true];
+    #[cfg(feature = "legacy-windows")]
+    let modes = [false];
+    let files: Vec<_> = modes
+        .iter()
+        .map(|pty| {
+            (
+                scratch(&format!("killed-{pty}")),
+                scratch(&format!("leaked-{pty}")),
+            )
+        })
+        .collect();
     let mut server = Server::start();
-    for (pty, ((killed, killed_bash), (leaked, leaked_bash))) in
-        [false, true].into_iter().zip(&files)
-    {
+    for (&pty, ((killed, killed_bash), (leaked, leaked_bash))) in modes.iter().zip(&files) {
         // Job control moves the heartbeat into its own process group.
         let command = format!("set -m; {} bash -c 'sleep 300'", heartbeat(killed_bash));
         let started =
@@ -818,7 +832,7 @@ fn kept_pipe_stdin_stays_open_after_root_exit() {
     kept_stdin_stays_open_after_root_exit(false);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 #[test]
 fn a_finished_script_ends_a_root_that_does_not_exit() {
     // The script's status is read as the script ends, so a complete record and an empty file
@@ -830,7 +844,7 @@ fn a_finished_script_ends_a_root_that_does_not_exit() {
 /// Starts a task whose script records its status, leaves a heartbeat in an independent
 /// subshell and then blocks, so only the grace after the script's end can end it, and only the
 /// tree kill can end the heartbeat.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 fn finished_script_case(write_status: &str, expected: i32) {
     let beats = std::env::temp_dir().join(format!(
         "fastexec-heartbeat-{}-{expected}",
@@ -870,13 +884,13 @@ fn finished_script_case(write_status: &str, expected: i32) {
     assert_eq!(after, written, "the forced end ended the heartbeat too");
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 #[test]
 fn a_child_process_does_not_record_the_roots_status() {
     root_only_case("bash \"$0\" child");
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 #[test]
 fn a_child_subshell_does_not_record_the_roots_status() {
     root_only_case("( trap - EXIT; . \"$0\" child )");
@@ -884,7 +898,7 @@ fn a_child_subshell_does_not_record_the_roots_status() {
 
 /// Runs a command over the script threshold from its file, with a child that runs that file
 /// again, and requires the root to finish its own work with its own status.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 fn root_only_case(invoker: &str) {
     let mut server = Server::start();
     let padding = "echo padding-line\n".repeat(700);
@@ -903,7 +917,7 @@ fn root_only_case(invoker: &str) {
     );
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 #[test]
 fn a_startup_exit_trap_keeps_its_own_cleanup() {
     // A profile-like startup file sets its own EXIT cleanup before the command runs; the status
@@ -936,6 +950,7 @@ fn a_startup_exit_trap_keeps_its_own_cleanup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(feature = "legacy-windows"))]
 #[test]
 fn kept_pty_stdin_stays_open_after_root_exit() {
     kept_stdin_stays_open_after_root_exit(true);
@@ -979,16 +994,21 @@ fn kept_stdin_stays_open_after_root_exit(pty: bool) {
 
 #[test]
 fn keep_tree_keeps_what_bash_leaves_until_kill_or_deadline() {
-    let files = [false, true].map(|pty| {
-        (
-            scratch(&format!("kept-{pty}")),
-            scratch(&format!("expiring-{pty}")),
-        )
-    });
+    #[cfg(not(feature = "legacy-windows"))]
+    let modes = [false, true];
+    #[cfg(feature = "legacy-windows")]
+    let modes = [false];
+    let files: Vec<_> = modes
+        .iter()
+        .map(|pty| {
+            (
+                scratch(&format!("kept-{pty}")),
+                scratch(&format!("expiring-{pty}")),
+            )
+        })
+        .collect();
     let mut server = Server::start();
-    for (pty, ((kept, kept_bash), (expiring, expiring_bash))) in
-        [false, true].into_iter().zip(&files)
-    {
+    for (&pty, ((kept, kept_bash), (expiring, expiring_bash))) in modes.iter().zip(&files) {
         let command = format!("{} echo started", heartbeat(kept_bash));
         let text = server.ok(json!({"action": "start", "command": command, "pty": pty, "keepTree": true, "waitMs": 60000}));
         assert!(text.contains("[exited 0]"), "pty={pty}: {text}");
@@ -1054,7 +1074,7 @@ fn keep_tree_keeps_what_bash_leaves_until_kill_or_deadline() {
 
 /// The total log limit evicts finished logs only: a task that keeps processes keeps its log and
 /// transcript until they end. The debug build takes a 1 MiB limit for the test.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "legacy-windows")))]
 #[test]
 fn log_eviction_spares_tasks_that_keep_processes() {
     let mut server = Server::start_with(|command| {
@@ -1820,23 +1840,26 @@ fn output_window_respects_max_bytes_and_points_at_the_log() {
     assert_eq!(body_of(&text).len(), 70000);
     assert!(!text.contains("line cut at "), "{text}");
 
-    // Small body budgets still preserve status and background footer outside maxBytes.
-    let pty = server.ok(json!({"action": "start", "command": "true", "pty": true}));
-    let id = task_id_of(&pty).to_owned();
-    server.ok(json!({"action": "transcript", "taskId": &id}));
-    server.ok(json!({"action": "start", "command": "sleep 30", "waitMs": 0}));
-    for max in [100, 128, 144, 160] {
-        for call in [
-            json!({"action": "transcript", "taskId": &id, "maxBytes": max}),
-            json!({"action": "poll", "taskId": &id, "waitMs": 0, "maxBytes": max}),
-            json!({"action": "poll", "taskId": &id, "waitMs": 0, "screen": true, "maxBytes": max}),
-        ] {
-            let text = server.ok(call);
-            assert!(
-                body_of(&text).len() <= max,
-                "{} bytes: {text}",
-                body_of(&text).len()
-            );
+    #[cfg(not(feature = "legacy-windows"))]
+    {
+        // Small body budgets still preserve status and background footer outside maxBytes.
+        let pty = server.ok(json!({"action": "start", "command": "true", "pty": true}));
+        let id = task_id_of(&pty).to_owned();
+        server.ok(json!({"action": "transcript", "taskId": &id}));
+        server.ok(json!({"action": "start", "command": "sleep 30", "waitMs": 0}));
+        for max in [100, 128, 144, 160] {
+            for call in [
+                json!({"action": "transcript", "taskId": &id, "maxBytes": max}),
+                json!({"action": "poll", "taskId": &id, "waitMs": 0, "maxBytes": max}),
+                json!({"action": "poll", "taskId": &id, "waitMs": 0, "screen": true, "maxBytes": max}),
+            ] {
+                let text = server.ok(call);
+                assert!(
+                    body_of(&text).len() <= max,
+                    "{} bytes: {text}",
+                    body_of(&text).len()
+                );
+            }
         }
     }
 }
@@ -1940,7 +1963,11 @@ fn pty_and_pipe_tasks_inherit_the_server_path() {
             .env("MSYS2_PATH_TYPE", "inherit")
             .env_remove("ORIGINAL_PATH");
     });
-    for pty in [false, true] {
+    #[cfg(not(feature = "legacy-windows"))]
+    let modes = [false, true];
+    #[cfg(feature = "legacy-windows")]
+    let modes = [false];
+    for pty in modes {
         let text = server.ok(json!({
             "action": "start",
             "command": "printf '%s:' \"$FASTEXEC_HOST_ENV_CHECK\"; fastexec_env_probe",
@@ -2351,7 +2378,11 @@ fn reader_handles_keep_independent_cursors_with_bare_id_attaches() {
 fn fresh_reader_notice_survives_kill_and_fits_every_result_mode() {
     let mut server = Server::start();
     server.ok(json!({"action": "start", "command": "sleep 60", "loginShell": false, "waitMs": 0}));
-    for mode in ["stream", "screen", "transcript"] {
+    #[cfg(not(feature = "legacy-windows"))]
+    let modes = ["stream", "screen", "transcript"];
+    #[cfg(feature = "legacy-windows")]
+    let modes = ["stream"];
+    for mode in modes {
         let text = server.ok(json!({
             "action": "start", "command": "printf 'reader-ready\\n'; sleep 60", "loginShell": false,
             "pty": mode != "stream", "waitMs": 10000,
@@ -2645,6 +2676,7 @@ fn kill_waits_for_output_closure_and_reports_unconfirmed_capture() {
     assert_eq!(body_of(&after), "(no new output)", "{after}");
 }
 
+#[cfg(not(feature = "legacy-windows"))]
 #[test]
 fn cancelled_start_leaves_the_login_probe_warning_for_the_next_delivery() {
     let home = Scratch::new("login-warning-cancel");
@@ -2766,12 +2798,15 @@ fn p1_1_login_environment_snapshot_bash_cache_and_fallbacks() {
 
     let pipe_term = s2.ok(json!({"action": "start", "command": "printf '%s' \"$TERM\""}));
     assert_eq!(body_of(&pipe_term), "dumb", "{pipe_term}");
-    let pty_term = s2.ok(json!({
-        "action": "start",
-        "pty": true,
-        "command": "printf '%s\\n' \"$TERM\""
-    }));
-    assert_eq!(body_of(&pty_term).trim(), "xterm-256color", "{pty_term}");
+    #[cfg(not(feature = "legacy-windows"))]
+    {
+        let pty_term = s2.ok(json!({
+            "action": "start",
+            "pty": true,
+            "command": "printf '%s\\n' \"$TERM\""
+        }));
+        assert_eq!(body_of(&pty_term).trim(), "xterm-256color", "{pty_term}");
+    }
     drop(s2);
 
     // 3. Profile hanging (`sleep 30`) times out in ~5 s with a one-time warning, and subsequent starts
@@ -2917,7 +2952,11 @@ fn task_exit_events_count_kept_children_until_the_tree_ends() {
 
 #[test]
 fn rejected_start_result_preserves_the_login_probe_warning() {
-    for screen in [false, true] {
+    #[cfg(not(feature = "legacy-windows"))]
+    let modes = [false, true];
+    #[cfg(feature = "legacy-windows")]
+    let modes = [false];
+    for screen in modes {
         let home = Scratch::new(if screen {
             "login-warning-screen-refused"
         } else {

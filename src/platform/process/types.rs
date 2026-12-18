@@ -34,12 +34,44 @@ pub const PTY_ROWS_MIN: u16 = 5;
 pub const PTY_ROWS_MAX: u16 = 200;
 
 /// UTF-8 locale for commands: glibc 2.35+, musl, and msys provide `C.UTF-8`; macOS lacks it.
-// ponytail: fixed locale; probe `locale -a` if an older distribution without C.UTF-8 matters.
+#[cfg(not(all(target_os = "linux", feature = "legacy-linux")))]
 const LOCALE: &str = if cfg!(target_os = "macos") {
     "en_US.UTF-8"
 } else {
     "C.UTF-8"
 };
+
+#[cfg(not(all(target_os = "linux", feature = "legacy-linux")))]
+fn task_locale() -> &'static str {
+    LOCALE
+}
+
+#[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+fn task_locale() -> &'static str {
+    static LOCALE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    LOCALE.get_or_init(|| {
+        let Ok(output) = std::process::Command::new("locale").arg("-a").output() else {
+            return "C.UTF-8";
+        };
+        select_locale(&String::from_utf8_lossy(&output.stdout))
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+fn select_locale(stdout: &str) -> &'static str {
+    let mut has_en_us_utf8 = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("c.utf-8") || trimmed.eq_ignore_ascii_case("c.utf8") {
+            return "C.UTF-8";
+        }
+        if trimmed.eq_ignore_ascii_case("en_us.utf-8") || trimmed.eq_ignore_ascii_case("en_us.utf8")
+        {
+            has_en_us_utf8 = true;
+        }
+    }
+    if has_en_us_utf8 { "en_US.UTF-8" } else { "C" }
+}
 
 pub struct Launch<'a> {
     pub bash: &'a Path,
@@ -78,14 +110,14 @@ pub struct Spawned {
 /// while the task's tree runs and is dropped with the terminal, so a resize that arrives after
 /// the tree ended finds it taken.
 pub struct PtyControl {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "legacy-windows")))]
     terminal: std::sync::Arc<crate::platform::conpty_native::Terminal>,
     #[cfg(unix)]
     master: std::os::fd::OwnedFd,
 }
 
 impl PtyControl {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "legacy-windows")))]
     pub(crate) fn new(
         terminal: std::sync::Arc<crate::platform::conpty_native::Terminal>,
     ) -> PtyControl {
@@ -123,9 +155,17 @@ impl PtyControl {
     /// The terminal is `cols` by `rows` from now on, and the program is told: Unix sends
     /// SIGWINCH to its process group, and ConPTY repaints the whole screen.
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "legacy-windows")))]
         {
             self.terminal.resize(cols, rows)
+        }
+        #[cfg(all(windows, feature = "legacy-windows"))]
+        {
+            let _ = (cols, rows);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "PTY tasks are not supported in legacy-windows builds",
+            ))
         }
         #[cfg(unix)]
         {
@@ -150,6 +190,7 @@ impl PtyControl {
 #[cfg(windows)]
 pub enum Child {
     Pipe(std::process::Child),
+    #[cfg(not(feature = "legacy-windows"))]
     Pty {
         process: std::os::windows::io::OwnedHandle,
         /// Held until the tree ends; dropping it closes the terminal so output reaches EOF. The
@@ -190,8 +231,10 @@ pub(super) enum TreeState {
 
 /// The process tree of one task.
 pub struct Tree {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "legacy-windows")))]
     pub(super) job: std::os::windows::io::OwnedHandle,
+    #[cfg(all(windows, feature = "legacy-windows"))]
+    pub(super) backend: super::windows::TreeBackend,
     /// The original root identity stays queryable by every observer until the tree ends.
     #[cfg(windows)]
     pub(super) root: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>,
@@ -336,9 +379,10 @@ pub(super) fn bash_args(launch: &Launch<'_>) -> Vec<OsString> {
 }
 
 pub(super) fn environment(launch: &Launch<'_>) -> Vec<(&'static str, OsString)> {
+    let locale = task_locale();
     let mut env: Vec<(&'static str, OsString)> = vec![
-        ("LANG", LOCALE.into()),
-        ("LC_ALL", LOCALE.into()),
+        ("LANG", locale.into()),
+        ("LC_ALL", locale.into()),
         ("PAGER", "cat".into()),
         ("GIT_PAGER", "cat".into()),
         ("PYTHONUNBUFFERED", "1".into()),
@@ -408,4 +452,17 @@ pub(super) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(all(test, target_os = "linux", feature = "legacy-linux"))]
+mod tests {
+    use super::select_locale;
+
+    #[test]
+    fn select_locale_prefers_c_utf8_then_en_us_utf8_then_c() {
+        assert_eq!(select_locale("C\nen_US.utf8\nC.utf8\n"), "C.UTF-8");
+        assert_eq!(select_locale("C\nPOSIX\nC.UTF-8\n"), "C.UTF-8");
+        assert_eq!(select_locale("C\nen_US.utf8\nPOSIX\n"), "en_US.UTF-8");
+        assert_eq!(select_locale("C\nPOSIX\n"), "C");
+    }
 }
