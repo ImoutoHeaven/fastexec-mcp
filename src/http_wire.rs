@@ -746,8 +746,7 @@ impl hyper::body::Body for FileBody {
                 let short = file.limit() != 0;
                 this.file = None;
                 Poll::Ready(short.then(|| {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
+                    Err(std::io::Error::other(
                         "Transferred file ended before its advertised length.",
                     ))
                 }))
@@ -838,7 +837,7 @@ mod tests {
         assert_eq!(&bytes[..], b"ord");
         drop(bytes);
         let error = body.frame().await.unwrap().unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(!client_fault(&error));
         assert!(hyper::body::Body::is_end_stream(&body));
         assert!(body.frame().await.is_none());
         drop(body);
