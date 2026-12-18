@@ -30,6 +30,9 @@ class Win7Smoke(unittest.TestCase):
                 guest = op not in {"start", "stop", "revertToSnapshot"}
                 self.assertEqual("-gu" in cmd and "-gp" in cmd, guest)
                 self.assertEqual("fixture-password" in cmd, guest)
+                self.assertGreater(kwargs["timeout"], 0)
+                if op == "start" and mode == "start-timeout":
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
                 rc, text = 0, ""
                 if op == "readVariable":
                     self.assertEqual(params[1:], ["guestEnv", "TEMP"])
@@ -38,6 +41,8 @@ class Win7Smoke(unittest.TestCase):
                     self.assertEqual(len(params[1:]), 4)
                     self.assertTrue(all(p.startswith(TEMP.replace("\\", "/") + "/")
                                         for p in params[2:]))
+                    if mode == "guest-timeout":
+                        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
                     if mode == "guest-error":
                         rc = 3
                 elif op == "copyFileFromGuestToHost":
@@ -47,6 +52,8 @@ class Win7Smoke(unittest.TestCase):
                         rc, text = 4, "fake failure: fixture-password"
                     elif mode != "no-file":
                         dest.write_bytes((PASS + "\r\n" + ("incomplete" if mode == "incomplete" else "")).encode())
+                elif op == "stop" and mode == "soft-timeout" and params[-1] == "soft":
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
                 elif op == "stop" and mode == "stop-error":
                     rc = 6
                 return subprocess.CompletedProcess(cmd, rc, text)
@@ -56,7 +63,7 @@ class Win7Smoke(unittest.TestCase):
                     "--log-out", str(log)]
             with patch.object(sys, "argv", argv), patch("subprocess.run", side_effect=run), \
                     contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
-                if mode == "ok":
+                if mode in {"ok", "soft-timeout"}:
                     runpy.run_path(str(SCRIPT), run_name="__main__")
                 else:
                     with self.assertRaises(SystemExit) as failure:
@@ -70,12 +77,25 @@ class Win7Smoke(unittest.TestCase):
         calls, output, _ = self.run_smoke("ok")
         self.assertEqual(output.strip(), PASS)
         self.assertEqual(calls[-1], ("stop", ["soft"]))
-        for mode in ["guest-error", "no-file", "copy-error", "incomplete", "stop-error"]:
+        for mode in ["guest-error", "no-file", "copy-error", "incomplete", "stop-error",
+                     "start-timeout", "guest-timeout"]:
             with self.subTest(mode=mode):
                 calls, _, error = self.run_smoke(mode)
                 self.assertEqual(calls[-1], ("stop", ["hard" if mode == "stop-error" else "soft"]))
                 if mode == "copy-error":
                     self.assertIn("copyFileFromGuestToHost failed (4)", error)
+                if mode == "start-timeout":
+                    self.assertEqual([op for op, _ in calls], ["revertToSnapshot", "start", "stop"])
+                    self.assertIn("start timed out", error)
+                if mode == "guest-timeout":
+                    self.assertEqual(calls[-2][0], "deleteDirectoryInGuest")
+                    self.assertIn("runProgramInGuest timed out", error)
+
+    def test_soft_stop_timeout_uses_hard_stop(self):
+        calls, output, error = self.run_smoke("soft-timeout")
+        self.assertEqual(output.strip(), PASS)
+        self.assertEqual(calls[-2:], [("stop", ["soft"]), ("stop", ["hard"])])
+        self.assertIn("stop timed out", error)
 
 
 if __name__ == "__main__":

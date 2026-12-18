@@ -47,12 +47,20 @@ def main():
     host_script = Path(__file__).resolve().with_name("smoke-win7-guest.sh")
     log = args.log_out.resolve()
 
-    def vmrun(operation, *params, guest=False, check=True):
+    def vmrun(operation, *params, guest=False, check=True, timeout=60):
         cmd = [bin_path, "-T", args.host_type]
         if guest:
             cmd.extend(["-gu", user, "-gp", password])
-        result = subprocess.run([*cmd, operation, vmx, *params], text=True,
-                                errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            result = subprocess.run(
+                [*cmd, operation, vmx, *params], text=True, errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"{operation} timed out after {timeout}s", file=sys.stderr)
+            if check:
+                raise SystemExit(1) from None
+            return subprocess.CompletedProcess([], 1, "")
         if result.returncode:
             print(f"{operation} failed ({result.returncode}): "
                   f"{result.stdout.strip().replace(password, '[redacted]')}", file=sys.stderr)
@@ -61,8 +69,8 @@ def main():
         return result
 
     vmrun("revertToSnapshot", snapshot)
-    vmrun("start", "nogui")
     try:
+        vmrun("start", "nogui")
         temp = PureWindowsPath(vmrun("readVariable", "guestEnv", "TEMP", guest=True).stdout.strip())
         if not temp.is_absolute():
             raise SystemExit("vmrun did not return an absolute guest TEMP directory")
@@ -73,7 +81,7 @@ def main():
             vmrun("copyFileFromHostToGuest", str(host_bin), str(guest_bin), guest=True)
             vmrun("copyFileFromHostToGuest", str(host_script), str(script), guest=True)
             ran = vmrun("runProgramInGuest", git_bash, script.as_posix(), guest_bin.as_posix(),
-                        guest_log.as_posix(), guest=True, check=False)
+                        guest_log.as_posix(), guest=True, check=False, timeout=360)
             # The copy destination and guest log must both belong to this invocation.
             with tempfile.TemporaryDirectory(dir=log.parent) as directory:
                 copied = Path(directory) / "smoke.log"
