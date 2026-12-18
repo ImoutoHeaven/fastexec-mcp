@@ -13,6 +13,7 @@ use crate::ipc::{self, ToDaemon, ToEndpoint};
 use crate::lease;
 use crate::platform::runtime;
 use crate::transport;
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite};
 
 /// The hidden `daemon` subcommand: the daemon process itself, and the CLI that starts, inspects,
 /// and stops one.
@@ -392,7 +393,7 @@ pub(super) async fn connect_emit_daemon(
 }
 
 async fn send_emit_event(
-    client: &mut transport::Client,
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     event: events::ExternalEventInput,
 ) -> Result<ToEndpoint, String> {
     ipc::write_frame_idle(client, &ToDaemon::EmitEvent { event }, daemon::WRITE_STALL)
@@ -467,7 +468,7 @@ pub(super) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 async fn cli_emit(identity: &runtime::Identity, paths: &runtime::Paths, flags: DaemonFlags) -> i32 {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncReadExt as _;
 
     if !flags.stream {
         let mut buf = Vec::new();
@@ -517,12 +518,27 @@ async fn cli_emit(identity: &runtime::Identity, paths: &runtime::Paths, flags: D
     }
 
     let deadline = std::time::Instant::now() + runtime::START_WAIT;
-    let mut client = match connect_emit_daemon(identity, paths, deadline).await {
+    let client = match connect_emit_daemon(identity, paths, deadline).await {
         Ok(client) => client,
         Err(message) => return fail(&message),
     };
-    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut stdout = tokio::io::stdout();
+    emit_stream(
+        client,
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        flags,
+    )
+    .await
+}
+
+pub(super) async fn emit_stream(
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+    mut reader: impl AsyncBufRead + Unpin,
+    mut stdout: impl AsyncWrite + Unpin,
+    flags: DaemonFlags,
+) -> i32 {
+    use tokio::io::AsyncWriteExt as _;
+
     let max_line_bytes = events::MAX_EXTERNAL_EVENT_BYTES + 2;
     let mut line_buf = Vec::new();
     loop {
@@ -572,7 +588,12 @@ async fn cli_emit(identity: &runtime::Identity, paths: &runtime::Paths, flags: D
             flags.topic.as_deref(),
         ) {
             Err(message) => serde_json::json!({ "ok": false, "error": message }),
-            Ok(event) => match send_emit_event(&mut client, event).await {
+            Ok(event) => match within(
+                std::time::Instant::now() + runtime::START_WAIT,
+                send_emit_event(&mut client, event),
+            )
+            .await
+            {
                 Ok(ToEndpoint::EmitAck {
                     ok: true,
                     event_id,

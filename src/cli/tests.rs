@@ -2,7 +2,7 @@
 
 use super::daemon::{
     BoundedLine, DaemonFlags, NO_ANSWER, blocking_within, connect_emit_daemon, daemon_flags,
-    parse_emit_payload, read_bounded_line, within,
+    emit_stream, parse_emit_payload, read_bounded_line, within,
 };
 use super::stdio::{StdioTransport, encode_stdio_frame};
 use crate::config::{InstructionsToolMode, Tools};
@@ -129,6 +129,82 @@ mod cli_deadline_tests {
                 .await
                 .unwrap_err(),
             NO_ANSWER
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emit_stream_bounds_each_reply_but_not_idle_input() {
+        use crate::ipc::{self, ToDaemon, ToEndpoint};
+        use crate::platform::runtime::START_WAIT;
+        use tokio::io::{AsyncWriteExt as _, BufReader, duplex};
+
+        let (client, mut peer) = duplex(4096);
+        let (mut input, stdin) = duplex(4096);
+        let mut output = Vec::new();
+        let stream = emit_stream(
+            client,
+            BufReader::new(stdin),
+            &mut output,
+            DaemonFlags::default(),
+        );
+        let records = async {
+            let record = |id| {
+                format!(
+                    "{{\"eventId\":\"{id}\",\"source\":\"s\",\"name\":\"test\",\"data\":{{}}}}\n"
+                )
+            };
+            input.write_all(record("first").as_bytes()).await.unwrap();
+            let first = ipc::read_frame::<_, ToDaemon>(&mut peer, 4096)
+                .await
+                .unwrap();
+            assert!(
+                matches!(first, Some(ToDaemon::EmitEvent { event }) if event.event_id == "first")
+            );
+            ipc::write_frame(
+                &mut peer,
+                &ToEndpoint::EmitAck {
+                    ok: true,
+                    event_id: Some("first".into()),
+                    cursor: None,
+                    deduplicated: false,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(START_WAIT * 2).await;
+            input
+                .write_all(format!("{}{}", record("second"), record("third")).as_bytes())
+                .await
+                .unwrap();
+            let second = ipc::read_frame::<_, ToDaemon>(&mut peer, 4096)
+                .await
+                .unwrap();
+            assert!(
+                matches!(second, Some(ToDaemon::EmitEvent { event }) if event.event_id == "second")
+            );
+            assert_eq!(
+                ipc::read_frame::<_, ToDaemon>(&mut peer, 4096)
+                    .await
+                    .unwrap(),
+                None
+            );
+        };
+        let (status, ()) =
+            tokio::time::timeout(START_WAIT * 4, async { tokio::join!(stream, records) })
+                .await
+                .expect("an unacknowledged record must stop the stream");
+        assert_eq!(status, 1);
+        let out = std::str::from_utf8(&output).unwrap();
+        let replies: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["eventId"], "first");
+        assert_eq!(
+            replies[1],
+            serde_json::json!({"ok": false, "error": NO_ANSWER})
         );
     }
 
