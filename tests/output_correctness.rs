@@ -385,6 +385,35 @@ fn head_and_tail_use_the_body_budget_and_report_omissions_in_status() {
 }
 
 #[test]
+fn charset_selectors_are_hidden_from_live_waits_but_preserved_in_raw_output() {
+    let mut server = Server::start();
+    let sample = "pre\x1b(\x7fB\x1b(\x07Bready";
+    for raw in [false, true] {
+        let response = server.exec(json!({
+            "action": "start",
+            "command": r"printf 'pre\033(\177B\033(\007Bready\n'; IFS= read -r _",
+            "eof": false,
+            "raw": raw,
+            "returnWhen": {"outputContains": ["Bready"], "outputMatches": ["^preready$"]},
+            "waitMs": 10000,
+        }));
+        let result = text(&response);
+        let (output, status) = split_output(&result);
+        assert!(
+            status.contains(r#"wait: output matched regex "^preready$""#),
+            "{result}"
+        );
+        assert_eq!(output, if raw { sample } else { "preready" });
+        let done = server.exec(json!({"action": "poll", "taskId": task_handle(&response), "input": "done\n", "eof": true, "waitMs": 10000}));
+        assert!(
+            status_line(&text(&done)).starts_with("[exited 0]"),
+            "{}",
+            text(&done)
+        );
+    }
+}
+
+#[test]
 fn nested_raw_exec_preserves_line_terminators() {
     let mut server = Server::start();
     let result = server.codemode(json!({
@@ -777,7 +806,7 @@ fn return_when_auto_encoding_cold_start_split_prompt_and_ufffd_live() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let gbk_text = "中文简体自动编码检测测试，包含常用汉字与标点符号。\n编译成功：共处理十二个源文件，没有发现任何错误。\n";
+    let gbk_text = "中文简体自动编码检测测试，包含常用汉字与标点符号。\n\x1b(\x7fB编译成功：共处理十二个源文件，没有发现任何错误。\n";
     let big5_text = "繁體中文自動編碼偵測測試，包含臺灣常用詞彙與標點符號。\n建置完成：總共處理十二個原始檔案，沒有發現任何錯誤。\n";
     let sjis_text = "日本語の文字コード自動検出テストです。ひらがなとカタカナと漢字を含みます。\nビルドが完了しました。エラーは検出されませんでした。\n";
 

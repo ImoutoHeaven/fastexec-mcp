@@ -51,6 +51,10 @@ enum EscState {
     Intermediate,
     Csi,
     Osc,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsPayload,
     ControlString,
 }
 
@@ -74,7 +78,7 @@ pub(crate) enum Step {
 }
 
 impl Cleaner {
-    /// Advances the ANSI escape parser; returns true when `byte` belongs to a sequence.
+    /// Consumes escape syntax. Text and executable C0 controls go to the line cleaner.
     fn escape(&mut self, byte: u8) -> bool {
         self.escape = match (self.escape, byte) {
             (_, 0x1b) => EscState::Esc, // ST ends a string via ESC followed by a backslash.
@@ -82,57 +86,57 @@ impl Cleaner {
             (_, 0x18 | 0x1a) => EscState::Text, // CAN and SUB cancel the sequence.
             (EscState::Esc, b'[') => EscState::Csi,
             (EscState::Esc, b']') => EscState::Osc,
-            (EscState::Esc, b'P' | b'X' | b'^' | b'_') => EscState::ControlString,
+            (EscState::Esc, b'P') => EscState::DcsEntry,
+            (EscState::Esc, b'X' | b'^' | b'_') => EscState::ControlString,
+            (EscState::Esc | EscState::Intermediate | EscState::Csi, 0x00..=0x1f) => return false,
             (EscState::Esc | EscState::Intermediate, 0x20..=0x2f) => EscState::Intermediate,
-            (EscState::Intermediate, 0x30..=0x7e) => EscState::Text,
-            (EscState::Intermediate, _) => {
+            (EscState::Esc | EscState::Intermediate, 0x30..=0x7e) => EscState::Text,
+            (EscState::Esc | EscState::Intermediate, 0x80..=0xff) => {
+                // A malformed selector must not eat the first byte of encoded log text.
                 self.escape = EscState::Text;
                 return false;
             }
-            (EscState::ControlString, _) => EscState::ControlString,
-            (EscState::Esc, _) | (EscState::Csi, 0x40..=0x7e) => EscState::Text,
-            (EscState::Csi, _) => EscState::Csi,
-            (EscState::Osc, 0x07) => EscState::Text,
-            (EscState::Osc, _) => EscState::Osc,
+            (EscState::Csi, 0x40..=0x7e) | (EscState::Osc, 0x07) => EscState::Text,
+            (EscState::DcsEntry, 0x30..=0x3f) => EscState::DcsParam,
+            (EscState::DcsEntry | EscState::DcsParam, 0x20..=0x2f) => EscState::DcsIntermediate,
+            (EscState::DcsParam, 0x3c..=0x3f) | (EscState::DcsIntermediate, 0x30..=0x3f) => {
+                EscState::ControlString
+            }
+            (EscState::DcsEntry | EscState::DcsParam | EscState::DcsIntermediate, 0x40..=0x7e) => {
+                EscState::DcsPayload
+            }
+            // vte accepts eight-bit ST only after a valid DCS header.
+            (EscState::DcsPayload, 0x9c) => EscState::Text,
+            _ => return true,
         };
         true
     }
 
     /// Cleans one byte: returns whether the line is cleared first, and what the byte does.
     pub(crate) fn step(&mut self, byte: u8, keep_nul: bool) -> (bool, Step) {
-        let mut clear = false;
-        if self.escape == EscState::Csi && matches!(byte, b'K' | b'J') && self.pending_cr {
-            // An erase rewrites the line; SGR, OSC and cursor visibility leave its text intact.
-            self.pending_cr = false;
-            clear = true;
-        }
+        let erase = self.escape == EscState::Csi && matches!(byte, b'K' | b'J');
         if self.escape(byte) {
-            return (clear, Step::Nothing);
-        }
-        if std::mem::take(&mut self.pending_cr) {
-            if byte == b'\n' {
-                return (false, Step::EndLine);
-            }
-            // A Unix PTY sends `\r\n` as `\r\r\n`: a CR after a CR moves nothing.
-            if byte == b'\r' {
-                self.pending_cr = true;
-                return (false, Step::Nothing);
-            }
-            // A lone CR returns the cursor to column 0: the text that follows replaces the line.
-            clear = true;
+            return (erase && std::mem::take(&mut self.pending_cr), Step::Nothing);
         }
         let step = match byte {
-            b'\n' => Step::EndLine,
+            b'\n' => {
+                self.pending_cr = false;
+                Step::EndLine
+            }
             b'\r' => {
-                self.pending_cr = true;
-                Step::Control
+                // A Unix PTY can send CR CR LF.
+                return if std::mem::replace(&mut self.pending_cr, true) {
+                    (false, Step::Nothing)
+                } else {
+                    (false, Step::Control)
+                };
             }
             b'\t' => Step::Append,
             0x00 if keep_nul => Step::Append,
-            0x00..=0x1f | 0x7f => Step::Control,
+            0x00..=0x1f | 0x7f => return (false, Step::Nothing),
             _ => Step::Append,
         };
-        (clear, step)
+        (std::mem::take(&mut self.pending_cr), step)
     }
 }
 
@@ -1565,6 +1569,7 @@ mod tests {
             (&b"kept\r\x1b]0;title\x07\n"[..], "kept"),
             (&b"old\r\x1b[32mnew\n"[..], "new"),
             (&b"old\r\x1b[2K\n"[..], ""),
+            (&b"kept\r\x07\x7f\n"[..], "kept"),
         ] {
             for chunks in [vec![input], input.chunks(1).collect()] {
                 let out = window(&chunks, Truncate::HeadTail, LARGE_BUDGET, false);
@@ -1781,6 +1786,16 @@ mod tests {
         for sequence in [
             b"\x1b(B\x1b[m".as_slice(),
             b"\x1b$(B",
+            b"\x1b(\x7fB",
+            b"\x1b(\x07B",
+            b"\x1b\x07(\x7fB",
+            b"\x1bPqhidden\x9c",
+            b"\x1bP?2;3$qhidden\x9c",
+            b"\x1bP\x9c12qhidden\x1b\\",
+            b"\x1bP1?qhidden\x9chidden\x1b\\",
+            b"\x1bP 0qhidden\x9chidden\x1b\\",
+            b"\x1b]hidden\x9chidden\x07",
+            b"\x1b^hidden\x9chidden\x1b\\",
             b"\x1bPqhidden\x07more\x1b\\",
             b"\x1bXhidden\x1b\\",
             b"\x1b^hidden\x1b\\",
@@ -1793,10 +1808,8 @@ mod tests {
                 "ready"
             );
             assert_eq!(
-                window(&chunks, Truncate::Head, LARGE_BUDGET, true)
-                    .text
-                    .as_bytes(),
-                bytes
+                window(&chunks, Truncate::Head, LARGE_BUDGET, true).text,
+                String::from_utf8_lossy(&bytes)
             );
             for split in 1..sequence.len() {
                 let mut cleaner = Cleaner::default();
@@ -1814,13 +1827,82 @@ mod tests {
                 first.push(&bytes[..split]);
                 assert!(first.finish().is_empty());
                 let mut m = regex_matcher(
-                    &["hidden".to_owned()],
+                    &["hidden".to_owned(), "Bready".to_owned()],
                     &["^ready$"],
                     encoding_rs::UTF_8,
                     Some(cleaner),
                 );
                 m.push(&bytes[split..]);
                 assert_eq!(m.finish(), Some(MatchHit::Regex(0)));
+            }
+        }
+    }
+
+    #[test]
+    fn c0_controls_keep_escape_sequences_open() {
+        for prefix in [b"\x1b".as_slice(), b"\x1b(", b"\x1b["] {
+            let chunks = [
+                b"saved\r".as_slice(),
+                prefix,
+                b"\x07\x7fB\n",
+                b"col",
+                prefix,
+                b"\tBtwo",
+                prefix,
+                b"\nBold",
+                prefix,
+                b"\rBnew",
+            ];
+            assert_eq!(
+                window(&chunks, Truncate::Head, LARGE_BUDGET, false).text,
+                "saved\ncol\ttwo\nnew"
+            );
+            let mut matcher = regex_matcher(
+                &["Btwo".into()],
+                &[r"^col\ttwo$"],
+                encoding_rs::UTF_8,
+                Some(Cleaner::default()),
+            );
+            for chunk in chunks {
+                matcher.push(chunk);
+            }
+            assert_eq!(matcher.finish(), Some(MatchHit::Regex(0)));
+        }
+    }
+
+    #[test]
+    fn an_incomplete_escape_does_not_split_an_encoded_character() {
+        for (encoding, glyph) in [
+            (encoding_rs::UTF_8, "Ü"),
+            (encoding_rs::BIG5, "一"),
+            (encoding_rs::GBK, "丂"),
+            (encoding_rs::SHIFT_JIS, "表"),
+        ] {
+            let (encoded, _, errors) = encoding.encode(glyph);
+            assert!(!errors);
+            for prefix in [b"".as_slice(), b"\x1b", b"\x1b("] {
+                let bytes = [encoded.as_ref(), b"\x1b(\x07B", prefix, &encoded].concat();
+                let expected = glyph.repeat(2);
+                let mut cleaner = Cleaner::default();
+                let spec = WindowSpec {
+                    raw: false,
+                    encoding,
+                    ..raw_program_spec(Truncate::Head, 128)
+                };
+                let mut builder = WindowBuilder::new(spec, &mut cleaner, 1, u64::MAX);
+                let mut matcher = matcher(
+                    std::slice::from_ref(&expected),
+                    encoding,
+                    Some(Cleaner::default()),
+                );
+                for chunk in bytes.chunks(1) {
+                    builder.push(chunk);
+                    matcher.push(chunk);
+                }
+                let out = builder.finish();
+                assert_eq!(out.text, expected, "{} {prefix:?}", encoding.name());
+                assert_eq!(out.bad_lines, 0);
+                assert_eq!(matcher.finish(), Some(MatchHit::Literal(0)));
             }
         }
     }
@@ -2669,8 +2751,8 @@ mod tests {
         assert!(out.truncated());
         assert_no_markers(&out.text);
 
-        // keep_nul: true preserves NUL bytes while cleaning ANSI and truncating cleanly.
-        let nul_input = b"\x1b[32ma\0b\x1b[0m\nc\0d\ne\0f\n";
+        // NUL delimiters survive even between the intermediate and final selector bytes.
+        let nul_input = b"\x1b[32ma\x1b(\0Bb\x1b[0m\nc\0d\ne\0f\n";
         let out = program_window(nul_input, Truncate::Head, 7, true);
         assert_eq!(out.text, "a\0b\nc\0d");
         assert_eq!(out.omitted, Some((3, 3)));
@@ -2789,6 +2871,10 @@ mod tests {
                 (false, b"\nnext\n", "\nnext"),
             ],
             &[(true, b"x\x1b[", "x\x1b["), (false, b"31mRED\n", "RED")],
+            &[
+                (true, b"\x1b(\x07\x7f", "\x1b(\x07\x7f"),
+                (false, b"Bready", "ready"),
+            ],
             &[
                 (false, b"old\x1b[", "old"),
                 (true, b"31mRAW\n", "31mRAW\n"),
