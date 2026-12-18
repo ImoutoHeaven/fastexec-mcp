@@ -1,157 +1,107 @@
 #!/usr/bin/env bash
-# Pure POSIX/Git-Bash smoke test for legacy-windows fastexec.exe (zero Python required).
+# Run in Git Bash on the legacy Windows guest; no Python or JSON tools required.
 set -eu
 
-if [ "$#" -ne 1 ]; then
-    echo "usage: $0 <path-to-fastexec.exe>" >&2
+if [[ $# != 1 && $# != 2 ]]; then
+    echo "usage: $0 <path-to-fastexec.exe> [log-path]" >&2
     exit 2
 fi
+if [[ $# == 2 ]]; then exec >"$2" 2>&1; fi
+BIN=$1
+[[ -f "$BIN" ]] || { echo "FAIL: binary not found: $BIN" >&2; exit 1; }
 
-BIN="$1"
-if [ ! -f "$BIN" ]; then
-    echo "FAIL: binary not found: $BIN" >&2
-    exit 1
-fi
-
-TMP_DIR="$(mktemp -d)"
+TMP_DIR=$(mktemp -d)
+WORK_DIR=$TMP_DIR
+if command -v cygpath >/dev/null 2>&1; then WORK_DIR=$(cygpath -m "$TMP_DIR"); fi
+export FASTEXEC_NAMESPACE="win7-smoke-$$" FASTEXEC_DAEMON=off
+export LOCALAPPDATA="$WORK_DIR/localappdata" XDG_RUNTIME_DIR="$WORK_DIR/runtime"
+mkdir -p "$TMP_DIR/localappdata" "$TMP_DIR/runtime"
+SERVER_PID=
+DAEMON_STARTED=
 cleanup() {
-    if [ -n "${SERVER_PID:-}" ]; then
-        kill "$SERVER_PID" 2>/dev/null || true
-    fi
-    pkill -P $$ tail 2>/dev/null || true
-    if [ -n "${SERVER_PID:-}" ]; then
+    if [[ -n "$SERVER_PID" ]]; then
+        kill -KILL "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
     fi
-    FASTEXEC_DAEMON=off "$BIN" daemon stop >/dev/null 2>&1 || true
+    if [[ -n "$DAEMON_STARTED" ]]; then "$BIN" daemon stop >/dev/null 2>&1 || true; fi
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
-if command -v cygpath >/dev/null 2>&1; then
-    WORK_DIR="$(cygpath -m "$TMP_DIR")"
-else
-    WORK_DIR="$TMP_DIR"
-fi
-
-export FASTEXEC_NAMESPACE="win7-smoke-$$"
-export FASTEXEC_DAEMON="off"
-export LOCALAPPDATA="$WORK_DIR/localappdata"
-export XDG_RUNTIME_DIR="$WORK_DIR/runtime"
-mkdir -p "$TMP_DIR/localappdata" "$TMP_DIR/runtime"
-
-REQ_FILE="$TMP_DIR/req.jsonl"
-RESP_FILE="$TMP_DIR/resp.jsonl"
-ERR_FILE="$TMP_DIR/err.log"
-: > "$REQ_FILE"
-: > "$RESP_FILE"
-
-tail -n +1 -f -s 0.05 "$REQ_FILE" | "$BIN" > "$RESP_FILE" 2> "$ERR_FILE" &
-SERVER_PID=$!
-
+coproc MCP { exec "$BIN"; }
+SERVER_PID=$MCP_PID
+SERVER_IN=${MCP[1]}
+SERVER_OUT=${MCP[0]}
 NEXT_ID=0
-send_req() {
-    local method="$1"
-    local params="$2"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+request() {
+    local method=$1 params=$2 deadline=$((SECONDS + 30))
     NEXT_ID=$((NEXT_ID + 1))
-    printf '{"jsonrpc":"2.0","id":%d,"method":"%s","params":%s}\n' "$NEXT_ID" "$method" "$params" >> "$REQ_FILE"
-    local i=0
-    while [ "$i" -lt 200 ]; do
-        local line
-        line="$(grep -E "\"id\":${NEXT_ID}[,}]" "$RESP_FILE" | head -n 1 || true)"
-        if [ -n "$line" ]; then
-            printf '%s\n' "$line"
+    printf '{"jsonrpc":"2.0","id":%d,"method":"%s","params":%s}\n' "$NEXT_ID" "$method" "$params" >&"$SERVER_IN"
+    while (( SECONDS < deadline )) && IFS= read -r -t "$((deadline - SECONDS))" -u "$SERVER_OUT" RESP; do
+        if [[ "$RESP" =~ \"id\":$NEXT_ID[,}] ]]; then
+            [[ "$RESP" == *'"result":{'* ]] || fail "$method: $RESP"
             return 0
         fi
-        sleep 0.1
-        i=$((i + 1))
     done
-    echo "FAIL: timeout waiting for response id=$NEXT_ID ($method)" >&2
-    cat "$ERR_FILE" >&2 || true
-    return 1
+    fail "no response to $method (id=$NEXT_ID)"
+}
+call() {
+    request tools/call "{\"name\":\"$1\",\"arguments\":$2}"
+}
+ok() {
+    call "$@"
+    [[ "$RESP" != *'"isError":true'* && "$RESP" == *'"content":['* ]] || fail "$1: $RESP"
 }
 
-# 1. initialize + notifications/initialized
-RESP="$(send_req initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"win7-smoke","version":"1"}}')"
-case "$RESP" in
-    *'"name":"fastexec"'*) ;;
-    *) echo "FAIL: initialize: $RESP" >&2; exit 1 ;;
-esac
-printf '{"jsonrpc":"2.0","method":"notifications/initialized"}\n' >> "$REQ_FILE"
-echo "PASS: initialize"
+request initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"win7-smoke","version":"1"}}'
+[[ "$RESP" == *'"name":"fastexec"'* ]] || fail "initialize: $RESP"
+printf '{"jsonrpc":"2.0","method":"notifications/initialized"}\n' >&"$SERVER_IN"
+echo 'PASS: initialize'
 
-# 2. tools/list
-RESP="$(send_req tools/list '{}')"
-for tool in '"exec"' '"read"' '"write"' '"edit"'; do
-    case "$RESP" in
-        *"$tool"*) ;;
-        *) echo "FAIL: tools/list missing $tool: $RESP" >&2; exit 1 ;;
-    esac
+request tools/list '{}'
+for tool in exec read write edit; do
+    [[ "$RESP" == *"\"name\":\"$tool\""* ]] || fail "tools/list missing $tool"
 done
-echo "PASS: tools/list"
+echo 'PASS: tools/list'
 
-# 3. read / write / edit
 PROBE="$WORK_DIR/probe.txt"
-RESP="$(send_req tools/call "{\"name\":\"write\",\"arguments\":{\"path\":\"$PROBE\",\"content\":\"win7:before\\\\n\",\"explanation\":\"write probe\"}}")"
-case "$RESP" in *'"isError":true'*) echo "FAIL: write: $RESP" >&2; exit 1 ;; esac
+ok write "{\"path\":\"$PROBE\",\"content\":\"win7:before\"}"
+ok edit "{\"path\":\"$PROBE\",\"edits\":[{\"oldText\":\"win7:before\",\"newText\":\"win7:after\"}]}"
+ok read "{\"path\":\"$PROBE\"}"
+[[ "$RESP" == *'"text":"win7:after"'* && $(cat "$TMP_DIR/probe.txt") == win7:after ]] || fail "read: $RESP"
+echo 'PASS: write, edit, read'
 
-RESP="$(send_req tools/call "{\"name\":\"edit\",\"arguments\":{\"path\":\"$PROBE\",\"edits\":[{\"oldText\":\"win7:before\",\"newText\":\"win7:after\"}],\"explanation\":\"edit probe\"}}")"
-case "$RESP" in *'"isError":true'*) echo "FAIL: edit: $RESP" >&2; exit 1 ;; esac
+ok exec "{\"action\":\"start\",\"command\":\"echo PIPE_READY; sleep 60\",\"cwd\":\"$WORK_DIR\",\"loginShell\":false,\"waitMs\":10000,\"killAfterMs\":30000,\"returnWhen\":{\"outputContains\":[\"PIPE_READY\"]}}"
+[[ "$RESP" == *PIPE_READY* && "$RESP" =~ \[running\][[:space:]]([[:alnum:]._-]+) ]] || fail "pipe start: $RESP"
+TASK_ID=${BASH_REMATCH[1]}
+ok exec "{\"action\":\"poll\",\"taskId\":\"$TASK_ID\",\"waitMs\":200}"
+[[ "$RESP" == *"[running] $TASK_ID"* ]] || fail "pipe poll: $RESP"
+ok exec "{\"action\":\"kill\",\"taskId\":\"$TASK_ID\"}"
+[[ "$RESP" == *"[killed] $TASK_ID"* || "$RESP" == *"[killed (exit "*")] $TASK_ID"* ]] || fail "pipe kill: $RESP"
+echo 'PASS: pipe exec (start, poll, kill)'
 
-RESP="$(send_req tools/call "{\"name\":\"read\",\"arguments\":{\"path\":\"$PROBE\",\"explanation\":\"read probe\"}}")"
-case "$RESP" in
-    *'win7:after'*) ;;
-    *) echo "FAIL: read: $RESP" >&2; exit 1 ;;
-esac
-echo "PASS: write, edit, read"
+call exec "{\"action\":\"start\",\"pty\":true,\"command\":\"echo hi\",\"cwd\":\"$WORK_DIR\",\"loginShell\":false}"
+[[ "$RESP" == *'"isError":true'* && "$RESP" == *'PTY tasks are not supported in legacy-windows builds'* ]] || fail "pty: $RESP"
+echo 'PASS: pty:true rejected cleanly'
 
-# 4. pipe exec: start + poll + kill
-RESP="$(send_req tools/call "{\"name\":\"exec\",\"arguments\":{\"action\":\"start\",\"command\":\"printf 'PIPE_READY\\\\n'; sleep 30\",\"cwd\":\"$WORK_DIR\",\"loginShell\":false,\"waitMs\":5000,\"returnWhen\":{\"outputContains\":[\"PIPE_READY\"]},\"explanation\":\"start pipe task\"}}")"
-TASK_ID="$(printf '%s\n' "$RESP" | sed -n 's/.*\[running\] \([^ \\"]*\).*/\1/p')"
-if [ -z "$TASK_ID" ]; then
-    echo "FAIL: pipe start did not return running taskId: $RESP" >&2
-    exit 1
-fi
-case "$RESP" in
-    *'PIPE_READY'*) ;;
-    *) echo "FAIL: pipe start missing PIPE_READY: $RESP" >&2; exit 1 ;;
-esac
+exec {SERVER_IN}>&-
+for ((i=0; i<100; i++)); do
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    sleep 0.1
+done
+! kill -0 "$SERVER_PID" 2>/dev/null || fail 'server did not stop after stdin closed'
+wait "$SERVER_PID" || fail 'server exited unsuccessfully'
+SERVER_PID=
 
-RESP="$(send_req tools/call "{\"name\":\"exec\",\"arguments\":{\"action\":\"poll\",\"taskId\":\"$TASK_ID\",\"waitMs\":200,\"explanation\":\"poll pipe task\"}}")"
-case "$RESP" in
-    *'[running]'*) ;;
-    *) echo "FAIL: pipe poll unexpected: $RESP" >&2; exit 1 ;;
-esac
-
-RESP="$(send_req tools/call "{\"name\":\"exec\",\"arguments\":{\"action\":\"kill\",\"taskId\":\"$TASK_ID\",\"explanation\":\"kill pipe task\"}}")"
-case "$RESP" in
-    *'"isError":true'*) echo "FAIL: pipe kill failed: $RESP" >&2; exit 1 ;;
-esac
-echo "PASS: pipe exec (start, poll, kill)"
-
-# 5. pty: true returns Unsupported / error cleanly
-RESP="$(send_req tools/call "{\"name\":\"exec\",\"arguments\":{\"action\":\"start\",\"pty\":true,\"command\":\"echo hi\",\"cwd\":\"$WORK_DIR\",\"loginShell\":false,\"explanation\":\"verify pty unsupported\"}}")"
-case "$RESP" in
-    *'"isError":true'*|*'Unsupported'*|*'not supported'*) ;;
-    *) echo "FAIL: pty:true did not fail cleanly: $RESP" >&2; exit 1 ;;
-esac
-echo "PASS: pty:true rejected cleanly"
-
-# Close stdio server before daemon lifecycle test.
-pkill -P $$ tail 2>/dev/null || true
-wait "$SERVER_PID" 2>/dev/null || true
-SERVER_PID=""
-
-# 6. daemon start / status / stop
+DAEMON_STARTED=1
 "$BIN" daemon start
-STATUS="$("$BIN" daemon status)"
-case "$STATUS" in
-    *'epoch '*) ;;
-    *) echo "FAIL: daemon status after start: $STATUS" >&2; exit 1 ;;
-esac
+STATUS=$("$BIN" daemon status)
+[[ "$STATUS" == *'epoch '* ]] || fail "daemon status: $STATUS"
 "$BIN" daemon stop
-STATUS_AFTER="$("$BIN" daemon status)"
-case "$STATUS_AFTER" in
-    *'No fastexec daemon'*) ;;
-    *) echo "FAIL: daemon still running after stop: $STATUS_AFTER" >&2; exit 1 ;;
-esac
-echo "PASS: daemon start/status/stop"
+STATUS=$("$BIN" daemon status)
+[[ "$STATUS" == 'No fastexec daemon'* ]] || fail "daemon still running: $STATUS"
+DAEMON_STARTED=
+echo 'PASS: daemon start/status/stop'
+echo 'PASS: win7 smoke complete'

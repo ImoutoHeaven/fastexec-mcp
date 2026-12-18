@@ -3,35 +3,23 @@
 
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
+import tempfile
+import uuid
 
-GUEST_DIR = r"C:\Windows\Temp\fastexec-win7-smoke"
-GUEST_BIN = GUEST_DIR + r"\fastexec.exe"
-GUEST_SCRIPT = GUEST_DIR + r"\smoke-win7-guest.sh"
-GUEST_LOG = GUEST_DIR + r"\smoke.log"
 DEFAULT_GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
+PASS = "PASS: win7 smoke complete"
 
 
-def cfg(cli_val, env_name, required=True, default=None):
-    val = cli_val if cli_val is not None else os.environ.get(env_name)
-    if not val:
-        if default is not None:
-            return default
-        if required:
-            raise SystemExit(f"missing required option or env var {env_name}")
-    return val
-
-
-def vmrun(bin_path, host_type, vmx, user, password, args, *, check=True):
-    cmd = [bin_path, "-T", host_type]
-    if user:
-        cmd += ["-gu", user]
-    if password:
-        cmd += ["-gp", password]
-    cmd += args
-    return subprocess.run(cmd, check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def cfg(cli_val, env_name, default=None):
+    value = cli_val if cli_val is not None else os.environ.get(env_name)
+    if value:
+        return value
+    if default is not None:
+        return default
+    raise SystemExit(f"missing required option or env var {env_name}")
 
 
 def main():
@@ -49,54 +37,59 @@ def main():
                         help="Host path for copied guest smoke log")
     args = parser.parse_args()
 
-    vmrun_bin = cfg(args.vmrun, "VMRUN_BIN", required=False, default="vmrun")
+    bin_path = cfg(args.vmrun, "VMRUN_BIN", "vmrun")
     vmx = cfg(args.vmx, "WIN7_VMX")
     snapshot = cfg(args.snapshot, "WIN7_SNAPSHOT")
     user = cfg(args.user, "WIN7_GUEST_USER")
     password = cfg(args.password, "WIN7_GUEST_PASS")
-    git_bash = cfg(args.git_bash, "WIN7_GIT_BASH", required=False, default=DEFAULT_GIT_BASH)
-
+    git_bash = cfg(args.git_bash, "WIN7_GIT_BASH", DEFAULT_GIT_BASH)
     host_bin = args.binary.resolve(strict=True)
-    host_script = (Path(__file__).resolve().parent / "smoke-win7-guest.sh").resolve(strict=True)
+    host_script = Path(__file__).resolve().with_name("smoke-win7-guest.sh")
+    log = args.log_out.resolve()
 
-    vmrun(vmrun_bin, args.host_type, vmx, user, password, ["revertToSnapshot", vmx, snapshot])
-    vmrun(vmrun_bin, args.host_type, vmx, user, password, ["start", vmx, "nogui"])
+    def vmrun(operation, *params, guest=False, check=True):
+        cmd = [bin_path, "-T", args.host_type]
+        if guest:
+            cmd.extend(["-gu", user, "-gp", password])
+        result = subprocess.run([*cmd, operation, vmx, *params], text=True,
+                                errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode:
+            print(f"{operation} failed ({result.returncode}): "
+                  f"{result.stdout.strip().replace(password, '[redacted]')}", file=sys.stderr)
+            if check:
+                raise SystemExit(1)
+        return result
+
+    vmrun("revertToSnapshot", snapshot)
+    vmrun("start", "nogui")
     try:
-        vmrun(vmrun_bin, args.host_type, vmx, user, password, [
-            "runProgramInGuest", vmx, r"C:\Windows\System32\cmd.exe",
-            "/c", f"if not exist {GUEST_DIR} mkdir {GUEST_DIR}",
-        ])
-        vmrun(vmrun_bin, args.host_type, vmx, user, password, [
-            "copyFileFromHostToGuest", vmx, str(host_bin), GUEST_BIN,
-        ])
-        vmrun(vmrun_bin, args.host_type, vmx, user, password, [
-            "copyFileFromHostToGuest", vmx, str(host_script), GUEST_SCRIPT,
-        ])
-        guest_cmd = (
-            f'"{git_bash}" -lc '
-            f'"$(cygpath -u \'{GUEST_SCRIPT}\') $(cygpath -u \'{GUEST_BIN}\') > $(cygpath -u \'{GUEST_LOG}\') 2>&1"'
-        )
-        run = vmrun(
-            vmrun_bin, args.host_type, vmx, user, password,
-            ["runProgramInGuest", vmx, r"C:\Windows\System32\cmd.exe", "/c", guest_cmd],
-            check=False,
-        )
-        copy_log = vmrun(
-            vmrun_bin, args.host_type, vmx, user, password,
-            ["copyFileFromGuestToHost", vmx, GUEST_LOG, str(args.log_out.resolve())],
-            check=False,
-        )
-        if args.log_out.exists():
-            print(args.log_out.read_text(encoding="utf-8", errors="replace"))
-        elif copy_log.returncode != 0:
-            print(copy_log.stdout, file=sys.stderr)
-        if run.returncode != 0:
-            print(run.stdout, file=sys.stderr)
-            sys.exit(run.returncode)
+        temp = PureWindowsPath(vmrun("readVariable", "guestEnv", "TEMP", guest=True).stdout.strip())
+        if not temp.is_absolute():
+            raise SystemExit("vmrun did not return an absolute guest TEMP directory")
+        stage = temp / ("fastexec-win7-" + uuid.uuid4().hex)
+        guest_bin, script, guest_log = (stage / n for n in ("fastexec.exe", host_script.name, "smoke.log"))
+        vmrun("createDirectoryInGuest", str(stage), guest=True)
+        try:
+            vmrun("copyFileFromHostToGuest", str(host_bin), str(guest_bin), guest=True)
+            vmrun("copyFileFromHostToGuest", str(host_script), str(script), guest=True)
+            ran = vmrun("runProgramInGuest", git_bash, script.as_posix(), guest_bin.as_posix(),
+                        guest_log.as_posix(), guest=True, check=False)
+            # The copy destination and guest log must both belong to this invocation.
+            with tempfile.TemporaryDirectory(dir=log.parent) as directory:
+                copied = Path(directory) / "smoke.log"
+                vmrun("copyFileFromGuestToHost", str(guest_log), str(copied), guest=True)
+                if not copied.is_file():
+                    raise SystemExit("vmrun did not copy the guest smoke log")
+                content = copied.read_text(encoding="utf-8", errors="replace")
+                copied.replace(log)
+            print(content, end="")
+            if ran.returncode or content.splitlines()[-1:] != [PASS]:
+                raise SystemExit("Win7 guest smoke did not complete successfully")
+        finally:
+            vmrun("deleteDirectoryInGuest", str(stage), guest=True)
     finally:
-        stop = vmrun(vmrun_bin, args.host_type, vmx, user, password, ["stop", vmx, "soft"], check=False)
-        if stop.returncode != 0:
-            vmrun(vmrun_bin, args.host_type, vmx, user, password, ["stop", vmx, "hard"], check=False)
+        if vmrun("stop", "soft", check=False).returncode:
+            vmrun("stop", "hard")
 
 
 if __name__ == "__main__":
