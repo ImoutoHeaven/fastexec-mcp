@@ -50,11 +50,75 @@ fn task_locale() -> &'static str {
 fn task_locale() -> &'static str {
     static LOCALE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     LOCALE.get_or_init(|| {
-        let Ok(output) = std::process::Command::new("locale").arg("-a").output() else {
-            return "C.UTF-8";
-        };
-        select_locale(&String::from_utf8_lossy(&output.stdout))
+        let mut command = std::process::Command::new("locale");
+        command.arg("-a");
+        probe_locale(command, std::time::Duration::from_secs(2))
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+fn probe_locale(command: std::process::Command, timeout: std::time::Duration) -> &'static str {
+    let (sender, result) = std::sync::mpsc::channel();
+    let deadline = std::time::Instant::now() + timeout;
+    // The first task must not wait for a slow exec or for the probe's child to be reaped.
+    if std::thread::Builder::new()
+        .name("fastexec-locale".into())
+        .spawn(move || {
+            let _ = sender.send(read_locale(command, deadline));
+        })
+        .is_err()
+    {
+        return "C";
+    }
+    result
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or("C")
+}
+
+#[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+fn read_locale(mut command: std::process::Command, deadline: std::time::Instant) -> &'static str {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    const LIMIT: usize = 64 * 1024;
+    let Ok((reader, writer)) = std::io::pipe() else {
+        return "C";
+    };
+    let Ok(reader) = pipe_output(reader, true) else {
+        return "C";
+    };
+    let mut output = reader.take(LIMIT as u64 + 1);
+    command
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(mut child) = command.spawn() else {
+        // Minimal musl systems may have no locale executable.
+        return "C.UTF-8";
+    };
+    drop(command);
+    let mut bytes = Vec::new();
+    while std::time::Instant::now() < deadline {
+        match output.read_to_end(&mut bytes) {
+            Ok(_) if bytes.len() <= LIMIT => match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    return select_locale(&String::from_utf8_lossy(&bytes));
+                }
+                Ok(Some(_)) => return "C",
+                Ok(None) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return "C",
+                Err(_) => break,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            _ => break,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // SAFETY: this child started in its own process group and has not been reaped.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = child.wait();
+    "C"
 }
 
 #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
@@ -462,7 +526,62 @@ pub(super) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
 
 #[cfg(all(test, target_os = "linux", feature = "legacy-linux"))]
 mod tests {
-    use super::select_locale;
+    use super::{probe_locale, select_locale};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn fixture(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn select_locale_requires_complete_successful_output() {
+        let timeout = Duration::from_secs(2);
+        assert_eq!(
+            probe_locale(fixture("echo en_US.utf8"), timeout),
+            "en_US.UTF-8"
+        );
+        assert_eq!(
+            probe_locale(fixture("echo en_US.utf8; exit 2"), timeout),
+            "C"
+        );
+        assert_eq!(
+            probe_locale(fixture("echo en_US.utf8; head -c 70000 /dev/zero"), timeout),
+            "C"
+        );
+        assert_eq!(
+            probe_locale(Command::new("/no-such-fastexec-locale"), timeout),
+            "C.UTF-8"
+        );
+    }
+
+    #[test]
+    fn select_locale_reaps_a_stalled_probe() {
+        let marker = std::env::temp_dir().join(format!(
+            "fastexec-locale-{}-{}",
+            std::process::id(),
+            crate::id::random_chars(9).unwrap()
+        ));
+        let mut command = fixture(r#"echo $$ > "$1"; exec sleep 30"#);
+        command.arg("locale-fixture").arg(&marker);
+        let started = Instant::now();
+        assert_eq!(probe_locale(command, Duration::from_secs(1)), "C");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid: u32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::fs::remove_file(marker).unwrap();
+        let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let stop = Instant::now() + Duration::from_secs(5);
+        while process.exists() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process.exists(), "locale probe was not reaped");
+    }
 
     #[test]
     fn select_locale_prefers_c_utf8_then_en_us_utf8_then_c() {
