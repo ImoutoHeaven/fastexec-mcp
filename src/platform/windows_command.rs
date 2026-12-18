@@ -166,7 +166,7 @@ fn units(value: &OsStr) -> std::io::Result<Vec<u16>> {
     Ok(units)
 }
 
-#[cfg(any(test, not(feature = "legacy-windows")))]
+#[cfg(not(feature = "legacy-windows"))]
 pub(super) fn nul_terminated(value: &OsStr) -> std::io::Result<Vec<u16>> {
     let mut units = units(value)?;
     units.push(0);
