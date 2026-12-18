@@ -275,13 +275,17 @@ fn spawn_pipe_suspended(
     } else {
         environment(launch)
     };
-    let mut flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
     #[cfg(feature = "legacy-windows")]
-    if breakaway {
-        flags |= CREATE_BREAKAWAY_FROM_JOB;
-    }
+    let flags = if breakaway {
+        CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        CREATE_NO_WINDOW | CREATE_SUSPENDED
+    };
     #[cfg(not(feature = "legacy-windows"))]
-    let _ = breakaway;
+    let flags = {
+        let _ = breakaway;
+        CREATE_NO_WINDOW | CREATE_SUSPENDED
+    };
     let mut command = quiet_command(launch.bash);
     command
         .args(args)

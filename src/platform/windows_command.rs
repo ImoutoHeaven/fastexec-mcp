@@ -4,6 +4,8 @@
 //! (https://github.com/wez/wezterm, `src/cmdbuilder.rs`), Copyright 2018 Wez Furlong,
 //! licensed under the MIT license in `vendor/conpty/LICENSE`; see NOTICE.
 
+#![cfg_attr(feature = "legacy-windows", allow(dead_code))]
+
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;

@@ -587,7 +587,7 @@ mod legacy_windows_tests {
         tree.kill().expect("PidFallback::kill");
         let _ = child.wait();
         *lock(&tree.root) = None;
-        assert_eq!(tree.members(), Some(Vec::new()));
+        assert!(tree.members().is_some_and(|members| members.is_empty()));
 
         let mut drop_child = Command::new(&bash)
             .args(["--noprofile", "--norc", "-c", "sleep 30"])

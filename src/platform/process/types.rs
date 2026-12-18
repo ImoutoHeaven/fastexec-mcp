@@ -89,7 +89,9 @@ pub struct Launch<'a> {
     /// Whether a pipe task gets a writable stdin pipe rather than `/dev/null` (`NUL`).
     pub pipe_stdin: bool,
     /// The terminal's size: columns, then screen rows.
+    #[cfg_attr(all(windows, feature = "legacy-windows"), allow(dead_code))]
     pub cols: u16,
+    #[cfg_attr(all(windows, feature = "legacy-windows"), allow(dead_code))]
     pub rows: u16,
     /// Where a Windows ConPTY root's script writes its exit status, so a root that never
     /// terminates still ends its task. `None` for pipe roots and other platforms.

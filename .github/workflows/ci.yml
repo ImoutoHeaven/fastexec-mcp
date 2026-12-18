@@ -420,7 +420,7 @@ jobs:
             -e HOST_WORKSPACE="$GITHUB_WORKSPACE" \
             -e FASTEXEC_SMOKE_VERSION="$version" \
             alpine:3.23 sh -ec '
-              apk add --no-cache bash python3 perl
+              apk add --no-cache bash python3 build-base perl
               python3 - << "PY"
           import json, os, subprocess
 

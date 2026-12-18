@@ -16,6 +16,7 @@ use cache::{CACHE_LOCK, build_id_of, hex};
 
 /// Reports whether a process with this PID exists.
 #[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(all(windows, feature = "legacy-windows"), allow(dead_code))]
 pub fn is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {

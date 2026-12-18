@@ -391,13 +391,18 @@ pub(super) fn run_vm(
             #[cfg(windows)]
             {
                 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-                let mut flags = CREATE_NO_WINDOW;
                 #[cfg(feature = "legacy-windows")]
-                if breakaway {
-                    flags |= windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
-                }
+                let flags = if breakaway {
+                    CREATE_NO_WINDOW
+                        | windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB
+                } else {
+                    CREATE_NO_WINDOW
+                };
                 #[cfg(not(feature = "legacy-windows"))]
-                let _ = breakaway;
+                let flags = {
+                    let _ = breakaway;
+                    CREATE_NO_WINDOW
+                };
                 cmd.creation_flags(flags);
             }
             #[cfg(not(windows))]
