@@ -359,8 +359,10 @@ jobs:
               python3 scripts/ci/test-tier3-ci.py
               python3 scripts/ci/test-win7-smoke.py
               adduser -D smoke
-              su-exec smoke env HOME=/home/smoke python3 scripts/ci/smoke-release.py \
-                target/x86_64-unknown-linux-musl/debug/fastexec "$FASTEXEC_SMOKE_VERSION"
+              install -o smoke -g smoke -m 0755 target/x86_64-unknown-linux-musl/debug/fastexec /home/smoke/fastexec
+              install -o smoke -g smoke -m 0644 scripts/ci/smoke-release.py /home/smoke/smoke-release.py
+              cd /home/smoke
+              su-exec smoke env HOME="$PWD" python3 smoke-release.py ./fastexec "$FASTEXEC_SMOKE_VERSION"
             '
 
   legacy-windows:
