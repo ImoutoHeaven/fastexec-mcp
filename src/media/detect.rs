@@ -981,7 +981,7 @@ fn is_avi(buf: &[u8]) -> bool {
     let mut chunks = &buf[12..];
     while let Some((header, body)) = chunks.split_first_chunk::<8>() {
         let size = read_u32_le(header, 4);
-        if &header[..4] == b"LIST" && body.starts_with(b"hdrl") {
+        if &header[..4] == b"LIST" && size >= 4 && body.starts_with(b"hdrl") {
             return true;
         }
         let Some(next) = skip_padded_chunk(body, size) else {
@@ -1058,14 +1058,37 @@ mod tests {
             b"COMM\0\0\0\x12\0\x02\0\0\0\x01\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0",
         ]
         .concat();
-        let avi = b"RIFF\x20\0\0\0AVI JUNK\x01\0\0\0x\0LIST\x0c\0\0\0hdrl";
-        for (bytes, mime) in [
-            (wav.as_slice(), "audio/wav"),
-            (&aiff, "audio/aiff"),
-            (avi, "video/avi"),
-        ] {
+        for (bytes, mime) in [(wav.as_slice(), "audio/wav"), (&aiff, "audio/aiff")] {
             assert_eq!(detect_path(bytes, None).map(|media| media.mime), Some(mime));
             assert_eq!(detect_path(&bytes[..bytes.len() - 1], None), None);
+        }
+    }
+
+    #[test]
+    fn avi_list_size_must_cover_hdrl_but_may_exceed_the_prefix() {
+        for size in [0_u32, 1, 2, 3, 4, 12, 16 * 1024] {
+            let prefix = [
+                b"RIFF".as_slice(),
+                &(22 + size.max(4)).to_le_bytes(),
+                b"AVI JUNK\x01\0\0\0x\0LIST",
+                &size.to_le_bytes(),
+                b"hdrl",
+            ]
+            .concat();
+            let expected = (size >= 4).then_some("video/avi");
+            assert_eq!(
+                detect_path(&prefix, None).map(|d| d.mime),
+                expected,
+                "LIST size {size}"
+            );
+            for hint in [None, Some("video/avi")] {
+                assert_eq!(
+                    detect_inline(&prefix, hint).ok().map(|d| d.mime),
+                    expected,
+                    "LIST size {size}, MIME {hint:?}"
+                );
+            }
+            assert_eq!(detect_path(&prefix[..prefix.len() - 1], None), None);
         }
     }
 
