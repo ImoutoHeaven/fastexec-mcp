@@ -38,3 +38,53 @@ pub(crate) const TEST_SH: &str = if cfg!(target_os = "android") {
 } else {
     "/bin/sh"
 };
+
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+mod win7_ole32_thunk {
+    use core::ffi::c_void;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    // YY_Thunks_for_Win7.obj leaves `CoTaskMemAlloc` unresolved (`U __imp_CoTaskMemAlloc`) and
+    // embeds `/DEFAULTLIB:"Ole32.lib"`. Newer Windows 10/11 SDK `Ole32.lib` redirects
+    // `CoTaskMemAlloc` to Win8+ `combase.dll`, which does not exist on Windows 7. Defining
+    // `__imp_CoTaskMemAlloc` directly in our object file satisfies `link.exe` before `ole32.lib`
+    // is searched and forwards calls to `ole32.dll` at runtime.
+    #[used]
+    #[unsafe(export_name = "__imp_CoTaskMemAlloc")]
+    static IMP_CO_TASK_MEM_ALLOC: unsafe extern "system" fn(usize) -> *mut c_void =
+        cotaskmemalloc_win7;
+
+    unsafe extern "system" fn cotaskmemalloc_win7(cb: usize) -> *mut c_void {
+        const OLE32_DLL: &[u16] = &[
+            b'o' as u16,
+            b'l' as u16,
+            b'e' as u16,
+            b'3' as u16,
+            b'2' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        // SAFETY: `OLE32_DLL` is a NUL-terminated UTF-16 string.
+        let module = unsafe { LoadLibraryW(OLE32_DLL.as_ptr()) };
+        if module.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `module` is a valid loaded HMODULE and `"CoTaskMemAlloc\0"` is NUL-terminated.
+        let Some(proc) = (unsafe { GetProcAddress(module, c"CoTaskMemAlloc".as_ptr().cast()) })
+        else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `ole32.dll!CoTaskMemAlloc` has signature `unsafe extern "system" fn(usize) -> *mut c_void`.
+        let func = unsafe {
+            core::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(usize) -> *mut c_void,
+            >(proc)
+        };
+        // SAFETY: `func` is the resolved `CoTaskMemAlloc` entry point in `ole32.dll`.
+        unsafe { func(cb) }
+    }
+}
