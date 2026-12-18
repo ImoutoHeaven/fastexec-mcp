@@ -1,5 +1,8 @@
 //! Windows pipe/ConPTY spawning and kill-on-close Job Object lifecycle.
 
+#[cfg(feature = "legacy-windows")]
+use super::toolhelp::fallback;
+pub(super) use super::toolhelp::resume_threads;
 #[cfg(not(feature = "legacy-windows"))]
 use super::types::PtyControl;
 #[cfg(feature = "legacy-windows")]
@@ -17,18 +20,13 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::process::{Command, Stdio};
+#[cfg(feature = "legacy-windows")]
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+#[cfg(not(feature = "legacy-windows"))]
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GetLastError, INVALID_HANDLE_VALUE,
-    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-#[cfg(feature = "legacy-windows")]
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, FILETIME};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
-#[cfg(feature = "legacy-windows")]
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GetLastError, STILL_ACTIVE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -38,18 +36,16 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 #[cfg(feature = "legacy-windows")]
+use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, GetProcessTimes, PROCESS_TERMINATE,
-};
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, GetProcessId, OpenProcess, OpenThread,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, GetProcessId, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-    ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
+    WaitForSingleObject,
 };
 #[cfg(not(feature = "legacy-windows"))]
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
 };
 
 impl Child {
@@ -107,7 +103,16 @@ impl Tree {
             TreeBackend::PidFallback {
                 root_pid,
                 root_start_time,
-            } => return pid_fallback_kill(&self.root, *root_pid, *root_start_time),
+            } => {
+                let pin = lock(&self.root)
+                    .as_ref()
+                    .map(OwnedHandle::try_clone)
+                    .transpose()?;
+                return match pin {
+                    Some(root) => fallback::kill(&root, *root_pid, *root_start_time),
+                    None => Ok(()),
+                };
+            }
         };
         // SAFETY: the job handle is owned by this tree and alive.
         let ended = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
@@ -146,7 +151,7 @@ impl Tree {
                 TreeBackend::PidFallback {
                     root_pid,
                     root_start_time,
-                } => pid_fallback_members_with_budget(*root_pid, *root_start_time, budget),
+                } => fallback::members(*root_pid, *root_start_time, budget),
             }
         };
         if let Some(list) = result.as_mut() {
@@ -179,7 +184,7 @@ impl Tree {
         if root_pid == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let root_start_time = process_creation_time(root.as_raw_handle())?;
+        let root_start_time = fallback::creation_time(&root)?;
         Ok(Tree {
             backend: TreeBackend::PidFallback {
                 root_pid,
@@ -806,293 +811,4 @@ pub(super) fn inspect_member(
         }
         JobProcess::Unknown
     }
-}
-
-/// Resumes every thread of a process created with `CREATE_SUSPENDED`.
-pub(super) fn resume_threads(pid: u32) -> std::io::Result<()> {
-    // SAFETY: the snapshot handle is closed below on every path.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut entry = THREADENTRY32 {
-        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    let mut result = Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "no suspended thread found",
-    ));
-    // SAFETY: entry has the documented size and lives across the enumeration.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == pid {
-            // SAFETY: the thread id comes from the live snapshot; the handle is closed below.
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if thread.is_null() {
-                result = Err(std::io::Error::last_os_error());
-                break;
-            }
-            // SAFETY: the handle has THREAD_SUSPEND_RESUME access.
-            let resumed = unsafe { ResumeThread(thread) };
-            // SAFETY: this function owns the thread handle.
-            unsafe { CloseHandle(thread) };
-            if resumed == u32::MAX {
-                result = Err(std::io::Error::last_os_error());
-                break;
-            }
-            result = Ok(());
-        }
-        // SAFETY: as for Thread32First.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: this function owns the snapshot handle.
-    unsafe { CloseHandle(snapshot) };
-    result
-}
-
-#[cfg(feature = "legacy-windows")]
-fn process_creation_time(process: RawHandle) -> std::io::Result<u64> {
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: `process` is a valid handle and all four FILETIME structs are writable.
-    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
-}
-
-#[cfg(feature = "legacy-windows")]
-fn pid_fallback_descendants(root_pid: u32) -> Option<Vec<u32>> {
-    // SAFETY: the snapshot handle is closed below on every path.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut children_by_parent: std::collections::HashMap<u32, Vec<u32>> =
-        std::collections::HashMap::new();
-    // SAFETY: `entry` has the documented size and lives across the enumeration.
-    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32ProcessID != 0 {
-            children_by_parent
-                .entry(entry.th32ParentProcessID)
-                .or_default()
-                .push(entry.th32ProcessID);
-        }
-        // SAFETY: as for Process32FirstW.
-        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: this function owns the snapshot handle.
-    unsafe { CloseHandle(snapshot) };
-
-    let mut visited = std::collections::HashSet::from([root_pid]);
-    let mut queue = std::collections::VecDeque::from([root_pid]);
-    let mut descendants = Vec::new();
-    while let Some(parent) = queue.pop_front() {
-        if let Some(children) = children_by_parent.get(&parent) {
-            for &child in children {
-                if visited.insert(child) {
-                    descendants.push(child);
-                    queue.push_back(child);
-                }
-            }
-        }
-    }
-    Some(descendants)
-}
-
-#[cfg(feature = "legacy-windows")]
-fn pid_fallback_members_with_budget(
-    root_pid: u32,
-    root_start_time: u64,
-    budget: &mut MemberBudget<'_>,
-) -> Option<Vec<Member>> {
-    let descendants = pid_fallback_descendants(root_pid)?;
-    let mut live = Vec::new();
-    for pid in descendants {
-        match pid_fallback_inspect_member(pid, root_start_time, budget) {
-            JobProcess::Named(name) => {
-                budget.retain(name.capacity());
-                live.push(Member { pid, name });
-            }
-            JobProcess::Unknown => {
-                if !budget.temporary(1) {
-                    return None;
-                }
-                live.push(Member {
-                    pid,
-                    name: "?".into(),
-                });
-                budget.retain(1);
-            }
-            JobProcess::Gone => {}
-        }
-        if budget.refused() {
-            return None;
-        }
-    }
-    Some(live)
-}
-
-#[cfg(feature = "legacy-windows")]
-fn pid_fallback_inspect_member(
-    pid: u32,
-    root_start_time: u64,
-    budget: &mut MemberBudget<'_>,
-) -> JobProcess {
-    // SAFETY: every successful OpenProcess handle is owned and closed in this function.
-    unsafe {
-        let mut raw = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        );
-        let can_wait = !raw.is_null();
-        if !can_wait && GetLastError() != ERROR_INVALID_PARAMETER {
-            raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        }
-        if raw.is_null() {
-            if GetLastError() == ERROR_INVALID_PARAMETER {
-                return JobProcess::Gone;
-            }
-            let sync = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if sync.is_null() {
-                return if GetLastError() == ERROR_INVALID_PARAMETER {
-                    JobProcess::Gone
-                } else {
-                    JobProcess::Unknown
-                };
-            }
-            let process = OwnedHandle::from_raw_handle(sync);
-            return if WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 {
-                JobProcess::Gone
-            } else {
-                JobProcess::Unknown
-            };
-        }
-        let process = OwnedHandle::from_raw_handle(raw);
-        let handle = process.as_raw_handle();
-        if can_wait && WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
-            return JobProcess::Gone;
-        }
-        let mut code = 0;
-        if GetExitCodeProcess(handle, &mut code) != 0 && code != STILL_ACTIVE as u32 {
-            return JobProcess::Gone;
-        }
-        if let Ok(created) = process_creation_time(handle)
-            && created < root_start_time
-        {
-            return JobProcess::Gone;
-        }
-        if !budget.temporary(32_768 * 2) {
-            return JobProcess::Unknown;
-        }
-        let mut buffer = vec![0_u16; 32_768];
-        let mut size = buffer.len() as u32;
-        let named = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) != 0;
-        if can_wait && WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
-            return JobProcess::Gone;
-        }
-        if named {
-            if !budget.temporary(buffer.capacity() * 2 + size as usize * 9) {
-                return JobProcess::Unknown;
-            }
-            let path = String::from_utf16_lossy(&buffer[..size as usize]);
-            let name = path.rsplit('\\').next().unwrap_or(&path);
-            if name.eq_ignore_ascii_case("conhost.exe") {
-                return JobProcess::Gone;
-            }
-            return JobProcess::Named(name.to_owned());
-        }
-        JobProcess::Unknown
-    }
-}
-
-#[cfg(feature = "legacy-windows")]
-fn pid_fallback_kill(
-    root: &std::sync::Mutex<Option<OwnedHandle>>,
-    root_pid: u32,
-    root_start_time: u64,
-) -> std::io::Result<()> {
-    if let Some(root_handle) = lock(root).as_ref() {
-        // SAFETY: `root_handle` is a live owned process handle.
-        if unsafe { TerminateProcess(root_handle.as_raw_handle(), 1) } == 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: `root_handle` is still open.
-            if unsafe { WaitForSingleObject(root_handle.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
-                return Err(err);
-            }
-        }
-    }
-    let mut last_err: Option<std::io::Error> = None;
-    for _ in 0..50 {
-        let Some(descendants) = pid_fallback_descendants(root_pid) else {
-            return Err(std::io::Error::last_os_error());
-        };
-        let mut remaining = false;
-        for pid in descendants {
-            // SAFETY: every successful OpenProcess handle is owned and closed below.
-            unsafe {
-                let raw = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    pid,
-                );
-                if raw.is_null() {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32) {
-                        last_err = Some(err);
-                        remaining = true;
-                    }
-                    continue;
-                }
-                let proc = OwnedHandle::from_raw_handle(raw);
-                if WaitForSingleObject(proc.as_raw_handle(), 0) == WAIT_OBJECT_0 {
-                    continue;
-                }
-                if let Ok(created) = process_creation_time(proc.as_raw_handle())
-                    && created < root_start_time
-                {
-                    continue;
-                }
-                let term_raw = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if term_raw.is_null() {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32) {
-                        last_err = Some(err);
-                        remaining = true;
-                    }
-                    continue;
-                }
-                let term = OwnedHandle::from_raw_handle(term_raw);
-                if TerminateProcess(term.as_raw_handle(), 1) == 0 {
-                    let err = std::io::Error::last_os_error();
-                    if WaitForSingleObject(proc.as_raw_handle(), 0) != WAIT_OBJECT_0 {
-                        last_err = Some(err);
-                        remaining = true;
-                    }
-                } else {
-                    remaining = true;
-                }
-            }
-        }
-        if !remaining {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    if let Some(err) = last_err {
-        return Err(err);
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        "descendants remain after TerminateProcess",
-    ))
 }

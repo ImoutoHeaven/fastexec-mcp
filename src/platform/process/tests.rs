@@ -528,11 +528,15 @@ mod pty_tests {
 
 #[cfg(all(windows, feature = "legacy-windows"))]
 mod legacy_windows_tests {
-    use super::super::types::{Launch, PTY_COLS, PTY_ROWS, Tree, lock};
+    use super::super::types::{Child, Launch, PTY_COLS, PTY_ROWS, Tree, lock};
     use super::super::windows::spawn;
     use crate::env::LaunchContext;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::{Command, Stdio};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
 
     #[test]
     fn pty_spawn_returns_unsupported() {
@@ -574,20 +578,48 @@ mod legacy_windows_tests {
 
         let tree = Tree::adopt_pid_fallback(child.as_raw_handle()).expect("adopt_pid_fallback");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut saw_member = false;
-        while std::time::Instant::now() < deadline {
-            if tree.members().is_some_and(|m| !m.is_empty()) {
-                saw_member = true;
-                break;
+        let descendant = loop {
+            if let Some(member) = tree
+                .members()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|m| m.name.eq_ignore_ascii_case("sleep.exe"))
+            {
+                // SAFETY: pin the fixture's live sleep process to observe its actual exit.
+                let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, member.pid) };
+                if !raw.is_null() {
+                    break unsafe { OwnedHandle::from_raw_handle(raw) };
+                }
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sleep never appeared in fallback membership"
+            );
             std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert!(saw_member, "PidFallback::members should report descendant");
+        };
+
+        // A queued kill may start after wait_tree cleared root. Keep both fixture PIDs live
+        // here so following the numeric PID rather than honoring that marker is observable.
+        let retained = lock(&tree.root).take();
+        let cleared = tree.kill();
+        *lock(&tree.root) = retained;
+        cleared.expect("queued kill after release");
+        // SAFETY: descendant is the fixture's owned, waitable handle.
+        assert_eq!(
+            unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) },
+            WAIT_TIMEOUT
+        );
 
         tree.kill().expect("PidFallback::kill");
-        let _ = child.wait();
-        *lock(&tree.root) = None;
+        assert_eq!(
+            unsafe { WaitForSingleObject(descendant.as_raw_handle(), 5000) },
+            WAIT_OBJECT_0
+        );
+        assert!(!child.wait().expect("root exited after kill").success());
         assert!(tree.members().is_some_and(|members| members.is_empty()));
+        assert!(Child::Pipe(child).wait_tree(&tree));
+        assert!(lock(&tree.root).is_none());
+        tree.kill().expect("idempotent after wait_tree");
 
         let mut drop_child = Command::new(&bash)
             .args(["--noprofile", "--norc", "-c", "sleep 30"])

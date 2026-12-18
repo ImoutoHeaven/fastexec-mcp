@@ -218,13 +218,12 @@ fn loaded() -> &'static Result<usize, String> {
 /// The verified module's actual handle. Looking it up again by its basename could pick an
 /// unrelated DLL already loaded into the process, so the handle returned by LoadLibraryExW
 /// is kept for the process lifetime.
-#[cfg(all(
-    windows,
-    not(feature = "legacy-windows"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(windows, not(feature = "legacy-windows")))]
 pub(crate) fn module() -> Option<windows_sys::Win32::Foundation::HMODULE> {
-    loaded().as_ref().ok().map(|&handle| handle as _)
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    return loaded().as_ref().ok().map(|&handle| handle as _);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return None;
 }
 
 /// Loads the bundled ConPTY once, before the first PTY starts. Returns why PTY tasks use the

@@ -7,11 +7,15 @@
 mod probe;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod toolhelp;
 mod types;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(all(windows, feature = "legacy-windows"), test))]
+mod windows_ancestry;
 
 pub(crate) use probe::bash_version;
 pub use probe::{dump_env, task_env};
