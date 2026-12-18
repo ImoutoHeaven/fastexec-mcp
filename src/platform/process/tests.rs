@@ -531,12 +531,66 @@ mod legacy_windows_tests {
     use super::super::types::{Child, Launch, PTY_COLS, PTY_ROWS, Tree, lock};
     use super::super::windows::spawn;
     use crate::env::LaunchContext;
+    use std::io::{BufRead, BufReader};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::{Command, Stdio};
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
+
+    const FIXTURE_ROLE: &str = "FASTEXEC_TEST_PID_FALLBACK_ROLE";
+
+    fn fixture(role: &str) -> Command {
+        let full_name = concat!(module_path!(), "::pid_fallback_fixture");
+        let (_, name) = full_name.split_once("::").unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", name, "--nocapture"])
+            .env(FIXTURE_ROLE, role)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        command
+    }
+
+    #[test]
+    fn pid_fallback_fixture() {
+        match std::env::var(FIXTURE_ROLE).as_deref() {
+            Ok("root") => {
+                let mut leaf = fixture("leaf").stderr(Stdio::inherit()).spawn().unwrap();
+                assert!(leaf.wait().unwrap().success());
+            }
+            Ok("leaf") => {
+                eprintln!("{}", std::process::id());
+                // A killed parent must not cause the leaf to exit on its own.
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            _ => {}
+        }
+    }
+
+    fn fixture_pid(child: &mut std::process::Child) -> u32 {
+        let report = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = tx.send(BufReader::new(report).read_line(&mut line).map(|_| line));
+        });
+        let line = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fixture did not report its PID")
+            .expect("read fixture PID");
+        reader.join().unwrap();
+        line.trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("expected fixture PID, got {line:?}"))
+    }
+
+    fn wait_fixture(process: &impl AsRawHandle, timeout_ms: u32) -> u32 {
+        // SAFETY: the caller owns a fixture process handle with SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) }
+    }
 
     #[test]
     fn pty_spawn_returns_unsupported() {
@@ -566,37 +620,27 @@ mod legacy_windows_tests {
 
     #[test]
     fn pid_fallback_adopts_lists_members_kills_and_drops() {
-        let context = LaunchContext::current().expect("this process's context");
-        let bash = crate::platform::bash::resolve(&context).expect("bash for this context");
-        let mut child = Command::new(&bash)
-            .args(["--noprofile", "--norc", "-c", "sleep 30 & wait"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let mut child = fixture("root")
+            .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn bash");
-
+            .expect("spawn fixture root");
         let tree = Tree::adopt_pid_fallback(child.as_raw_handle()).expect("adopt_pid_fallback");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let descendant = loop {
-            if let Some(member) = tree
-                .members()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|m| m.name.eq_ignore_ascii_case("sleep.exe"))
-            {
-                // SAFETY: pin the fixture's live sleep process to observe its actual exit.
-                let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, member.pid) };
-                if !raw.is_null() {
-                    break unsafe { OwnedHandle::from_raw_handle(raw) };
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "sleep never appeared in fallback membership"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        };
+
+        let pid = fixture_pid(&mut child);
+        // SAFETY: the fixture root keeps the leaf's original process handle open.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(
+            !raw.is_null(),
+            "open fixture leaf {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: OpenProcess gave us a fresh handle with wait access.
+        let leaf = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let members = tree.members().expect("complete fallback snapshot");
+        assert!(
+            members.iter().any(|member| member.pid == pid),
+            "fixture leaf {pid} is missing from {members:?}"
+        );
 
         // A queued kill may start after wait_tree cleared root. Keep both fixture PIDs live
         // here so following the numeric PID rather than honoring that marker is observable.
@@ -604,33 +648,28 @@ mod legacy_windows_tests {
         let cleared = tree.kill();
         *lock(&tree.root) = retained;
         cleared.expect("queued kill after release");
-        // SAFETY: descendant is the fixture's owned, waitable handle.
-        assert_eq!(
-            unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) },
-            WAIT_TIMEOUT
-        );
+        assert_eq!(wait_fixture(&child, 0), WAIT_TIMEOUT);
+        assert_eq!(wait_fixture(&leaf, 0), WAIT_TIMEOUT);
 
         tree.kill().expect("PidFallback::kill");
-        assert_eq!(
-            unsafe { WaitForSingleObject(descendant.as_raw_handle(), 5000) },
-            WAIT_OBJECT_0
-        );
+        assert_eq!(wait_fixture(&leaf, 5000), WAIT_OBJECT_0);
+        assert_eq!(wait_fixture(&child, 5000), WAIT_OBJECT_0);
         assert!(!child.wait().expect("root exited after kill").success());
         assert!(tree.members().is_some_and(|members| members.is_empty()));
         assert!(Child::Pipe(child).wait_tree(&tree));
         assert!(lock(&tree.root).is_none());
         tree.kill().expect("idempotent after wait_tree");
 
-        let mut drop_child = Command::new(&bash)
-            .args(["--noprofile", "--norc", "-c", "sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let mut drop_child = fixture("leaf")
+            .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn bash for drop test");
+            .expect("spawn fixture root for drop test");
         let drop_tree =
             Tree::adopt_pid_fallback(drop_child.as_raw_handle()).expect("adopt_pid_fallback");
+        assert_eq!(fixture_pid(&mut drop_child), drop_child.id());
+        assert_eq!(wait_fixture(&drop_child, 0), WAIT_TIMEOUT);
         drop(drop_tree);
+        assert_eq!(wait_fixture(&drop_child, 5000), WAIT_OBJECT_0);
         let status = drop_child.wait().expect("wait after drop");
         assert!(!status.success(), "Drop should terminate PidFallback root");
     }
