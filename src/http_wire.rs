@@ -731,7 +731,7 @@ impl hyper::body::Body for FileBody {
         };
         let mut buffer = [0u8; CHUNK];
         let mut read = ReadBuf::new(&mut buffer);
-        match Pin::new(file).poll_read(context, &mut read) {
+        match Pin::new(&mut *file).poll_read(context, &mut read) {
             Poll::Pending => Poll::Pending,
             // A read that fails ends the body with that failure rather than a quiet end of file.
             Poll::Ready(Err(error)) => {
@@ -739,8 +739,14 @@ impl hyper::body::Body for FileBody {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                let short = file.limit() != 0;
                 this.file = None;
-                Poll::Ready(None)
+                Poll::Ready(short.then(|| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Transferred file ended before its advertised length.",
+                    ))
+                }))
             }
             Poll::Ready(Ok(())) => match copy_download_chunk(read.filled(), &this.memory) {
                 Ok(bytes) => Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes)))),
@@ -810,6 +816,30 @@ mod tests {
             assert_eq!(memory.used(), 0);
             std::fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn download_body_errors_if_file_shrinks_after_open() {
+        const CONTENT: &[u8] = b"ordinary";
+        let memory = BytePool::new(CONTENT.len());
+        let (directory, _table, mut body) = download_fixture(CONTENT, Arc::clone(&memory)).await;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(directory.join("ordinary.txt"))
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+        assert_eq!(hyper::body::Body::size_hint(&body).exact(), Some(8));
+        let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&bytes[..], b"ord");
+        drop(bytes);
+        let error = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(hyper::body::Body::is_end_stream(&body));
+        assert!(body.frame().await.is_none());
+        drop(body);
+        assert_eq!(memory.used(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
