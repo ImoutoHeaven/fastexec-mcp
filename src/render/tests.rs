@@ -352,6 +352,53 @@ fn response_snapshot_cancellation_releases_metadata_but_keeps_queued_window_owne
 }
 
 #[tokio::test]
+async fn cancellation_after_preparation_preserves_unread_output_and_attachments() {
+    let (service, tasks, session, entry) =
+        finished_script(&format!("text('retry'); attach({});", json!(pixel_url()))).await;
+    let reader = entry.reader(Some("9999")).unwrap();
+    let request = json!({"action":"poll", "taskId":reader.handle(&tasks.all()[0].id), "waitMs":0});
+    for cancel_token in [true, false] {
+        let mut ctx = script_ctx(&session);
+        let prepared = service
+            .exec_core(
+                serde_json::from_value(request.clone()).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut delivery = AgentDelivery::default();
+        if cancel_token {
+            ctx.cancel.cancel();
+        } else {
+            delivery.claim_response = Some(&|| false);
+        }
+        let refused = finish_exec_agent(&service, Ok(prepared), &ctx, &delivery).await;
+        assert_eq!(refused.result.is_error, Some(true));
+        assert!(text_of(&refused.result).contains("Cancelled"));
+        let state = reader.read_gate().lock_owned().await;
+        assert_eq!((state.cursor, state.attachments_seen), (0, 0));
+        assert!(reader.is_fresh());
+        assert!(!entry.is_reported());
+    }
+    let delivered = exec_agent_json(
+        &service,
+        request,
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await;
+    assert_eq!(delivered.result.is_error, Some(false));
+    assert!(text_of(&delivered.result).starts_with("retry"));
+    assert_eq!(image_count(&delivered.result), 1);
+    assert!(!reader.is_fresh());
+    assert!(entry.is_reported());
+    tasks.shutdown();
+}
+
+#[tokio::test]
 async fn list_refusal_and_cancellation_leave_entries_due() {
     let (service, tasks, session, entry) = list_fixture().await;
     let main = crate::lease::BytePool::new(0);

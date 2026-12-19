@@ -735,8 +735,9 @@ async fn render_window_agent(
         Err(err) => return Err(err),
     };
     drop(window_val);
-    let (candidate, payload_owner) =
-        retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
+    let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
+    delivery.before_commit(ctx, action)?;
+    let (candidate, payload_owner) = result;
     if let Some(warning) = startup_warning {
         warning.commit();
     }
@@ -835,8 +836,9 @@ async fn render_transcript_agent(
         &mut None,
     )?;
     drop(window);
-    let (candidate, payload_owner) =
-        retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
+    let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
+    delivery.before_commit(ctx, Action::Transcript)?;
+    let (candidate, payload_owner) = result;
     let state = read.commit();
     task_reader.mark_delivered();
     commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
@@ -929,8 +931,9 @@ async fn render_screen_agent(
     drop(window);
     drop(body);
     drop(screen_rows);
-    let (candidate, payload_owner) =
-        retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
+    let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
+    delivery.before_commit(ctx, action)?;
+    let (candidate, payload_owner) = result;
     if let Some(warning) = startup_warning {
         warning.commit();
     }

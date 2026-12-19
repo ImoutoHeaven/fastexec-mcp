@@ -354,7 +354,9 @@ impl Server {
                         on_started: None,
                         input_owner: request_input_owner(&context),
                     };
+                    let claim = || self.claim_local_response(&context, launch);
                     let delivery = AgentDelivery {
+                        claim_response: Some(&claim),
                         daemon_ipc: None,
                         http_response: http_context(&context),
                         rpc_id_bytes: lease::json_len(&context.id).unwrap_or(usize::MAX),
@@ -421,7 +423,9 @@ impl Server {
                     on_started: None,
                     input_owner: request_input_owner(&context),
                 };
+                let claim = || self.claim_local_response(&context, launch);
                 let delivery = AgentDelivery {
+                    claim_response: Some(&claim),
                     daemon_ipc: None,
                     http_response: http_context(&context),
                     rpc_id_bytes: lease::json_len(&context.id).unwrap_or(usize::MAX),
@@ -638,6 +642,18 @@ impl Server {
 }
 
 impl Server {
+    fn claim_local_response(
+        &self,
+        context: &RequestContext<RoleServer>,
+        launch: &LaunchContext,
+    ) -> bool {
+        http_context(context)
+            || self
+                .stdio_leases
+                .as_ref()
+                .is_none_or(|stdio| stdio.claim_response(&context.id, &context.ct, launch.memory()))
+    }
+
     pub(crate) fn deliver_local(
         &self,
         context: &RequestContext<RoleServer>,

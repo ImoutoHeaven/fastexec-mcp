@@ -371,6 +371,24 @@ impl RequestLeases {
         true
     }
 
+    // Claim the ID under the same lock as on_cancel_owned. The renderer holds the
+    // prepaid bytes until deliver_tracked replaces these empty leases synchronously.
+    pub(super) fn claim_response(
+        &self,
+        id: &rmcp::model::RequestId,
+        cancel: &CancellationToken,
+        pool: &Arc<lease::BytePool>,
+    ) -> bool {
+        self.register_response(
+            id.clone(),
+            cancel,
+            lease::Lease::empty(pool),
+            lease::Lease::empty(pool),
+            Default::default(),
+        )
+        .is_ok()
+    }
+
     pub(crate) fn register_response(
         &self,
         id: rmcp::model::RequestId,

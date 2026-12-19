@@ -1283,6 +1283,31 @@ mod event_notification_tests {
     }
 
     #[test]
+    fn stdio_response_claim_orders_cancellation_before_reader_commit() {
+        use super::super::leases::RequestLeases;
+        use rmcp::model::RequestId;
+        use tokio_util::sync::CancellationToken;
+
+        let pool = lease::BytePool::new(64);
+        let requests = RequestLeases::default();
+        let cancel = CancellationToken::new();
+        let id = RequestId::Number(1);
+        assert!(requests.on_cancel(&id));
+        assert!(!requests.claim_response(&id, &cancel, &pool));
+        assert!(requests.take(&id).is_none());
+
+        requests.on_request(&id);
+        let prepaid = pool.try_acquire(64).unwrap();
+        assert!(requests.claim_response(&id, &cancel, &pool));
+        assert!(!requests.on_cancel(&id));
+        requests.insert(id.clone(), &cancel, lease::Lease::empty(&pool), prepaid);
+        let (_, wire, _) = requests.take(&id).unwrap();
+        assert_eq!(wire.bytes(), 64);
+        drop(wire);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
     fn refused_response_registration_returns_owners_until_the_payload_is_dropped() {
         use super::super::leases::RequestLeases;
         use rmcp::model::RequestId;

@@ -165,11 +165,7 @@ pub(super) fn render_list_agent(
         resize_metadata_workspace(&mut workspace, retained, launch, Action::List)
             .map_err(|message| ServiceError::Overload(message, None))?;
     }
-    if ctx.cancel.is_cancelled() {
-        return Err(ServiceError::Cancelled(
-            "Cancelled while listing tasks; retry list.".into(),
-        ));
-    }
+    delivery.before_commit(ctx, Action::List)?;
     // Only an admitted candidate commits the fragments it actually displays.
     for item in kept {
         let block = &blocks[item.index];

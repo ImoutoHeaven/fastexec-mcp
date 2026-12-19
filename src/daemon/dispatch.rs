@@ -86,6 +86,7 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
         }),
         http_response: false,
         rpc_id_bytes,
+        claim_response: None,
     };
     let transfer = session.launch.var("FASTEXEC_TRANSFER") == Some(std::ffi::OsStr::new("true"));
     let mut tracked = if cancelled_before_dispatch {
