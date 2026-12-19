@@ -1,5 +1,7 @@
 //! OS-gated platform modules for process execution, PTYs, shell launch, and runtime paths.
 
+pub(crate) const PTY_SUPPORTED: bool = !cfg!(all(windows, feature = "legacy-windows"));
+
 pub(crate) mod bash;
 pub(crate) mod conpty;
 #[cfg(all(windows, not(feature = "legacy-windows")))]
