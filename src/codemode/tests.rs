@@ -563,7 +563,19 @@ async fn start_history_limit_counts_admitted_calls_without_spawning_processes() 
     );
     assert_eq!(host.starts, MAX_STARTS);
     // Unvalidated start requests resolve as tool errors without consuming start slots.
-    unwrap_sync_ok(host.call("exec", &json!({"action":"start","command":""}).to_string()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    script.set_async_settled_tx(Some(tx));
+    let invalid = unwrap_sync_ok(host.call("exec", r#"{"action":"start","command":""}"#));
+    let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("an invalid start must not wait for a start permit")
+        .unwrap();
+    assert_eq!(reply.id, invalid);
+    let Outcome::Value(payload) = reply.outcome else {
+        panic!("expected a validation error");
+    };
+    let error: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+    assert_eq!(error["code"], "VALIDATION");
     assert_eq!(host.starts, MAX_STARTS);
     assert_eq!(lock(&script.0.report).pending.len(), 2);
     unwrap_sync_ok(host.call("read", &json!({"path":"missing"}).to_string()));

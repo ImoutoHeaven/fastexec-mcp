@@ -651,8 +651,12 @@ impl Host {
         };
         let permit_pool = match &request {
             ToolCall::Exec(req) => match req.action {
-                Action::Start => Some(Arc::clone(&self.start_permits)),
-                Action::Transcript => Some(Arc::clone(&self.io_permits)),
+                Action::Start => queued_guard
+                    .as_ref()
+                    .map(|_| Arc::clone(&self.start_permits)),
+                Action::Transcript => {
+                    crate::tasks::PTY_SUPPORTED.then(|| Arc::clone(&self.io_permits))
+                }
                 Action::Poll | Action::Kill | Action::List => None,
             },
             ToolCall::Read(_) | ToolCall::Write(_) | ToolCall::Edit(_) => {

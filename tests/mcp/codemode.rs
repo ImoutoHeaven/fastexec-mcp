@@ -1154,6 +1154,14 @@ fn codemode_preserves_long_json_raw_text_nested_windows_waits_and_sh_quote() {
                     if (!tr.output.includes("line-200-padding-text") || tr.output.includes("line-001-padding-text")) {
                         throw new Error("transcript did not tail: " + tr.output);
                     }
+                } else {
+                    for (const req of [{action:"start", command:"true", pty:true}, {action:"transcript"}]) {
+                        const err = await tools.exec(req).then(() => null, e => e);
+                        if (!(err instanceof ToolError) || err.code !== "VALIDATION" ||
+                            !err.message.includes("PTY tasks are not supported in legacy-windows builds")) {
+                            throw new Error("expected legacy PTY validation, got " + err);
+                        }
+                    }
                 }
 
                 const tricky = "space 'quote' $HOME `uname` \\ \n end";
