@@ -23,15 +23,16 @@ impl schemars::JsonSchema for CodemodeArguments {
 /// The `exec` tool's description: the static text, the Windows paragraph on Windows, and one
 /// line saying where this server's tasks run. Nothing in it changes while the server runs.
 pub(super) fn exec_description(launch: &LaunchContext, codemode: bool) -> String {
-    exec_description_for(launch, codemode, crate::platform::PTY_SUPPORTED)
+    exec_description_for(launch, codemode, crate::tasks::PTY_SUPPORTED)
 }
 
 pub(super) fn codemode_description() -> String {
-    codemode_description_for(crate::platform::PTY_SUPPORTED)
+    codemode_description_for(crate::tasks::PTY_SUPPORTED)
 }
 
 pub(crate) fn windows_description_for(pty_supported: bool) -> String {
     let mut description = include_str!("../description-windows.md")
+        .replace("\r\n", "\n")
         .trim_end()
         .to_owned();
     if !pty_supported {
@@ -49,7 +50,10 @@ pub(crate) fn exec_description_for(
     codemode: bool,
     pty_supported: bool,
 ) -> String {
-    let mut description = include_str!("../description.md").trim_end().to_owned();
+    let mut description = include_str!("../description.md")
+        .replace("\r\n", "\n")
+        .trim_end()
+        .to_owned();
     if !pty_supported {
         replace_exact(
             &mut description,
@@ -131,6 +135,7 @@ pub(crate) fn exec_description_for(
 
 pub(crate) fn codemode_description_for(pty_supported: bool) -> String {
     let mut description = include_str!("../description-codemode.md")
+        .replace("\r\n", "\n")
         .trim_end()
         .to_owned();
     if !pty_supported {
@@ -315,7 +320,7 @@ fn hostname(launch: &LaunchContext) -> Option<String> {
 pub(super) fn prepare_tool(mut attr: rmcp::model::Tool, yolo: bool) -> rmcp::model::Tool {
     let raw = serde_json::Value::Object((*attr.input_schema).clone());
     let mut portable = portable_schema(raw);
-    if attr.name == "exec" && !crate::platform::PTY_SUPPORTED {
+    if attr.name == "exec" && !crate::tasks::PTY_SUPPORTED {
         prune_legacy_windows_exec_schema(&mut portable);
     }
     if let serde_json::Value::Object(portable) = portable {

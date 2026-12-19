@@ -83,7 +83,7 @@ impl ReturnWhen {
                 .all(|(_, patterns)| patterns.is_none())
             && self.quiet_ms.is_none()
         {
-            return Err(empty_return_when_error(crate::platform::PTY_SUPPORTED).into());
+            return Err(empty_return_when_error(crate::tasks::PTY_SUPPORTED).into());
         }
         for (name, texts) in self.literal_texts() {
             let Some(texts) = texts else { continue };
