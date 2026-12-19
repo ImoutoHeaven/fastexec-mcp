@@ -440,7 +440,7 @@ impl Server {
         }
     }
 
-    #[doc = "Read a file. Supports text, images, audio, PDF, and video; media files attach directly. Valid offset, limit, and encoding values do not change media attachments. Text decodes as UTF-8 with auto-decode fallback; pass encoding (including \"utf-8\") to override. Text output caps at 2000 lines or 50KB. Pass offset (1-indexed, or negative from the end) and limit for text slices, continuing with nextOffset until complete."]
+    #[doc = "Read a file. Supports text, images, audio, PDF, and video; media files attach directly. Valid offset, limit, and encoding values do not change media attachments. Text decodes as UTF-8 with auto-decode fallback; pass encoding (including \"utf-8\") to override. Text output caps at 2000 lines or 50KB. Pass offset (1-indexed, or negative from the end) and limit for slices. Continue at the reported offset."]
     #[tool(name = "read", annotations(title = "Read file", read_only_hint = true))]
     async fn read(
         &self,
@@ -501,7 +501,7 @@ impl Server {
         }
     }
 
-    #[doc = "Edit a single file using exact text replacement. Every edits[].oldText matches a unique, non-overlapping region of the original file (or starts within startLine..=endLine), or every non-overlapping match when replaceAll is true. Merge nearby changes instead of emitting overlapping edits, and avoid large unchanged bridges. Unmatched bytes are preserved. Saving requires a writable parent directory and a single-link regular file."]
+    #[doc = "Edit one file. Try exact matches, then fuzzy matches. Every edits[].oldText matches a unique, non-overlapping region of the original file (or starts within startLine..=endLine), or every non-overlapping match when replaceAll is true. Merge nearby changes instead of emitting overlapping edits, and avoid large unchanged bridges. Unmatched bytes are preserved. Saving requires a writable parent directory and a single-link regular file."]
     #[tool(
         name = "edit",
         annotations(title = "Edit file", destructive_hint = true, idempotent_hint = false)
