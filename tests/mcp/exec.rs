@@ -229,6 +229,7 @@ fn direct_mcp_exec_returns_pure_text_without_structured_content() {
 
         let (text, is_error) = server.call(json!({"action": "poll", "taskId": "missing"}));
         assert!(is_error && text.contains("Unknown taskId"), "{text}");
+        assert!(text.contains("keeps up to 64 finished tasks"), "{text}");
         let (text, is_error) = server.call(json!({"action": "start"}));
         assert!(
             is_error && text.contains("start needs a non-empty"),
@@ -2026,6 +2027,18 @@ fn encoding_decodes_legacy_output_and_long_commands_run_from_a_script() {
         let long = format!("x='{}'; echo ${{#x}}", "a".repeat(length));
         let text = server.ok(json!({"action": "start", "command": long}));
         assert!(text.starts_with(&format!("{length}\n")), "{text}");
+    }
+}
+
+#[test]
+fn short_commands_starting_with_a_sign_are_shell_code() {
+    let mut server = Server::start();
+    for command in ["-fx() { echo ran; }; -fx", "+fx() { echo ran; }; +fx"] {
+        let text = server.ok(json!({"action": "start", "command": command}));
+        assert!(
+            text.starts_with("ran\n") && text.contains("[exited 0]"),
+            "{text}"
+        );
     }
 }
 

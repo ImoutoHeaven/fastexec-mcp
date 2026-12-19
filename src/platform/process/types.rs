@@ -442,6 +442,9 @@ pub(super) fn bash_args(launch: &Launch<'_>) -> Vec<OsString> {
         Some(script) => args.push(bash_path(script)),
         None => {
             args.push("-c".into());
+            if launch.command.starts_with(['-', '+']) {
+                args.push("--".into());
+            }
             args.push(launch.command.into());
         }
     }

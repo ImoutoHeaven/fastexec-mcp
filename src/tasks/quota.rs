@@ -19,8 +19,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// A stdio server's limits: a session ends with the client, so finished tasks are kept and
-    /// never expire.
+    /// A local stdio server retains the most recent finished tasks by count, regardless of age.
     pub const OFF: Limits = Limits {
         max_running: 16,
         max_scripts: 4,

@@ -848,7 +848,7 @@ fn sizes_out_of_range_or_on_a_pipe_task_are_refused() {
     let pipe = server.id(1);
     let (text, is_error) = server.call(json!({"action": "poll", "taskId": pipe, "rows": 10}));
     assert!(
-        is_error && text.contains("applies to PTY tasks only"),
+        is_error && text.contains("rows applies to PTY tasks only"),
         "{text}"
     );
 }

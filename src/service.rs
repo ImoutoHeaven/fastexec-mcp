@@ -456,7 +456,8 @@ impl Service {
                 let needs_pty = [
                     ("screen", view.screen),
                     ("keys", request.keys.is_some()),
-                    ("cols", request.cols.is_some() || request.rows.is_some()),
+                    ("cols", request.cols.is_some()),
+                    ("rows", request.rows.is_some()),
                 ]
                 .into_iter()
                 .find_map(|(name, set)| set.then_some(name))
@@ -1200,7 +1201,8 @@ impl Service {
             )
         } else {
             format!(
-                "Unknown {field} {id:?}. Tasks live as long as this server; use action list to see them."
+                "Unknown {field} {id:?}. This server keeps up to {} finished tasks. Use action list to see them.",
+                tasks::Limits::OFF.max_finished
             )
         }
     }
@@ -1265,6 +1267,9 @@ async fn task_render_permit(
         permit = slot.hold() => return Ok(Some(permit)),
     }
     let recovery = match action {
+        Action::Poll if !crate::platform::PTY_SUPPORTED => {
+            "Poll the same task for output only. Do not resend input."
+        }
         Action::Poll => "Poll the same task for output only. Do not resend input, keys, or resize.",
         Action::Transcript => "Repeat transcript for the same task or read its log.",
         _ => "Poll the task or read its log. Do not replay the original operation.",

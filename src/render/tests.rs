@@ -2318,10 +2318,12 @@ async fn busy_renderer_preserves_overload_and_task_recovery_metadata() {
         crate::files::path::display_path(&task.log_path)
     );
     assert!(text.contains("daemon is rendering other results"), "{text}");
-    assert!(
-        text.contains("Do not resend input, keys, or resize."),
-        "{text}"
-    );
+    let recovery = if crate::platform::PTY_SUPPORTED {
+        "Do not resend input, keys, or resize."
+    } else {
+        "Do not resend input."
+    };
+    assert!(text.contains(recovery), "{text}");
     assert!(reader.is_fresh());
     assert!(!entry.is_reported());
     assert_eq!(pool.used(), 0);

@@ -824,8 +824,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A native resize that fails leaves the terminal's state unusable while raw output capture
-    /// continues, and the size the program's terminal kept is the one the task reports. A console
     /// A finished PTY task is released: no sender, thread, or registry entry holds it once it
     /// ended, was retired, and every owner dropped. A stored answer sender kept the writer
     /// thread's receiver connected, and the writer thread held the task: the weak reference

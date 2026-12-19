@@ -1086,7 +1086,12 @@ async fn held_render_slots_leave_a_receipt_and_do_not_block_kill_or_list() {
         let poll_receipt = client.result(call_id + 3).await;
         assert_eq!(poll_receipt.is_error, Some(true));
         assert!(poll_receipt.structured_content.is_none());
-        assert!(text_of(&poll_receipt).contains("Do not resend input, keys, or resize."));
+        let recovery = if crate::platform::PTY_SUPPORTED {
+            "Do not resend input, keys, or resize."
+        } else {
+            "Do not resend input."
+        };
+        assert!(text_of(&poll_receipt).contains(recovery));
 
         // Read the same handle through the separate kill lane. The cursor was not advanced,
         // and a codemode callback ran even though the ordinary render slots were held.
