@@ -260,6 +260,56 @@ fn enqueue_frame(
     Ok(())
 }
 
+// Borrow the results so a failed batch reservation leaves every individual lease intact.
+fn try_batch(
+    pending: &[u8],
+    buffered: &HashMap<u64, BufferedResult>,
+    memory: &Arc<BytePool>,
+) -> Option<(Owned<Vec<u8>>, Vec<u64>)> {
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename = "futuresResolved")]
+    struct Batch<'a> {
+        results: Vec<&'a AsyncResult>,
+    }
+
+    if buffered.len() < 2 {
+        return None;
+    }
+    let mut room = memory
+        .available()
+        .saturating_sub(8)
+        .min(super::python_proto::MAX_BLOB_BYTES);
+    let mut batch = Batch {
+        results: Vec::new(),
+    };
+    room = room.checked_sub(crate::lease::json_len(&batch).ok()?)?;
+    let mut ids = Vec::new();
+    for id in pending_call_ids(pending) {
+        let Some(entry) = buffered.get(&id) else {
+            continue;
+        };
+        let result = &entry.result;
+        if result
+            .envelope_json
+            .as_ref()
+            .is_some_and(|body| body.len() > room)
+        {
+            break;
+        }
+        let size = crate::lease::json_len(result).ok()? + usize::from(!ids.is_empty());
+        let Some(remaining) = room.checked_sub(size) else {
+            break;
+        };
+        room = remaining;
+        batch.results.push(result);
+        ids.push(id);
+    }
+    if ids.len() < 2 {
+        return None;
+    }
+    Some((encode_frame_leased(&batch, &[], memory).ok()?, ids))
+}
+
 fn try_flush_waiting(
     waiting_for: &mut Option<Owned<Vec<u8>>>,
     buffered_results: &mut HashMap<u64, BufferedResult>,
@@ -271,12 +321,27 @@ fn try_flush_waiting(
     let Some(pending_ids) = waiting_for.as_ref() else {
         return Ok(());
     };
+    if let Some((wire, ids)) = try_batch(&pending_ids.value, buffered_results, launch.memory()) {
+        *waiting_for = None;
+        write_queue.push_back(wire);
+        kick_writer(write_state, write_queue);
+        let mut report = lock(&script.0.report);
+        for id in ids {
+            if let Some(host_id) = buffered_results.remove(&id).and_then(|entry| entry.host_id) {
+                report.remove(host_id);
+            }
+        }
+        return Ok(());
+    }
     // Monty accepts partial resolution. Send the ready envelope directly from its lease.
     let Some(mut entry) =
         pending_call_ids(&pending_ids.value).find_map(|id| buffered_results.remove(&id))
     else {
         return Ok(());
     };
+    if let Some(id) = entry.host_id {
+        lock(&script.0.report).remove(id);
+    }
     let wire = if let Some(text) = entry
         .result
         .envelope_json
@@ -306,9 +371,6 @@ fn try_flush_waiting(
     *waiting_for = None;
     write_queue.push_back(wire);
     kick_writer(write_state, write_queue);
-    if let Some(id) = entry.host_id {
-        lock(&script.0.report).remove(id);
-    }
     Ok(())
 }
 
@@ -764,6 +826,83 @@ pub(super) fn run_vm(
         drain_settled_into_report(&mut buffered_results, &mut async_settled_rx, script);
         outcome
     })
+}
+
+#[cfg(test)]
+#[test]
+fn failed_sleep_delivery_does_not_report_a_pending_call() {
+    let launch = LaunchContext::new(PathBuf::new(), Vec::new())
+        .with_memory(BytePool::new(1))
+        .with_control_memory(BytePool::new(1024));
+    let (_control, script, worker) = super::prepare_worker().unwrap();
+    drop(worker);
+    let info = crate::tasks::script::CallInfo {
+        tool: "sleep".into(),
+        action: None,
+        task_id: None,
+    };
+    lock(&script.0.report)
+        .admit(3, info, 0, Default::default())
+        .unwrap();
+    let sleep = Outcome::Value(Owned::new(String::new(), Owner::default()));
+    let mut entries = HashMap::from([(1, outcome_to_buffered(1, 3, sleep))]);
+    let mut waiting = Some(Owned::new(1u32.to_be_bytes().to_vec(), Owner::default()));
+    let mut queue = VecDeque::new();
+    let result = try_flush_waiting(
+        &mut waiting,
+        &mut entries,
+        &script,
+        &launch,
+        &mut WriteState::Closed,
+        &mut queue,
+    );
+    assert!(result.is_err());
+    assert!(queue.is_empty());
+    assert!(entries.is_empty());
+    assert!(lock(&script.0.report).pending.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn ready_results_batch_when_admitted_and_retain_owners_on_refusal() {
+    use super::python_proto::read_frame_sync;
+
+    let main = BytePool::new(4096);
+    let mut entries = HashMap::new();
+    for id in 1u32..=32 {
+        let body = if id % 2 == 0 {
+            String::new()
+        } else {
+            r#"{"ok":true,"value":"sample"}"#.into()
+        };
+        let owner = Owner::new(main.try_acquire(body.len()).unwrap());
+        let result = Outcome::Value(Owned::new(body, owner));
+        entries.insert(
+            u64::from(id),
+            outcome_to_buffered(u64::from(id), u64::from(id), result),
+        );
+    }
+    let ids: Vec<u8> = (1u32..=32).rev().flat_map(u32::to_be_bytes).collect();
+    let busy = main.try_acquire(main.available()).unwrap();
+    assert!(try_batch(&ids, &entries, &main).is_none());
+    drop(busy);
+    let (wire, selected) = try_batch(&ids, &entries, &main).unwrap();
+    let (HostToWorker::FuturesResolved { results }, _) =
+        read_frame_sync::<HostToWorker>(&mut wire.value.as_slice())
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected batched results");
+    };
+    assert!(selected.len() >= 2);
+    assert_eq!(selected[0], 32);
+    assert_eq!(selected.len(), results.len());
+    for (id, result) in selected.iter().zip(results) {
+        assert_eq!(result, entries[id].result);
+    }
+    drop(entries);
+    drop(wire);
+    assert_eq!(main.used(), 0);
 }
 
 #[cfg(all(test, unix))]
