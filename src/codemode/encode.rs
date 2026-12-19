@@ -568,7 +568,16 @@ fn admit_bridge_result<T: Serialize>(
     if wire_len > BRIDGE_LIMIT {
         return Err(ProgramOutcome::limit());
     }
-    let Some(peak) = retained_data.checked_add(wire_len) else {
+    // Keep room for Python framing through cursor commit and the worker write.
+    let capacity = if super::control::lock(&delivery.script.0.async_settled_tx).is_some() {
+        if wire_len > super::python_proto::MAX_BLOB_BYTES {
+            return Err(ProgramOutcome::memory(task_meta));
+        }
+        wire_len + super::python_proto::ENVELOPE_PREFIX
+    } else {
+        wire_len
+    };
+    let Some(peak) = retained_data.checked_add(capacity) else {
         return Err(ProgramOutcome::memory(task_meta));
     };
     let mut new_lease;
@@ -613,7 +622,7 @@ fn admit_bridge_result<T: Serialize>(
     {
         return Err(ProgramOutcome::limit());
     }
-    let mut buf = Vec::with_capacity(wire_len);
+    let mut buf = Vec::with_capacity(capacity);
     if serde_json::to_writer(&mut buf, envelope).is_err() {
         return Err(ProgramOutcome::error(
             "Cannot encode the nested tool result.",
@@ -1475,6 +1484,55 @@ pub(crate) fn encode_edit_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_frame_fits_the_original_result_lease_before_reader_commit() {
+        use crate::codemode::python_proto::{
+            ENVELOPE_PREFIX, HostToWorker, frame_envelope, read_frame_sync,
+        };
+        use crate::lease::BytePool;
+        use std::sync::Arc;
+
+        let value = "sample text".repeat(80);
+        let expected = serde_json::to_string(&value).unwrap();
+        let capacity = expected.len() + ENVELOPE_PREFIX;
+        let main = BytePool::new(capacity);
+        let control = BytePool::new(capacity);
+        let launch = LaunchContext::new(std::env::temp_dir(), Vec::new())
+            .with_memory(Arc::clone(&main))
+            .with_control_memory(Arc::clone(&control));
+        let (_, script, _worker) = crate::codemode::prepare_worker().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        script.set_async_settled_tx(Some(tx));
+        script.test_pending_result(1, 0, capacity);
+        let mut delivery = ProgramDelivery {
+            script: &script,
+            pending_id: 1,
+            is_control: false,
+        };
+        let busy = main.try_acquire(1).unwrap();
+        assert!(admit_bridge_result(&value, None, 0, &launch, &delivery, None, None).is_err());
+        assert_eq!(script.test_bridge_bytes(), 0);
+        assert_eq!(control.used(), 0);
+        drop(busy);
+        for is_control in [false, true] {
+            delivery.is_control = is_control;
+            let _busy = is_control.then(|| main.try_acquire(capacity).unwrap());
+            let (body, reservation) =
+                admit_bridge_result(&value, None, 0, &launch, &delivery, None, None)
+                    .unwrap_or_else(|_| panic!("one result allocation must suffice"));
+            let address = body.as_ptr();
+            let wire = frame_envelope(u64::MAX, body);
+            assert_eq!(wire.as_ptr(), address);
+            assert_eq!(wire.capacity(), reservation.bytes());
+            let (header, blob) = read_frame_sync::<HostToWorker>(&mut wire.as_slice())
+                .unwrap()
+                .unwrap();
+            assert_eq!(header, HostToWorker::ResolvedEnvelope { call_id: u64::MAX });
+            assert_eq!(blob, expected.as_bytes());
+        }
+        assert_eq!((main.used(), control.used()), (0, 0));
+    }
 
     #[tokio::test]
     async fn refused_bridge_admission_keeps_the_callers_workspace_charged() {

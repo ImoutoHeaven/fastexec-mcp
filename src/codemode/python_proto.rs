@@ -3,7 +3,7 @@
 //! Wire layout:
 //! `[u32 BE header_len][UTF-8 JSON header][u32 BE blob_len][raw binary blob (if blob_len > 0)]`
 
-use crate::lease::{BytePool, Owned, Owner, json_len};
+use crate::lease::{BytePool, Owned, Owner, SHORT_INPUT, json_len};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -38,6 +38,10 @@ pub(crate) enum HostToWorker {
         ok: bool,
         payload_json: String,
         error: Option<String>,
+    },
+    /// The blob carries one already serialized tool result.
+    ResolvedEnvelope {
+        call_id: u64,
     },
     FuturesResolved {
         results: Vec<AsyncResult>,
@@ -87,6 +91,46 @@ pub(crate) enum WorkerToHost {
         message: String,
         is_memory_error: bool,
     },
+}
+
+// The largest header has a 20-digit call ID and two four-byte length prefixes.
+pub(super) const ENVELOPE_PREFIX: usize = 96;
+
+pub(super) fn frame_envelope(call_id: u64, envelope: String) -> Vec<u8> {
+    let mut bytes = envelope.into_bytes();
+    let body = bytes.len();
+    let mut prefix = [0u8; ENVELOPE_PREFIX];
+    let mut dst = &mut prefix[4..];
+    serde_json::to_writer(&mut dst, &HostToWorker::ResolvedEnvelope { call_id })
+        .expect("fixed Python envelope header fits");
+    let header = ENVELOPE_PREFIX - dst.len() - 4;
+    prefix[..4].copy_from_slice(&(header as u32).to_be_bytes());
+    prefix[4 + header..8 + header].copy_from_slice(&(body as u32).to_be_bytes());
+    let offset = header + 8;
+    debug_assert!(body <= MAX_BLOB_BYTES && bytes.capacity() >= body + offset);
+    bytes.resize(body + offset, 0);
+    bytes.copy_within(..body, offset);
+    bytes[..offset].copy_from_slice(&prefix[..offset]);
+    bytes
+}
+
+impl WorkerToHost {
+    pub(super) fn is_control(&self, blob_len: usize) -> bool {
+        #[derive(Deserialize)]
+        struct ExecAction<'a> {
+            action: &'a str,
+        }
+        match self {
+            Self::WaitFutures => blob_len <= SHORT_INPUT,
+            Self::StartCall {
+                tool, args_json, ..
+            } if tool == "exec" && blob_len == 0 => {
+                serde_json::from_str::<ExecAction<'_>>(args_json)
+                    .is_ok_and(|args| matches!(args.action, "list" | "kill"))
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn pending_call_ids(bytes: &[u8]) -> impl Iterator<Item = u64> {
@@ -240,11 +284,13 @@ pub(crate) async fn write_frame_async<T: Serialize>(
     writer.flush().await
 }
 
-/// Asynchronously reads a framed message, charging `pool` BEFORE allocating header or blob buffers.
+/// Charge headers and blobs before allocation. Short headers can use the reserve for classification.
 /// Returns `Ok(None)` on clean EOF before the header length prefix.
 pub(crate) async fn read_frame_async<T: DeserializeOwned>(
     reader: &mut (impl AsyncRead + Unpin),
     pool: &Arc<BytePool>,
+    control: &Arc<BytePool>,
+    is_control: impl Fn(&T, usize) -> bool,
 ) -> io::Result<Option<Owned<(T, Vec<u8>)>>> {
     let mut len_buf = [0u8; 4];
     let mut read_so_far = 0;
@@ -266,7 +312,7 @@ pub(crate) async fn read_frame_async<T: DeserializeOwned>(
 
     // Lease for raw header bytes + deserialized JSON representation.
     let header_budget = header_len.saturating_mul(2);
-    let mut lease = pool.try_acquire(header_budget).ok_or_else(|| {
+    let full = || {
         io::Error::new(
             io::ErrorKind::OutOfMemory,
             format!(
@@ -274,7 +320,14 @@ pub(crate) async fn read_frame_async<T: DeserializeOwned>(
                 pool.limit()
             ),
         )
-    })?;
+    };
+    let (mut lease, staging) = match pool.try_acquire(header_budget) {
+        Some(lease) => (lease, false),
+        None if header_len <= SHORT_INPUT => {
+            (control.try_acquire(header_budget).ok_or_else(full)?, true)
+        }
+        None => return Err(full()),
+    };
     let mut header_bytes = Vec::new();
     header_bytes.try_reserve_exact(header_len).map_err(|_| {
         io::Error::new(
@@ -290,16 +343,23 @@ pub(crate) async fn read_frame_async<T: DeserializeOwned>(
     let blob_len = u32::from_be_bytes(blob_len_buf) as usize;
     validate_frame_lengths(header_len, blob_len)?;
 
+    let header: T = serde_json::from_slice(&header_bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    drop(header_bytes);
+    lease.shrink_to(header_len);
+    // Only short control requests and pending IDs may stay on the reserve.
+    if staging && !is_control(&header, blob_len) {
+        lease = pool.try_acquire(header_len).ok_or_else(full)?;
+    }
     let mut blob = Vec::new();
     if blob_len > 0 {
         if !lease.try_grow(blob_len) {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!(
-                    "Server active memory budget ({} bytes) is full while reading Python worker blob.",
-                    pool.limit()
-                ),
-            ));
+            if staging || header_len > SHORT_INPUT || !is_control(&header, blob_len) {
+                return Err(full());
+            }
+            lease = control
+                .try_acquire(header_len + blob_len)
+                .ok_or_else(full)?;
         }
         blob.try_reserve_exact(blob_len).map_err(|_| {
             io::Error::new(
@@ -311,16 +371,56 @@ pub(crate) async fn read_frame_async<T: DeserializeOwned>(
         reader.read_exact(&mut blob).await?;
     }
 
-    let header: T = serde_json::from_slice(&header_bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    drop(header_bytes);
-    lease.shrink_to(header_len.saturating_add(blob_len));
     Ok(Some(Owned::new((header, blob), Owner::new(lease))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_control_calls_and_wait_ids_survive_a_full_main_pool() {
+        let main = BytePool::new(0);
+        let control = BytePool::new(4096);
+        let exec = |action: &str| WorkerToHost::StartCall {
+            call_id: 1,
+            tool: "exec".into(),
+            args_json: serde_json::json!({"action": action}).to_string(),
+        };
+        for (msg, blob, allowed) in [
+            (exec("list"), vec![], true),
+            (exec("kill"), vec![], true),
+            (WorkerToHost::WaitFutures, 1u32.to_be_bytes().to_vec(), true),
+            (exec("start"), vec![], false),
+            (exec("poll"), vec![], false),
+            (
+                WorkerToHost::Print {
+                    chunk: "out".into(),
+                },
+                vec![],
+                false,
+            ),
+            (WorkerToHost::Complete, vec![1; 32], false),
+        ] {
+            let mut wire = Vec::new();
+            write_frame_sync(&mut wire, &msg, &blob).unwrap();
+            let result = read_frame_async(
+                &mut wire.as_slice(),
+                &main,
+                &control,
+                WorkerToHost::is_control,
+            )
+            .await;
+            if allowed {
+                let frame = result.unwrap().unwrap();
+                assert_eq!(frame.value, (msg, blob));
+                assert!(control.used() > 0);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            }
+            assert_eq!(control.used(), 0);
+        }
+    }
+
     #[test]
     fn header_blob_and_combined_limits_are_independent() {
         assert!(validate_frame_lengths(MAX_BLOB_BYTES, 0).is_ok());

@@ -647,6 +647,18 @@ fn write_error(writer: &mut impl Write, message: &str, is_memory_error: bool) ->
 
 fn read_futures_resolved(reader: &mut impl Read) -> io::Result<Vec<AsyncResult>> {
     match read_frame_sync::<HostToWorker>(reader)? {
+        Some((HostToWorker::ResolvedEnvelope { call_id }, blob)) => Ok(vec![AsyncResult {
+            call_id,
+            ok: true,
+            envelope_json: Some(
+                String::from_utf8(blob)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+            ),
+            error_code: None,
+            error_msg: None,
+            task_id: None,
+            log_path: None,
+        }]),
         Some((HostToWorker::FuturesResolved { results }, _)) => Ok(results),
         Some(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1400,10 +1412,11 @@ mod tests {
         assert_eq!(sync_blob, blob);
 
         let mut async_cursor = Cursor::new(wire);
-        let leased = read_frame_async::<HostToWorker>(&mut async_cursor, &pool)
-            .await
-            .unwrap()
-            .unwrap();
+        let leased =
+            read_frame_async::<HostToWorker>(&mut async_cursor, &pool, &pool, |_, _| false)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(leased.value.0, msg);
         assert_eq!(leased.value.1, blob);
         assert!(pool.used() > 0);
