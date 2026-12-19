@@ -1,8 +1,9 @@
 //! Owned MCP request buffers and non-blocking admission before parsing.
-use crate::lease::{BytePool, Lease, Owner};
+use crate::lease::{self, BytePool, Lease, Owner};
 use rmcp::model::ClientJsonRpcMessage;
 use serde::Deserialize;
 use std::sync::Arc;
+const MAX_DEPTH: usize = 127;
 const SHORT_REQUEST: usize = 64 * 1024;
 const SHORT_PEAK: usize = 8 * SHORT_REQUEST;
 pub(crate) struct Buffer {
@@ -119,7 +120,12 @@ impl Buffer {
             return Ok(None);
         }
         let len = self.bytes.len();
-        if !self.resize(self.bytes.capacity().saturating_add(3 * len), len) {
+        let parse_peak = self
+            .bytes
+            .capacity()
+            .saturating_add(3 * len)
+            .saturating_add(container_peak(&self.bytes)?);
+        if !self.resize(parse_peak, len) {
             if stdio && is_complete_json_notification(&self.bytes, &[]) {
                 return Ok(None);
             }
@@ -135,14 +141,15 @@ impl Buffer {
         };
         // Slice decoding can retain twice the longest escaped token as scratch,
         // alongside the decoded Value and original bytes.
-        let value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| Failure::Syntax)?;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(raw).map_err(|_| Failure::Syntax)?;
         // Borrow the Value to avoid owned serde Content string copies. Retained
         // space covers SDK params, metadata, tool conversion and the request ID.
         let retained = 4 * len;
         let peak = self
             .bytes
             .capacity()
-            .saturating_add(value_capacity(&value))
+            .saturating_add(lease::json_metadata_bytes(&mut value))
             .saturating_add(retained);
         if !self.resize(peak, len) {
             if stdio && value.as_object().is_some_and(|obj| !obj.contains_key("id")) {
@@ -283,17 +290,51 @@ fn is_control(message: &ClientJsonRpcMessage) -> bool {
     }
 }
 
-fn value_capacity(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(s) => s.capacity(),
-        serde_json::Value::Array(items) => items.iter().map(value_capacity).sum(),
-        serde_json::Value::Object(map) => map
-            .iter()
-            .map(|(key, value)| key.capacity() + value_capacity(value))
-            .sum(),
-        _ => 0,
+// Count entries outside strings before serde allocates the Value tree.
+fn container_peak(bytes: &[u8]) -> Result<usize, Failure> {
+    let mut stack = [(false, 0usize); MAX_DEPTH];
+    let mut depth = 0;
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = scan_string_end(bytes, i).ok_or(Failure::Syntax)?;
+                continue;
+            }
+            b'{' | b'[' => {
+                let entry = stack.get_mut(depth).ok_or(Failure::Syntax)?;
+                let empty = matches!(bytes.get(skip_ws(bytes, i + 1)), Some(b'}' | b']'));
+                *entry = (bytes[i] == b'{', usize::from(!empty));
+                depth += 1;
+            }
+            b',' if depth > 0 => stack[depth - 1].1 += 1,
+            b'}' | b']' if depth > 0 => {
+                depth -= 1;
+                let (object, count) = stack[depth];
+                let storage = if object {
+                    lease::json_object_storage_bytes(count)
+                } else {
+                    // Vec starts with four slots and can hold both buffers as it doubles.
+                    let slots = match count {
+                        0 => 0,
+                        1..=4 => 4,
+                        _ => count.next_power_of_two() / 2 * 3,
+                    };
+                    slots.saturating_mul(std::mem::size_of::<serde_json::Value>())
+                };
+                total = total.saturating_add(storage);
+            }
+            _ => {}
+        }
+        i += 1;
     }
+    if depth != 0 {
+        return Err(Failure::Syntax);
+    }
+    Ok(total)
 }
+
 impl Parsed {
     pub fn into_message(self) -> ClientJsonRpcMessage {
         use rmcp::model::{GetExtensions, JsonRpcMessage};
@@ -455,7 +496,6 @@ fn skip_value(bytes: &[u8], mut i: usize) -> Option<usize> {
 /// top-level JSON object `{ ... }` (allowing a leading UTF-8 BOM and RFC 8259 whitespace) with no
 /// top-level `"id"` key.
 pub(crate) fn is_complete_json_notification(prefix: &[u8], suffix: &[u8]) -> bool {
-    const MAX_DEPTH: usize = 127;
     enum State {
         ObjectFirstOrClose,
         ObjectKey,
@@ -848,8 +888,8 @@ mod tests {
     #[test]
     fn parse_peak_is_admitted_before_sdk_strings_are_copied() {
         let raw = br#"{"jsonrpc":"2.0","id":"caf\u00e9","method":"ping"}"#;
-        let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
-        let peak = raw.len() * 5 + value_capacity(&value);
+        let mut value: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let peak = raw.len() * 5 + lease::json_metadata_bytes(&mut value);
         let refused = BytePool::new(peak - 1);
         assert!(matches!(
             buffered(raw, &refused).parse(true),
@@ -865,6 +905,34 @@ mod tests {
         assert_eq!(pool.used(), 4 * raw.len());
         assert_eq!(serde_json::to_value(&message).unwrap(), value);
         drop(message);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn edit_batch_charges_each_map_and_array_before_parsing() {
+        let edits: Vec<_> = (0..16)
+            .map(|n| serde_json::json!({"oldText": n.to_string(), "newText": r#"x\"{},[]"#}))
+            .collect();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc":"2.0", "id":7, "method":"tools/call",
+            "params":{"name":"edit", "arguments":{"path":"file", "edits":edits}}
+        }))
+        .unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let maps = 19 * lease::json_object_storage_bytes(1);
+        let array = 16 * std::mem::size_of::<serde_json::Value>();
+        let containers = container_peak(&raw).unwrap();
+        assert_eq!(containers, maps + array + array / 2);
+        let peak = (4 * raw.len() + containers)
+            .max(5 * raw.len() + lease::json_metadata_bytes(&mut value));
+        let refused = BytePool::new(maps + array);
+        assert!(matches!(
+            buffered(&raw, &refused).parse(true),
+            Err(Failure::Budget { .. })
+        ));
+        assert_eq!(refused.used(), 0);
+        let pool = BytePool::new(peak);
+        drop(buffered(&raw, &pool).parse(true).unwrap().unwrap());
         assert_eq!(pool.used(), 0);
     }
 
