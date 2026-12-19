@@ -24,6 +24,10 @@ mod portable_schema_tests {
     use crate::tasks::{Limits, Tasks};
     use serde_json::{Value, json};
 
+    fn exec_prose(text: &str) -> &str {
+        text.split_once("\n\nHost: ").expect("exec host footer").0
+    }
+
     /// Simulates Gemini web's MCP JSON Schema -> OpenAPI 3.0 declaration converter.
     fn gemini_convert(node: &Value) -> Value {
         let Some(obj) = node.as_object() else {
@@ -154,13 +158,13 @@ mod portable_schema_tests {
                 "{}",
                 tool.name
             );
-            assert!(
-                !tool
-                    .description
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains("libproc")
-            );
+            let desc = tool.description.as_deref().unwrap_or_default();
+            let prose = if tool.name == "exec" {
+                exec_prose(desc)
+            } else {
+                desc
+            };
+            assert!(!prose.contains("libproc"));
             by_name.insert(tool.name.into_owned(), (schema, gemini));
         }
         let (exec_s, exec_g) = &by_name["exec"];
@@ -347,6 +351,12 @@ mod portable_schema_tests {
             }
         }
 
+        assert!(
+            props["input"]["description"]
+                .as_str()
+                .unwrap()
+                .ends_with("Write failures are reported.")
+        );
         let truncate_desc = props["truncate"]["description"].as_str().unwrap();
         for variant in ["head_tail:", "head:", "tail:"] {
             assert!(
@@ -357,6 +367,7 @@ mod portable_schema_tests {
     }
 
     fn assert_legacy_windows_description_text(exec_desc: &str, codemode_desc: &str) {
+        let exec_desc = exec_prose(exec_desc);
         let boundary = "Legacy Windows build supports pipe-based execution only. Interactive terminal programs requiring a TTY are unsupported.";
         assert!(
             exec_desc.contains(boundary),
@@ -372,6 +383,7 @@ mod portable_schema_tests {
             "screenContains",
             "tmux send-keys",
             "PTY size",
+            "omittedRows",
         ] {
             assert!(
                 !exec_desc.contains(forbidden),
@@ -402,6 +414,7 @@ mod portable_schema_tests {
     #[test]
     fn legacy_windows_descriptions_remove_pty_terms_and_keep_pipe_guidance() {
         let launch = LaunchContext::current().unwrap();
+        let launch = launch.with_cwd(launch.cwd.join("transcript-work"));
         let exec_legacy = exec_description_for(&launch, true, false);
         let codemode_legacy = codemode_description_for(false);
         assert_legacy_windows_description_text(&exec_legacy, &codemode_legacy);
@@ -416,8 +429,23 @@ mod portable_schema_tests {
         let codemode_default = codemode_description_for(true);
         let windows_default = windows_description_for(true);
         assert!(exec_default.contains("PTY (pty: true):"));
-        assert!(codemode_default.contains("transcript: tail"));
-        assert!(windows_default.contains("ConPTY"));
+        assert_eq!(
+            Server::codemode_tool_attr().description.as_deref(),
+            Some(codemode_default.as_str())
+        );
+        assert_eq!(
+            windows_default,
+            include_str!("../description-windows.md").trim_end()
+        );
+        let mut base = include_str!("../description.md").trim_end().to_owned();
+        if cfg!(windows) {
+            base.push_str("\n\n");
+            base.push_str(&windows_default);
+        }
+        assert_eq!(
+            exec_prose(&exec_description_for(&launch, false, true)),
+            base
+        );
     }
 
     #[cfg(all(windows, feature = "legacy-windows"))]

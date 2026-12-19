@@ -32,10 +32,10 @@ pub(super) fn codemode_description() -> String {
 
 pub(crate) fn windows_description_for(pty_supported: bool) -> String {
     let mut description = include_str!("../description-windows.md")
-        .replace("\r\n", "\n")
         .trim_end()
         .to_owned();
     if !pty_supported {
+        description = description.replace("\r\n", "\n");
         replace_exact(
             &mut description,
             "Windows: a resize repaints the whole screen from ConPTY, so the output after it carries a redraw. File tools",
@@ -50,11 +50,9 @@ pub(crate) fn exec_description_for(
     codemode: bool,
     pty_supported: bool,
 ) -> String {
-    let mut description = include_str!("../description.md")
-        .replace("\r\n", "\n")
-        .trim_end()
-        .to_owned();
+    let mut description = include_str!("../description.md").trim_end().to_owned();
     if !pty_supported {
+        description = description.replace("\r\n", "\n");
         replace_exact(
             &mut description,
             "Run bash commands as tasks: Git Bash on Windows, system bash elsewhere. Write POSIX bash.",
@@ -134,15 +132,18 @@ pub(crate) fn exec_description_for(
 }
 
 pub(crate) fn codemode_description_for(pty_supported: bool) -> String {
-    let mut description = include_str!("../description-codemode.md")
-        .replace("\r\n", "\n")
-        .trim_end()
-        .to_owned();
+    let mut description = include_str!("../description-codemode.md").to_owned();
     if !pty_supported {
+        description = description.replace("\r\n", "\n");
         replace_exact(
             &mut description,
             "Nested exec defaults to head (transcript: tail) and maxBytes 4194304.",
             "Nested exec defaults to head and maxBytes 4194304.",
+        );
+        replace_exact(
+            &mut description,
+            "omittedLines, omittedRange, cutLines and\n  omittedRows describe",
+            "omittedLines, omittedRange and cutLines describe",
         );
         replace_exact(
             &mut description,
@@ -250,8 +251,8 @@ pub(crate) fn prune_legacy_windows_exec_schema(schema: &mut serde_json::Value) {
         replace_exact(desc, "before keys and waiting.", "before waiting.");
         replace_exact(
             desc,
-            " terminal line discipline can transform or discard PTY input, which is warned separately.",
-            "",
+            "; terminal line discipline can transform or discard PTY input, which is warned separately.",
+            ".",
         );
     });
     edit_description(props, "eof", |desc| {
