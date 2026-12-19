@@ -364,7 +364,14 @@ fn codemode_kill_reports_pending_calls_and_leaves_started_tasks_running() {
         );
     }
     let (text, error) = server.call(json!({"action":"transcript", "taskId":script}));
-    assert!(error && text.to_lowercase().contains("terminal"), "{text}");
+    if cfg!(all(windows, feature = "legacy-windows")) {
+        assert!(
+            error && text.contains("PTY tasks are not supported in legacy-windows builds"),
+            "{text}"
+        );
+    } else {
+        assert!(error && text.to_lowercase().contains("terminal"), "{text}");
+    }
     let text = server.ok(json!({"action":"kill", "taskId":script}));
     assert!(text.contains("[killed]"), "{text}");
     assert!(

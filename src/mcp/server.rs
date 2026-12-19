@@ -2,7 +2,7 @@ use super::leases::{
     Principal, RegisteredSession, RequestLeases, application_input_owner, deliver_tracked,
     http_context, inferred_base, request_input_owner, reserve_response_content,
 };
-use super::schema::{CodemodeArguments, exec_description, prepare_tool};
+use super::schema::{CodemodeArguments, codemode_description, exec_description, prepare_tool};
 use crate::codemode;
 use crate::config::{InstructionsToolMode, Tools, compose_instructions};
 use crate::endpoint;
@@ -167,10 +167,9 @@ impl Server {
             ))
             .with_route((prepare_tool(Self::edit_tool_attr(), tools.yolo), Self::edit));
         if tools.codemode {
-            router = router.with_route((
-                prepare_tool(Self::codemode_tool_attr(), tools.yolo),
-                Self::codemode,
-            ));
+            let mut codemode = Self::codemode_tool_attr();
+            codemode.description = Some(codemode_description().into());
+            router = router.with_route((prepare_tool(codemode, tools.yolo), Self::codemode));
         }
         if tools.transfer {
             router = router.with_route((

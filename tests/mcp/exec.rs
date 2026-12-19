@@ -2053,6 +2053,14 @@ fn nul_commands_are_rejected_before_short_or_script_execution() {
 #[test]
 fn invalid_parameters_are_rejected_and_null_means_omitted() {
     let mut server = Server::start();
+    let legacy_windows = cfg!(all(windows, feature = "legacy-windows"));
+    let pty_err = |normal: &'static str| {
+        if legacy_windows {
+            "PTY tasks are not supported in legacy-windows builds"
+        } else {
+            normal
+        }
+    };
     for (arguments, expected) in [
         (
             json!({"action": "start", "command": "true", "taskId": "t1"}),
@@ -2086,17 +2094,17 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         ),
         (
             json!({"action": "start", "command": "true", "keys": ["Enter"]}),
-            "`keys` does not apply",
+            pty_err("`keys` does not apply"),
         ),
         (
             json!({"action": "start", "command": "true", "screen": true}),
-            "screen needs a PTY",
+            pty_err("screen needs a PTY"),
         ),
         (
             json!({"action": "start", "command": "true", "pty": true, "screen": true, "raw": true}),
-            "does not apply with screen",
+            pty_err("does not apply with screen"),
         ),
-        (json!({"action": "transcript"}), "needs `taskId`"),
+        (json!({"action": "transcript"}), pty_err("needs `taskId`")),
         (
             json!({"action": "start", "command": "true", "returnWhen": {}}),
             "returnWhen needs",
@@ -2111,15 +2119,15 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         ),
         (
             json!({"action": "start", "command": "true", "returnWhen": {"screenGone": ["x"]}}),
-            "screenGone needs a PTY",
+            pty_err("screenGone needs a PTY"),
         ),
         (
             json!({"action": "poll", "taskId": "t1", "keyDelayMs": 100}),
-            "keyDelayMs applies only with keys",
+            pty_err("keyDelayMs applies only with keys"),
         ),
         (
             json!({"action": "poll", "taskId": "t1", "input": "x", "keys": vec!["a"; 16], "keyDelayMs": 2000}),
-            "over the 30000 ms limit",
+            pty_err("over the 30000 ms limit"),
         ),
     ] {
         let (text, is_error) = server.call(arguments.clone());

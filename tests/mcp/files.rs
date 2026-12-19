@@ -1229,8 +1229,13 @@ fn p0_p1_p2_schemas_windows_reads_edits_and_tolerances_hold_end_to_end() {
         "keyDelayMs": 500,
         "waitMs": 0
     }));
+    let expected_lone_delay = if cfg!(all(windows, feature = "legacy-windows")) {
+        "PTY tasks are not supported in legacy-windows builds"
+    } else {
+        "keyDelayMs applies only with keys"
+    };
     assert!(
-        lone_delay_err && lone_delay_text.contains("keyDelayMs applies only with keys"),
+        lone_delay_err && lone_delay_text.contains(expected_lone_delay),
         "{lone_delay_text}"
     );
 

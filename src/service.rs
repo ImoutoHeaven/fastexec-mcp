@@ -365,10 +365,12 @@ impl Service {
                     .and_then(|when| when.screen_condition())
                     .is_some())
         {
-            return Err(ServiceError::Validation(
+            let message = if crate::platform::PTY_SUPPORTED {
                 "A codemode task takes no input, eof, keys, resize, screen, raw, or encoding; poll it with waitMs and returnWhen."
-                    .into(),
-            ));
+            } else {
+                "A codemode task takes no input, eof, raw, or encoding; poll it with waitMs and returnWhen."
+            };
+            return Err(ServiceError::Validation(message.into()));
         }
         let view = validate(&request, policy).map_err(ServiceError::Validation)?;
         let session = Arc::clone(ctx.session);
