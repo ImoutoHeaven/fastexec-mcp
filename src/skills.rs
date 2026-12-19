@@ -811,7 +811,13 @@ fn detect_file_mime(raw: &[u8], rel_path: &str) -> (&'static str, bool) {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    if !raw.contains(&0) && std::str::from_utf8(raw).is_ok() {
+    let text = !raw.contains(&0) && std::str::from_utf8(raw).is_ok();
+    if let Some(detected) = media::detect_path(raw, Some(Path::new(rel_path)))
+        && (!text || detected.kind == media::MediaKind::Document)
+    {
+        return (detected.mime, false);
+    }
+    if text {
         let mime = match ext.as_deref() {
             Some("md") => "text/markdown",
             Some("json") => "application/json",
@@ -827,9 +833,6 @@ fn detect_file_mime(raw: &[u8], rel_path: &str) -> (&'static str, bool) {
         return (mime, true);
     }
 
-    if let Some(detected) = media::detect_path(raw, Some(Path::new(rel_path))) {
-        return (detected.mime, false);
-    }
     let prefix = &raw[..raw.len().min(media::SNIFF)];
     if ext.as_deref() == Some("zip") && prefix.starts_with(b"PK\x03\x04") {
         return ("application/zip", false);
@@ -1372,8 +1375,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sniffs_media_containers_zip_wasm_and_text_mimes() {
+    #[tokio::test]
+    async fn sniffs_media_containers_zip_wasm_and_text_mimes() {
         let base = TempDir::new("mime");
         let skill = base.0.join("mime-skill");
         write_file(
@@ -1392,6 +1395,12 @@ mod tests {
         );
         // Binary PDF header (standard PDF binary marker comment).
         write_file(&skill.join("doc.pdf"), b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+        let ascii_pdf = b"%PDF-2.0\r\n1 0 obj\r\n[1 2 3]\r\nendobj\r\n";
+        write_file(&skill.join("ascii.pdf"), ascii_pdf);
+        write_file(
+            &skill.join("notes.pdf"),
+            b"%PDF-1.7\nNotes about PDF headers.\n",
+        );
         // ZIP magic with NUL byte.
         write_file(&skill.join("bundle.zip"), b"PK\x03\x04\x14\x00\x00\x00");
         // WASM magic (\0asm + version 1).
@@ -1428,6 +1437,19 @@ mod tests {
                 .mime_type,
             "application/pdf"
         );
+        let pdf = cat
+            .read_resource(
+                "skill://mime-skill/ascii.pdf",
+                &pool,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pdf.mime_type, "application/pdf");
+        assert!(matches!(pdf.content, SkillContent::Blob(bytes) if bytes.as_slice() == ascii_pdf));
+        let notes = cat.get_file("skill://mime-skill/notes.pdf").unwrap();
+        assert_eq!(notes.mime_type, "text/plain");
+        assert!(notes.is_text);
         assert_eq!(
             cat.get_file("skill://mime-skill/bundle.zip")
                 .unwrap()
