@@ -1892,11 +1892,13 @@ fn ranges_offsets_and_unknown_ids_answer_as_specified() {
     std::fs::write(&file, b"hello world").unwrap();
     let target = target_of(&publish(&mut client, &file));
     let addr = fixture.addr;
-    let get = send(addr, "GET", &target, "Range: bytes=2-5\r\n", b"");
-    assert_eq!(get.status, 206, "{}", get.body);
-    assert_eq!(get.header("content-range"), Some("bytes 2-5/11"));
-    assert_eq!(get.header("content-length"), Some("4"));
-    assert_eq!(get.bytes, b"llo ");
+    for header in ["Range: bytes=2-5\r\n", "Range: Bytes=2-5\r\n"] {
+        let get = send(addr, "GET", &target, header, b"");
+        assert_eq!(get.status, 206, "{header}: {}", get.body);
+        assert_eq!(get.header("content-range"), Some("bytes 2-5/11"));
+        assert_eq!(get.header("content-length"), Some("4"));
+        assert_eq!(get.bytes, b"llo ");
+    }
     let get = send(addr, "GET", &target, "Range: bytes=11-\r\n", b"");
     assert_eq!(get.status, 416);
     assert_eq!(get.header("content-range"), Some("bytes */11"));
@@ -1904,6 +1906,7 @@ fn ranges_offsets_and_unknown_ids_answer_as_specified() {
     assert!(get.bytes.is_empty());
     // Everything the two forms do not describe is ignored, and the whole file is sent.
     for header in [
+        "Range: items=2-5\r\n",
         "Range: bytes=5-2\r\n",
         "Range: bytes=-3\r\n",
         "Range: bytes=0-1,3-4\r\n",

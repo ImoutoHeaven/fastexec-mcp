@@ -231,10 +231,10 @@ pub enum Range {
 /// One `bytes=a-` or `bytes=a-b` is honored; anything else — several ranges, a suffix range, a
 /// reversed range, a number too large for `u64` — is ignored, and the whole file is sent.
 pub fn parse_range(value: &str, size: u64) -> Range {
-    let Some(list) = value.trim().strip_prefix("bytes=") else {
+    let Some((unit, list)) = value.trim().split_once('=') else {
         return Range::Whole;
     };
-    if list.contains(',') {
+    if !unit.eq_ignore_ascii_case("bytes") || list.contains(',') {
         return Range::Whole;
     }
     let Some((first, last)) = list.split_once('-') else {
