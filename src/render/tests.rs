@@ -1666,11 +1666,15 @@ async fn script_poll_rejects_presence_even_when_false_or_empty() {
     .await
     .result;
     assert!(result.structured_content.is_none());
-    assert!(
-        serde_json::to_string(&result.content)
-            .unwrap()
-            .contains("has no terminal")
-    );
+    let content = serde_json::to_string(&result.content).unwrap();
+    if cfg!(all(windows, feature = "legacy-windows")) {
+        assert!(
+            content.contains("PTY tasks are not supported in legacy-windows builds"),
+            "{content}"
+        );
+    } else {
+        assert!(content.contains("has no terminal"), "{content}");
+    }
     tasks.shutdown();
 }
 

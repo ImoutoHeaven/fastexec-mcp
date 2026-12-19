@@ -3360,6 +3360,7 @@ mod script_tests {
         }
     }
 
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     #[test]
     fn poll_keys_use_the_live_mode_at_each_deadline_and_zero_delay_writes_one_burst() {
         use crate::service::{Consumer, Service, schema::ExecPolicy};

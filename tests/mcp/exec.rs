@@ -2042,7 +2042,14 @@ fn nul_commands_are_rejected_before_short_or_script_execution() {
                 "action": "start", "command": command, "pty": pty, "loginShell": false
             }));
             assert!(is_error, "{text}");
-            assert!(text.contains("NUL byte"), "{text}");
+            if pty && cfg!(all(windows, feature = "legacy-windows")) {
+                assert!(
+                    text.contains("PTY tasks are not supported in legacy-windows builds"),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("NUL byte"), "{text}");
+            }
             assert!(!marker.exists(), "an invalid command ran before rejection");
         }
     }
