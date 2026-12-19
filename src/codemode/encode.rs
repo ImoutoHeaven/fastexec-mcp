@@ -611,11 +611,15 @@ fn admit_bridge_result<T: Serialize>(
             &mut new_lease
         }
     };
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(ProgramOutcome::cancelled(
-            "Cancelled before nested output was committed.",
-        ));
-    }
+    let check_cancelled = || {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ProgramOutcome::cancelled(
+                "Cancelled before nested output was committed.",
+            ));
+        }
+        Ok(())
+    };
+    check_cancelled()?;
     if !delivery
         .script
         .reserve_result(delivery.pending_id, wire_len)
@@ -629,6 +633,7 @@ fn admit_bridge_result<T: Serialize>(
             true,
         ));
     }
+    check_cancelled()?;
     let text = String::from_utf8(buf).expect("JSON serialization emits UTF-8");
     Ok((text, lease.split_off(lease.bytes())))
 }
@@ -1532,6 +1537,44 @@ mod tests {
             assert_eq!(blob, expected.as_bytes());
         }
         assert_eq!((main.used(), control.used()), (0, 0));
+    }
+
+    #[test]
+    fn cancellation_during_serialization_prevents_nested_commit() {
+        struct CancelOnWrite(CancellationToken, std::cell::Cell<bool>);
+        impl Serialize for CancelOnWrite {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if self.1.replace(true) {
+                    self.0.cancel();
+                }
+                serializer.serialize_str("output")
+            }
+        }
+        let launch = LaunchContext::new(std::env::temp_dir(), Vec::new());
+        let (_, script, _worker) = crate::codemode::prepare_worker().unwrap();
+        script.test_pending_result(1, 0, 4096);
+        let cancel = CancellationToken::new();
+        let output = CancelOnWrite(cancel.clone(), std::cell::Cell::new(false));
+        let result = admit_bridge_result(
+            &output,
+            None,
+            0,
+            &launch,
+            &ProgramDelivery {
+                script: &script,
+                pending_id: 1,
+                is_control: false,
+            },
+            Some(&cancel),
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(ProgramOutcome {
+                outcome: Outcome::Cancelled(_),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
