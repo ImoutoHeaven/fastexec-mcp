@@ -260,54 +260,74 @@ fn enqueue_frame(
     Ok(())
 }
 
+enum Ready {
+    Batch(Owned<Vec<u8>>, Vec<u64>),
+    Single(u64),
+}
+
 // Borrow the results so a failed batch reservation leaves every individual lease intact.
-fn try_batch(
+fn ready_results(
     pending: &[u8],
     buffered: &HashMap<u64, BufferedResult>,
     memory: &Arc<BytePool>,
-) -> Option<(Owned<Vec<u8>>, Vec<u64>)> {
+) -> Option<Ready> {
     #[derive(serde::Serialize)]
     #[serde(tag = "type", rename = "futuresResolved")]
     struct Batch<'a> {
         results: Vec<&'a AsyncResult>,
     }
 
-    if buffered.len() < 2 {
-        return None;
-    }
-    let mut room = memory
-        .available()
-        .saturating_sub(8)
-        .min(super::python_proto::MAX_BLOB_BYTES);
     let mut batch = Batch {
         results: Vec::new(),
     };
-    room = room.checked_sub(crate::lease::json_len(&batch).ok()?)?;
+    let mut room = if buffered.len() >= 2 {
+        memory
+            .available()
+            .saturating_sub(8)
+            .min(super::python_proto::MAX_BLOB_BYTES)
+            .saturating_sub(crate::lease::json_len(&batch).unwrap_or(usize::MAX))
+    } else {
+        0
+    };
     let mut ids = Vec::new();
+    let mut first = None;
+    let mut prepaid = None;
     for id in pending_call_ids(pending) {
         let Some(entry) = buffered.get(&id) else {
             continue;
         };
         let result = &entry.result;
-        if result
-            .envelope_json
-            .as_ref()
-            .is_some_and(|body| body.len() > room)
-        {
+        first.get_or_insert(id);
+        let body = result.envelope_json.as_ref().map_or(0, String::len);
+        if body > 0 {
+            prepaid.get_or_insert(id);
+        }
+        if buffered.len() == 1 {
             break;
         }
-        let size = crate::lease::json_len(result).ok()? + usize::from(!ids.is_empty());
-        let Some(remaining) = room.checked_sub(size) else {
+        if room > 0 && body <= room {
+            let size = crate::lease::json_len(result)
+                .unwrap_or(usize::MAX)
+                .saturating_add(usize::from(!ids.is_empty()));
+            if size <= room {
+                room -= size;
+                batch.results.push(result);
+                ids.push(id);
+                continue;
+            }
+        }
+        room = 0;
+        if prepaid.is_some() {
             break;
-        };
-        room = remaining;
-        batch.results.push(result);
-        ids.push(id);
+        }
     }
-    if ids.len() < 2 {
-        return None;
+    if ids.len() >= 2
+        && let Ok(wire) = encode_frame_leased(&batch, &[], memory)
+    {
+        return Some(Ready::Batch(wire, ids));
     }
-    Some((encode_frame_leased(&batch, &[], memory).ok()?, ids))
+    // Deliver an admitted read before a sleep acknowledgement that still needs memory.
+    prepaid.or(first).map(Ready::Single)
 }
 
 fn try_flush_waiting(
@@ -321,23 +341,22 @@ fn try_flush_waiting(
     let Some(pending_ids) = waiting_for.as_ref() else {
         return Ok(());
     };
-    if let Some((wire, ids)) = try_batch(&pending_ids.value, buffered_results, launch.memory()) {
-        *waiting_for = None;
-        write_queue.push_back(wire);
-        kick_writer(write_state, write_queue);
-        let mut report = lock(&script.0.report);
-        for id in ids {
-            if let Some(host_id) = buffered_results.remove(&id).and_then(|entry| entry.host_id) {
-                report.remove(host_id);
+    let mut entry = match ready_results(&pending_ids.value, buffered_results, launch.memory()) {
+        None => return Ok(()),
+        Some(Ready::Batch(wire, ids)) => {
+            *waiting_for = None;
+            write_queue.push_back(wire);
+            kick_writer(write_state, write_queue);
+            let mut report = lock(&script.0.report);
+            for id in ids {
+                if let Some(host_id) = buffered_results.remove(&id).and_then(|entry| entry.host_id)
+                {
+                    report.remove(host_id);
+                }
             }
+            return Ok(());
         }
-        return Ok(());
-    }
-    // Monty accepts partial resolution. Send the ready envelope directly from its lease.
-    let Some(mut entry) =
-        pending_call_ids(&pending_ids.value).find_map(|id| buffered_results.remove(&id))
-    else {
-        return Ok(());
+        Some(Ready::Single(id)) => buffered_results.remove(&id).expect("ready result"),
     };
     if let Some(id) = entry.host_id {
         lock(&script.0.report).remove(id);
@@ -830,9 +849,13 @@ pub(super) fn run_vm(
 
 #[cfg(test)]
 #[test]
-fn failed_sleep_delivery_does_not_report_a_pending_call() {
+fn full_main_pool_delivers_the_read_before_a_sleep_and_retires_both() {
+    use super::python_proto::{ENVELOPE_PREFIX, read_frame_sync};
+
+    let payload = r#"{"ok":true,"value":"sample"}"#;
+    let capacity = payload.len() + ENVELOPE_PREFIX;
     let launch = LaunchContext::new(PathBuf::new(), Vec::new())
-        .with_memory(BytePool::new(1))
+        .with_memory(BytePool::new(capacity))
         .with_control_memory(BytePool::new(1024));
     let (_control, script, worker) = super::prepare_worker().unwrap();
     drop(worker);
@@ -846,8 +869,35 @@ fn failed_sleep_delivery_does_not_report_a_pending_call() {
         .unwrap();
     let sleep = Outcome::Value(Owned::new(String::new(), Owner::default()));
     let mut entries = HashMap::from([(1, outcome_to_buffered(1, 3, sleep))]);
-    let mut waiting = Some(Owned::new(1u32.to_be_bytes().to_vec(), Owner::default()));
+    let mut body = String::with_capacity(capacity);
+    body.push_str(payload);
+    let lease = launch.memory().try_acquire(capacity).unwrap();
+    let read = Outcome::Value(Owned::new(body, Owner::new(lease)));
+    script.test_pending_result(4, payload.len(), capacity);
+    entries.insert(2, outcome_to_buffered(2, 4, read));
+    let ids = [1u32, 2].into_iter().flat_map(u32::to_be_bytes).collect();
+    let mut waiting = Some(Owned::new(ids, Owner::default()));
     let mut queue = VecDeque::new();
+    try_flush_waiting(
+        &mut waiting,
+        &mut entries,
+        &script,
+        &launch,
+        &mut WriteState::Closed,
+        &mut queue,
+    )
+    .unwrap();
+    let wire = queue.pop_front().unwrap();
+    let (header, bytes) = read_frame_sync::<HostToWorker>(&mut wire.value.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(header, HostToWorker::ResolvedEnvelope { call_id: 2 });
+    assert_eq!(bytes, payload.as_bytes());
+    assert_eq!(launch.memory().available(), 0);
+    assert_eq!(launch.control_memory().used(), 0);
+    assert!(entries.contains_key(&1));
+    assert_eq!(lock(&script.0.report).pending.len(), 1);
+    let mut waiting = Some(Owned::new(1u32.to_be_bytes().to_vec(), Owner::default()));
     let result = try_flush_waiting(
         &mut waiting,
         &mut entries,
@@ -857,6 +907,8 @@ fn failed_sleep_delivery_does_not_report_a_pending_call() {
         &mut queue,
     );
     assert!(result.is_err());
+    drop(wire);
+    assert_eq!(launch.memory().used(), 0);
     assert!(queue.is_empty());
     assert!(entries.is_empty());
     assert!(lock(&script.0.report).pending.is_empty());
@@ -884,9 +936,14 @@ fn ready_results_batch_when_admitted_and_retain_owners_on_refusal() {
     }
     let ids: Vec<u8> = (1u32..=32).rev().flat_map(u32::to_be_bytes).collect();
     let busy = main.try_acquire(main.available()).unwrap();
-    assert!(try_batch(&ids, &entries, &main).is_none());
+    assert!(matches!(
+        ready_results(&ids, &entries, &main),
+        Some(Ready::Single(31))
+    ));
     drop(busy);
-    let (wire, selected) = try_batch(&ids, &entries, &main).unwrap();
+    let Some(Ready::Batch(wire, selected)) = ready_results(&ids, &entries, &main) else {
+        panic!("expected a batch");
+    };
     let (HostToWorker::FuturesResolved { results }, _) =
         read_frame_sync::<HostToWorker>(&mut wire.value.as_slice())
             .unwrap()
