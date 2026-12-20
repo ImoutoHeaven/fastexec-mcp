@@ -21,3 +21,5 @@ mod protocol;
 mod pty;
 #[path = "mcp/skills.rs"]
 mod skills;
+#[path = "mcp/unprivileged.rs"]
+mod unprivileged;
