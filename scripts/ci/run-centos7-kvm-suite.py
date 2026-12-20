@@ -172,6 +172,8 @@ def assert_guest_env(port, key_path):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=True,
     )
@@ -385,6 +387,8 @@ def provision():
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     universal_newlines=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=900,
                 )
                 sys.stdout.write(res.stdout)

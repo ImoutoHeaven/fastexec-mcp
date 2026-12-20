@@ -125,6 +125,23 @@ class Tier3Tests(unittest.TestCase):
             probe = dict(valid, **{key: bad_value})
             self.assertTrue(runner.validate_guest_env(probe), f"expected failure for {key}={bad_value!r}")
 
+        # Non-UTF-8 locale -a bytes (e.g. ISO-8859-1 "bokmål" = 0xe5) must not crash decoding
+        non_utf8_locales = b"C\nPOSIX\nbokm\xe5l\nen_US.utf8\n".decode("utf-8", errors="replace")
+        self.assertEqual(runner.validate_guest_env(dict(valid, locales=non_utf8_locales)), [])
+        probe_stdout = (
+            "===KERNEL===\n" + valid["kernel"] + "\n"
+            "===SELINUX===\n" + valid["selinux"] + "\n"
+            "===DF===\n" + valid["df"] + "\n"
+            "===BASH===\n" + valid["bash"] + "\n"
+            "===LOCALES===\n" + non_utf8_locales
+        )
+        ok_res = subprocess.CompletedProcess([], 0, stdout=probe_stdout, stderr="")
+        with mock.patch.object(runner.subprocess, "run", return_value=ok_res) as run_mock:
+            runner.assert_guest_env(2222, Path("/tmp/key"))
+        kwargs = run_mock.call_args.kwargs
+        self.assertEqual(kwargs.get("encoding"), "utf-8")
+        self.assertEqual(kwargs.get("errors"), "replace")
+
     def test_centos7_slim_archive_members(self):
         runner = _load_centos7_runner()
         with tempfile.TemporaryDirectory() as tmp:
