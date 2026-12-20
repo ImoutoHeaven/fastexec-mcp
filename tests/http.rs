@@ -2065,7 +2065,7 @@ struct MemoryFile(std::os::fd::OwnedFd);
 impl MemoryFile {
     /// A memory file, sealed against writes when `sealed`: metadata, opening, `set_len` and
     /// `seek` still work, and every write fails with `EPERM`.
-    fn new(sealed: bool) -> MemoryFile {
+    fn try_new(sealed: bool) -> Option<MemoryFile> {
         use std::os::fd::{AsRawFd, FromRawFd, RawFd};
         let name = std::ffi::CString::new("fastexec-transfer").unwrap();
         let raw = unsafe {
@@ -2075,6 +2075,10 @@ impl MemoryFile {
                 libc::MFD_ALLOW_SEALING,
             )
         };
+        #[cfg(feature = "legacy-linux")]
+        if raw < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+            return None;
+        }
         assert!(raw >= 0, "memfd_create failed");
         let file = MemoryFile(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as RawFd) });
         if sealed {
@@ -2082,7 +2086,7 @@ impl MemoryFile {
                 unsafe { libc::fcntl(file.0.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) };
             assert_eq!(added, 0, "the seal was added");
         }
-        file
+        Some(file)
     }
 
     /// The path the daemon opens, which names this descriptor of this process.
@@ -2095,13 +2099,16 @@ impl MemoryFile {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_refused_disk_write_is_not_acknowledged_as_success() {
+    let Some(open) = MemoryFile::try_new(false) else {
+        eprintln!("skipped: memfd_create returned ENOSYS");
+        return;
+    };
     let mut fixture = Fixture::bare("transfer-sealed").with_transfer("true");
     fixture.start();
     let mut client = Client::new(fixture.addr, fixture.tokens[0].clone());
     client.initialize();
     let addr = fixture.addr;
     // The control: an unsealed memory file accepts the same upload and answers its size.
-    let open = MemoryFile::new(false);
     let target = target_of(&publish(&mut client, std::path::Path::new(&open.path())));
     let put = send(
         addr,
@@ -2113,7 +2120,7 @@ fn a_refused_disk_write_is_not_acknowledged_as_success() {
     assert_eq!(put.status, 200, "{}", put.body);
     assert_eq!(put.body, "15");
     // The sealed one lets every step but the write through, and the write is what must be said.
-    let sealed = MemoryFile::new(true);
+    let sealed = MemoryFile::try_new(true).expect("memfd_create worked for the control file");
     let target = target_of(&publish(&mut client, std::path::Path::new(&sealed.path())));
     let put = send(
         addr,

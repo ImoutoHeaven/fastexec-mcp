@@ -42,7 +42,7 @@ def test_executables(handle, features=None, target=None):
     if target:
         command += ["--target", target]
     say(f"$ {' '.join(command)}", handle)
-    build = subprocess.run(command, stdout=subprocess.PIPE, text=True, errors="replace")
+    build = subprocess.run(command, stdout=subprocess.PIPE, universal_newlines=True, errors="replace")
     if build.returncode != 0:
         say("FAIL: the test suite does not build", handle)
         sys.exit(1)

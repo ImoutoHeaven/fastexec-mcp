@@ -321,7 +321,7 @@ jobs:
           script: bash scripts/ci/android-runtime.sh target/x86_64-linux-android/debug/fastexec "$FASTEXEC_ANDROID_TEST_BIN"
 
   legacy-linux:
-    name: test (legacy-linux-3.10-musl)
+    name: test (legacy-linux-centos7-kvm)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -345,7 +345,13 @@ jobs:
           cargo build --locked --features legacy-linux --target x86_64-unknown-linux-musl
           cargo test --locked --no-run --features legacy-linux --target x86_64-unknown-linux-musl --message-format=json-render-diagnostics > ci-legacy-linux-artifacts.json
 
-      - name: run tests and smoke under seccomp-linux-3.10
+      - name: run host CI unit tests
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/test-tier3-ci.py
+          python3 scripts/ci/test-win7-smoke.py
+
+      - name: run targeted tests and smoke under seccomp-linux-3.10
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -354,16 +360,67 @@ jobs:
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
             -e FASTEXEC_SMOKE_VERSION="$version" \
             alpine:3.23 sh -ec '
-              apk add --no-cache bash python3 build-base perl su-exec
-              python3 scripts/ci/run-tests.py --prebuilt ci-legacy-linux-artifacts.json --timeout 1200
-              python3 scripts/ci/test-tier3-ci.py
-              python3 scripts/ci/test-win7-smoke.py
+              apk add --no-cache bash python3 su-exec
+              python3 - <<'\''PY'\''
+          import re
+          import runpy
+          import subprocess
+          import sys
+
+          artifact_executables = runpy.run_path("scripts/ci/run-tests.py")["artifact_executables"]
+          with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as fh:
+              found = artifact_executables(fh)
+          bins = [exe for exe, kind in found.items() if "bin" in kind]
+          if len(bins) != 1:
+              raise SystemExit(f"expected one bin test executable, got {bins}")
+          cmd = [bins[0], "files::", "platform::tree_linux::", "platform::unix_pty::"]
+          proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+          sys.stdout.write(proc.stdout)
+          if proc.returncode != 0:
+              raise SystemExit(proc.returncode)
+          match = re.search(r"test result: ok\. (\d+) passed;", proc.stdout)
+          if not match or int(match.group(1)) <= 0:
+              raise SystemExit("expected > 0 passed tests under seccomp-linux-3.10")
+          PY
               adduser -D smoke
               install -o smoke -g smoke -m 0755 target/x86_64-unknown-linux-musl/debug/fastexec /home/smoke/fastexec
               install -o smoke -g smoke -m 0644 scripts/ci/smoke-release.py /home/smoke/smoke-release.py
               cd /home/smoke
               su-exec smoke env HOME="$PWD" python3 smoke-release.py ./fastexec "$FASTEXEC_SMOKE_VERSION"
             '
+
+      - name: install QEMU and enable KVM
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: cache CentOS 7.9 CI image
+        id: centos7-cache
+        uses: actions/cache@v4
+        with:
+          path: .centos7-kvm/centos7-ci.qcow2
+          key: centos7-kvm-v1-8540fcfb73b4-${{ hashFiles('scripts/ci/run-centos7-kvm-suite.py') }}
+
+      - name: provision CentOS 7.9 CI image
+        if: steps.centos7-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/ci/run-centos7-kvm-suite.py --provision
+
+      - name: run full legacy-linux suite and smoke on CentOS 7.9
+        run: python3 scripts/ci/run-centos7-kvm-suite.py
+
+      - name: test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-legacy-linux-centos7-kvm
+          path: |
+            ci-centos7-logs/**
+            ci-test.log
+            ci-*.log
+          if-no-files-found: ignore
 
   legacy-windows:
     name: test (legacy-windows)
