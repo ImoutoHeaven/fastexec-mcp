@@ -4,7 +4,7 @@
 use crate::env::Unit;
 #[cfg(test)]
 use crate::lease::FRAME_LIMIT;
-use crate::lease::{BytePool, Lease, Owned, Owner, SHORT_INPUT};
+use crate::lease::{BytePool, Lease, Owned, Owner, SHORT_INPUT, json_container_peak};
 #[cfg(test)]
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -43,16 +43,11 @@ pub(crate) fn input_budget_error() -> std::io::Error {
 fn input_lease(
     bytes: usize,
     main: &Arc<BytePool>,
-    control: &Arc<BytePool>,
-    short_control: bool,
+    control: Option<&Arc<BytePool>>,
 ) -> Option<(Lease, bool)> {
     main.try_acquire(bytes)
         .map(|lease| (lease, false))
-        .or_else(|| {
-            short_control
-                .then(|| control.try_acquire(bytes).map(|lease| (lease, true)))
-                .flatten()
-        })
+        .or_else(|| control?.try_acquire(bytes).map(|lease| (lease, true)))
 }
 
 /// Measures and reserves the independent frame before its only encoding allocation.
@@ -66,8 +61,7 @@ pub(crate) fn encode_frame_leased<T: Serialize + ?Sized>(
     let (mut lease, _) = input_lease(
         length,
         main,
-        control,
-        allow_control && length <= SHORT_INPUT,
+        (allow_control && length <= SHORT_INPUT).then_some(control),
     )
     .ok_or_else(input_budget_error)?;
     let bytes = encode_measured(message, length)?;
@@ -167,6 +161,25 @@ pub(crate) async fn read_daemon_frame_owned<R: AsyncRead + Unpin>(
     main: &Arc<BytePool>,
     control: &Arc<BytePool>,
 ) -> std::io::Result<DaemonFrame> {
+    read_daemon_frame(reader, max, main, Some(control)).await
+}
+
+/// Reads a daemon frame using only the main byte pool (never touches `control_pool`).
+/// Used on `HelloEmit` connections so external event floods cannot contend with control traffic.
+pub(crate) async fn read_daemon_frame_main_only<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    main: &Arc<BytePool>,
+) -> std::io::Result<DaemonFrame> {
+    read_daemon_frame(reader, max, main, None).await
+}
+
+async fn read_daemon_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+    main: &Arc<BytePool>,
+    control: Option<&Arc<BytePool>>,
+) -> std::io::Result<DaemonFrame> {
     let mut header = [0u8; 4];
     let mut filled = 0;
     while filled < header.len() {
@@ -193,7 +206,8 @@ pub(crate) async fn read_daemon_frame_owned<R: AsyncRead + Unpin>(
     // raw R + Value R + four R for borrowed-Value decoding and later typed
     // argument copies. The earlier Value parse (R + R + 2R scratch) fits too.
     let peak = length.checked_mul(6).ok_or_else(input_budget_error)?;
-    let Some((lease, in_control)) = input_lease(peak, main, control, length <= SHORT_INPUT) else {
+    let control = control.filter(|_| length <= SHORT_INPUT);
+    let Some((lease, mut in_control)) = input_lease(peak, main, control) else {
         let prefix_len = length.min(256);
         let mut head = [0u8; 256];
         read_exact_slice(reader, &mut head[..prefix_len]).await?;
@@ -209,13 +223,32 @@ pub(crate) async fn read_daemon_frame_owned<R: AsyncRead + Unpin>(
         lease,
     };
     read_exact_slice(reader, &mut raw.bytes).await?;
+    // The decoded frame and the owned JSON fields in ToDaemon coexist.
+    let containers = json_container_peak(&raw.bytes).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid JSON frame")
+    })?;
+    let peak = peak.saturating_add(containers.saturating_mul(2));
+    if !raw.lease.try_resize(peak) {
+        let Some((lease, fallback)) = input_lease(peak, main, control) else {
+            return Ok(sniff_daemon_overload(&raw.bytes[..length.min(256)]));
+        };
+        raw.lease = lease;
+        in_control = fallback;
+    }
     let value: serde_json::Value = serde_json::from_slice(&raw.bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let message = ToDaemon::deserialize(&value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     drop(value);
     drop(std::mem::take(&mut raw.bytes));
-    let retained = length * 4;
+    let retained = length * 4
+        + match &message {
+            ToDaemon::Call { .. }
+            | ToDaemon::EmitEvent { .. }
+            | ToDaemon::EventsPoll { .. }
+            | ToDaemon::EventsStream { .. } => containers,
+            _ => 0,
+        };
     raw.lease.shrink_to(retained);
     if in_control && !daemon_control(&message) {
         let Some(lease) = main.try_acquire(retained) else {
@@ -235,50 +268,6 @@ pub(crate) async fn read_daemon_frame_owned<R: AsyncRead + Unpin>(
         message,
         Owner::new(raw.lease),
     )))
-}
-
-/// Reads a daemon frame using only the main byte pool (never touches `control_pool`).
-/// Used on `HelloEmit` connections so external event floods cannot contend with control traffic.
-pub(crate) async fn read_daemon_frame_main_only<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    max: usize,
-    main: &Arc<BytePool>,
-) -> std::io::Result<DaemonFrame> {
-    let mut header = [0u8; 4];
-    let mut filled = 0;
-    while filled < header.len() {
-        match reader.read(&mut header[filled..]).await {
-            Ok(0) if filled == 0 => return Ok(DaemonFrame::Eof),
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("the input ended after {filled} of 4 length bytes"),
-                ));
-            }
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    let length = u32::from_le_bytes(header) as usize;
-    if length > max {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("a frame of {length} bytes is over the {max} byte limit"),
-        ));
-    }
-    let peak = length.checked_mul(6).ok_or_else(input_budget_error)?;
-    let Some(mut lease) = main.try_acquire(peak) else {
-        drain_exact_bytes(reader, length, length).await?;
-        return Ok(DaemonFrame::Overload { id: None });
-    };
-    let mut bytes = vec![0; length];
-    read_exact_slice(reader, &mut bytes).await?;
-    let message: ToDaemon = serde_json::from_slice(&bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    drop(bytes);
-    lease.shrink_to(length * 4);
-    Ok(DaemonFrame::Message(Owned::new(message, Owner::new(lease))))
 }
 
 /// A message as the bytes a frame holds: the u32 little-endian length and its JSON. Encoding
@@ -828,10 +817,13 @@ pub enum EventWireFrame {
     Complete,
 }
 
-/// What an endpoint sends the daemon.
+/// The daemon owns the decoded arguments until dispatch validates the tool request.
+pub type ToDaemon = DaemonMessage<serde_json::Value>;
+
+/// Endpoints borrow typed arguments when encoding a call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToDaemon {
+pub enum DaemonMessage<A> {
     /// The first frame on a connection: who this endpoint is, and the directory and environment
     /// its tasks start with.
     Hello {
@@ -872,7 +864,7 @@ pub enum ToDaemon {
         id: u64,
         tool: String,
         request_id: String,
-        arguments: serde_json::Value,
+        arguments: A,
     },
     /// The request was cancelled: its wait ends and its task keeps running.
     Cancel { id: u64 },
@@ -1016,7 +1008,10 @@ mod tests {
         let message = ingress_call();
         let frame = encode_frame(&message).unwrap();
         let length = frame.len() - 4;
-        for (limit, fits) in [(6 * length - 1, false), (6 * length, true)] {
+        let containers = 2 * crate::lease::json_object_storage_bytes(1);
+        let peak = 6 * length + 2 * containers;
+        let retained = 4 * length + containers;
+        for (limit, fits) in [(6 * length - 1, false), (peak - 1, false), (peak, true)] {
             let pool = BytePool::new(limit);
             let control = BytePool::new(0);
             let mut reader = std::io::Cursor::new(&frame);
@@ -1027,10 +1022,10 @@ mod tests {
                 DaemonFrame::Message(owned) => {
                     assert!(fits);
                     assert_eq!(owned.value, message);
-                    assert_eq!(pool.used(), 4 * length);
+                    assert_eq!(pool.used(), retained);
                     let kept = owned.owner.clone();
                     drop(owned);
-                    assert_eq!(pool.used(), 4 * length);
+                    assert_eq!(pool.used(), retained);
                     drop(kept);
                 }
                 DaemonFrame::Overload { id } => {
@@ -1042,6 +1037,55 @@ mod tests {
             }
             assert_eq!(pool.used(), 0);
         }
+
+        // The main pool fits the decoded call but needs control space to classify it.
+        let pool = BytePool::new(retained);
+        let control = BytePool::new(peak);
+        let DaemonFrame::Message(owned) =
+            read_daemon_frame_owned(&mut frame.as_slice(), REQUEST_LIMIT, &pool, &control)
+                .await
+                .unwrap()
+        else {
+            panic!("the decoded call fits in the main pool");
+        };
+        assert_eq!(owned.value, message);
+        assert_eq!((pool.used(), control.used()), (retained, 0));
+        drop(owned);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn ipc_ingress_container_overload_preserves_the_next_frame() {
+        let edits: Vec<_> = (0..16)
+            .map(|n| json!({"oldText": n.to_string(), "newText": "x"}))
+            .collect();
+        let mut frames = encode_frame(&ToDaemon::Call {
+            id: 12,
+            tool: "edit".into(),
+            request_id: "12".into(),
+            arguments: json!({"path":"file", "edits":edits}),
+        })
+        .unwrap();
+        let pool = BytePool::new(6 * (frames.len() - 4));
+        let control = BytePool::new(4096);
+        frames.extend(encode_frame(&ToDaemon::Status).unwrap());
+        let mut reader = frames.as_slice();
+        assert!(matches!(
+            read_daemon_frame_owned(&mut reader, REQUEST_LIMIT, &pool, &control)
+                .await
+                .unwrap(),
+            DaemonFrame::Overload { id: Some(12) }
+        ));
+        assert_eq!((pool.used(), control.used()), (0, 0));
+        let DaemonFrame::Message(owned) =
+            read_daemon_frame_owned(&mut reader, REQUEST_LIMIT, &pool, &control)
+                .await
+                .unwrap()
+        else {
+            panic!("the status frame follows the refused edit");
+        };
+        assert_eq!(owned.value, ToDaemon::Status);
+        assert!(reader.is_empty());
     }
 
     #[tokio::test]
@@ -1144,7 +1188,7 @@ mod tests {
         };
         let frame = encode_frame(&message).unwrap();
         let length = frame.len() - 4;
-        let pool = BytePool::new(6 * length);
+        let pool = BytePool::new(6 * length + 2 * json_container_peak(&frame[4..]).unwrap());
         let mut reader = std::io::Cursor::new(frame);
         let DaemonFrame::Message(owned) =
             read_daemon_frame_owned(&mut reader, REQUEST_LIMIT, &pool, &BytePool::new(0))
@@ -2183,7 +2227,16 @@ mod tests {
                 data: json!({"type": "call", "id": 999}),
             },
         };
-        let mut emit_cursor = std::io::Cursor::new(encode_frame(&emit_with_decoy).unwrap());
+        let emit = encode_frame(&emit_with_decoy).unwrap();
+        let main = BytePool::new(6 * (emit.len() - 4));
+        assert!(matches!(
+            read_daemon_frame_main_only(&mut emit.as_slice(), REQUEST_LIMIT, &main)
+                .await
+                .unwrap(),
+            DaemonFrame::Overload { id: None }
+        ));
+        assert_eq!(main.used(), 0);
+        let mut emit_cursor = std::io::Cursor::new(emit);
         match read_daemon_frame_owned(&mut emit_cursor, REQUEST_LIMIT, &empty_main, &empty_control)
             .await
             .unwrap()

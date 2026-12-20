@@ -152,9 +152,9 @@ impl Fixture {
         #[cfg(windows)]
         {
             let script = format!(
-                "$p = Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\"; if ($p) {{ $p.ExecutablePath }}"
+                "$p = Get-WmiObject Win32_Process -Filter \"ProcessId={pid}\"; if ($p) {{ $p.ExecutablePath }}"
             );
-            let Ok(output) = Command::new("pwsh")
+            let Ok(output) = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .output()
             else {
@@ -1679,17 +1679,13 @@ fn readiness_line(stderr: std::process::ChildStderr) -> String {
     }
 }
 
-/// Runs a `daemon run` that must be refused, and returns its exit code and stderr. The child is
-/// owned and waited for with a bound, so a `run` that serves instead of refusing cannot hang the
-/// test: it is ended and reported.
-fn run_refused(fixture: &Fixture, args: &[&str]) -> (i32, String) {
-    let mut command = fixture.command(&["daemon", "run"]);
+/// Bound the wait in case a daemon serves instead of refusing the command.
+fn run_refused(command: &mut Command) -> (i32, String) {
     command
-        .args(args)
         .env("FASTEXEC_HTTP_TOKEN", TOKEN)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn fastexec daemon run");
+    let mut child = command.spawn().expect("spawn fastexec daemon");
     let stderr = child.stderr.take().unwrap();
     let reading = std::thread::spawn(move || {
         BufReader::new(stderr)
@@ -1706,7 +1702,10 @@ fn run_refused(fixture: &Fixture, args: &[&str]) -> (i32, String) {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("daemon run {args:?} did not refuse: it was still running");
+            panic!(
+                "{:?} did not refuse: it was still running",
+                command.get_args()
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -1753,7 +1752,7 @@ fn is_alive(pid: u32) -> bool {
     {
         let script =
             format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'alive' }}");
-        let Ok(output) = Command::new("pwsh")
+        let Ok(output) = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
         else {
@@ -1764,12 +1763,11 @@ fn is_alive(pid: u32) -> bool {
 }
 
 /// A task that names its own process and then waits to be killed. Git Bash's `$$` is an MSYS
-/// number, not a native PID, so on Windows the number comes from pwsh's own `$PID`.
+/// number, not a native PID, so on Windows the number comes from PowerShell's own `$PID`.
 #[cfg(unix)]
 const NAMED_TASK: &str = "printf 'PID %s READY\\n' $$; exec sleep 60";
 #[cfg(windows)]
-const NAMED_TASK: &str =
-    "pwsh -NoProfile -NonInteractive -Command 'Write-Output \"PID $PID READY\"; Start-Sleep 60'";
+const NAMED_TASK: &str = "ps=powershell; command -v pwsh >/dev/null 2>&1 && ps=pwsh; exec \"$ps\" -NoProfile -NonInteractive -Command 'Write-Output \"PID $PID READY\"; Start-Sleep 60'";
 
 /// The value of a `key value` word in a line.
 fn word_after(text: &str, key: &str) -> Option<String> {
@@ -1837,7 +1835,7 @@ fn a_foreground_daemon_announces_readiness_and_a_status_finds_it() {
 
     // A second daemon in the same namespace is refused, not waited for, and it names the
     // namespace the ready line named: both were derived from this fixture's own environment.
-    let (code, err) = run_refused(&fixture, &[]);
+    let (code, err) = run_refused(&mut fixture.command(&["daemon", "run"]));
     assert_eq!(code, 1, "{err}");
     assert!(
         err.contains(&format!("another daemon owns namespace {namespace}")),
@@ -1898,7 +1896,8 @@ fn daemon_usage_errors_name_the_offending_argument() {
 fn daemon_run_refuses_an_idle_exit() {
     let fixture = Fixture::new("fg-idle");
     for value in ["on", "off"] {
-        let (code, err) = run_refused(&fixture, &["--idle-exit", value]);
+        let (code, err) =
+            run_refused(&mut fixture.command(&["daemon", "run", "--idle-exit", value]));
         assert_eq!(code, 2, "--idle-exit {value}: {err}");
         assert_eq!(
             err.lines().next(),
@@ -3805,17 +3804,27 @@ fn cold_http_daemon_invalid_skills_dir_exits_without_deleting_logs_or_endpoint()
     let had_endpoint = std::fs::symlink_metadata(&sentinel_endpoint).is_ok();
 
     let missing = fixture.runtime.join("nonexistent-skills-dir");
-    for subcommand in ["start", "run"] {
-        let output = fixture
-            .command(&["daemon", subcommand, "--http", "127.0.0.1:0"])
-            .env("FASTEXEC_HTTP_TOKEN", "0123456789abcdef")
-            .env("FASTEXEC_SKILLS_DIR", &missing)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "daemon {subcommand} --http");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    #[cfg(debug_assertions)]
+    let empty = {
+        let path = fixture.runtime.join("empty-skills");
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    for (subcommand, root, limit, expected) in [
+        ("start", &missing, None::<&str>, "skill root"),
+        ("run", &missing, None, "skill root"),
+        #[cfg(debug_assertions)]
+        ("run", &empty, Some("1"), "skills metadata"),
+    ] {
+        let mut command = fixture.command(&["daemon", subcommand, "--http", "127.0.0.1:0"]);
+        command.env("FASTEXEC_SKILLS_DIR", root);
+        if let Some(limit) = limit {
+            command.env("FASTEXEC_TEST_MEMORY_LIMIT", limit);
+        }
+        let (code, stderr) = run_refused(&mut command);
+        assert_eq!(code, 1, "daemon {subcommand} --http: {stderr}");
         assert!(
-            stderr.contains("fastexec:") && stderr.contains("skill root"),
+            stderr.contains("fastexec:") && stderr.contains(expected),
             "daemon {subcommand} --http: {stderr:?}"
         );
         assert_eq!(

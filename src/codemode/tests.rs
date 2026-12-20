@@ -369,21 +369,21 @@ async fn text_buffer_nested_file_round_trip_releases_rust_staging() {
     assert_eq!(pool.used(), 0);
 }
 
-#[tokio::test]
-async fn text_buffer_bridge_control_classification_preserves_main_admission() {
-    let fixture = Fixture::new();
-    let memory = BytePool::new(0);
-    let control = BytePool::new(4096);
+fn bridge_host(
+    fixture: &Fixture,
+    script: &BridgeHandle,
+    memory: &Arc<BytePool>,
+    control: &Arc<BytePool>,
+) -> Host {
     let launch = Arc::new(
         fixture
             .session
             .launch
             .for_session()
-            .with_memory(Arc::clone(&memory))
-            .with_control_memory(Arc::clone(&control)),
+            .with_memory(Arc::clone(memory))
+            .with_control_memory(Arc::clone(control)),
     );
-    let (_control, script, worker) = prepare_worker().unwrap();
-    let mut host = Host {
+    Host {
         service: Arc::clone(&fixture.service),
         session: Arc::clone(&fixture.session),
         launch,
@@ -396,13 +396,35 @@ async fn text_buffer_bridge_control_classification_preserves_main_admission() {
         io_permits: Arc::new(Semaphore::new(0)),
         next: 1,
         starts: 0,
-    };
-    let error = unwrap_sync_err(host.call("read", r#"{"path":"small.txt"}"#));
+    }
+}
+
+#[tokio::test]
+async fn text_buffer_bridge_control_classification_preserves_main_admission() {
+    let fixture = Fixture::new();
+    let memory = BytePool::new(4096);
+    let control = BytePool::new(4096);
+    let (_control, script, worker) = prepare_worker().unwrap();
+    let mut host = bridge_host(&fixture, &script, &memory, &control);
+    let edits: Vec<_> = (0..16)
+        .map(|n| json!({"oldText": n.to_string(), "newText": "x"}))
+        .collect();
+    let args = json!({"path":"file", "edits":edits}).to_string();
+    assert!(4 * ("edit".len() + args.len()) < 4096);
+    let error = unwrap_sync_err(host.call("edit", &args));
+    assert!(matches!(error.value, SyncCallError::Overload(_)));
+    assert!(lock(&script.0.report).pending.is_empty());
+    assert_eq!((memory.used(), control.used()), (0, 0));
+
+    let busy = memory.try_acquire(4096).unwrap();
+    let read = r#"{"path":"small.txt"}"#;
+    let error = unwrap_sync_err(host.call("read", read));
     assert!(sync_error_message(&error.value).contains("not dispatched"));
     assert!(lock(&script.0.report).pending.is_empty());
-    assert!(
-        control.used() > 0,
-        "the synchronous error still owns its input workspace"
+    assert_eq!(
+        control.used(),
+        4 * ("read".len() + read.len()),
+        "only the input workspace survives conversion"
     );
     drop(error);
     assert_eq!(control.used(), 0);
@@ -438,8 +460,50 @@ async fn text_buffer_bridge_control_classification_preserves_main_admission() {
     })
     .await
     .unwrap();
+    drop(busy);
     assert_eq!(memory.used(), 0);
     assert_eq!(control.used(), 0);
+}
+
+#[test]
+fn text_buffer_bridge_poll_keeps_key_slots_on_main_until_worker_drop() {
+    let poll = json!({
+        "action":"poll", "taskId":"aaaaaaaa-1", "keys":vec!["x"; 128], "keyDelayMs":0
+    })
+    .to_string();
+    let input = 4 * ("exec".len() + poll.len());
+    let retained = input + 128 * std::mem::size_of::<String>();
+    let peak = input + crate::lease::json_container_peak(poll.as_bytes()).unwrap();
+    for (limit, fits) in [(retained - 1, false), (retained, true), (peak, true)] {
+        let memory = BytePool::new(limit);
+        let control = BytePool::new(peak);
+        // Keep the worker queued so its result cannot replace the input reservation.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        {
+            let _entered = runtime.enter();
+            let fixture = Fixture::new();
+            let (sender, _receiver) = mpsc::channel();
+            let script =
+                BridgeHandle::new(Arc::new(ScriptControl::new(std::thread::current())), sender);
+            let mut host = bridge_host(&fixture, &script, &memory, &control);
+            let call = host.call("exec", &poll);
+            if fits {
+                unwrap_sync_ok(call);
+                drop(script.finish());
+                assert_eq!(memory.used(), retained);
+            } else {
+                let error = unwrap_sync_err(call);
+                assert!(matches!(error.value, SyncCallError::Overload(_)));
+                assert!(lock(&script.0.report).pending.is_empty());
+                assert_eq!(memory.used(), 0);
+            }
+            assert_eq!(control.used(), 0);
+        }
+        drop(runtime);
+        assert_eq!(memory.used(), 0);
+    }
 }
 
 #[tokio::test]

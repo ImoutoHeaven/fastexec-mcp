@@ -5600,11 +5600,7 @@ mod script_tests {
             ..Limits::OFF
         });
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let count_threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let baseline_threads = count_threads();
-
+        let attempts = crate::codemode::WORKER_ATTEMPTS.get();
         let slot = tasks.reserve_script_slot().expect("first script slot");
         assert_eq!(tasks.pending(), 1);
         assert_eq!(lock(&tasks.registry).pending_scripts, 1);
@@ -5633,8 +5629,7 @@ mod script_tests {
         );
         assert_eq!(tasks.pending(), 1);
         assert_eq!(lock(&tasks.registry).pending_scripts, 1);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        assert_eq!(count_threads(), baseline_threads);
+        assert_eq!(crate::codemode::WORKER_ATTEMPTS.get(), attempts);
 
         // Dropping the uncommitted reservation rolls back both pending counters to zero.
         drop(slot);

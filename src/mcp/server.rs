@@ -277,6 +277,7 @@ impl Server {
         context: &mut RequestContext<RoleServer>,
         parameters: &T,
         is_control: bool,
+        slot_bytes: usize,
     ) -> Result<(), CallToolResult> {
         let (pool, control) = self.pools();
         let owner = application_input_owner(
@@ -285,6 +286,7 @@ impl Server {
             pool,
             control,
             is_control,
+            slot_bytes,
         )
         .map_err(|message| CallToolResult::error(vec![ContentBlock::text(message)]))?;
         context.extensions.insert(owner);
@@ -308,32 +310,15 @@ impl Server {
     ) -> CallToolResult {
         let is_control = matches!(request.action, Action::List | Action::Kill);
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, is_control) {
+        if let Err(error) =
+            self.admit_tool_input(&mut context, &request, is_control, request.key_slot_bytes())
+        {
             return error;
         }
         match &self.backend {
             Backend::Daemon(endpoint) => {
-                let (progress, _forwarder) = self.progress(&context);
-                // The daemon validates the call again; this is only how it travels.
-                let arguments = match serde_json::to_value(&request) {
-                    Ok(arguments) => arguments,
-                    Err(problem) => {
-                        return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                            format!("cannot serialize the call: {problem}"),
-                        )]);
-                    }
-                };
-                let tracked = endpoint
-                    .call_tracked(
-                        "exec",
-                        arguments,
-                        context.id.to_string(),
-                        &client_name(&context),
-                        context.ct.clone(),
-                        progress,
-                    )
-                    .await;
-                self.deliver_daemon(&context, tracked, endpoint, is_control)
+                self.forward_daemon(endpoint, "exec", &request, Some(request.action), &context)
+                    .await
             }
             Backend::Local {
                 service,
@@ -388,7 +373,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &arguments.0, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &arguments.0, false, 0) {
             return error;
         }
         let request: codemode::control::Request = match serde_json::from_value(arguments.0) {
@@ -399,7 +384,7 @@ impl Server {
         };
         match &self.backend {
             Backend::Daemon(endpoint) => {
-                self.forward_daemon(endpoint, "codemode", &request, &context)
+                self.forward_daemon(endpoint, "codemode", &request, None, &context)
                     .await
             }
             Backend::Local {
@@ -452,7 +437,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
@@ -468,7 +453,7 @@ impl Server {
                 self.deliver_local(&context, tracked, launch, false)
             }
             Backend::Daemon(endpoint) => {
-                self.forward_daemon(endpoint, "read", &request, &context)
+                self.forward_daemon(endpoint, "read", &request, None, &context)
                     .await
             }
         }
@@ -485,7 +470,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
@@ -499,7 +484,7 @@ impl Server {
                 self.deliver_local(&context, res, launch, false)
             }
             Backend::Daemon(endpoint) => {
-                self.forward_daemon(endpoint, "write", &request, &context)
+                self.forward_daemon(endpoint, "write", &request, None, &context)
                     .await
             }
         }
@@ -516,7 +501,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
@@ -530,7 +515,7 @@ impl Server {
                 self.deliver_local(&context, res, launch, false)
             }
             Backend::Daemon(endpoint) => {
-                self.forward_daemon(endpoint, "edit", &request, &context)
+                self.forward_daemon(endpoint, "edit", &request, None, &context)
                     .await
             }
         }
@@ -551,12 +536,12 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
             Backend::Daemon(endpoint) => {
-                self.forward_daemon(endpoint, "transfer", &request, &context)
+                self.forward_daemon(endpoint, "transfer", &request, None, &context)
                     .await
             }
             Backend::Local { launch, .. } => {
@@ -718,28 +703,26 @@ impl Server {
         endpoint: &endpoint::Endpoint,
         tool: &str,
         request: &T,
+        action: Option<Action>,
         context: &RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let arguments = match serde_json::to_value(request) {
-            Ok(arguments) => arguments,
-            Err(problem) => {
-                return CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
-                    "cannot serialize the call: {problem}"
-                ))]);
-            }
+        let call = endpoint::Call {
+            tool,
+            action: action.map_or("call", crate::service::schema::action_name),
+            arguments: request,
         };
+        let is_control = call.is_control();
         let (progress, _forwarder) = self.progress(context);
         let tracked = endpoint
             .call_tracked(
-                tool,
-                arguments,
+                call,
                 context.id.to_string(),
                 &client_name(context),
                 context.ct.clone(),
                 progress,
             )
             .await;
-        self.deliver_daemon(context, tracked, endpoint, false)
+        self.deliver_daemon(context, tracked, endpoint, is_control)
     }
 }
 

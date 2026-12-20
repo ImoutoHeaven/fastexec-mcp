@@ -80,6 +80,58 @@ async fn list_fixture() -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntr
     (service, tasks, session, entry)
 }
 
+#[test]
+fn poll_key_buffer_covers_reencoding_and_the_queued_copy() {
+    let names = vec!["a".to_owned(); 128];
+    let needed = 2 * names.len() * keys::MAX_ENCODED_BYTES;
+    let short = BytePool::new(needed - 1);
+    assert!(matches!(
+        poll_buffer(b"prefix", names.len(), &short, &Owner::default()),
+        Err(tasks::TaskError::Overload(_))
+    ));
+    assert_eq!(short.used(), 0);
+
+    let pool = BytePool::new(needed + 1);
+    let input = Owner::new(pool.try_acquire(1).unwrap());
+    let mut burst = poll_buffer(b"prefix", names.len(), &pool, &input).unwrap();
+    drop(input);
+    let allocation = burst.value.as_ptr();
+    encode_keys(&mut burst.value, &names, keys::Modes::default()).unwrap();
+    assert_eq!(burst.value.len(), 6 + names.len());
+    burst.value.truncate(6);
+    let modes = keys::Modes {
+        kitty: 2 | 8, // EVENT_TYPES | ALL_KEYS
+        ..Default::default()
+    };
+    encode_keys(&mut burst.value, &names, modes).unwrap();
+    assert_eq!(burst.value.len(), 6 + 14 * names.len());
+    assert!(burst.value.starts_with(b"prefix"));
+    assert_eq!(burst.value.as_ptr(), allocation);
+
+    let queued = burst.owner.clone();
+    drop(burst);
+    assert_eq!(pool.used(), needed + 1);
+    drop(queued);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn poll_key_limit_stops_growth_and_preserves_mode_errors() {
+    let input = vec![b'x'; MAX_INPUT_BYTES - 1];
+    let pool = BytePool::new(2);
+    let mut burst = poll_buffer(&input, 3, &pool, &Owner::default()).unwrap();
+    let names = ["a".to_owned(), "b".to_owned(), "C-Enter".to_owned()];
+    let error = encode_keys(&mut burst.value, &names, keys::Modes::default()).unwrap_err();
+    assert!(error.message().contains("C-Enter"));
+    assert_eq!(burst.value.capacity(), MAX_INPUT_BYTES);
+    burst.value.truncate(input.len());
+    let error = encode_keys(&mut burst.value, &names[..2], keys::Modes::default()).unwrap_err();
+    assert!(error.message().contains("16 KiB"));
+    assert_eq!(burst.value.capacity(), MAX_INPUT_BYTES);
+    let plain = poll_buffer(&input, 0, &pool, &Owner::default()).unwrap();
+    assert_eq!(plain.value, input);
+}
+
 #[tokio::test]
 async fn consumer_cancellation_is_independent_of_output_policy() {
     for (consumer, policy) in [

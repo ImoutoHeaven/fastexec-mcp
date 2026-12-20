@@ -287,13 +287,17 @@ pub(super) fn application_input_owner<T: serde::Serialize>(
     pool: &Arc<lease::BytePool>,
     control: &Arc<lease::BytePool>,
     is_control: bool,
+    slot_bytes: usize,
 ) -> Result<lease::Owner, &'static str> {
     if let Some(owner) = existing {
         return Ok(owner.clone());
     }
     const REFUSED: &str = "Server active memory budget is full while preparing tool arguments; the operation was not dispatched.";
     let length = lease::json_len(parameters_and_id).map_err(|_| REFUSED)?;
-    let bytes = length.checked_mul(4).ok_or(REFUSED)?;
+    let bytes = length
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(slot_bytes))
+        .ok_or(REFUSED)?;
     let held = pool
         .try_acquire(bytes)
         .or_else(|| {

@@ -40,9 +40,16 @@ pub(crate) struct ScriptSpawnArgs {
 
 pub(super) type VmJob = (ScriptIo, (Work, BridgeHandle));
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORKER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Spawns a waiting VM thread and captures its immutable [`std::thread::Thread`] handle.
 pub(super) fn prepare_worker()
 -> Result<(Arc<ScriptControl>, BridgeHandle, mpsc::SyncSender<VmJob>), String> {
+    #[cfg(test)]
+    WORKER_ATTEMPTS.set(WORKER_ATTEMPTS.get() + 1);
     let (settled_tx, settled_rx) = mpsc::channel();
     let (job_tx, job_rx) = mpsc::sync_channel::<VmJob>(1);
     let join = std::thread::Builder::new()

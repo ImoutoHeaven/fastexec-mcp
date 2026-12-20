@@ -19,7 +19,7 @@ use self::schema::{
 use crate::env::{LaunchContext, ProbeWarning};
 use crate::files;
 use crate::id;
-use crate::lease::Lease;
+use crate::lease::{BytePool, Lease, Owned, Owner};
 use crate::platform::{conpty, process};
 use crate::tasks::script::{QueuedStartGuard, ScriptControl};
 use crate::tasks::session::{Reader, Session, TaskEntry};
@@ -65,7 +65,7 @@ pub struct ExecContext<'a> {
     /// Nested script handle; records starts before cancellation and checks task ownership.
     pub on_started: Option<&'a ScriptControl>,
     /// Keeps decoded arguments alive through worker-owned copies after caller cancellation.
-    pub input_owner: crate::lease::Owner,
+    pub input_owner: Owner,
 }
 
 impl<'a> ExecContext<'a> {
@@ -487,11 +487,10 @@ impl Service {
                 let input = request.input.as_deref().map(str::as_bytes);
                 let input_bytes = input.unwrap_or_default();
                 let names = request.keys.as_deref().unwrap_or_default();
-                let parsed = names
-                    .iter()
-                    .map(|name| keys::parse(name))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(ServiceError::Validation)?;
+                // Validate the whole batch before waiting, then encode one key at a time.
+                for name in names {
+                    keys::parse(name).map_err(ServiceError::Validation)?;
+                }
                 let entry = session.entry(&task);
                 let task_reader = entry
                     .reader(key)
@@ -514,25 +513,20 @@ impl Service {
                 } else {
                     None
                 };
-                let encode = |task: &Task| -> Result<Vec<u8>, ServiceError> {
-                    let mut data = input_bytes.to_vec();
-                    if !names.is_empty() {
-                        let modes = task.modes().map_err(ServiceError::Io)?;
-                        for (name, key) in names.iter().zip(parsed.iter().copied()) {
-                            data.extend(
-                                keys::encode(name, key, modes).map_err(ServiceError::Validation)?,
-                            );
-                        }
-                    }
-                    if data.len() > MAX_INPUT_BYTES {
-                        return Err(ServiceError::Validation(
-                            "input and keys together exceed 16 KiB; send them in smaller pieces."
-                                .into(),
-                        ));
-                    }
-                    Ok(data)
-                };
-                let mut data = encode(&task)?;
+                let mut burst = poll_buffer(
+                    input_bytes,
+                    names.len(),
+                    ctx.launch().memory(),
+                    &ctx.input_owner,
+                )
+                .map_err(|error| task_error(error, &task))?;
+                if !names.is_empty() {
+                    encode_keys(
+                        &mut burst.value,
+                        names,
+                        task.modes().map_err(ServiceError::Io)?,
+                    )?;
+                }
                 let mark = wait::mark(&task, &task_reader, &state, when, ctx.launch().memory())
                     .map_err(|error| task_error(error, &task))?;
                 if let Some((cols_axis, rows_axis)) = axes {
@@ -547,37 +541,26 @@ impl Service {
                     Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
                 if delay.is_zero() {
                     if axes.is_some() && !names.is_empty() {
-                        data = encode(&task)?;
+                        burst.value.truncate(input_bytes.len());
+                        encode_keys(
+                            &mut burst.value,
+                            names,
+                            task.modes().map_err(ServiceError::Io)?,
+                        )?;
                     }
-                    let burst = (input.is_some() || !data.is_empty()).then_some(data.as_slice());
-                    task.send(
-                        burst,
-                        flag(request.eof),
-                        &ctx.cancel,
-                        ctx.input_owner.clone(),
-                    )
-                    .await
-                    .map_err(|error| task_error(error, &task))?;
+                    let bytes = (input.is_some() || !burst.value.is_empty())
+                        .then_some(burst.value.as_slice());
+                    task.send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
+                        .await
+                        .map_err(|error| task_error(error, &task))?;
                 } else {
-                    task.send(
-                        input,
-                        flag(request.eof),
-                        &ctx.cancel,
-                        ctx.input_owner.clone(),
-                    )
-                    .await
-                    .map_err(|error| task_error(error, &task))?;
-                    press(
-                        &task,
-                        input_bytes,
-                        names,
-                        parsed,
-                        delay,
-                        &ctx.cancel,
-                        &ctx.input_owner,
-                    )
-                    .await?;
+                    drop(std::mem::take(&mut burst.value));
+                    task.send(input, flag(request.eof), &ctx.cancel, burst.owner.clone())
+                        .await
+                        .map_err(|error| task_error(error, &task))?;
+                    press(&task, input_bytes, names, delay, &ctx.cancel, &burst.owner).await?;
                 }
+                drop(burst);
                 drop(gate);
                 let interacts = request.input.is_some() || request.keys.is_some() || axes.is_some();
                 let wait = policy
@@ -1284,19 +1267,65 @@ async fn task_render_permit(
     ))
 }
 
+fn poll_buffer(
+    input: &[u8],
+    key_count: usize,
+    pool: &Arc<BytePool>,
+    owner: &Owner,
+) -> Result<Owned<Vec<u8>>, tasks::TaskError> {
+    if key_count == 0 {
+        return Ok(Owned::new(input.to_vec(), owner.clone()));
+    }
+    // Input already has a copy allowance. Reserve key bytes for both this
+    // buffer and the writer queue, which can outlive a cancelled poll.
+    let extra = key_count
+        .saturating_mul(keys::MAX_ENCODED_BYTES)
+        .min(MAX_INPUT_BYTES - input.len());
+    let held = pool.try_acquire(2 * extra).ok_or_else(|| {
+        tasks::TaskError::Overload(
+            "Server active memory budget is full. No input, keys or resize were sent.".into(),
+        )
+    })?;
+    let mut data = Vec::with_capacity(input.len() + extra);
+    data.extend_from_slice(input);
+    Ok(Owned::new(data, Owner::new((owner.clone(), held))))
+}
+
+fn encode_keys(
+    data: &mut Vec<u8>,
+    names: &[String],
+    modes: keys::Modes,
+) -> Result<(), ServiceError> {
+    let mut too_long = false;
+    for name in names {
+        // Mode errors take priority even after the buffer fills.
+        let bytes = keys::encode(name, modes).map_err(ServiceError::Validation)?;
+        if data.len() + bytes.len() > MAX_INPUT_BYTES {
+            too_long = true;
+        } else if !too_long {
+            data.extend_from_slice(&bytes);
+        }
+    }
+    if too_long {
+        return Err(ServiceError::Validation(
+            "input and keys together exceed 16 KiB; send them in smaller pieces.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Writes each key on its own after `input`, pausing `delay` after the program's stdin has
 /// accepted what came before, and encodes it in the modes the program has set by then.
 async fn press(
     task: &Task,
     input: &[u8],
     names: &[String],
-    parsed: Vec<keys::Key>,
     delay: Duration,
     cancel: &CancellationToken,
-    input_owner: &crate::lease::Owner,
+    input_owner: &Owner,
 ) -> Result<(), ServiceError> {
     let mut size = input.len();
-    for (index, (name, key)) in names.iter().zip(parsed).enumerate() {
+    for (index, name) in names.iter().enumerate() {
         let sent = |error: String| format!("{error} The first {index} keys were sent.");
         if index > 0 || !input.is_empty() {
             tokio::select! {
@@ -1311,8 +1340,8 @@ async fn press(
         let modes = task
             .modes()
             .map_err(|error| ServiceError::Io(sent(error)))?;
-        let bytes = keys::encode(name, key, modes)
-            .map_err(|error| ServiceError::Validation(sent(error)))?;
+        let bytes =
+            keys::encode(name, modes).map_err(|error| ServiceError::Validation(sent(error)))?;
         size += bytes.len();
         if size > MAX_INPUT_BYTES {
             return Err(ServiceError::Validation(sent(format!(

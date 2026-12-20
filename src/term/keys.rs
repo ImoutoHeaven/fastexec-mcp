@@ -317,8 +317,13 @@ fn normalize(mut key: Key, explicit_shift: bool) -> Key {
     key
 }
 
-/// Encodes a parsed key for a program in `modes`.
-pub fn encode(name: &str, key: Key, modes: Modes) -> Result<Vec<u8>, String> {
+// Each kitty CSI sequence has at most three seven-digit Unicode values,
+// modifiers and delimiters. Allow 32 bytes each for press and release.
+pub(crate) const MAX_ENCODED_BYTES: usize = 2 * 32;
+
+/// Encodes a key for a program in `modes`.
+pub fn encode(name: &str, modes: Modes) -> Result<Vec<u8>, String> {
+    let key = parse(name)?;
     if modes.kitty & (DISAMBIGUATE | EVENT_TYPES | ALL_KEYS) == 0 {
         return legacy(name, key, modes);
     }
@@ -592,9 +597,7 @@ fn ctrl(c: char) -> Option<char> {
 mod tests {
     use super::*;
 
-    fn send(name: &str, modes: Modes) -> Result<Vec<u8>, String> {
-        encode(name, parse(name)?, modes)
-    }
+    use super::encode as send;
 
     /// Expected bytes come from tmux `input-keys.c` (standard mode) and `key-string.c`.
     #[test]

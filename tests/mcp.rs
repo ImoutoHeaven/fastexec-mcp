@@ -3,6 +3,9 @@
 mod support;
 #[path = "support/transfer_http.rs"]
 mod transfer_http;
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/platform/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
 #[path = "support/word_budget.rs"]
 mod word_budget;
 
@@ -21,3 +24,5 @@ mod protocol;
 mod pty;
 #[path = "mcp/skills.rs"]
 mod skills;
+#[path = "mcp/unprivileged.rs"]
+mod unprivileged;

@@ -823,8 +823,6 @@ async fn a_kill_or_list_or_overload_receipt_uses_reserved_when_main_memory_is_fu
 
 #[tokio::test]
 async fn kill_narrows_over_reserved_dual_frame_and_overload_preserves_cursor_and_bare_id() {
-    // Leave room for the admitted text workspace; each pressure step below
-    // still fills the whole pool (or leaves only the stated 64 bytes).
     let pool = BytePool::new(1 << 20);
     let fixture = fixture_with_config(Config {
         memory: Some(Arc::clone(&pool)),
@@ -903,12 +901,13 @@ async fn kill_narrows_over_reserved_dual_frame_and_overload_preserves_cursor_and
             "waitMs": 5000
         }),
     };
-    // Admit this normal input first; the remaining response allowance is
-    // still far below the 128 KiB text workspace, so this checks post-start
-    // overload and cursor preservation rather than pre-dispatch rejection.
-    let input_peak = lease::json_len(&request).unwrap() * 6;
-    let held_most = pool
-        .try_acquire(pool.limit() - pool.used() - input_peak - 64)
+    // Admit both JSON container copies but leave too little room for the text workspace.
+    let input_peak = |request: &ToDaemon| {
+        let raw = serde_json::to_vec(request).unwrap();
+        6 * raw.len() + 2 * lease::json_container_peak(&raw).unwrap()
+    };
+    let mut held_most = pool
+        .try_acquire(pool.limit() - pool.used() - input_peak(&request) - 64)
         .unwrap();
     nosc_client.send(&request).await;
     let overloaded = nosc_client.result(10).await;
@@ -927,19 +926,44 @@ async fn kill_narrows_over_reserved_dual_frame_and_overload_preserves_cursor_and
         "expected bare taskId, got {reported_tid}"
     );
 
+    let task = daemon.tasks.find(reported_tid).unwrap();
+    until(|| task.snapshot().lines >= 1).await;
+    let handle = format!("{reported_tid}.abcd");
+    let poll = |id| call(id, json!({"action": "poll", "taskId": handle, "waitMs": 0}));
+    let first_poll = poll(11);
+    // Admit the poll even if start still owns its input.
+    held_most.shrink_to(held_most.bytes() - input_peak(&first_poll));
+    nosc_client.send(&first_poll).await;
+    let refused = nosc_client.result(11).await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    let receipt = text_of(&refused);
+    assert!(
+        receipt.contains(&format!("taskId: {reported_tid},"))
+            && receipt.contains("Do not retry start or resend input"),
+        "{receipt}"
+    );
+
     drop(held_most);
+    nosc_client.send(&poll(12)).await;
+    let retried = nosc_client.result(12).await;
+    assert_eq!(retried.is_error, Some(false), "{retried:?}");
+    assert_eq!(task_handle_of(&retried), handle);
+    assert!(
+        text_of(&retried).contains("exact-preserved-line"),
+        "overload advanced the reader cursor: {retried:?}"
+    );
+
     nosc_client
         .send(&call(
-            11,
+            13,
             json!({"action": "poll", "taskId": reported_tid, "waitMs": 0}),
         ))
         .await;
-    let recovered = nosc_client.result(11).await;
+    let recovered = nosc_client.result(13).await;
     assert_eq!(recovered.is_error, Some(false), "{recovered:?}");
     assert!(
         text_of(&recovered).contains("exact-preserved-line"),
-        "cursor must not have been consumed on overload: {}",
-        text_of(&recovered)
+        "bare taskId did not replay the log: {recovered:?}"
     );
 }
 

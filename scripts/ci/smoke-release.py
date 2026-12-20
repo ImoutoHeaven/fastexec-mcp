@@ -18,7 +18,7 @@ class Client:
     def __init__(self, binary, env, version, *, inline=False):
         self.process = subprocess.Popen(
             [str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=None, text=True, encoding="utf-8", env=env,
+            stderr=None, universal_newlines=True, encoding="utf-8", env=env,
         )
         self.inline = inline
         self.messages = queue.Queue()
@@ -159,7 +159,7 @@ def smoke(binary, version):
 
         def daemon(action):
             result = subprocess.run(
-                [str(binary), "daemon", action], env=env, text=True,
+                [str(binary), "daemon", action], env=env, universal_newlines=True,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
             )
             assert result.returncode == 0, (action, result.stdout, result.stderr)

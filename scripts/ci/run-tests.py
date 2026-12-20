@@ -8,7 +8,8 @@ all of them even after one fails, so one log names every failure. Ignored tests 
 the reason their attribute states, and `--note` states what a platform does not compile at all.
 
     scripts/ci/run-tests.py [--timeout SECONDS] [--only STEM] [--sudo] [--env KEY=VALUE]
-                            [--features FEATURES] [--target TARGET] [--prebuilt CARGO_JSONL]
+                            [--features FEATURES] [--target TARGET] [--save-artifacts PATH]
+                            [--prebuilt CARGO_JSONL] [--find-test STEM]
                             [--assert-outside-job] [--note TEXT] [-- TEST ARGS...]
 """
 
@@ -34,7 +35,7 @@ def say(line, handle):
     handle.flush()
 
 
-def test_executables(handle, features=None, target=None):
+def test_executables(handle, features=None, target=None, save_artifacts=None):
     """Every executable of a `profile.test` artifact the suite built."""
     command = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
     if features:
@@ -42,11 +43,27 @@ def test_executables(handle, features=None, target=None):
     if target:
         command += ["--target", target]
     say(f"$ {' '.join(command)}", handle)
-    build = subprocess.run(command, stdout=subprocess.PIPE, text=True, errors="replace")
+    build = subprocess.run(command, stdout=subprocess.PIPE)
     if build.returncode != 0:
         say("FAIL: the test suite does not build", handle)
         sys.exit(1)
+    if save_artifacts:
+        with open(save_artifacts, "wb") as artifact_file:
+            artifact_file.write(build.stdout)
     return artifact_executables(build.stdout.splitlines())
+
+
+def find_test_executable(jsonl_path, stem):
+    """Return the single test executable matching `stem` from a Cargo JSONL log."""
+    with open(jsonl_path, encoding="utf-8") as manifest:
+        every = artifact_executables(manifest)
+    matches = [path for path in every if stem_of(path).partition("-")[0] == stem]
+    if len(matches) != 1:
+        raise SystemExit(
+            f"FAIL: expected exactly 1 test executable for stem {stem!r} in {jsonl_path}, "
+            f"found {len(matches)}: {matches}"
+        )
+    return matches[0]
 
 
 def artifact_executables(lines):
@@ -184,8 +201,12 @@ def main():
     parser.add_argument("--only", action="append", default=[], help="run only this name stem")
     parser.add_argument("--sudo", action="store_true", help="run each executable as root")
     parser.add_argument("--env", action="append", default=[], help="KEY=VALUE per executable")
+    parser.add_argument("--save-artifacts", metavar="PATH",
+                        help="save Cargo's raw JSONL stdout from cargo test --no-run")
     parser.add_argument("--prebuilt", metavar="CARGO_JSONL",
                         help="run the full suite from an existing cargo test --no-run JSON log")
+    parser.add_argument("--find-test", metavar="STEM",
+                        help="with --prebuilt, print the single matching test executable and exit")
     parser.add_argument("--features", help="Cargo features for cargo test --no-run")
     parser.add_argument("--target", help="Cargo target triple for cargo test --no-run")
     parser.add_argument("--assert-outside-job", action="store_true",
@@ -196,6 +217,18 @@ def main():
     options = parser.parse_args(sys.argv[1:])
     if "--" in sys.argv:
         options.tests = sys.argv[sys.argv.index("--") + 1:]
+
+    if options.find_test:
+        if not options.prebuilt:
+            parser.error("--find-test requires --prebuilt")
+        if (options.features or options.target or options.tests or options.only
+                or options.save_artifacts):
+            parser.error("--find-test only accepts --prebuilt")
+        print(find_test_executable(options.prebuilt, options.find_test))
+        return
+
+    if options.save_artifacts and options.prebuilt:
+        parser.error("--save-artifacts cannot be used with --prebuilt")
 
     with open(LOG, "a", errors="replace") as handle:
         say(f"=== run-tests.py: {sys.platform} {' '.join(sys.argv[1:])}", handle)
@@ -209,7 +242,12 @@ def main():
             with open(options.prebuilt, encoding="utf-8") as manifest:
                 every = artifact_executables(manifest)
         else:
-            every = test_executables(handle, features=options.features, target=options.target)
+            every = test_executables(
+                handle,
+                features=options.features,
+                target=options.target,
+                save_artifacts=options.save_artifacts,
+            )
         chosen = [path for path in every
                   if not options.only or any(stem_of(path).startswith(stem)
                                              for stem in options.only)]

@@ -135,6 +135,73 @@ pub fn object_metadata_bytes(map: &mut serde_json::Map<String, serde_json::Value
     })
 }
 
+pub(crate) const MAX_JSON_DEPTH: usize = 127;
+
+pub(crate) fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
+}
+
+pub(crate) fn scan_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    let mut i = start_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+// Count entries outside strings before serde allocates the Value tree.
+pub(crate) fn json_container_peak(bytes: &[u8]) -> Option<usize> {
+    let mut stack = [(false, 0usize); MAX_JSON_DEPTH];
+    let mut depth = 0;
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = scan_string_end(bytes, i)?;
+                continue;
+            }
+            b'{' | b'[' => {
+                let entry = stack.get_mut(depth)?;
+                let empty = matches!(bytes.get(skip_ws(bytes, i + 1)), Some(b'}' | b']'));
+                *entry = (bytes[i] == b'{', usize::from(!empty));
+                depth += 1;
+            }
+            b',' if depth > 0 => stack[depth - 1].1 += 1,
+            b'}' | b']' if depth > 0 => {
+                depth -= 1;
+                let (object, count) = stack[depth];
+                let storage = if object {
+                    json_object_storage_bytes(count)
+                } else {
+                    // Vec starts with four slots and can hold both buffers as it doubles.
+                    let slots = match count {
+                        0 => 0,
+                        1..=4 => 4,
+                        _ => count.next_power_of_two() / 2 * 3,
+                    };
+                    slots.saturating_mul(std::mem::size_of::<serde_json::Value>())
+                };
+                total = total.saturating_add(storage);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some(total)
+}
+
 pub const fn json_object_storage_bytes(entries: usize) -> usize {
     // Rust 1.92 B-trees have 11 key/value slots, 12 edges, and a pointer/two-u16 header:
     // https://github.com/rust-lang/rust/blob/1.92.0/library/alloc/src/collections/btree/node.rs

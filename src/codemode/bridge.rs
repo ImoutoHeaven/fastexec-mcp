@@ -537,13 +537,24 @@ impl Host {
         // QuickJS owns the borrowed UTF-8 input. Reserve before creating Rust
         // Value strings, escape scratch, typed arguments and worker copies.
         let bytes = arguments.len().saturating_add(tool.len()).saturating_mul(4);
-        let (lease, control) = if let Some(lease) = self.launch.memory().try_acquire(bytes) {
+        let containers = if tool == "sleep" {
+            0
+        } else {
+            crate::lease::json_container_peak(arguments.as_bytes()).ok_or_else(|| {
+                crate::lease::Owned::new(
+                    SyncCallError::Type("Invalid JSON tool arguments.".into()),
+                    Default::default(),
+                )
+            })?
+        };
+        let peak = bytes.saturating_add(containers);
+        let (mut lease, control) = if let Some(lease) = self.launch.memory().try_acquire(peak) {
             (lease, false)
         } else if arguments.len().saturating_add(tool.len()) <= crate::lease::SHORT_INPUT {
             (
                 self.launch
                     .control_memory()
-                    .try_acquire(bytes)
+                    .try_acquire(peak)
                     .ok_or_else(|| {
                         crate::lease::Owned::new(
                             SyncCallError::Overload(bridge_input_error()),
@@ -558,6 +569,7 @@ impl Host {
                 Default::default(),
             ));
         };
+        let mut parsing = lease.split_off(containers);
         let mut input_owner = crate::lease::Owner::new(lease);
         let id = self.next;
         self.next += 1;
@@ -615,23 +627,39 @@ impl Host {
                 ));
             }
         };
-        let is_control = matches!(&request,
-            ToolCall::Exec(request) if matches!(request.action, Action::Kill | Action::List)
-        );
+        let (is_control, slots) = match &request {
+            ToolCall::Exec(request) => (
+                matches!(request.action, Action::Kill | Action::List),
+                request.key_slot_bytes(),
+            ),
+            _ => (false, 0),
+        };
+        let overloaded = || {
+            lock(&self.script.0.report).remove(id);
+            crate::lease::Owned::new(
+                SyncCallError::Overload(bridge_input_error()),
+                input_owner.clone(),
+            )
+        };
+        // The key vector survives the JSON tree until the poll worker finishes.
+        if !parsing.try_resize(slots) {
+            return Err(overloaded());
+        }
         if control && !is_control {
-            let Some(lease) = self.launch.memory().try_acquire(bytes) else {
-                lock(&self.script.0.report).remove(id);
-                return Err(crate::lease::Owned::new(
-                    SyncCallError::Overload(bridge_input_error()),
-                    input_owner,
-                ));
-            };
+            let lease = self
+                .launch
+                .memory()
+                .try_acquire(bytes.saturating_add(slots))
+                .ok_or_else(overloaded)?;
+            drop(parsing);
             input_owner = crate::lease::Owner::new(lease);
             lock(&self.script.0.report)
                 .pending
                 .get_mut(&id)
                 .unwrap()
                 .input_owner = input_owner.clone();
+        } else if slots > 0 {
+            input_owner = crate::lease::Owner::new((input_owner, parsing));
         }
         let queued_guard = if let ToolCall::Exec(request) = &request
             && request.action == Action::Start

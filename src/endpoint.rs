@@ -57,6 +57,27 @@ impl From<String> for SetupError {
     }
 }
 
+pub(crate) struct Call<'a, T> {
+    pub tool: &'a str,
+    pub action: &'a str,
+    pub arguments: &'a T,
+}
+
+impl<T> Call<'_, T> {
+    pub fn is_control(&self) -> bool {
+        self.tool == "exec" && matches!(self.action, "list" | "kill")
+    }
+
+    fn frame(&self, id: u64, request_id: &str) -> ipc::DaemonMessage<&T> {
+        ipc::DaemonMessage::Call {
+            id,
+            tool: self.tool.to_owned(),
+            request_id: request_id.to_owned(),
+            arguments: self.arguments,
+        }
+    }
+}
+
 /// One endpoint's daemon link, and everything it knows before it has one.
 pub struct Endpoint {
     /// Set once, by the task started in [`Endpoint::new`]: the hash reads the whole image.
@@ -217,15 +238,20 @@ impl Link {
         }
     }
 
+    async fn send(&self, frame: &ToDaemon, attempted: &mut bool) -> std::io::Result<bool> {
+        self.send_frame(frame, ipc::daemon_control(frame), attempted)
+            .await
+    }
+
     /// A write that ends early may leave half a frame. The drop guard poisons the stream
     /// before the writer unlocks, including when the future itself is dropped.
-    async fn send(&self, frame: &ToDaemon, attempted: &mut bool) -> std::io::Result<bool> {
-        let frame = ipc::encode_frame_leased(
-            frame,
-            &self.memory,
-            &self.control_memory,
-            ipc::daemon_control(frame),
-        )?;
+    async fn send_frame<T: serde::Serialize>(
+        &self,
+        frame: &ipc::DaemonMessage<T>,
+        control: bool,
+        attempted: &mut bool,
+    ) -> std::io::Result<bool> {
+        let frame = ipc::encode_frame_leased(frame, &self.memory, &self.control_memory, control)?;
         let mut writer = tokio::select! {
             biased;
             _ = self.closed.cancelled() => return Ok(false),
@@ -317,31 +343,34 @@ impl Endpoint {
         cancel: CancellationToken,
         progress: Option<watch::Sender<Option<wait::Progress>>>,
     ) -> CallToolResult {
+        let call = Call {
+            tool,
+            action: arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("call"),
+            arguments: &arguments,
+        };
         let mut tracked = self
-            .call_tracked(tool, arguments, request_id, client_name, cancel, progress)
+            .call_tracked(call, request_id, client_name, cancel, progress)
             .await;
         drop(tracked.lease.take());
         tracked.result
     }
 
-    pub async fn call_tracked(
+    pub async fn call_tracked<T: serde::Serialize>(
         &self,
-        tool: &str,
-        arguments: serde_json::Value,
+        call: Call<'_, T>,
         request_id: String,
         client_name: &str,
         cancel: CancellationToken,
         progress: Option<watch::Sender<Option<wait::Progress>>>,
     ) -> TrackedResult {
         let plain_err = |msg: String| TrackedResult::plain(error(msg));
-        let action = arguments
-            .get("action")
-            .and_then(|action| action.as_str())
-            .unwrap_or("call")
-            .to_owned();
+        let control = call.is_control();
         // A call this large is refused here: sending it would only make the daemon refuse it,
         // and the caller would have waited for a connection to hear that.
-        match crate::lease::json_len(&arguments) {
+        match crate::lease::json_len(call.arguments) {
             Ok(length) if length > ipc::CALL_LIMIT => {
                 return plain_err(format!(
                     "The call is {} bytes; calls are limited to 3 MiB.",
@@ -371,18 +400,14 @@ impl Endpoint {
                 Pending {
                     result: sender,
                     progress,
-                    control: tool == "exec" && matches!(action.as_str(), "list" | "kill"),
+                    control,
                 },
             );
         }
         let _registration = Registration { link: &link, id };
-        let frame = ToDaemon::Call {
-            id,
-            tool: tool.to_owned(),
-            request_id: request_id.clone(),
-            arguments,
-        };
-        let lost = || TrackedResult::plain(self.lost(&link, tool, &action, id, &request_id));
+        let frame = call.frame(id, &request_id);
+        let lost =
+            || TrackedResult::plain(self.lost(&link, call.tool, call.action, id, &request_id));
         let to_tracked =
             |(result, lease): (CallToolResult, Option<crate::lease::Lease>)| TrackedResult {
                 result,
@@ -395,7 +420,7 @@ impl Endpoint {
         let sent = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("Cancelled before the call was sent.".to_owned()),
-            sent = tokio::time::timeout(WRITE_WAIT, link.send(&frame, &mut attempted)) => match sent {
+            sent = tokio::time::timeout(WRITE_WAIT, link.send_frame(&frame, control, &mut attempted)) => match sent {
                 Ok(Ok(true)) => Ok(()),
                 Ok(Ok(false)) => Err("The daemon connection closed before the call was sent.".to_owned()),
                 Ok(Err(error)) => Err(error.to_string()),
@@ -1288,6 +1313,44 @@ mod tests {
             cwd: OsText::Text("/work".to_owned()),
             env: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ipc_endpoint_edit_borrows_typed_arguments_through_encoding() {
+        use crate::lease::BytePool;
+        use serde_json::json;
+        let edits: Vec<_> = (0..16)
+            .map(|n| json!({"oldText": n.to_string(), "newText": "x"}))
+            .collect();
+        let expected = json!({"path":"file", "edits":edits});
+        let request: crate::files::EditRequest = serde_json::from_value(expected.clone()).unwrap();
+        let call = Call {
+            tool: "edit",
+            action: "call",
+            arguments: &request,
+        };
+        let frame = call.frame(7, "req");
+        let ipc::DaemonMessage::Call { arguments, .. } = &frame else {
+            panic!("expected a call");
+        };
+        assert!(std::ptr::eq(*arguments, &request));
+        let length = ipc::frame_len(&frame).unwrap();
+        let pool = BytePool::new(length);
+        let wire = ipc::encode_frame_leased(&frame, &pool, &BytePool::new(0), false).unwrap();
+        assert_eq!(pool.used(), length);
+        let decoded: ToDaemon =
+            serde_json::from_slice(&wire.bytes[ipc::FRAME_HEADER_LEN..]).unwrap();
+        assert_eq!(
+            decoded,
+            ToDaemon::Call {
+                id: 7,
+                tool: "edit".into(),
+                request_id: "req".into(),
+                arguments: expected,
+            }
+        );
+        drop(wire);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]

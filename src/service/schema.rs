@@ -183,6 +183,14 @@ pub struct Request {
     pub(super) parent_task_id: Option<String>,
 }
 
+impl Request {
+    pub(crate) fn key_slot_bytes(&self) -> usize {
+        self.keys
+            .as_ref()
+            .map_or(0, |keys| keys.capacity() * std::mem::size_of::<String>())
+    }
+}
+
 /// Output options shared by start and poll.
 pub(crate) struct View {
     pub(crate) inline_markers: bool,
@@ -514,7 +522,7 @@ pub(crate) fn validate(request: &Request, policy: ExecPolicy) -> Result<View, St
     })
 }
 
-pub(super) fn action_name(action: Action) -> &'static str {
+pub(crate) fn action_name(action: Action) -> &'static str {
     match action {
         Action::Start => "start",
         Action::Poll => "poll",

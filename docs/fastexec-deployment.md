@@ -35,7 +35,13 @@ cargo build --release --locked --features legacy-windows
 
 `legacy-windows` disables PTY support because ConPTY requires Windows 10 1809+. It advertises a pipe-only MCP schema and tool description and rejects PTY, screen, key, resize, and transcript arguments during validation. It also falls back to breakaway or ToolHelp32 PID cleanup if a Windows 7 parent Job forbids nested Jobs. The PID fallback cannot guarantee Job-style kill-on-close or track every grandchild after its parent exits. Run outside that restrictive Job when complete tree ownership matters.
 
-Hosted CI does not boot CentOS 7 or Windows 7. The Linux job runs the musl tests and a non-root smoke on a modern kernel: [the seccomp profile](../scripts/ci/seccomp-linux-3.10.json) makes nine newer syscalls return `ENOSYS` and `TIOCGPTPEER` return `ENOTTY`. It leaves `statx` available for container startup. The Windows job checks the release executable’s PE headers and imports against the Win7 export list, then tests on a modern Windows runner under SYSTEM, not a standard user.
+CI runs both legacy platforms under KVM. The Linux job first runs targeted unit tests (`files::`, `platform::tree_linux::`, `platform::unix_pty::`) and a non-root smoke test under [the seccomp profile](../scripts/ci/seccomp-linux-3.10.json), which forces `ENOSYS` on newer syscalls (leaving `statx` and `getrandom` allowed) and `ENOTTY` on `TIOCGPTPEER`. It then boots a cached CentOS 7.9 image (kernel 3.10, XFS, SELinux Enforcing, glibc 2.17, bash 4.2) to run the full prebuilt musl suite and smoke test.
+
+The Windows job checks the executable's PE headers and imports against the Win7 export list, then boots a Windows 7 SP1 KVM guest to run the full prebuilt suite and smoke test. For pull requests from forks, the private Win7 image is unavailable. CI runs the legacy suite and smoke test as SYSTEM on a modern Windows runner, then runs the unprivileged tests there.
+
+CI uses a temporary standard account for the unprivileged tests on Ubuntu, Alpine (amd64 and arm64), CentOS 7.9, FreeBSD 15.1, macOS, Windows x64, Windows 11 ARM64, and Windows 7 SP1. The suite runs file operations, `exec`, and `codemode` without elevation or sudo. It starts and stops a shared daemon in the account's runtime directory and checks that denied writes and edits leave the target unchanged and no temporary files behind. It tests PTY input and resizing where supported and checks that `legacy-windows` rejects PTY requests.
+
+Android CI checks ARMv7, builds ARM64 tests, and runs x86_64 emulator checks as the ADB shell (UID 2000). It does not run the suite under a Termux app UID.
 
 To smoke-test a Windows 7 VMware guest from a host with `vmrun`:
 
@@ -88,7 +94,7 @@ Use `nssm edit` to set the Log on account instead of passing a password on the c
 
 If a reverse proxy forwards the public `Host`, set `FASTEXEC_HTTP_ALLOW_REMOTE=1` even on a loopback bind. Strip any external path prefix before forwarding so `/mcp` and `/t/<id>` reach the daemon.
 
-To expose several machines under one domain, assign each daemon its own prefix and port, and set `FASTEXEC_PUBLIC_URL` so minted `/t/` links include the external origin and prefix:
+To expose several machines under one domain, assign each daemon its own prefix and port. Export `FASTEXEC_HTTP_TOKEN` in the shell that starts the daemon. Set `FASTEXEC_PUBLIC_URL` to include the public origin and prefix in transfer links.
 
 ```bash
 FASTEXEC_TRANSFER=true \
@@ -107,7 +113,7 @@ location /mac/ {
 }
 ```
 
-Clients connect to `https://example.com/mac/mcp`.
+Clients connect to `https://example.com/mac/mcp`. The nginx limit of 4 MiB per request also applies to uploads. For larger uploads, send each chunk in a separate PUT request with `?offset=<bytes-already-uploaded>` or set a higher `client_max_body_size` in a separate location for `/mac/t/`.
 
 For Cloudflare, use a named tunnel. Quick Tunnels do not support server-sent events. See [Cloudflare's connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for plan limits.
 
