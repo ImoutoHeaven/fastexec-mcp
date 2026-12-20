@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run prebuilt legacy-windows tests and Win7 smoke inside a Win7 SP1 x64 KVM VM."""
 
+import io
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -106,8 +107,9 @@ def build_guest_script(manifest):
             f'{prefix}timeout 1200 {shlex.quote("./" + rel)} > {shlex.quote(log)} 2>&1',
             "rc=$?",
             f'cat {shlex.quote(log)} >> ci-test.log',
+            f'grep -E \'^test result:\' {shlex.quote(log)} || true',
+            f'if [ "$rc" -ne 0 ]; then cat {shlex.quote(log)}; failed=1; fi',
             f'echo "exit $rc ({stem})" | tee -a ci-test.log',
-            'if [ "$rc" -ne 0 ]; then failed=1; fi',
             f'if grep -qE \'^test result: ok\\. [1-9][0-9]* passed;\' {shlex.quote(log)}; then',
             f'  if [ {has_bin} -eq 1 ]; then bin_ok=1; fi',
             f'  if [ {has_test} -eq 1 ]; then test_ok=1; fi',
@@ -174,14 +176,28 @@ def main():
                 guest_rc = res.returncode
             finally:
                 try:
-                    subprocess.run(
-                        ["sshpass", "-p", PASS, "scp", "-O", "-r", "-P", str(PORT), *SSH_OPTS,
-                         f"{USER}@127.0.0.1:ci-logs/.", "."],
+                    logs_res = subprocess.run(
+                        ["sshpass", "-p", PASS, "ssh", "-p", str(PORT), *SSH_OPTS,
+                         f"{USER}@127.0.0.1", "bash -s"],
+                        input=b'tar -cf - -C "$HOME/ci-logs" .\n',
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
                         check=False,
                         timeout=60,
                     )
+                    if logs_res.returncode == 0 and logs_res.stdout:
+                        with tarfile.open(fileobj=io.BytesIO(logs_res.stdout), mode="r:") as tf:
+                            tf.extractall(".", filter="data")
+                    else:
+                        print(
+                            f"WARN: failed to retrieve ci-logs (exit {logs_res.returncode}): "
+                            f"{logs_res.stderr.decode('utf-8', errors='replace').strip()}",
+                            file=sys.stderr,
+                        )
                 except subprocess.TimeoutExpired:
                     print("WARN: timed out retrieving ci-logs from Win7 guest after 60s", file=sys.stderr)
+                except tarfile.TarError as err:
+                    print(f"WARN: failed to extract ci-logs archive: {err}", file=sys.stderr)
         if guest_rc != 0:
             raise SystemExit(f"FAIL: Win7 KVM suite exited {guest_rc}")
         print("PASS: Win7 SP1 KVM suite and smoke completed")

@@ -1768,7 +1768,7 @@ fn is_alive(pid: u32) -> bool {
 #[cfg(unix)]
 const NAMED_TASK: &str = "printf 'PID %s READY\\n' $$; exec sleep 60";
 #[cfg(windows)]
-const NAMED_TASK: &str = "powershell -NoProfile -NonInteractive -Command 'Write-Output \"PID $PID READY\"; Start-Sleep 60'";
+const NAMED_TASK: &str = "ps=powershell; command -v pwsh >/dev/null 2>&1 && ps=pwsh; exec \"$ps\" -NoProfile -NonInteractive -Command 'Write-Output \"PID $PID READY\"; Start-Sleep 60'";
 
 /// The value of a `key value` word in a line.
 fn word_after(text: &str, key: &str) -> Option<String> {
