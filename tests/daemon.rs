@@ -152,9 +152,9 @@ impl Fixture {
         #[cfg(windows)]
         {
             let script = format!(
-                "$p = Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\"; if ($p) {{ $p.ExecutablePath }}"
+                "$p = Get-WmiObject Win32_Process -Filter \"ProcessId={pid}\"; if ($p) {{ $p.ExecutablePath }}"
             );
-            let Ok(output) = Command::new("pwsh")
+            let Ok(output) = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .output()
             else {
@@ -1753,7 +1753,7 @@ fn is_alive(pid: u32) -> bool {
     {
         let script =
             format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'alive' }}");
-        let Ok(output) = Command::new("pwsh")
+        let Ok(output) = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
         else {
@@ -1764,12 +1764,11 @@ fn is_alive(pid: u32) -> bool {
 }
 
 /// A task that names its own process and then waits to be killed. Git Bash's `$$` is an MSYS
-/// number, not a native PID, so on Windows the number comes from pwsh's own `$PID`.
+/// number, not a native PID, so on Windows the number comes from PowerShell's own `$PID`.
 #[cfg(unix)]
 const NAMED_TASK: &str = "printf 'PID %s READY\\n' $$; exec sleep 60";
 #[cfg(windows)]
-const NAMED_TASK: &str =
-    "pwsh -NoProfile -NonInteractive -Command 'Write-Output \"PID $PID READY\"; Start-Sleep 60'";
+const NAMED_TASK: &str = "powershell -NoProfile -NonInteractive -Command 'Write-Output \"PID $PID READY\"; Start-Sleep 60'";
 
 /// The value of a `key value` word in a line.
 fn word_after(text: &str, key: &str) -> Option<String> {

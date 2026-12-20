@@ -213,9 +213,9 @@ impl Fixture {
         #[cfg(windows)]
         {
             let script = format!(
-                "$p = Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\"; if ($p) {{ $p.ExecutablePath }}"
+                "$p = Get-WmiObject Win32_Process -Filter \"ProcessId={pid}\"; if ($p) {{ $p.ExecutablePath }}"
             );
-            let Ok(output) = Command::new("pwsh")
+            let Ok(output) = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .output()
             else {
