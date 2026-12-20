@@ -6,6 +6,54 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Same Win7 thunk as `src/platform.rs`: prevents `YY_Thunks_for_Win7.obj` from resolving
+// `__imp_CoTaskMemAlloc` against Win8+ `combase.dll` in the `mcp` integration test binary.
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+mod win7_ole32_thunk {
+    use core::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type Alloc = unsafe extern "system" fn(usize) -> *mut c_void;
+
+    #[used]
+    #[unsafe(export_name = "__imp_CoTaskMemAlloc")]
+    static IMP_CO_TASK_MEM_ALLOC: Alloc = cotaskmemalloc_win7;
+
+    fn allocator() -> Option<Alloc> {
+        static ALLOC: OnceLock<Alloc> = OnceLock::new();
+        if let Some(&alloc) = ALLOC.get() {
+            return Some(alloc);
+        }
+        // SAFETY: the literal is a NUL-terminated UTF-16 module name.
+        let module = unsafe { LoadLibraryW(windows_sys::w!("ole32.dll")) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: module is valid and the export name is NUL-terminated.
+        if let Some(proc) = unsafe { GetProcAddress(module, c"CoTaskMemAlloc".as_ptr().cast()) } {
+            // SAFETY: ole32!CoTaskMemAlloc matches `Alloc`.
+            let alloc = unsafe {
+                core::mem::transmute::<unsafe extern "system" fn() -> isize, Alloc>(proc)
+            };
+            if ALLOC.set(alloc).is_ok() {
+                return Some(alloc);
+            }
+        }
+        // SAFETY: release our unused module reference on lookup failure or race.
+        unsafe { FreeLibrary(module) };
+        ALLOC.get().copied()
+    }
+
+    unsafe extern "system" fn cotaskmemalloc_win7(cb: usize) -> *mut c_void {
+        allocator().map_or(core::ptr::null_mut(), |alloc| {
+            // SAFETY: allocator retains the resolved module for process lifetime.
+            unsafe { alloc(cb) }
+        })
+    }
+}
+
 fn required_env(name: &str) -> String {
     std::env::var(name)
         .ok()
@@ -481,15 +529,36 @@ fn permission_denied() {
         "failed edit left temp files in PROTECTED_FILE parent dir"
     );
 
-    let (text, is_error) = server.call(json!({
-        "action": "start",
-        "command": "echo should-not-run",
-        "cwd": no_access_dir.to_string_lossy()
-    }));
-    assert!(
-        is_error,
-        "exec with NO_ACCESS_DIR cwd unexpectedly succeeded: {text}"
-    );
+    #[cfg(unix)]
+    {
+        let (text, is_error) = server.call(json!({
+            "action": "start",
+            "command": "echo should-not-run",
+            "cwd": no_access_dir.to_string_lossy()
+        }));
+        assert!(
+            is_error,
+            "exec with NO_ACCESS_DIR cwd unexpectedly succeeded: {text}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        // Standard Windows users hold SeChangeNotifyPrivilege (bypass traverse checking), so
+        // CreateProcessW can still enter `no_access_dir` even with a Deny ACE; listing it must
+        // fail with permission denied instead of succeeding.
+        let (text, is_error) = server.call(json!({
+            "action": "start",
+            "command": "ls -la .",
+            "cwd": no_access_dir.to_string_lossy()
+        }));
+        if !is_error {
+            assert!(
+                !text.contains("[exited 0]"),
+                "exec listing NO_ACCESS_DIR unexpectedly exited 0: {text}"
+            );
+            assert_permission_denied(&text, "exec listing NO_ACCESS_DIR");
+        }
+    }
 
     let healthy_exec = server.ok(json!({
         "action": "start",

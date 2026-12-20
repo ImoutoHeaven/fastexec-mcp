@@ -190,7 +190,7 @@ try {
     Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls ro-dir'
     Invoke-Checked 'icacls.exe' @($protectedDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls protected-dir'
     Invoke-Checked 'icacls.exe' @($protectedFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls protected.txt'
-    Invoke-Checked 'icacls.exe' @($noAccessDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F') 'icacls no-access-dir'
+    Invoke-Checked 'icacls.exe' @($noAccessDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/deny', "*$($userSid):(OI)(CI)F") 'icacls no-access-dir'
 
     $runPath = 'C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem'
     foreach ($gp in @('C:\Program Files\Git\bin', 'C:\Program Files\Git\usr\bin', 'C:\Program Files\Git\cmd')) {
