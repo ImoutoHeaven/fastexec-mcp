@@ -268,9 +268,10 @@ try {{
 
     Write-LogLine ('$ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin target\\release\\fastexec.exe -McpTest ' + $mcpExe + ' -Log ' + $unprivLog)
     $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin target\\release\\fastexec.exe -McpTest "' + $mcpExe + '" -Log "' + $unprivLog + '" > "' + $logsDir + '\\ci-unpriv-runner.log" 2>&1"'
-    $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 300 -threads ''
+    # Allow setup and cleanup around the launcher's 300-second deadline.
+    $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 360 -threads ''
     if ($unprivRc -eq 124) {{
-        Write-LogLine 'TIMEOUT after 300s (win7-unprivileged)'
+        Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
     }}
     if (Test-Path -LiteralPath $unprivLog) {{
         foreach ($line in @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)) {{

@@ -79,6 +79,7 @@ if ($Log -ne '') {
 
 $hex = Get-RandomHex 3
 $userName = "fxsmk$hex"
+$userFilter = "USERNAME eq $env:COMPUTERNAME\$userName"
 $password = New-ComplexPassword 20
 $taskName = "fxu-task-$hex"
 $stage = "C:\fxu-$hex"
@@ -272,9 +273,20 @@ for ($attempt = 1; ; $attempt++) {
     $taskCreated = $true
     Invoke-Checked 'schtasks.exe' @('/run', '/tn', $taskName) 'schtasks /run'
 
-    for ($waited = 0; (-not (Test-Path -LiteralPath $exitFile)) -and ($waited -lt 300); $waited += 2) {
+    for ($waited = 0; ($waited -lt 300) -and (-not (Test-Path -LiteralPath $exitFile)); $waited += 2) {
         Stream-Output
         Start-Sleep -Seconds 2
+    }
+    $timedOut = -not (Test-Path -LiteralPath $exitFile)
+    if ($timedOut) {
+        # Leave run.cmd alive so the runtime owner can finish cleanup.
+        Invoke-Cleanup {
+            $ErrorActionPreference = 'SilentlyContinue'
+            & taskkill.exe /F /T /FI $userFilter /IM mcp-test.exe 2>&1 | Out-Null
+        }
+        for ($grace = 0; ($grace -lt 15) -and (-not (Test-Path -LiteralPath $exitFile)); $grace++) {
+            Start-Sleep -Seconds 1
+        }
     }
     Stream-Output
 
@@ -282,7 +294,7 @@ for ($attempt = 1; ; $attempt++) {
         Copy-Item -LiteralPath $outLog -Destination $logAbs -Force
     }
 
-    if (-not (Test-Path -LiteralPath $exitFile)) {
+    if ($timedOut) {
         throw "FAIL: unprivileged scheduled task did not finish within 300s"
     }
 
@@ -338,7 +350,7 @@ for ($attempt = 1; ; $attempt++) {
     if ($userCreated) {
         Invoke-Cleanup {
             $ErrorActionPreference = 'SilentlyContinue'
-            & taskkill.exe /F /FI "USERNAME eq $userName" 2>&1 | Out-Null
+            & taskkill.exe /F /FI $userFilter 2>&1 | Out-Null
         }
     }
     if ($policyModified) {

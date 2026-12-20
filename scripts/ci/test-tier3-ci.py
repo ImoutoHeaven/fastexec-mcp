@@ -292,6 +292,7 @@ class Tier3Tests(unittest.TestCase):
         }
         script = runner.build_guest_script(manifest)
         self.assertIn("run-windows-unprivileged.ps1", script)
+        self.assertIn("$unprivCmdArgs -timeoutSec 360", script)
         self.assertIn(r"target\release\fastexec.exe", script)
         self.assertIn(r"D:\a\fastexec\fastexec\target\debug\deps\mcp-2222.exe", script)
         self.assertIn('"$waited" -lt 2500', script)
@@ -327,6 +328,14 @@ class Tier3Tests(unittest.TestCase):
         ]
         positions = [task.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
+
+    def test_windows_timeout_gives_the_owner_time_to_clean_up_but_still_fails(self):
+        script = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        self.assertIn(r'$userFilter = "USERNAME eq $env:COMPUTERNAME\$userName"', script)
+        timeout = script.split("$timedOut = -not (Test-Path -LiteralPath $exitFile)", 1)[1]
+        self.assertIn("taskkill.exe /F /T /FI $userFilter /IM mcp-test.exe", timeout)
+        self.assertIn("$grace -lt 15", timeout)
+        self.assertIn('if ($timedOut) {\n        throw "FAIL: unprivileged scheduled task did not finish within 300s"', timeout)
 
     def test_unix_unprivileged_script_bash_syntax(self):
         script = CI / "run-unix-unprivileged.sh"
