@@ -155,6 +155,7 @@ def validate_guest_env(probe):
 def assert_guest_env(port, key_path):
     script = "\n".join([
         "set -u",
+        'export PATH="$PATH:/usr/sbin:/sbin"',
         "printf '===KERNEL===\\n'",
         "uname -r",
         "printf '===SELINUX===\\n'",
@@ -188,7 +189,11 @@ def assert_guest_env(port, key_path):
     probe = {k: "\n".join(v) for k, v in sections.items()}
     errors = validate_guest_env(probe)
     if errors:
-        raise SystemExit("FAIL: guest environment check failed: " + "; ".join(errors))
+        msg = "FAIL: guest environment check failed: " + "; ".join(errors)
+        stderr = (res.stderr or "").strip()
+        if stderr:
+            msg += f" (stderr: {stderr})"
+        raise SystemExit(msg)
 
 
 def slim_archive_members(root, manifest_path, binary_path):

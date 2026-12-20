@@ -142,6 +142,35 @@ class Tier3Tests(unittest.TestCase):
         self.assertEqual(kwargs.get("encoding"), "utf-8")
         self.assertEqual(kwargs.get("errors"), "replace")
 
+    def test_centos7_assert_guest_env_path_and_stderr(self):
+        runner = _load_centos7_runner()
+        valid_stdout = (
+            "===KERNEL===\n3.10.0-1160.80.1.el7.x86_64\n"
+            "===SELINUX===\nEnforcing\n"
+            "===DF===\nFilesystem Type 1K-blocks Used Available Use% Mounted on\n/dev/vda1 xfs 1 1 1 1% /\n"
+            "===BASH===\nGNU bash, version 4.2.46(2)-release\n"
+            "===LOCALES===\nC\nPOSIX\nen_US.utf8\n"
+        )
+        ok_res = subprocess.CompletedProcess([], 0, stdout=valid_stdout, stderr="")
+        with mock.patch.object(runner.subprocess, "run", return_value=ok_res) as run_mock:
+            runner.assert_guest_env(2222, Path("/tmp/key"))
+        probe_script = run_mock.call_args.kwargs["input"]
+        path_idx = probe_script.find('export PATH="$PATH:/usr/sbin:/sbin"')
+        getenforce_idx = probe_script.find("getenforce")
+        self.assertGreaterEqual(path_idx, 0, "probe script must add /usr/sbin and /sbin to PATH")
+        self.assertGreater(getenforce_idx, path_idx, "PATH export must precede getenforce")
+
+        missing_selinux = valid_stdout.replace("Enforcing", "")
+        fail_res = subprocess.CompletedProcess(
+            [], 0, stdout=missing_selinux, stderr="bash: line 5: getenforce: command not found\n"
+        )
+        with mock.patch.object(runner.subprocess, "run", return_value=fail_res):
+            with self.assertRaises(SystemExit) as ctx:
+                runner.assert_guest_env(2222, Path("/tmp/key"))
+        msg = str(ctx.exception)
+        self.assertIn("expected SELinux Enforcing", msg)
+        self.assertIn("getenforce: command not found", msg)
+
     def test_centos7_slim_archive_members(self):
         runner = _load_centos7_runner()
         with tempfile.TemporaryDirectory() as tmp:
