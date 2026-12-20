@@ -507,6 +507,18 @@ def run_suite():
                 if smoke_res.returncode != 0:
                     raise SystemExit(f"FAIL: CentOS 7 KVM smoke exited {smoke_res.returncode}")
 
+                unpriv_cmd = (
+                    f"cd {ws_q} && "
+                    f'mcp_bin="$(python3 scripts/ci/run-tests.py --prebuilt {shlex.quote(MANIFEST.as_posix())} --find-test mcp)" && '
+                    f"sudo bash scripts/ci/run-unix-unprivileged.sh "
+                    f"--bin {shlex.quote(BINARY.as_posix())} "
+                    f'--mcp-test "$mcp_bin" '
+                    f"--log ci-unprivileged.log"
+                )
+                unpriv_res = subprocess.run(ssh_cmd(port, key_path, unpriv_cmd), timeout=600)
+                if unpriv_res.returncode != 0:
+                    raise SystemExit(f"FAIL: CentOS 7 KVM unprivileged contract exited {unpriv_res.returncode}")
+
                 print("PASS: CentOS 7.9 KVM suite and smoke completed")
             finally:
                 retrieve_logs(port, key_path, ws, LOGS_DIR)

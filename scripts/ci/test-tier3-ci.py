@@ -25,6 +25,14 @@ def _load_centos7_runner():
     return module
 
 
+def _load_win7_runner():
+    path = CI / "run-win7-kvm-suite.py"
+    spec = importlib.util.spec_from_file_location("run_win7_kvm_suite", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class Tier3Tests(unittest.TestCase):
     def test_prebuilt_runs_unit_and_integration_unfiltered_under_checkout_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,6 +264,77 @@ class Tier3Tests(unittest.TestCase):
         res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
         self.assertEqual(res.returncode, 0, f"bash -n failed: {res.stderr}")
         self.assertIn(runner.PROVISION_POWEROFF_SENTINEL, script)
+
+    def test_win7_guest_script_includes_unprivileged_contract(self):
+        runner = _load_win7_runner()
+        manifest = {
+            "workspace": r"D:\a\fastexec\fastexec",
+            "executables": [
+                {"rel_path": "target/debug/deps/fastexec-1111.exe", "kind": ["bin"]},
+                {"rel_path": "target/debug/deps/mcp-2222.exe", "kind": ["test"]},
+            ],
+        }
+        script = runner.build_guest_script(manifest)
+        self.assertIn("run-windows-unprivileged.ps1", script)
+        self.assertIn(r"target\release\fastexec.exe", script)
+        self.assertIn(r"D:\a\fastexec\fastexec\target\debug\deps\mcp-2222.exe", script)
+        self.assertIn('"$waited" -lt 2500', script)
+
+        with self.assertRaises(SystemExit):
+            runner.build_guest_script({
+                "workspace": r"D:\a\fastexec\fastexec",
+                "executables": [
+                    {"rel_path": "target/debug/deps/fastexec-1111.exe", "kind": ["bin"]},
+                ],
+            })
+        with self.assertRaises(SystemExit):
+            runner.build_guest_script({
+                "workspace": r"D:\a\fastexec\fastexec",
+                "executables": [
+                    {"rel_path": "target/debug/deps/mcp-2222.exe", "kind": ["test"]},
+                    {"rel_path": "target/debug/deps/mcp-3333.exe", "kind": ["test"]},
+                ],
+            })
+
+    def test_unix_unprivileged_script_bash_syntax(self):
+        script = CI / "run-unix-unprivileged.sh"
+        res = subprocess.run(["bash", "-n", str(script)], text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, f"bash -n failed: {res.stderr}")
+
+    def test_run_tests_find_test_mcp(self):
+        run_tests = CI / "run-tests.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write_manifest(entries):
+                lines = [
+                    json.dumps({
+                        "reason": "compiler-artifact",
+                        "target": {"kind": [kind]},
+                        "profile": {"test": True},
+                        "executable": str(root / name),
+                    })
+                    for kind, name in entries
+                ]
+                lines.append(json.dumps({"reason": "build-finished", "success": True}))
+                path = root / "artifacts.jsonl"
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return path
+
+            cmd = [sys.executable, str(run_tests), "--prebuilt"]
+
+            zero = write_manifest([("bin", "fastexec-1111")])
+            res_zero = subprocess.run(cmd + [str(zero), "--find-test", "mcp"], capture_output=True, text=True)
+            self.assertNotEqual(res_zero.returncode, 0)
+
+            one = write_manifest([("bin", "fastexec-1111"), ("test", "mcp-2222")])
+            res_one = subprocess.run(cmd + [str(one), "--find-test", "mcp"], capture_output=True, text=True)
+            self.assertEqual(res_one.returncode, 0, res_one.stderr)
+            self.assertEqual(res_one.stdout.strip(), str(root / "mcp-2222"))
+
+            two = write_manifest([("test", "mcp-2222"), ("test", "mcp-3333")])
+            res_two = subprocess.run(cmd + [str(two), "--find-test", "mcp"], capture_output=True, text=True)
+            self.assertNotEqual(res_two.returncode, 0)
 
 
 if __name__ == "__main__":

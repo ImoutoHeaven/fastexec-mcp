@@ -60,15 +60,34 @@ jobs:
           # step keeps the variable unset, and its root case runs in the separate step below.
           FASTEXEC_REQUIRE_ROOT_TEST: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: |
-          python3 scripts/ci/run-tests.py --timeout 1200 \
+          python3 scripts/ci/run-tests.py --timeout 1200 --save-artifacts ci-artifacts.json \
             --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows" \
             --note "non-UTF-8 filesystem-name round trip is Linux/FreeBSD-only; native argument byte preservation runs on every Unix host"
+
+      - name: unprivileged smoke (linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          scripts/ci/run-unix-unprivileged.sh \
+            --bin target/debug/fastexec \
+            --mcp-test "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test mcp)" \
+            --log ci-unprivileged.log
 
       - name: test (windows)
         if: runner.os == 'Windows'
         timeout-minutes: 50
         shell: pwsh
         run: ./scripts/ci/run-windows-tests.ps1
+
+      - name: unprivileged smoke (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $mcp = (python scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test mcp)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/run-windows-unprivileged.ps1 `
+            -Bin target\debug\fastexec.exe `
+            -McpTest $mcp `
+            -Log ci-unprivileged.log
 
       # The setuid-root fixture needs root, a C compiler, and a suid-capable TMPDIR; with
       # FASTEXEC_REQUIRE_ROOT_TEST=1 neither prerequisite can skip instead of failing.
@@ -117,9 +136,13 @@ jobs:
           docker run --rm --init -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             -e FASTEXEC_REQUIRE_ROOT_TEST=1 \
             rust:1.98.0-alpine3.23 sh -ec '
-              apk add --no-cache bash python3 build-base util-linux perl
-              python3 scripts/ci/run-tests.py --timeout 1200 \
+              apk add --no-cache bash python3 build-base util-linux perl su-exec
+              python3 scripts/ci/run-tests.py --timeout 1200 --save-artifacts ci-artifacts.json \
                 --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows"
+              scripts/ci/run-unix-unprivileged.sh \
+                --bin target/debug/fastexec \
+                --mcp-test "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test mcp)" \
+                --log ci-unprivileged.log
             '
 
       - name: test log
@@ -189,8 +212,12 @@ jobs:
             export FASTEXEC_REQUIRE_ROOT_TEST=1
             freebsd-version
             rustc --version
-            python3 scripts/ci/run-tests.py --timeout 1200 \
+            python3 scripts/ci/run-tests.py --timeout 1200 --save-artifacts ci-artifacts.json \
               --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows"
+            bash scripts/ci/run-unix-unprivileged.sh \
+              --bin target/debug/fastexec \
+              --mcp-test "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test mcp)" \
+              --log ci-unprivileged.log
             sh scripts/ci/freebsd-acl-tests.sh
             FREEBSD
             # Let the VM synchronize failure logs before the host enforces the test result.
@@ -402,7 +429,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .centos7-kvm/centos7-ci.qcow2
-          key: centos7-kvm-v1-8540fcfb73b4-${{ hashFiles('scripts/ci/run-centos7-kvm-suite.py') }}
+          key: centos7-kvm-v1-8540fcfb73b4
 
       - name: provision CentOS 7.9 CI image
         if: steps.centos7-cache.outputs.cache-hit != 'true'
@@ -520,6 +547,17 @@ jobs:
         timeout-minutes: 50
         shell: pwsh
         run: ./scripts/ci/run-windows-tests.ps1 -Legacy
+
+      - name: unprivileged smoke (legacy-windows, fork PR fallback)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        shell: pwsh
+        run: |
+          $mcp = (python scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test mcp)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/run-windows-unprivileged.ps1 `
+            -Bin target\release\fastexec.exe `
+            -McpTest $mcp `
+            -Log ci-unprivileged.log
 
       - name: test log (fork PR fallback)
         if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository

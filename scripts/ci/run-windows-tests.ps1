@@ -55,7 +55,7 @@ set "CARGO_HOME=$cargoHome"
 $thunkEnv
 set "PATH=$cargoHome\bin;$env:PATH"
 cd /d "$env:GITHUB_WORKSPACE"
-"$((Get-Command python).Source)" scripts\ci\run-tests.py --timeout 1200 --assert-outside-job $features > "$log" 2>&1
+"$((Get-Command python).Source)" scripts\ci\run-tests.py --timeout 1200 --assert-outside-job --save-artifacts ci-artifacts.json $features > "$log" 2>&1
 set "rc=%ERRORLEVEL%"
 $smoke
 :publish

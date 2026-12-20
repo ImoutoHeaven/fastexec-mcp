@@ -37,6 +37,8 @@ cargo build --release --locked --features legacy-windows
 
 CI runs both legacy platforms under KVM. The Linux job first runs targeted unit tests (`files::`, `platform::tree_linux::`, `platform::unix_pty::`) and a non-root smoke test under [the seccomp profile](../scripts/ci/seccomp-linux-3.10.json), which forces `ENOSYS` on newer syscalls (leaving `statx` and `getrandom` allowed) and `ENOTTY` on `TIOCGPTPEER`. It then boots a cached CentOS 7.9 image (kernel 3.10, XFS, SELinux Enforcing, glibc 2.17, bash 4.2) to run the full prebuilt musl suite and smoke test. The Windows job checks the executable's PE headers and imports against the Win7 export list, then boots a Windows 7 SP1 KVM guest to run the full prebuilt suite and smoke test. Fork PRs fall back to a modern Windows runner under SYSTEM because they cannot pull the private Win7 image.
 
+Every CI platform job (Ubuntu, Alpine amd64/arm64, CentOS 7.9 KVM, FreeBSD 15.1, macOS, Windows x64, Windows 11 ARM64, and Windows 7 SP1 KVM) also runs a shared unprivileged contract suite under a temporary standard account with no elevation or sudo. It checks ordinary file, exec, PTY, and codemode work, permission-denied boundaries without leftover temp files or target mutations, and daemon lifecycle under the real runtime root.
+
 To smoke-test a Windows 7 VMware guest from a host with `vmrun`:
 
 ```bash

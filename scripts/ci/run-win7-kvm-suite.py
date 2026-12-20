@@ -99,6 +99,7 @@ def _build_guest_cmd(drive, win_ws):
 
 def _build_guest_ps1(manifest, win_ws):
     entries = []
+    mcp_exes = []
     for item in manifest["executables"]:
         rel = item["rel_path"]
         kinds = item["kind"]
@@ -106,6 +107,8 @@ def _build_guest_ps1(manifest, win_ws):
             kinds = [kinds]
         stem = Path(rel).stem
         exe_win = str(PureWindowsPath(win_ws) / PureWindowsPath(rel))
+        if stem.partition("-")[0] == "mcp":
+            mcp_exes.append(exe_win)
         threads = "2" if stem.partition("-")[0] in ("daemon", "mcp") else ""
         has_bin = "$true" if "bin" in kinds else "$false"
         has_test = "$true" if "test" in kinds else "$false"
@@ -119,6 +122,9 @@ def _build_guest_ps1(manifest, win_ws):
             f"HasTest = {has_test} "
             "}"
         )
+    if len(mcp_exes) != 1:
+        raise SystemExit(f"FAIL: expected exactly one mcp test executable in manifest, got {mcp_exes}")
+    mcp_exe = mcp_exes[0]
     entries_block = ",\n".join(entries)
 
     return f"""$ErrorActionPreference = 'Continue'
@@ -130,6 +136,8 @@ $logsDir = {_ps_quote(GUEST_LOGS_WIN)}
 $mainLog = $logsDir + '\\ci-test.log'
 $progressLog = $logsDir + '\\ci-progress.log'
 $smokeLog = $logsDir + '\\win7-smoke.log'
+$unprivLog = $logsDir + '\\ci-unprivileged.log'
+$mcpExe = {_ps_quote(mcp_exe)}
 $exitTmp = $logsDir + '\\run.exit.tmp'
 $exitFile = $logsDir + '\\run.exit'
 $ws = {_ps_quote(str(win_ws))}
@@ -257,6 +265,28 @@ try {{
         Write-LogLine ('FAIL: Win7 guest smoke did not complete successfully (exit ' + $smokeRc + ')')
         $failed = 1
     }}
+
+    Write-LogLine ('$ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin target\\release\\fastexec.exe -McpTest ' + $mcpExe + ' -Log ' + $unprivLog)
+    $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin target\\release\\fastexec.exe -McpTest "' + $mcpExe + '" -Log "' + $unprivLog + '" > "' + $logsDir + '\\ci-unpriv-runner.log" 2>&1"'
+    $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 300 -threads ''
+    if ($unprivRc -eq 124) {{
+        Write-LogLine 'TIMEOUT after 300s (win7-unprivileged)'
+    }}
+    if (Test-Path -LiteralPath $unprivLog) {{
+        foreach ($line in @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)) {{
+            Write-LogLine $line
+        }}
+    }}
+    if ($unprivRc -ne 0) {{
+        $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
+        if (Test-Path -LiteralPath $unprivRunnerLog) {{
+            foreach ($line in @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)) {{
+                Write-LogLine $line
+            }}
+        }}
+        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit ' + $unprivRc + ')')
+        $failed = 1
+    }}
 }} catch {{
     Write-LogLine ('ERROR: ' + $_.Exception.Message)
     $failed = 1
@@ -312,14 +342,14 @@ def build_guest_script(manifest):
         "  fi",
         "}",
         "waited=0",
-        f'while [ ! -f {GUEST_LOGS_POSIX}/run.exit ] && [ "$waited" -lt 2300 ]; do',
+        f'while [ ! -f {GUEST_LOGS_POSIX}/run.exit ] && [ "$waited" -lt 2500 ]; do',
         "  stream_progress",
         "  sleep 5",
         "  waited=$((waited + 5))",
         "done",
         "stream_progress",
         f"if [ ! -f {GUEST_LOGS_POSIX}/run.exit ]; then",
-        '  echo "FAIL: scheduled task did not finish within 2300s"',
+        '  echo "FAIL: scheduled task did not finish within 2500s"',
         f"  MSYS_NO_PATHCONV=1 schtasks /query /tn {TASK_NAME} /v /fo list || true",
         "  exit 1",
         "fi",
@@ -368,7 +398,7 @@ def main():
                      f"{USER}@127.0.0.1", "bash -s"],
                     input=script,
                     text=True,
-                    timeout=2400,
+                    timeout=2600,
                 )
                 guest_rc = res.returncode
             finally:
