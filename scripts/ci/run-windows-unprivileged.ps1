@@ -213,6 +213,34 @@ try {
         }
     }
 
+    # Only the scheduled user can remove the private runtime.
+    $cleanupPath = Join-Path $binDir 'cleanup-runtime.ps1'
+    $cleanupScript = @'
+$ErrorActionPreference = 'Stop'
+$stage = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if ($stage -notmatch '\AC:\\fxu-[0-9a-f]{6}\z' -or $env:LOCALAPPDATA -ne "$stage\localappdata") {
+    throw 'Unexpected stage for runtime cleanup'
+}
+$runtime = Join-Path $stage 'localappdata\fastexec'
+for ($attempt = 1; ; $attempt++) {
+    try {
+        if (-not (Test-Path -LiteralPath $runtime)) { exit 0 }
+        foreach ($dir in @($stage, $env:LOCALAPPDATA, $runtime)) {
+            if ((Get-Item -LiteralPath $dir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Unexpected reparse point at $dir"
+            }
+        }
+        Remove-Item -LiteralPath $runtime -Recurse -Force
+        if (Test-Path -LiteralPath $runtime) { throw "Failed to remove $runtime" }
+        exit 0
+    } catch {
+        if ($attempt -eq 40) { throw }
+        Start-Sleep -Milliseconds 250
+    }
+}
+'@
+    [System.IO.File]::WriteAllText($cleanupPath, $cleanupScript, $utf8NoBom)
+
     $cmdLines = @(
         '@echo off',
         "set `"HOME=$homeDir`"",
@@ -232,6 +260,8 @@ try {
         "cd /d `"$workDir`"",
         "`"$stagedMcpTest`" --ignored unprivileged:: --test-threads=1 --nocapture > `"$outLog`" 2>&1",
         'set "rc=%ERRORLEVEL%"',
+        "`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$cleanupPath`" >> `"$outLog`" 2>&1",
+        'if not "%ERRORLEVEL%"=="0" if "%rc%"=="0" set "rc=1"',
         ">`"$exitTmp`" echo %rc%",
         "move /Y `"$exitTmp`" `"$exitFile`" >nul"
     )
@@ -262,7 +292,7 @@ try {
         throw "FAIL: invalid exit code in $exitFile"
     }
     if ($rc -ne 0) {
-        throw "FAIL: unprivileged test process exited with code $rc"
+        throw "FAIL: unprivileged Windows run exited with code $rc"
     }
 
     $allLines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
