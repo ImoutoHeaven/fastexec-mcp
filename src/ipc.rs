@@ -817,10 +817,13 @@ pub enum EventWireFrame {
     Complete,
 }
 
-/// What an endpoint sends the daemon.
+/// The daemon owns the decoded arguments until dispatch validates the tool request.
+pub type ToDaemon = DaemonMessage<serde_json::Value>;
+
+/// Endpoints borrow typed arguments when encoding a call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToDaemon {
+pub enum DaemonMessage<A> {
     /// The first frame on a connection: who this endpoint is, and the directory and environment
     /// its tasks start with.
     Hello {
@@ -861,7 +864,7 @@ pub enum ToDaemon {
         id: u64,
         tool: String,
         request_id: String,
-        arguments: serde_json::Value,
+        arguments: A,
     },
     /// The request was cancelled: its wait ends and its task keeps running.
     Cancel { id: u64 },

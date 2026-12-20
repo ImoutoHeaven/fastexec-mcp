@@ -514,7 +514,7 @@ pub(crate) fn validate(request: &Request, policy: ExecPolicy) -> Result<View, St
     })
 }
 
-pub(super) fn action_name(action: Action) -> &'static str {
+pub(crate) fn action_name(action: Action) -> &'static str {
     match action {
         Action::Start => "start",
         Action::Poll => "poll",
