@@ -372,7 +372,7 @@ async fn text_buffer_nested_file_round_trip_releases_rust_staging() {
 #[tokio::test]
 async fn text_buffer_bridge_control_classification_preserves_main_admission() {
     let fixture = Fixture::new();
-    let memory = BytePool::new(0);
+    let memory = BytePool::new(4096);
     let control = BytePool::new(4096);
     let launch = Arc::new(
         fixture
@@ -397,12 +397,25 @@ async fn text_buffer_bridge_control_classification_preserves_main_admission() {
         next: 1,
         starts: 0,
     };
-    let error = unwrap_sync_err(host.call("read", r#"{"path":"small.txt"}"#));
+    let edits: Vec<_> = (0..16)
+        .map(|n| json!({"oldText": n.to_string(), "newText": "x"}))
+        .collect();
+    let args = json!({"path":"file", "edits":edits}).to_string();
+    assert!(4 * ("edit".len() + args.len()) < 4096);
+    let error = unwrap_sync_err(host.call("edit", &args));
+    assert!(matches!(error.value, SyncCallError::Overload(_)));
+    assert!(lock(&script.0.report).pending.is_empty());
+    assert_eq!((memory.used(), control.used()), (0, 0));
+
+    let busy = memory.try_acquire(4096).unwrap();
+    let read = r#"{"path":"small.txt"}"#;
+    let error = unwrap_sync_err(host.call("read", read));
     assert!(sync_error_message(&error.value).contains("not dispatched"));
     assert!(lock(&script.0.report).pending.is_empty());
-    assert!(
-        control.used() > 0,
-        "the synchronous error still owns its input workspace"
+    assert_eq!(
+        control.used(),
+        4 * ("read".len() + read.len()),
+        "only the input workspace survives conversion"
     );
     drop(error);
     assert_eq!(control.used(), 0);
@@ -438,6 +451,7 @@ async fn text_buffer_bridge_control_classification_preserves_main_admission() {
     })
     .await
     .unwrap();
+    drop(busy);
     assert_eq!(memory.used(), 0);
     assert_eq!(control.used(), 0);
 }

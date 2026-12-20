@@ -537,13 +537,24 @@ impl Host {
         // QuickJS owns the borrowed UTF-8 input. Reserve before creating Rust
         // Value strings, escape scratch, typed arguments and worker copies.
         let bytes = arguments.len().saturating_add(tool.len()).saturating_mul(4);
-        let (lease, control) = if let Some(lease) = self.launch.memory().try_acquire(bytes) {
+        let containers = if tool == "sleep" {
+            0
+        } else {
+            crate::lease::json_container_peak(arguments.as_bytes()).ok_or_else(|| {
+                crate::lease::Owned::new(
+                    SyncCallError::Type("Invalid JSON tool arguments.".into()),
+                    Default::default(),
+                )
+            })?
+        };
+        let peak = bytes.saturating_add(containers);
+        let (mut lease, control) = if let Some(lease) = self.launch.memory().try_acquire(peak) {
             (lease, false)
         } else if arguments.len().saturating_add(tool.len()) <= crate::lease::SHORT_INPUT {
             (
                 self.launch
                     .control_memory()
-                    .try_acquire(bytes)
+                    .try_acquire(peak)
                     .ok_or_else(|| {
                         crate::lease::Owned::new(
                             SyncCallError::Overload(bridge_input_error()),
@@ -558,6 +569,7 @@ impl Host {
                 Default::default(),
             ));
         };
+        let parsing = lease.split_off(containers);
         let mut input_owner = crate::lease::Owner::new(lease);
         let id = self.next;
         self.next += 1;
@@ -605,6 +617,7 @@ impl Host {
                 .info = info;
             Ok(request)
         })();
+        drop(parsing);
         let request = match parsed {
             Ok(request) => request,
             Err(error) => {

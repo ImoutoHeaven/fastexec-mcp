@@ -1,9 +1,8 @@
 //! Owned MCP request buffers and non-blocking admission before parsing.
-use crate::lease::{self, BytePool, Lease, Owner};
+use crate::lease::{self, BytePool, Lease, MAX_JSON_DEPTH, Owner, scan_string_end, skip_ws};
 use rmcp::model::ClientJsonRpcMessage;
 use serde::Deserialize;
 use std::sync::Arc;
-const MAX_DEPTH: usize = 127;
 const SHORT_REQUEST: usize = 64 * 1024;
 const SHORT_PEAK: usize = 8 * SHORT_REQUEST;
 pub(crate) struct Buffer {
@@ -124,7 +123,7 @@ impl Buffer {
             .bytes
             .capacity()
             .saturating_add(3 * len)
-            .saturating_add(container_peak(&self.bytes)?);
+            .saturating_add(lease::json_container_peak(&self.bytes).ok_or(Failure::Syntax)?);
         if !self.resize(parse_peak, len) {
             if stdio && is_complete_json_notification(&self.bytes, &[]) {
                 return Ok(None);
@@ -290,51 +289,6 @@ fn is_control(message: &ClientJsonRpcMessage) -> bool {
     }
 }
 
-// Count entries outside strings before serde allocates the Value tree.
-fn container_peak(bytes: &[u8]) -> Result<usize, Failure> {
-    let mut stack = [(false, 0usize); MAX_DEPTH];
-    let mut depth = 0;
-    let mut total = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                i = scan_string_end(bytes, i).ok_or(Failure::Syntax)?;
-                continue;
-            }
-            b'{' | b'[' => {
-                let entry = stack.get_mut(depth).ok_or(Failure::Syntax)?;
-                let empty = matches!(bytes.get(skip_ws(bytes, i + 1)), Some(b'}' | b']'));
-                *entry = (bytes[i] == b'{', usize::from(!empty));
-                depth += 1;
-            }
-            b',' if depth > 0 => stack[depth - 1].1 += 1,
-            b'}' | b']' if depth > 0 => {
-                depth -= 1;
-                let (object, count) = stack[depth];
-                let storage = if object {
-                    lease::json_object_storage_bytes(count)
-                } else {
-                    // Vec starts with four slots and can hold both buffers as it doubles.
-                    let slots = match count {
-                        0 => 0,
-                        1..=4 => 4,
-                        _ => count.next_power_of_two() / 2 * 3,
-                    };
-                    slots.saturating_mul(std::mem::size_of::<serde_json::Value>())
-                };
-                total = total.saturating_add(storage);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if depth != 0 {
-        return Err(Failure::Syntax);
-    }
-    Ok(total)
-}
-
 impl Parsed {
     pub fn into_message(self) -> ClientJsonRpcMessage {
         use rmcp::model::{GetExtensions, JsonRpcMessage};
@@ -435,26 +389,6 @@ pub(crate) fn sniff_request_id(raw: &[u8], complete: bool) -> Option<rmcp::model
         }
         i += 1;
     }
-}
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    i
-}
-
-fn scan_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
-    let mut i = start_quote + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => return Some(i + 1),
-            0x00..=0x1f => return None,
-            _ => i += 1,
-        }
-    }
-    None
 }
 
 fn skip_value(bytes: &[u8], mut i: usize) -> Option<usize> {
@@ -563,7 +497,7 @@ pub(crate) fn is_complete_json_notification(prefix: &[u8], suffix: &[u8]) -> boo
                 i = chain.skip_rfc_ws(i);
                 match chain.get(i) {
                     Some(b'{') => {
-                        if depth >= MAX_DEPTH {
+                        if depth >= MAX_JSON_DEPTH {
                             return false;
                         }
                         stack |= 1u128 << depth;
@@ -572,7 +506,7 @@ pub(crate) fn is_complete_json_notification(prefix: &[u8], suffix: &[u8]) -> boo
                         state = State::ObjectFirstOrClose;
                     }
                     Some(b'[') => {
-                        if depth >= MAX_DEPTH {
+                        if depth >= MAX_JSON_DEPTH {
                             return false;
                         }
                         stack &= !(1u128 << depth);
@@ -921,7 +855,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         let maps = 19 * lease::json_object_storage_bytes(1);
         let array = 16 * std::mem::size_of::<serde_json::Value>();
-        let containers = container_peak(&raw).unwrap();
+        let containers = lease::json_container_peak(&raw).unwrap();
         assert_eq!(containers, maps + array + array / 2);
         let peak = (4 * raw.len() + containers)
             .max(5 * raw.len() + lease::json_metadata_bytes(&mut value));
