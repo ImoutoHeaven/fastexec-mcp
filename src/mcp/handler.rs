@@ -56,7 +56,7 @@ impl ServerHandler for Server {
 
     async fn discover(
         &self,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::DiscoverResult, rmcp::ErrorData> {
         let (pool, control) = self.pools();
         let _response_workspace = reserve_control_response_content(
@@ -65,11 +65,18 @@ impl ServerHandler for Server {
             self.instructions.len().saturating_add(512),
         )?;
         let mut info = self.get_info();
-        let mut extensions = info.capabilities.extensions.take().unwrap_or_default();
-        let mut events_cap = serde_json::Map::new();
-        events_cap.insert("listChanged".to_owned(), serde_json::Value::Bool(false));
-        extensions.insert("io.modelcontextprotocol/events".to_owned(), events_cap);
-        info.capabilities.extensions = Some(extensions);
+        if context
+            .protocol_version()
+            .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28)
+        {
+            let mut extensions = info.capabilities.extensions.take().unwrap_or_default();
+            let mut events_cap = serde_json::Map::new();
+            events_cap.insert("listChanged".to_owned(), serde_json::Value::Bool(false));
+            extensions.insert("io.modelcontextprotocol/events".to_owned(), events_cap);
+            info.capabilities.extensions = Some(extensions);
+        } else {
+            info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        }
         Ok(rmcp::model::DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             info.with_instructions(self.instructions.as_ref()),

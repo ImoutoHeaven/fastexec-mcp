@@ -181,10 +181,31 @@ fn skills_stdio_modern_full_pipeline_and_invalid_inputs() {
         cmd.env("FASTEXEC_SKILLS_DIR", &*dir);
     });
 
+    let old = server.request(
+        "server/discover",
+        json!({"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+            "io.modelcontextprotocol/clientInfo": {"name": "skills-test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }}),
+    );
+    let caps = &old["result"]["capabilities"];
+    assert!(caps["tools"].is_object(), "{old}");
+    assert!(caps.get("resources").is_none(), "{old}");
+    assert!(caps.get("extensions").is_none(), "{old}");
+
     // Discover advertises resources and skills extension with directoryRead.
     let discover = server.modern("server/discover", json!({}));
     assert!(discover["result"].is_object(), "{discover}");
     let caps = &discover["result"]["capabilities"];
+    assert_eq!(
+        old["result"]["supportedVersions"],
+        discover["result"]["supportedVersions"]
+    );
+    assert!(
+        caps["extensions"]["io.modelcontextprotocol/events"].is_object(),
+        "{discover}"
+    );
     assert!(caps["resources"].is_object(), "{discover}");
     assert_eq!(
         caps["extensions"]["io.modelcontextprotocol/skills"],
