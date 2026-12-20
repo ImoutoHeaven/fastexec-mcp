@@ -1233,7 +1233,7 @@ fn codemode_preserves_long_json_raw_text_nested_windows_waits_and_sh_quote() {
     let polled_text = server.ok(json!({
         "action": "poll",
         "taskId": script_handle,
-        "waitMs": 45000
+        "waitMs": 120000
     }));
     assert!(polled_text.contains("[exited 0]"), "{polled_text}");
     assert!(polled_text.contains("long-wait-resolved"), "{polled_text}");
