@@ -242,7 +242,6 @@ def cargo_version(cargo_toml=Path("Cargo.toml")):
 
 def retrieve_logs(port, key_path, workspace, logs_dir=LOGS_DIR):
     logs_dir = Path(logs_dir)
-    logs_dir.mkdir(parents=True, exist_ok=True)
     ws_q = shlex.quote(str(workspace))
     remote = (
         f"cd {ws_q} 2>/dev/null || exit 0; "
@@ -250,6 +249,7 @@ def retrieve_logs(port, key_path, workspace, logs_dir=LOGS_DIR):
         'if [ ${#files[@]} -gt 0 ]; then tar -cf - "${files[@]}"; fi'
     )
     try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
         res = subprocess.run(
             ssh_cmd(port, key_path, f"bash -c {shlex.quote(remote)}",
                     extra_opts=("-o", "ConnectTimeout=5")),
@@ -521,8 +521,10 @@ def run_suite():
 
                 print("PASS: CentOS 7.9 KVM suite and smoke completed")
             finally:
-                retrieve_logs(port, key_path, ws, LOGS_DIR)
-                shutdown_qemu(proc, port, key_path)
+                try:
+                    retrieve_logs(port, key_path, ws, LOGS_DIR)
+                finally:
+                    shutdown_qemu(proc, port, key_path)
 
 
 def main():

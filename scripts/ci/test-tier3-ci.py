@@ -258,6 +258,22 @@ class Tier3Tests(unittest.TestCase):
             proc.terminate.assert_called_once()
             proc.kill.assert_called_once()
 
+    def test_centos7_log_directory_failure_preserves_failure_and_stops_qemu(self):
+        runner = _load_centos7_runner()
+        file = Path(__file__)
+        runner.IMAGE = runner.MANIFEST = runner.BINARY = runner.LOGS_DIR = file
+        runner.cargo_version = mock.Mock(return_value="1.2.3")
+        runner.slim_archive_members = mock.Mock(return_value=[])
+        runner.allocate_port = mock.Mock(return_value=2222)
+        runner.prepare_seed_iso = mock.Mock(return_value=("key", "seed"))
+        runner.wait_ssh_ready = mock.Mock(side_effect=SystemExit("SSH timeout"))
+        runner.shutdown_qemu = mock.Mock()
+        with mock.patch.object(runner.subprocess, "Popen") as start, contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaisesRegex(SystemExit, "SSH timeout"):
+                runner.run_suite()
+        self.assertIn("failed to retrieve guest logs", err.getvalue())
+        runner.shutdown_qemu.assert_called_once_with(start.return_value, 2222, "key")
+
     def test_centos7_provision_script_bash_syntax(self):
         runner = _load_centos7_runner()
         script = runner.build_provision_script()
@@ -300,6 +316,23 @@ class Tier3Tests(unittest.TestCase):
         script = CI / "run-unix-unprivileged.sh"
         res = subprocess.run(["bash", "-n", str(script)], text=True, capture_output=True)
         self.assertEqual(res.returncode, 0, f"bash -n failed: {res.stderr}")
+
+    def test_save_artifacts_preserves_cargo_bytes(self):
+        runner = runpy.run_path(str(CI / "run-tests.py"))
+        exe = "/tmp/构建/mcp-abc.exe"
+        artifact = json.dumps({
+            "reason": "compiler-artifact", "target": {"kind": ["test"]},
+            "profile": {"test": True}, "executable": exe,
+        }, ensure_ascii=False)
+        raw = (artifact + '\r\n{"reason":"build-finished","success":true}\r\n').encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "artifacts.jsonl")
+            result = subprocess.CompletedProcess([], 0, stdout=raw)
+            with mock.patch.object(subprocess, "run", return_value=result), contextlib.redirect_stdout(io.StringIO()):
+                found = runner["test_executables"](io.StringIO(), save_artifacts=path)
+            self.assertEqual(found, {exe: ["test"]})
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(runner["find_test_executable"](path, "mcp"), exe)
 
     def test_run_tests_find_test_mcp(self):
         run_tests = CI / "run-tests.py"

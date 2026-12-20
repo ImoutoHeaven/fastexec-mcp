@@ -99,12 +99,14 @@ jobs:
           sudo chmod o+x /home/runner /home/runner/work
           sudo chmod -R o+rX "$GITHUB_WORKSPACE"
           sudo install -d -m 1777 /var/tmp/fx-root
+          set -o pipefail
           python3 scripts/ci/run-tests.py --timeout 600 --only mcp --sudo \
             --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows" \
             --env FASTEXEC_REQUIRE_ROOT_TEST=1 \
             --env TMPDIR=/var/tmp/fx-root \
             --env HOME=/var/tmp/fx-root \
-            -- exec::processes_the_server_may_not_kill_stay_held_and_reported --exact --nocapture
+            -- exec::processes_the_server_may_not_kill_stay_held_and_reported --exact --nocapture | tee ci-root-test.log
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' ci-root-test.log
 
       - name: test log
         if: failure()

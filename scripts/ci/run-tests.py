@@ -43,12 +43,12 @@ def test_executables(handle, features=None, target=None, save_artifacts=None):
     if target:
         command += ["--target", target]
     say(f"$ {' '.join(command)}", handle)
-    build = subprocess.run(command, stdout=subprocess.PIPE, universal_newlines=True, errors="replace")
+    build = subprocess.run(command, stdout=subprocess.PIPE)
     if build.returncode != 0:
         say("FAIL: the test suite does not build", handle)
         sys.exit(1)
     if save_artifacts:
-        with open(save_artifacts, "w", encoding="utf-8", newline="") as artifact_file:
+        with open(save_artifacts, "wb") as artifact_file:
             artifact_file.write(build.stdout)
     return artifact_executables(build.stdout.splitlines())
 
