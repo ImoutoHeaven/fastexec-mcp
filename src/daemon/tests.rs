@@ -903,10 +903,9 @@ async fn kill_narrows_over_reserved_dual_frame_and_overload_preserves_cursor_and
             "waitMs": 5000
         }),
     };
-    // Admit this normal input first; the remaining response allowance is
-    // still far below the 128 KiB text workspace, so this checks post-start
-    // overload and cursor preservation rather than pre-dispatch rejection.
-    let input_peak = lease::json_len(&request).unwrap() * 6;
+    // Admit both JSON container copies, then leave too little room for the 128 KiB text workspace.
+    let raw = serde_json::to_vec(&request).unwrap();
+    let input_peak = 6 * raw.len() + 2 * lease::json_container_peak(&raw).unwrap();
     let held_most = pool
         .try_acquire(pool.limit() - pool.used() - input_peak - 64)
         .unwrap();
