@@ -574,6 +574,17 @@ impl Tasks {
         for task in tasks {
             let _ = task.root.kill();
         }
+        #[cfg(windows)]
+        // Capture workers still hold {id}.log open until the killed child's pipe hits EOF.
+        for attempt in 0..25 {
+            match std::fs::remove_dir_all(&self.dir) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 24 => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        #[cfg(not(windows))]
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 

@@ -5601,7 +5601,17 @@ mod script_tests {
         });
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let count_threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        let count_threads = || {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    std::fs::read_to_string(entry.path().join("comm"))
+                        .map(|name| name.trim() == "fastexec-script")
+                        .unwrap_or(false)
+                })
+                .count()
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let baseline_threads = count_threads();
 
