@@ -315,12 +315,18 @@ class Tier3Tests(unittest.TestCase):
 
     def test_windows_user_cleans_runtime_before_publishing_exit_code(self):
         script = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
-        self.assertIn(r"$runtime = Join-Path $stage 'localappdata\fastexec'", script)
-        self.assertIn("Remove-Item -LiteralPath $runtime -Recurse -Force", script)
+        self.assertIn(r'$roots = @("$stage\localappdata", "$stage\work", "$stage\tmp")', script)
+        self.assertIn("Remove-Item -LiteralPath $dir -Recurse -Force", script)
+        self.assertIn(r'$cache = "$stage\localappdata\fastexec\bin"', script)
+        self.assertIn(r"\A[0-9a-f]{64}\.exe\z", script)
+        self.assertIn('taskkill.exe /F /T /FI "USERNAME eq $owner" /IM $image.Name', script)
         task = script.split("$cmdLines = @(", 1)[1].split("WriteAllText", 1)[0]
         steps = [
             "--ignored unprivileged::",
             'set "rc=%ERRORLEVEL%"',
+            'cd /d `"$stage`"',
+            'set `"TEMP=$homeDir`"',
+            'set `"TMP=$homeDir`"',
             '-File `"$cleanupPath`"',
             'if not "%ERRORLEVEL%"=="0" if "%rc%"=="0" set "rc=1"',
             "echo %rc%",

@@ -214,30 +214,50 @@ try {
         }
     }
 
-    # Only the scheduled user can remove the private runtime.
+    # Only the scheduled user can remove the private runtime and ConPTY files.
     $cleanupPath = Join-Path $binDir 'cleanup-runtime.ps1'
     $cleanupScript = @'
 $ErrorActionPreference = 'Stop'
 $stage = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-if ($stage -notmatch '\AC:\\fxu-[0-9a-f]{6}\z' -or $env:LOCALAPPDATA -ne "$stage\localappdata") {
-    throw 'Unexpected stage for runtime cleanup'
+if ($stage -notmatch '\AC:\\fxu-([0-9a-f]{6})\z' -or $env:LOCALAPPDATA -ne "$stage\localappdata") {
+    throw 'Unexpected stage for test cleanup'
 }
-$runtime = Join-Path $stage 'localappdata\fastexec'
-for ($attempt = 1; ; $attempt++) {
-    try {
-        if (-not (Test-Path -LiteralPath $runtime)) { exit 0 }
-        foreach ($dir in @($stage, $env:LOCALAPPDATA, $runtime)) {
-            if ((Get-Item -LiteralPath $dir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-                throw "Unexpected reparse point at $dir"
+$owner = "$env:COMPUTERNAME\fxsmk$($Matches[1])"
+if ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name -ne $owner) {
+    throw "Expected cleanup to run as $owner"
+}
+$roots = @("$stage\localappdata", "$stage\work", "$stage\tmp")
+$cache = "$stage\localappdata\fastexec\bin"
+foreach ($dir in @($stage) + $roots + @("$stage\localappdata\fastexec", $cache)) {
+    if ((Test-Path -LiteralPath $dir) -and ((Get-Item -LiteralPath $dir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected reparse point at $dir"
+    }
+}
+# A failed test may have skipped daemon stop.
+if ($env:rc -ne '0') {
+    foreach ($image in (Get-ChildItem -LiteralPath $cache -ErrorAction SilentlyContinue)) {
+        if (-not $image.PSIsContainer -and $image.Name -cmatch '\A[0-9a-f]{64}\.exe\z') {
+            & {
+                $ErrorActionPreference = 'SilentlyContinue'
+                & taskkill.exe /F /T /FI "USERNAME eq $owner" /IM $image.Name 2>&1 | Out-Null
             }
         }
-        Remove-Item -LiteralPath $runtime -Recurse -Force
-        if (Test-Path -LiteralPath $runtime) { throw "Failed to remove $runtime" }
-        exit 0
-    } catch {
-        if ($attempt -eq 40) { throw }
-        Start-Sleep -Milliseconds 250
     }
+}
+for ($attempt = 1; ; $attempt++) {
+    $failure = $null
+    foreach ($dir in $roots) {
+        try {
+            if (-not (Test-Path -LiteralPath $dir)) { continue }
+            Remove-Item -LiteralPath $dir -Recurse -Force
+            if (Test-Path -LiteralPath $dir) { throw "Failed to remove $dir" }
+        } catch {
+            $failure = $_
+        }
+    }
+    if ($null -eq $failure) { exit 0 }
+    if ($attempt -eq 40) { throw $failure }
+    Start-Sleep -Milliseconds 250
 }
 '@
     [System.IO.File]::WriteAllText($cleanupPath, $cleanupScript, $utf8NoBom)
@@ -261,6 +281,9 @@ for ($attempt = 1; ; $attempt++) {
         "cd /d `"$workDir`"",
         "`"$stagedMcpTest`" --ignored unprivileged:: --test-threads=1 --nocapture > `"$outLog`" 2>&1",
         'set "rc=%ERRORLEVEL%"',
+        "cd /d `"$stage`"",
+        "set `"TEMP=$homeDir`"",
+        "set `"TMP=$homeDir`"",
         "`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$cleanupPath`" >> `"$outLog`" 2>&1",
         'if not "%ERRORLEVEL%"=="0" if "%rc%"=="0" set "rc=1"',
         ">`"$exitTmp`" echo %rc%",
