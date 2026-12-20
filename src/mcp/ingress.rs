@@ -119,11 +119,12 @@ impl Buffer {
             return Ok(None);
         }
         let len = self.bytes.len();
+        let containers = lease::json_container_peak(&self.bytes).ok_or(Failure::Syntax)?;
         let parse_peak = self
             .bytes
             .capacity()
             .saturating_add(3 * len)
-            .saturating_add(lease::json_container_peak(&self.bytes).ok_or(Failure::Syntax)?);
+            .saturating_add(containers);
         if !self.resize(parse_peak, len) {
             if stdio && is_complete_json_notification(&self.bytes, &[]) {
                 return Ok(None);
@@ -142,9 +143,9 @@ impl Buffer {
         // alongside the decoded Value and original bytes.
         let mut value: serde_json::Value =
             serde_json::from_slice(raw).map_err(|_| Failure::Syntax)?;
-        // Borrow the Value to avoid owned serde Content string copies. Retained
-        // space covers SDK params, metadata, tool conversion and the request ID.
-        let retained = 4 * len;
+        // The SDK builds owned JSON arguments and metadata while the source
+        // Value is still live. Keep their container charge through dispatch.
+        let retained = (4 * len).saturating_add(containers);
         let peak = self
             .bytes
             .capacity()
@@ -823,7 +824,7 @@ mod tests {
     fn parse_peak_is_admitted_before_sdk_strings_are_copied() {
         let raw = br#"{"jsonrpc":"2.0","id":"caf\u00e9","method":"ping"}"#;
         let mut value: serde_json::Value = serde_json::from_slice(raw).unwrap();
-        let peak = raw.len() * 5 + lease::json_metadata_bytes(&mut value);
+        let peak = raw.len() + lease::json_metadata_bytes(&mut value) + request_charge(raw);
         let refused = BytePool::new(peak - 1);
         assert!(matches!(
             buffered(raw, &refused).parse(true),
@@ -836,14 +837,14 @@ mod tests {
             .unwrap()
             .unwrap()
             .into_message();
-        assert_eq!(pool.used(), 4 * raw.len());
+        assert_eq!(pool.used(), request_charge(raw));
         assert_eq!(serde_json::to_value(&message).unwrap(), value);
         drop(message);
         assert_eq!(pool.used(), 0);
     }
 
     #[test]
-    fn edit_batch_charges_each_map_and_array_before_parsing() {
+    fn edit_batch_charges_both_json_trees_and_retains_the_sdk_arguments() {
         let edits: Vec<_> = (0..16)
             .map(|n| serde_json::json!({"oldText": n.to_string(), "newText": r#"x\"{},[]"#}))
             .collect();
@@ -857,16 +858,29 @@ mod tests {
         let array = 16 * std::mem::size_of::<serde_json::Value>();
         let containers = lease::json_container_peak(&raw).unwrap();
         assert_eq!(containers, maps + array + array / 2);
-        let peak = (4 * raw.len() + containers)
-            .max(5 * raw.len() + lease::json_metadata_bytes(&mut value));
-        let refused = BytePool::new(maps + array);
-        assert!(matches!(
-            buffered(&raw, &refused).parse(true),
-            Err(Failure::Budget { .. })
-        ));
-        assert_eq!(refused.used(), 0);
+        let arguments = lease::json_metadata_bytes(&mut value["params"]["arguments"]);
+        assert!(arguments > 4 * raw.len());
+        let retained = 4 * raw.len() + containers;
+        let peak = raw.len() + lease::json_metadata_bytes(&mut value) + retained;
+        for limit in [maps + array, peak - 1] {
+            let refused = BytePool::new(limit);
+            assert_eq!(
+                buffered(&raw, &refused).parse(true).err(),
+                Some(Failure::Budget {
+                    id: Some(rmcp::model::RequestId::Number(7))
+                })
+            );
+            assert_eq!(refused.used(), 0);
+        }
         let pool = BytePool::new(peak);
-        drop(buffered(&raw, &pool).parse(true).unwrap().unwrap());
+        let message = buffered(&raw, &pool)
+            .parse(true)
+            .unwrap()
+            .unwrap()
+            .into_message();
+        assert_eq!(pool.used(), retained);
+        assert_eq!(serde_json::to_value(&message).unwrap(), value);
+        drop(message);
         assert_eq!(pool.used(), 0);
     }
 
@@ -921,20 +935,28 @@ mod tests {
             drop(message);
             assert_eq!(control.used(), 0);
         }
-        let main = BytePool::new(4096);
-        let blocker = main.try_acquire(4096).unwrap();
-        let mut buffer = Buffer::new(Arc::clone(&main), Arc::clone(&control));
-        buffer.append(ordinary, SHORT_REQUEST).unwrap();
-        drop(blocker);
-        let message = buffer.parse(false).unwrap().unwrap().into_message();
-        assert_eq!(control.used(), 0);
-        assert_eq!(main.used(), request_charge(ordinary));
-        drop(message);
-        assert_eq!(main.used(), 0);
+        let retained = request_charge(ordinary);
+        for limit in [retained - 1, retained] {
+            let main = BytePool::new(limit);
+            let blocker = main.try_acquire(limit).unwrap();
+            let mut buffer = Buffer::new(Arc::clone(&main), Arc::clone(&control));
+            buffer.append(ordinary, SHORT_REQUEST).unwrap();
+            drop(blocker);
+            let parsed = buffer.parse(true);
+            assert_eq!(control.used(), 0);
+            if limit < retained {
+                assert!(matches!(parsed, Err(Failure::Budget { .. })));
+            } else {
+                let message = parsed.unwrap().unwrap().into_message();
+                assert_eq!(main.used(), retained);
+                drop(message);
+            }
+            assert_eq!(main.used(), 0);
+        }
     }
 
     fn request_charge(raw: &[u8]) -> usize {
-        4 * raw.len()
+        4 * raw.len() + lease::json_container_peak(raw).unwrap()
     }
 
     #[test]
