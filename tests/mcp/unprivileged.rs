@@ -1,58 +1,12 @@
 //! Black-box contract tests run under a real unprivileged CI account.
 
-use super::common::{Server, bare_id, code_result, code_text, log_path_of, task_id_of};
+use super::common::{
+    Server, bare_id, body_of, code_result, code_text, log_path_of, status_line, task_id_of,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-// Same Win7 thunk as `src/platform.rs`: prevents `YY_Thunks_for_Win7.obj` from resolving
-// `__imp_CoTaskMemAlloc` against Win8+ `combase.dll` in the `mcp` integration test binary.
-#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
-mod win7_ole32_thunk {
-    use core::ffi::c_void;
-    use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
-    type Alloc = unsafe extern "system" fn(usize) -> *mut c_void;
-
-    #[used]
-    #[unsafe(export_name = "__imp_CoTaskMemAlloc")]
-    static IMP_CO_TASK_MEM_ALLOC: Alloc = cotaskmemalloc_win7;
-
-    fn allocator() -> Option<Alloc> {
-        static ALLOC: OnceLock<Alloc> = OnceLock::new();
-        if let Some(&alloc) = ALLOC.get() {
-            return Some(alloc);
-        }
-        // SAFETY: the literal is a NUL-terminated UTF-16 module name.
-        let module = unsafe { LoadLibraryW(windows_sys::w!("ole32.dll")) };
-        if module.is_null() {
-            return None;
-        }
-        // SAFETY: module is valid and the export name is NUL-terminated.
-        if let Some(proc) = unsafe { GetProcAddress(module, c"CoTaskMemAlloc".as_ptr().cast()) } {
-            // SAFETY: ole32!CoTaskMemAlloc matches `Alloc`.
-            let alloc = unsafe {
-                core::mem::transmute::<unsafe extern "system" fn() -> isize, Alloc>(proc)
-            };
-            if ALLOC.set(alloc).is_ok() {
-                return Some(alloc);
-            }
-        }
-        // SAFETY: release our unused module reference on lookup failure or race.
-        unsafe { FreeLibrary(module) };
-        ALLOC.get().copied()
-    }
-
-    unsafe extern "system" fn cotaskmemalloc_win7(cb: usize) -> *mut c_void {
-        allocator().map_or(core::ptr::null_mut(), |alloc| {
-            // SAFETY: allocator retains the resolved module for process lifetime.
-            unsafe { alloc(cb) }
-        })
-    }
-}
 
 fn required_env(name: &str) -> String {
     std::env::var(name)
@@ -347,12 +301,16 @@ fn ordinary_operations() {
 
     let started = server.ok(json!({"action": "start", "command": "sleep 30", "waitMs": 0}));
     let bg_id = task_id_of(&started).to_owned();
-    let log_dir =
-        log_path_of(&started).map(|path| PathBuf::from(path).parent().unwrap().to_path_buf());
+    let log = Path::new(log_path_of(&started).expect("running task has a log path"));
+    assert!(log.is_file(), "missing task log: {}", log.display());
     let polled = server.ok(json!({"action": "poll", "taskId": &bg_id, "waitMs": 200}));
-    assert!(polled.contains("[running]"), "{polled}");
+    assert!(status_line(&polled).starts_with("[running]"), "{polled}");
     let killed = server.ok(json!({"action": "kill", "taskId": &bg_id}));
-    assert!(!killed.contains("[running]"), "{killed}");
+    let status = status_line(&killed);
+    assert!(
+        status.starts_with("[killed]") || status.starts_with("[killed (exit "),
+        "{killed}"
+    );
 
     #[cfg(unix)]
     {
@@ -416,30 +374,24 @@ fn ordinary_operations() {
         assert!(done.contains("pty:hello"), "{done}");
     }
 
-    let js = code_result(
-        &mut server,
-        json!({"language": "js", "code": "return 20 + 22;"}),
-    );
-    assert_ne!(js["isError"], json!(true), "{js}");
-    assert!(code_text(&js).contains("42"), "{js}");
-
-    let py = code_result(
-        &mut server,
-        json!({"language": "python", "code": "20 + 22"}),
-    );
-    assert_ne!(py["isError"], json!(true), "{py}");
-    assert!(code_text(&py).contains("42"), "{py}");
+    for (language, code) in [("js", "return 20 + 22;"), ("python", "20 + 22")] {
+        let result = code_result(&mut server, json!({"language": language, "code": code}));
+        assert_ne!(result["isError"], json!(true), "{result}");
+        let text = code_text(&result);
+        assert!(status_line(text).starts_with("[exited 0]"), "{result}");
+        assert_eq!(body_of(text), "42", "{result}");
+    }
 
     drop(server.stdin.take());
     let status = server.child.wait().expect("wait fastexec");
     assert!(status.success(), "server exited abnormally: {status}");
-    if let Some(dir) = log_dir {
-        assert!(
-            !dir.exists(),
-            "server log directory was not cleaned up: {}",
-            dir.display()
-        );
-    }
+    let dir = log.parent().unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(dir).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound,
+        "checking server log cleanup: {}",
+        dir.display()
+    );
 }
 
 #[test]
