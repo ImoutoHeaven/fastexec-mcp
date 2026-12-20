@@ -89,36 +89,37 @@ OS_NAME="$(uname -s)"
 HEX="$(rand_hex)"
 USER_NAME="fxsmoke_${HEX}"
 USER_BACKEND=""
-USER_CREATED=0
+USER_UID=0
 STAGE="$(mktemp -d /tmp/fxu-XXXXXX)"
 
 cleanup() {
+    local rc=$?
     set +e
-    if [ "$USER_CREATED" -eq 1 ]; then
+    if [ "${USER_UID:-0}" -gt 0 ]; then
         if command -v pkill >/dev/null 2>&1; then
-            pkill -KILL -u "$USER_NAME" >/dev/null 2>&1 || true
+            pkill -KILL -u "$USER_UID" >/dev/null 2>&1
         elif command -v killall >/dev/null 2>&1; then
-            killall -KILL -u "$USER_NAME" >/dev/null 2>&1 || true
+            killall -KILL -u "$USER_NAME" >/dev/null 2>&1
         fi
         sleep 0.2
+    fi
+    if [ -n "$USER_BACKEND" ]; then
         case "$USER_BACKEND" in
-            useradd)
-                userdel "$USER_NAME" >/dev/null 2>&1 || true
-                ;;
-            adduser)
-                deluser "$USER_NAME" >/dev/null 2>&1 || true
-                ;;
-            pw)
-                pw userdel "$USER_NAME" >/dev/null 2>&1 || true
-                ;;
-            dscl)
-                dscl . -delete "/Users/${USER_NAME}" >/dev/null 2>&1 || true
-                ;;
-        esac
+            useradd) userdel "$USER_NAME" ;;
+            adduser) deluser "$USER_NAME" ;;
+            pw) pw userdel "$USER_NAME" ;;
+            dscl) dscl . -delete "/Users/${USER_NAME}" ;;
+        esac || {
+            echo "FAIL: could not delete $USER_NAME" >&2
+            rc=1
+        }
     fi
-    if [ -n "$STAGE" ] && [ -d "$STAGE" ]; then
-        rm -rf "$STAGE" >/dev/null 2>&1 || true
+    cd /
+    rm -rf "$STAGE" || rc=1
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS: unprivileged Unix contract tests passed as $USER_NAME"
     fi
+    exit "$rc"
 }
 trap cleanup EXIT
 
@@ -142,14 +143,18 @@ chmod 0000 "$STAGE/fixtures/no-access-dir"
 
 create_user() {
     if [ "$OS_NAME" = "Darwin" ]; then
-        local uid=501 used_uids
-        used_uids="$(dscl . -list /Users UniqueID 2>/dev/null | awk '{print $2}')"
-        while printf '%s\n' "$used_uids" | grep -qx "$uid"; do
+        local uid=501 users used_uids
+        users="$(dscl . -list /Users UniqueID)"
+        if grep -Eiq "^$USER_NAME([[:space:]]|$)" <<< "$users"; then
+            echo "FAIL: $USER_NAME already exists" >&2
+            exit 1
+        fi
+        used_uids="$(awk '{print $2}' <<< "$users")"
+        while grep -qx "$uid" <<< "$used_uids"; do
             uid=$((uid + 1))
         done
         dscl . -create "/Users/${USER_NAME}"
         USER_BACKEND="dscl"
-        USER_CREATED=1
         dscl . -create "/Users/${USER_NAME}" UserShell /bin/sh
         dscl . -create "/Users/${USER_NAME}" RealName "fastexec unprivileged smoke"
         dscl . -create "/Users/${USER_NAME}" UniqueID "$uid"
@@ -168,7 +173,6 @@ create_user() {
         echo "FAIL: no supported user creation tool found on $OS_NAME" >&2
         exit 1
     fi
-    USER_CREATED=1
 }
 
 create_user
@@ -258,5 +262,3 @@ if ! grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored;" "$OUT_LOG"; then
     echo "FAIL: missing required summary line: test result: ok. 3 passed; 0 failed; 0 ignored;" >&2
     exit 1
 fi
-
-echo "PASS: unprivileged Unix contract tests passed as $USER_NAME"

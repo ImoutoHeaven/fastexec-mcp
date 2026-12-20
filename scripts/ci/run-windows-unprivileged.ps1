@@ -87,7 +87,8 @@ $policyDir = Join-Path $env:TEMP "fxu-pol-$hex"
 $userCreated = $false
 $taskCreated = $false
 $policyModified = $false
-$hadBatchRight = $false
+$stageCreated = $false
+$policyDirCreated = $false
 $origBatchValue = ''
 $origInf = Join-Path $policyDir 'orig.inf'
 $grantInf = Join-Path $policyDir 'grant.inf'
@@ -114,8 +115,21 @@ function Stream-Output {
     }
 }
 
+$cleanupFailed = $false
+function Invoke-Cleanup([scriptblock]$operation) {
+    try {
+        & $operation
+    } catch {
+        $script:cleanupFailed = $true
+        Write-Warning $_.Exception.Message
+    }
+}
+
 try {
     New-Item -ItemType Directory -Path $policyDir | Out-Null
+    $policyDirCreated = $true
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    $stageCreated = $true
 
     Invoke-Checked 'net.exe' @('user', $userName, $password, '/add', '/y') 'net user /add'
     $userCreated = $true
@@ -137,19 +151,19 @@ try {
     $infLines = [System.IO.File]::ReadAllLines($origInf, [System.Text.Encoding]::Unicode)
     foreach ($line in $infLines) {
         if ($line -match '^\s*SeBatchLogonRight\s*=\s*(.*)$') {
-            $hadBatchRight = $true
             $origBatchValue = $Matches[1].Trim()
             break
         }
     }
-    if ($hadBatchRight -and ($origBatchValue -ne '')) {
+    if ($origBatchValue -ne '') {
         $newBatchValue = "$origBatchValue,*$userSid"
     } else {
         $newBatchValue = "*$userSid"
     }
     Write-MinimalBatchInf -path $grantInf -value $newBatchValue
-    Invoke-Checked 'secedit.exe' @('/configure', '/db', $seceditDb, '/cfg', $grantInf, '/areas', 'USER_RIGHTS') 'secedit /configure (grant)'
+    Write-MinimalBatchInf -path $restoreInf -value $origBatchValue
     $policyModified = $true
+    Invoke-Checked 'secedit.exe' @('/configure', '/db', $seceditDb, '/cfg', $grantInf, '/areas', 'USER_RIGHTS') 'secedit /configure (grant)'
 
     $binDir = Join-Path $stage 'bin'
     $homeDir = Join-Path $stage 'home'
@@ -163,7 +177,7 @@ try {
     $noReadFile = Join-Path $fixturesDir 'no-read.txt'
     $protectedFile = Join-Path $protectedDir 'protected.txt'
 
-    foreach ($dir in @($stage, $binDir, $homeDir, $tmpDir, $workDir, $localAppData, $runLogs, $fixturesDir, $roDir, $protectedDir, $noAccessDir)) {
+    foreach ($dir in @($binDir, $homeDir, $tmpDir, $workDir, $localAppData, $runLogs, $fixturesDir, $roDir, $protectedDir, $noAccessDir)) {
         New-Item -ItemType Directory -Path $dir | Out-Null
     }
 
@@ -280,28 +294,39 @@ try {
     if (-not $summaryFound) {
         throw 'FAIL: missing required summary line: test result: ok. 3 passed; 0 failed; 0 ignored;'
     }
-
-    Write-Output "PASS: unprivileged Windows contract tests passed as $userName"
 } finally {
+    # The task and its processes may have already exited.
     if ($taskCreated) {
-        & schtasks.exe /end /tn $taskName 2>&1 | Out-Null
-        & schtasks.exe /delete /tn $taskName /f 2>&1 | Out-Null
+        Invoke-Cleanup {
+            $ErrorActionPreference = 'SilentlyContinue'
+            & schtasks.exe /end /tn $taskName 2>&1 | Out-Null
+        }
+        Invoke-Cleanup {
+            Invoke-Checked 'schtasks.exe' @('/delete', '/tn', $taskName, '/f') 'schtasks /delete'
+        }
     }
     if ($userCreated) {
-        & taskkill.exe /F /FI "USERNAME eq $userName" 2>&1 | Out-Null
+        Invoke-Cleanup {
+            $ErrorActionPreference = 'SilentlyContinue'
+            & taskkill.exe /F /FI "USERNAME eq $userName" 2>&1 | Out-Null
+        }
     }
     if ($policyModified) {
-        $restoreValue = if ($hadBatchRight) { $origBatchValue } else { '' }
-        Write-MinimalBatchInf -path $restoreInf -value $restoreValue
-        & secedit.exe /configure /db $seceditDb /cfg $restoreInf /areas USER_RIGHTS 2>&1 | Out-Null
+        Invoke-Cleanup {
+            Invoke-Checked 'secedit.exe' @('/configure', '/db', $seceditDb, '/cfg', $restoreInf, '/areas', 'USER_RIGHTS') 'secedit /configure (restore)'
+        }
     }
-    if (Test-Path -LiteralPath $stage) {
-        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    if ($stageCreated) {
+        Invoke-Cleanup { Remove-Item -LiteralPath $stage -Recurse -Force }
     }
-    if (Test-Path -LiteralPath $policyDir) {
-        Remove-Item -LiteralPath $policyDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($policyDirCreated) {
+        Invoke-Cleanup { Remove-Item -LiteralPath $policyDir -Recurse -Force }
     }
     if ($userCreated) {
-        & net.exe user $userName /delete 2>&1 | Out-Null
+        Invoke-Cleanup { Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName" }
     }
 }
+if ($cleanupFailed) {
+    throw "FAIL: unprivileged Windows cleanup failed for $userName"
+}
+Write-Output "PASS: unprivileged Windows contract tests passed as $userName"
