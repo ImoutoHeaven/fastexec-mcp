@@ -569,7 +569,7 @@ impl Host {
                 Default::default(),
             ));
         };
-        let parsing = lease.split_off(containers);
+        let mut parsing = lease.split_off(containers);
         let mut input_owner = crate::lease::Owner::new(lease);
         let id = self.next;
         self.next += 1;
@@ -617,7 +617,6 @@ impl Host {
                 .info = info;
             Ok(request)
         })();
-        drop(parsing);
         let request = match parsed {
             Ok(request) => request,
             Err(error) => {
@@ -628,23 +627,39 @@ impl Host {
                 ));
             }
         };
-        let is_control = matches!(&request,
-            ToolCall::Exec(request) if matches!(request.action, Action::Kill | Action::List)
-        );
+        let (is_control, slots) = match &request {
+            ToolCall::Exec(request) => (
+                matches!(request.action, Action::Kill | Action::List),
+                request.key_slot_bytes(),
+            ),
+            _ => (false, 0),
+        };
+        let overloaded = || {
+            lock(&self.script.0.report).remove(id);
+            crate::lease::Owned::new(
+                SyncCallError::Overload(bridge_input_error()),
+                input_owner.clone(),
+            )
+        };
+        // The key vector survives the JSON tree until the poll worker finishes.
+        if !parsing.try_resize(slots) {
+            return Err(overloaded());
+        }
         if control && !is_control {
-            let Some(lease) = self.launch.memory().try_acquire(bytes) else {
-                lock(&self.script.0.report).remove(id);
-                return Err(crate::lease::Owned::new(
-                    SyncCallError::Overload(bridge_input_error()),
-                    input_owner,
-                ));
-            };
+            let lease = self
+                .launch
+                .memory()
+                .try_acquire(bytes.saturating_add(slots))
+                .ok_or_else(overloaded)?;
+            drop(parsing);
             input_owner = crate::lease::Owner::new(lease);
             lock(&self.script.0.report)
                 .pending
                 .get_mut(&id)
                 .unwrap()
                 .input_owner = input_owner.clone();
+        } else if slots > 0 {
+            input_owner = crate::lease::Owner::new((input_owner, parsing));
         }
         let queued_guard = if let ToolCall::Exec(request) = &request
             && request.action == Action::Start

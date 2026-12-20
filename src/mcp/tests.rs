@@ -645,14 +645,19 @@ mod metadata_budget_tests {
 
     #[test]
     fn application_input_admission_precedes_copies_and_keeps_control_for_management() {
-        let args = serde_json::json!({"action":"sleep","path":"sample.txt"});
+        let args: crate::service::schema::Request = serde_json::from_value(serde_json::json!({
+            "action":"poll", "taskId":"aaaaaaaa-1", "keys":vec!["x"; 128], "keyDelayMs":0
+        }))
+        .unwrap();
+        let slots = args.key_slot_bytes();
+        assert_eq!(slots, 128 * std::mem::size_of::<String>());
         let id = rmcp::model::RequestId::String("ordinary-id".into());
         let borrowed = (&args, &id);
-        let needed = 4 * lease::json_len(&borrowed).unwrap();
+        let needed = 4 * lease::json_len(&borrowed).unwrap() + slots;
         for (limit, fits) in [(needed - 1, false), (needed, true)] {
             let pool = lease::BytePool::new(limit);
             let control = lease::BytePool::new(needed);
-            let result = application_input_owner(&borrowed, None, &pool, &control, false);
+            let result = application_input_owner(&borrowed, None, &pool, &control, false, slots);
             assert_eq!(result.is_ok(), fits);
             assert_eq!(control.used(), 0, "ordinary tools cannot use control space");
             drop(result);
@@ -660,10 +665,10 @@ mod metadata_budget_tests {
         }
         let full = lease::BytePool::new(0);
         let control = lease::BytePool::new(needed);
-        let held = application_input_owner(&borrowed, None, &full, &control, true).unwrap();
+        let held = application_input_owner(&borrowed, None, &full, &control, true, slots).unwrap();
         assert_eq!(control.used(), needed);
         let inherited =
-            application_input_owner(&borrowed, Some(&held), &full, &full, false).unwrap();
+            application_input_owner(&borrowed, Some(&held), &full, &full, false, slots).unwrap();
         drop(held);
         assert_eq!(
             control.used(),

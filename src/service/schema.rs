@@ -183,6 +183,14 @@ pub struct Request {
     pub(super) parent_task_id: Option<String>,
 }
 
+impl Request {
+    pub(crate) fn key_slot_bytes(&self) -> usize {
+        self.keys
+            .as_ref()
+            .map_or(0, |keys| keys.capacity() * std::mem::size_of::<String>())
+    }
+}
+
 /// Output options shared by start and poll.
 pub(crate) struct View {
     pub(crate) inline_markers: bool,

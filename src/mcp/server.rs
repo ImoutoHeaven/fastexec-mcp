@@ -277,6 +277,7 @@ impl Server {
         context: &mut RequestContext<RoleServer>,
         parameters: &T,
         is_control: bool,
+        slot_bytes: usize,
     ) -> Result<(), CallToolResult> {
         let (pool, control) = self.pools();
         let owner = application_input_owner(
@@ -285,6 +286,7 @@ impl Server {
             pool,
             control,
             is_control,
+            slot_bytes,
         )
         .map_err(|message| CallToolResult::error(vec![ContentBlock::text(message)]))?;
         context.extensions.insert(owner);
@@ -308,7 +310,9 @@ impl Server {
     ) -> CallToolResult {
         let is_control = matches!(request.action, Action::List | Action::Kill);
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, is_control) {
+        if let Err(error) =
+            self.admit_tool_input(&mut context, &request, is_control, request.key_slot_bytes())
+        {
             return error;
         }
         match &self.backend {
@@ -369,7 +373,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &arguments.0, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &arguments.0, false, 0) {
             return error;
         }
         let request: codemode::control::Request = match serde_json::from_value(arguments.0) {
@@ -433,7 +437,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
@@ -466,7 +470,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
@@ -497,7 +501,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
@@ -532,7 +536,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut context = context;
-        if let Err(error) = self.admit_tool_input(&mut context, &request, false) {
+        if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
             return error;
         }
         match &self.backend {
