@@ -15,10 +15,17 @@ import time
 
 IMAGE = Path("./win7-sp1-ci.qcow2")
 SUITE = Path("win7-suite")
-# Matches the baked Win7 SP1 CI image: ci:ci SSH account on forwarded port 2227; C:\fx-drive backs subst for non-C workspaces.
+# Matches the baked Win7 SP1 CI image: ci:ci SSH account on forwarded port 2227.
 PORT = 2227
 USER = "ci"
 PASS = "ci"
+TASK_NAME = "fastexec-ci-win7"
+GUEST_LOGS_WIN = r"C:\ci-logs"
+GUEST_LOGS_POSIX = "/c/ci-logs"
+GUEST_CMD_WIN = r"C:\ci-run.cmd"
+GUEST_CMD_POSIX = "/c/ci-run.cmd"
+GUEST_PS1_WIN = r"C:\ci-run.ps1"
+GUEST_PS1_POSIX = "/c/ci-run.ps1"
 SMOKE_PASS = "PASS: win7 smoke complete"
 SSH_OPTS = [
     "-o", "StrictHostKeyChecking=no",
@@ -56,6 +63,210 @@ def pack_suite(tar_path):
         tf.add(SUITE / "manifest.json", arcname="manifest.json")
 
 
+def _ps_quote(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _build_guest_cmd(drive, win_ws):
+    lines = [
+        "@echo off",
+        f'if not exist "{GUEST_LOGS_WIN}" mkdir "{GUEST_LOGS_WIN}"',
+    ]
+    if drive != "C":
+        lines += [
+            f"subst {drive}: /D >nul 2>&1",
+            (
+                f'subst {drive}: C:\\ || ('
+                f'>"{GUEST_LOGS_WIN}\\run.exit.tmp" echo 1 & '
+                f'move /Y "{GUEST_LOGS_WIN}\\run.exit.tmp" "{GUEST_LOGS_WIN}\\run.exit" >nul & '
+                f"exit /b 1)"
+            ),
+        ]
+    lines += [
+        f'cd /d "{win_ws}" || ('
+        f'>"{GUEST_LOGS_WIN}\\run.exit.tmp" echo 1 & '
+        f'move /Y "{GUEST_LOGS_WIN}\\run.exit.tmp" "{GUEST_LOGS_WIN}\\run.exit" >nul & '
+        f"exit /b 1)",
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{GUEST_PS1_WIN}"',
+        'set "ps_rc=%ERRORLEVEL%"',
+        f'if not exist "{GUEST_LOGS_WIN}\\run.exit" (',
+        f'  >"{GUEST_LOGS_WIN}\\run.exit.tmp" echo %ps_rc%',
+        f'  move /Y "{GUEST_LOGS_WIN}\\run.exit.tmp" "{GUEST_LOGS_WIN}\\run.exit" >nul',
+        ")",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _build_guest_ps1(manifest, win_ws):
+    entries = []
+    for item in manifest["executables"]:
+        rel = item["rel_path"]
+        kinds = item["kind"]
+        if isinstance(kinds, str):
+            kinds = [kinds]
+        stem = Path(rel).stem
+        exe_win = str(PureWindowsPath(win_ws) / PureWindowsPath(rel))
+        threads = "2" if stem.partition("-")[0] in ("daemon", "mcp") else ""
+        has_bin = "$true" if "bin" in kinds else "$false"
+        has_test = "$true" if "test" in kinds else "$false"
+        entries.append(
+            "    @{ "
+            f"Stem = {_ps_quote(stem)}; "
+            f"Rel = {_ps_quote(rel)}; "
+            f"Exe = {_ps_quote(exe_win)}; "
+            f"Threads = {_ps_quote(threads)}; "
+            f"HasBin = {has_bin}; "
+            f"HasTest = {has_test} "
+            "}"
+        )
+    entries_block = ",\n".join(entries)
+
+    return f"""$ErrorActionPreference = 'Continue'
+$env:CI = 'true'
+$gitPaths = @('C:\\Program Files\\Git\\bin', 'C:\\Program Files\\Git\\usr\\bin', 'C:\\Program Files\\Git\\cmd')
+$env:PATH = (($gitPaths -join ';') + ';' + $env:PATH)
+
+$logsDir = {_ps_quote(GUEST_LOGS_WIN)}
+$mainLog = $logsDir + '\\ci-test.log'
+$progressLog = $logsDir + '\\ci-progress.log'
+$smokeLog = $logsDir + '\\win7-smoke.log'
+$exitTmp = $logsDir + '\\run.exit.tmp'
+$exitFile = $logsDir + '\\run.exit'
+$ws = {_ps_quote(str(win_ws))}
+$smokePass = {_ps_quote(SMOKE_PASS)}
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+if (-not (Test-Path -LiteralPath $logsDir)) {{
+    New-Item -ItemType Directory -Path $logsDir | Out-Null
+}}
+Set-Location -LiteralPath $ws
+[System.IO.File]::WriteAllText($mainLog, '', $utf8NoBom)
+[System.IO.File]::WriteAllText($progressLog, '', $utf8NoBom)
+
+function Write-LogLine([string]$line) {{
+    $text = $line + "`r`n"
+    [System.IO.File]::AppendAllText($mainLog, $text, $utf8NoBom)
+    [System.IO.File]::AppendAllText($progressLog, $text, $utf8NoBom)
+}}
+
+function Invoke-WithTimeout([string]$cmdArgs, [int]$timeoutSec, [string]$threads) {{
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = $cmdArgs
+    $psi.WorkingDirectory = $ws
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    if ($threads -ne '') {{
+        $psi.EnvironmentVariables['RUST_TEST_THREADS'] = $threads
+    }}
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    [void]$p.Start()
+    $finished = $p.WaitForExit($timeoutSec * 1000)
+    if (-not $finished) {{
+        & taskkill /F /T /PID $p.Id 2>&1 | Out-Null
+        return 124
+    }}
+    $p.WaitForExit()
+    return [int]$p.ExitCode
+}}
+
+function Publish-Exit([int]$code) {{
+    [System.IO.File]::WriteAllText($exitTmp, "$code`r`n", (New-Object System.Text.ASCIIEncoding))
+    if (Test-Path -LiteralPath $exitFile) {{
+        Remove-Item -LiteralPath $exitFile -Force
+    }}
+    [System.IO.File]::Move($exitTmp, $exitFile)
+}}
+
+$failed = 0
+$binOk = $false
+$testOk = $false
+
+$executables = @(
+{entries_block}
+)
+
+try {{
+    foreach ($item in $executables) {{
+        $stem = $item.Stem
+        $logPath = $logsDir + '\\ci-' + $stem + '.log'
+        $prefix = ''
+        if ($item.Threads -ne '') {{
+            $prefix = 'RUST_TEST_THREADS=' + $item.Threads + ' '
+        }}
+        Write-LogLine ('$ ' + $prefix + 'timeout 1200 ./' + $item.Rel)
+        $cmdArgs = '/d /s /c ""' + $item.Exe + '" > "' + $logPath + '" 2>&1"'
+        $rc = Invoke-WithTimeout -cmdArgs $cmdArgs -timeoutSec 1200 -threads $item.Threads
+        if ($rc -eq 124) {{
+            Write-LogLine ('TIMEOUT after 1200s (' + $stem + ')')
+        }}
+        $content = @()
+        if (Test-Path -LiteralPath $logPath) {{
+            $content = @(Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue)
+            foreach ($line in $content) {{
+                [System.IO.File]::AppendAllText($mainLog, $line + "`r`n", $utf8NoBom)
+                if ($line -cmatch '^test result:') {{
+                    [System.IO.File]::AppendAllText($progressLog, $line + "`r`n", $utf8NoBom)
+                }}
+            }}
+        }}
+        if ($rc -ne 0) {{
+            $failed = 1
+            foreach ($line in $content) {{
+                [System.IO.File]::AppendAllText($progressLog, $line + "`r`n", $utf8NoBom)
+            }}
+        }}
+        Write-LogLine ('exit ' + $rc + ' (' + $stem + ')')
+        $passedMatch = $false
+        foreach ($line in $content) {{
+            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed;') {{
+                $passedMatch = $true
+                break
+            }}
+        }}
+        if ($passedMatch) {{
+            if ($item.HasBin) {{ $binOk = $true }}
+            if ($item.HasTest) {{ $testOk = $true }}
+        }}
+    }}
+
+    if ((-not $binOk) -or (-not $testOk)) {{
+        Write-LogLine 'FAIL: prebuilt suite must pass nonzero binary unit and integration tests'
+        $failed = 1
+    }}
+
+    Write-LogLine ('$ bash scripts/ci/smoke-win7-guest.sh target/release/fastexec.exe ' + $smokeLog)
+    $smokeCmdArgs = '/d /s /c ""C:\\Program Files\\Git\\bin\\bash.exe" scripts/ci/smoke-win7-guest.sh target/release/fastexec.exe "' + $smokeLog + '" > "' + $logsDir + '\\ci-smoke-runner.log" 2>&1"'
+    $smokeRc = Invoke-WithTimeout -cmdArgs $smokeCmdArgs -timeoutSec 300 -threads ''
+    if ($smokeRc -eq 124) {{
+        Write-LogLine 'TIMEOUT after 300s (win7-smoke)'
+    }}
+    $smokeLines = @()
+    if (Test-Path -LiteralPath $smokeLog) {{
+        $smokeLines = @(Get-Content -LiteralPath $smokeLog -ErrorAction SilentlyContinue)
+        foreach ($line in $smokeLines) {{
+            Write-LogLine $line
+        }}
+    }}
+    $lastLine = ''
+    if ($smokeLines.Count -gt 0) {{
+        $lastLine = $smokeLines[$smokeLines.Count - 1].TrimEnd("`r")
+    }}
+    if (($smokeRc -ne 0) -or ($lastLine -ne $smokePass)) {{
+        Write-LogLine ('FAIL: Win7 guest smoke did not complete successfully (exit ' + $smokeRc + ')')
+        $failed = 1
+    }}
+}} catch {{
+    Write-LogLine ('ERROR: ' + $_.Exception.Message)
+    $failed = 1
+}} finally {{
+    Publish-Exit $failed
+}}
+exit $failed
+"""
+
+
 def build_guest_script(manifest):
     win_ws = PureWindowsPath(manifest["workspace"])
     drive = win_ws.drive.rstrip(":").upper()
@@ -63,75 +274,61 @@ def build_guest_script(manifest):
     if not drive or not rest:
         raise SystemExit(f"FAIL: invalid workspace path in manifest: {manifest['workspace']!r}")
 
+    stage_posix = f"/c/{rest}"
+    cmd_script = _build_guest_cmd(drive, win_ws)
+    ps1_script = _build_guest_ps1(manifest, win_ws)
+
     lines = [
         "set -u",
-        'LOGS="$HOME/ci-logs"',
-        'rm -rf "$LOGS"',
-        'mkdir -p "$LOGS" || exit 1',
-    ]
-    if drive != "C":
-        stage_posix = f"/c/fx-drive/{rest}"
-        ws_posix = f"/{drive.lower()}/{rest}"
-        lines += [
-            "mkdir -p /c/fx-drive || exit 1",
-            f"subst {drive}: 'C:\\fx-drive' || exit 1",
-        ]
-    else:
-        stage_posix = f"/c/{rest}"
-        ws_posix = stage_posix
-
-    lines += [
+        f"rm -rf {GUEST_LOGS_POSIX}",
+        f"mkdir -p {GUEST_LOGS_POSIX} || exit 1",
         f"mkdir -p {shlex.quote(stage_posix)} || exit 1",
         f'tar -xf "$HOME/suite.tar" -C {shlex.quote(stage_posix)} || exit 1',
-        f"cd {shlex.quote(ws_posix)} || exit 1",
-        ': > ci-test.log',
-        'failed=0',
-        'bin_ok=0',
-        'test_ok=0',
-        'copy_logs() { cp -f ci-test.log ci-*.log win7-smoke.log "$LOGS/" 2>/dev/null || true; }',
-        'trap copy_logs EXIT',
-    ]
-
-    for item in manifest["executables"]:
-        rel = item["rel_path"]
-        kinds = item["kind"]
-        if isinstance(kinds, str):
-            kinds = [kinds]
-        stem = Path(rel).stem
-        log = f"ci-{stem}.log"
-        prefix = "RUST_TEST_THREADS=2 " if stem.partition("-")[0] in ("daemon", "mcp") else ""
-        has_bin = 1 if "bin" in kinds else 0
-        has_test = 1 if "test" in kinds else 0
-        lines += [
-            f'echo "$ {prefix}timeout 1200 ./{rel}" | tee -a ci-test.log',
-            f'{prefix}timeout 1200 {shlex.quote("./" + rel)} > {shlex.quote(log)} 2>&1',
-            "rc=$?",
-            f'cat {shlex.quote(log)} >> ci-test.log',
-            f'grep -E \'^test result:\' {shlex.quote(log)} || true',
-            f'if [ "$rc" -ne 0 ]; then cat {shlex.quote(log)}; failed=1; fi',
-            f'echo "exit $rc ({stem})" | tee -a ci-test.log',
-            f'if grep -qE \'^test result: ok\\. [1-9][0-9]* passed;\' {shlex.quote(log)}; then',
-            f'  if [ {has_bin} -eq 1 ]; then bin_ok=1; fi',
-            f'  if [ {has_test} -eq 1 ]; then test_ok=1; fi',
-            "fi",
-            "copy_logs",
-        ]
-
-    lines += [
-        'if [ "$bin_ok" -ne 1 ] || [ "$test_ok" -ne 1 ]; then',
-        '  echo "FAIL: prebuilt suite must pass nonzero binary unit and integration tests" | tee -a ci-test.log',
-        "  failed=1",
+        f"cat <<'EOF_CMD' > {GUEST_CMD_POSIX}",
+        cmd_script.rstrip("\n"),
+        "EOF_CMD",
+        f"cat <<'EOF_PS1' > {GUEST_PS1_POSIX}",
+        ps1_script.rstrip("\n"),
+        "EOF_PS1",
+        "cleanup_task() {",
+        f"  MSYS_NO_PATHCONV=1 schtasks /end /tn {TASK_NAME} >/dev/null 2>&1 || true",
+        f"  MSYS_NO_PATHCONV=1 schtasks /delete /tn {TASK_NAME} /f >/dev/null 2>&1 || true",
+        "}",
+        "trap cleanup_task EXIT",
+        (
+            f'MSYS_NO_PATHCONV=1 schtasks /create /tn {TASK_NAME} '
+            f'/tr "{GUEST_CMD_WIN}" /sc once /st 00:00 /ru SYSTEM /f || exit 1'
+        ),
+        f"MSYS_NO_PATHCONV=1 schtasks /run /tn {TASK_NAME} || exit 1",
+        "seen=0",
+        "stream_progress() {",
+        f"  if [ -f {GUEST_LOGS_POSIX}/ci-progress.log ]; then",
+        f"    total=$(wc -l < {GUEST_LOGS_POSIX}/ci-progress.log 2>/dev/null || echo 0)",
+        "    total=${total// /}",
+        '    if [ -n "$total" ] && [ "$total" -gt "$seen" ]; then',
+        f'      sed -n "$((seen + 1)),${{total}}p" {GUEST_LOGS_POSIX}/ci-progress.log',
+        "      seen=$total",
+        "    fi",
+        "  fi",
+        "}",
+        "waited=0",
+        f'while [ ! -f {GUEST_LOGS_POSIX}/run.exit ] && [ "$waited" -lt 2300 ]; do',
+        "  stream_progress",
+        "  sleep 5",
+        "  waited=$((waited + 5))",
+        "done",
+        "stream_progress",
+        f"if [ ! -f {GUEST_LOGS_POSIX}/run.exit ]; then",
+        '  echo "FAIL: scheduled task did not finish within 2300s"',
+        f"  MSYS_NO_PATHCONV=1 schtasks /query /tn {TASK_NAME} /v /fo list || true",
+        "  exit 1",
         "fi",
-        'echo "$ bash scripts/ci/smoke-win7-guest.sh target/release/fastexec.exe win7-smoke.log" | tee -a ci-test.log',
-        "bash scripts/ci/smoke-win7-guest.sh target/release/fastexec.exe win7-smoke.log",
-        "smoke_rc=$?",
-        'if [ -f win7-smoke.log ]; then cat win7-smoke.log | tee -a ci-test.log; fi',
-        f'if [ "$smoke_rc" -ne 0 ] || [ "$(tail -n 1 win7-smoke.log 2>/dev/null | tr -d \'\\r\')" != {shlex.quote(SMOKE_PASS)} ]; then',
-        '  echo "FAIL: Win7 guest smoke did not complete successfully (exit $smoke_rc)" | tee -a ci-test.log',
-        "  failed=1",
+        f"rc=$(tr -d '\\r\\n ' < {GUEST_LOGS_POSIX}/run.exit)",
+        'if [ -z "$rc" ]; then',
+        '  echo "FAIL: empty exit code in run.exit"',
+        "  exit 1",
         "fi",
-        "copy_logs",
-        'exit "$failed"',
+        'exit "$rc"',
     ]
     return "\n".join(lines) + "\n"
 
@@ -179,7 +376,7 @@ def main():
                     logs_res = subprocess.run(
                         ["sshpass", "-p", PASS, "ssh", "-p", str(PORT), *SSH_OPTS,
                          f"{USER}@127.0.0.1", "bash -s"],
-                        input=b'tar -cf - -C "$HOME/ci-logs" .\n',
+                        input=f"tar -cf - -C {GUEST_LOGS_POSIX} .\n".encode("utf-8"),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         check=False,

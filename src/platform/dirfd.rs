@@ -490,6 +490,8 @@ fn open_relative_nt(parent: &File, segment: &str, directory: bool) -> io::Result
         FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
         FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
     };
+    #[cfg(feature = "legacy-windows")]
+    use windows_sys::Win32::Foundation::STATUS_INVALID_PARAMETER;
     use windows_sys::Win32::Foundation::{
         CloseHandle, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
         RtlNtStatusToDosError, UNICODE_STRING,
@@ -559,6 +561,40 @@ fn open_relative_nt(parent: &File, segment: &str, directory: bool) -> io::Result
             std::ptr::null(),
             0,
         )
+    };
+    #[cfg(feature = "legacy-windows")]
+    let (status, handle) = if status == STATUS_INVALID_PARAMETER {
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: close partially returned handle before retrying.
+            unsafe { CloseHandle(handle) };
+        }
+        // OBJ_DONT_REPARSE requires Windows 10 RS1+; single-segment names,
+        // FILE_OPEN_REPARSE_POINT, and post-open checks still block reparse points on Win7.
+        let retry_attributes = OBJECT_ATTRIBUTES {
+            Attributes: OBJ_CASE_INSENSITIVE,
+            ..attributes
+        };
+        let mut retry_handle = std::ptr::null_mut();
+        let mut retry_status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: same live parent handle and UNICODE_STRING buffer as the primary call.
+        let retry_status = unsafe {
+            NtCreateFile(
+                &mut retry_handle,
+                access,
+                &retry_attributes,
+                &mut retry_status_block,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                create_options,
+                std::ptr::null(),
+                0,
+            )
+        };
+        (retry_status, retry_handle)
+    } else {
+        (status, handle)
     };
     if status != 0 {
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
