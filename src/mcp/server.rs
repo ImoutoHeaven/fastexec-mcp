@@ -677,6 +677,7 @@ impl Server {
         tracked: TrackedResult,
         endpoint: &endpoint::Endpoint,
         is_control: bool,
+        tool: &str,
     ) -> CallToolResult {
         let Some(stdio) = self.stdio_leases.as_deref() else {
             return tracked.result;
@@ -690,11 +691,7 @@ impl Server {
             context,
             tracked,
             is_control,
-            |_| {
-                format!(
-                    "Endpoint active memory budget ({limit} bytes) is full while writing stdio response; use action list or poll once in-flight transfers complete.",
-                )
-            },
+            |_| endpoint::response_overload(limit, "writing stdio response", tool),
         )
     }
 
@@ -722,7 +719,7 @@ impl Server {
                 progress,
             )
             .await;
-        self.deliver_daemon(context, tracked, endpoint, is_control)
+        self.deliver_daemon(context, tracked, endpoint, is_control, tool)
     }
 }
 
