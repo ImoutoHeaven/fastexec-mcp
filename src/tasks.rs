@@ -1,5 +1,6 @@
 //! Task registry: spawn, log capture, unseen-output cursors, input queues, and shutdown.
 
+pub mod input;
 mod lifecycle;
 mod query;
 mod quota;

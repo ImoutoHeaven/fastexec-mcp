@@ -14,6 +14,14 @@ use crate::term::output::Window;
 use std::sync::Arc;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PollInputReceipt {
+    pub input_bytes: Option<usize>,
+    pub keys_sent: usize,
+    pub eof_sent: bool,
+    pub pty: bool,
+}
+
 #[derive(Debug)]
 pub struct TaskMeta {
     pub bare_task_id: String,
@@ -405,6 +413,14 @@ pub(crate) fn output_incomplete(snapshot: &Snapshot) -> bool {
 }
 
 pub(crate) fn task_warnings(snapshot: &Snapshot) -> Vec<String> {
+    task_warnings_inner(snapshot, true)
+}
+
+pub(crate) fn task_warnings_for_agent(snapshot: &Snapshot) -> Vec<String> {
+    task_warnings_inner(snapshot, snapshot.pty_input_risk.is_none())
+}
+
+fn task_warnings_inner(snapshot: &Snapshot, include_input_warning: bool) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(error) = &snapshot.capture_error {
         warnings.push(format!(
@@ -443,7 +459,7 @@ pub(crate) fn task_warnings(snapshot: &Snapshot) -> Vec<String> {
     if let Some(error) = &snapshot.input_error {
         warnings.push(error.clone());
     }
-    if let Some(warning) = &snapshot.input_warning {
+    if include_input_warning && let Some(warning) = &snapshot.input_warning {
         warnings.push(warning.clone());
     }
     warnings

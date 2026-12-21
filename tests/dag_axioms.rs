@@ -154,6 +154,7 @@ const CP1_FORBIDDEN_EDGES: &[(&str, &str)] = &[
 /// Allowed sibling submodules inside `src/tasks/` and their exact permitted sibling directed edges
 /// `(from_sub, to_sub)` (Anti-Monolith Campaign Spec §4.5, §6.2).
 const TASKS_SUBMODULES: &[&str] = &[
+    "input",
     "script",
     "quota",
     "state",
@@ -165,6 +166,7 @@ const TASKS_SUBMODULES: &[&str] = &[
     "query",
 ];
 const TASKS_ALLOWED_SIBLING_EDGES: &[(&str, &str)] = &[
+    ("state", "input"),
     ("state", "script"),
     ("state", "quota"),
     ("repl", "quota"),

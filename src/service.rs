@@ -7,9 +7,9 @@ pub(crate) mod schema;
 mod tests;
 
 use self::core::{
-    PreparedSnapshot, RenderSlot, ScriptReport, metadata_members, metadata_workspace_bytes,
-    overload_task_message, resize_metadata_workspace, script_report, text_workspace_bytes,
-    window_read_error,
+    PollInputReceipt, PreparedSnapshot, RenderSlot, ScriptReport, metadata_members,
+    metadata_workspace_bytes, overload_task_message, resize_metadata_workspace, script_report,
+    text_workspace_bytes, window_read_error,
 };
 use self::core::{ServiceError, TaskMeta};
 use self::schema::{
@@ -117,6 +117,7 @@ pub struct PreparedWindow {
     pub(crate) requested_max_bytes: usize,
     pub(crate) ended: Option<WaitEnd>,
     pub(crate) startup_warning: Option<ProbeWarning>,
+    pub(crate) input_receipt: Option<PollInputReceipt>,
     pub(crate) mark_session_entry: bool,
     // Drop data, its workspace and render permit before unlocking the reader.
     pub(crate) workspace: Lease,
@@ -159,6 +160,7 @@ pub struct PreparedScreen {
     pub(crate) view: View,
     pub(crate) ended: WaitEnd,
     pub(crate) startup_warning: Option<ProbeWarning>,
+    pub(crate) input_receipt: Option<PollInputReceipt>,
     pub(crate) mark_session_entry: bool,
     // Drop data, its workspace and render permit before unlocking the reader.
     pub(crate) workspace: Lease,
@@ -236,6 +238,7 @@ struct OutputRead {
     view: View,
     ended: Option<WaitEnd>,
     startup_warning: Option<ProbeWarning>,
+    input_receipt: Option<PollInputReceipt>,
 }
 
 struct ListFilter<'a> {
@@ -331,6 +334,7 @@ impl Service {
                     view,
                     ended: Some(ended),
                     startup_warning,
+                    input_receipt: None,
                 },
                 consumer,
             ),
@@ -495,7 +499,7 @@ impl Service {
                 let task_reader = entry
                     .reader(key)
                     .map_err(|error| task_error(error, &task))?;
-                let state = read_gate(&task_reader, &ctx.cancel).await?;
+                let mut state = read_gate(&task_reader, &ctx.cancel).await?;
                 let sends = request.input.is_some()
                     || request.keys.is_some()
                     || flag(request.eof)
@@ -539,7 +543,7 @@ impl Service {
                 }
                 let delay =
                     Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
-                if delay.is_zero() {
+                let bytes = if delay.is_zero() {
                     if axes.is_some() && !names.is_empty() {
                         burst.value.truncate(input_bytes.len());
                         encode_keys(
@@ -548,18 +552,52 @@ impl Service {
                             task.modes().map_err(ServiceError::Io)?,
                         )?;
                     }
-                    let bytes = (input.is_some() || !burst.value.is_empty())
-                        .then_some(burst.value.as_slice());
-                    task.send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
-                        .await
-                        .map_err(|error| task_error(error, &task))?;
+                    (input.is_some() || !burst.value.is_empty()).then_some(burst.value.as_slice())
                 } else {
                     drop(std::mem::take(&mut burst.value));
-                    task.send(input, flag(request.eof), &ctx.cancel, burst.owner.clone())
-                        .await
-                        .map_err(|error| task_error(error, &task))?;
-                    press(&task, input_bytes, names, delay, &ctx.cancel, &burst.owner).await?;
+                    input
+                };
+                let eof_sent = task
+                    .send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
+                    .await
+                    .map_err(|error| task_error(error, &task))?;
+                // Record each accepted write before another await can cancel this poll.
+                let mut writer = (task.pty && consumer == Consumer::Agent).then_some(&mut *state);
+                if bytes.is_some_and(|b| !b.is_empty())
+                    && let Some(reader) = writer.as_deref_mut()
+                {
+                    reader.pending_pty_risk = task.pty_input_risk();
                 }
+                if !delay.is_zero() && !names.is_empty() {
+                    press(
+                        &task,
+                        input_bytes,
+                        names,
+                        delay,
+                        &ctx.cancel,
+                        &burst.owner,
+                        writer,
+                    )
+                    .await?;
+                }
+                let sent_bytes = if task.pty {
+                    request
+                        .input
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::len)
+                } else {
+                    request.input.as_deref().map(str::len)
+                };
+                let keys_sent = names.len();
+                let input_receipt = (sent_bytes.is_some() || keys_sent > 0 || eof_sent).then_some(
+                    PollInputReceipt {
+                        input_bytes: sent_bytes,
+                        keys_sent,
+                        eof_sent,
+                        pty: task.pty,
+                    },
+                );
                 drop(burst);
                 drop(gate);
                 let interacts = request.input.is_some() || request.keys.is_some() || axes.is_some();
@@ -593,6 +631,7 @@ impl Service {
                             view,
                             ended: Some(ended),
                             startup_warning: None,
+                            input_receipt,
                         },
                         consumer,
                     ),
@@ -658,6 +697,7 @@ impl Service {
                             view,
                             ended: None,
                             startup_warning: None,
+                            input_receipt: None,
                         },
                         consumer,
                     ),
@@ -745,6 +785,7 @@ impl Service {
             view,
             ended,
             startup_warning,
+            input_receipt,
         } = output_read;
         let reader = Arc::clone(&task);
         let launch = ctx.launch();
@@ -849,6 +890,7 @@ impl Service {
             requested_max_bytes,
             ended,
             startup_warning,
+            input_receipt,
             mark_session_entry,
             read,
         })))
@@ -873,6 +915,7 @@ impl Service {
             view,
             ended,
             startup_warning,
+            input_receipt,
         } = output_read;
         let ended = ended.expect("screen applies to start and poll");
         let launch = ctx.launch();
@@ -932,6 +975,7 @@ impl Service {
             view,
             ended,
             startup_warning,
+            input_receipt,
             mark_session_entry,
             read,
         })))
@@ -1323,6 +1367,7 @@ async fn press(
     delay: Duration,
     cancel: &CancellationToken,
     input_owner: &Owner,
+    mut writer: Option<&mut ReadState>,
 ) -> Result<(), ServiceError> {
     let mut size = input.len();
     for (index, name) in names.iter().enumerate() {
@@ -1348,7 +1393,8 @@ async fn press(
                 "Key {name:?} in the program's current keyboard mode takes input and keys past 16 KiB; send fewer keys per poll."
             ))));
         }
-        task.send(Some(&bytes), false, cancel, input_owner.clone())
+        let _ = task
+            .send(Some(&bytes), false, cancel, input_owner.clone())
             .await
             .map_err(|error| {
                 let error = match error {
@@ -1365,6 +1411,13 @@ async fn press(
                 };
                 task_error(error, task)
             })?;
+        if let Some(reader) = writer.as_deref_mut() {
+            // The first write replaces any prior poll's risk. Later raw keys preserve it.
+            let risk = task.pty_input_risk();
+            if risk.is_some() || (index == 0 && input.is_empty()) {
+                reader.pending_pty_risk = risk;
+            }
+        }
     }
     Ok(())
 }

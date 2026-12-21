@@ -1279,6 +1279,16 @@ fn a_lost_call_after_a_daemon_stop_is_reported_and_the_next_call_starts_a_daemon
     assert!(text.contains("request 3"), "{text}");
     assert!(text.contains("session "), "{text}");
     assert!(text.contains("the operation may have run"), "{text}");
+    assert!(text.contains("Do not resend"), "{text}");
+    assert!(text.contains("reader may have advanced"), "{text}");
+    assert!(
+        text.contains("original daemon still holds the log"),
+        "{text}"
+    );
+    assert!(
+        text.contains("poll the bare task ID without input"),
+        "{text}"
+    );
 
     // The next call on the same endpoint starts a daemon and succeeds, with no new initialize.
     let (text, error) = endpoint.call(json!({"action": "list"}));
@@ -3277,6 +3287,56 @@ fn non_http_foreground_daemon_ignores_invalid_instructions_tool() {
         .wait_exit(Duration::from_secs(30))
         .expect("daemon did not exit after stop");
     assert!(status.success(), "{status}");
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn endpoint_overload_after_daemon_commit_explains_how_to_recover_output() {
+    let fixture = Fixture::new("endpoint-reader");
+    let (code, out, err) = fixture.run(&["daemon", "start"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let mut ep = Endpoint::start_with(&fixture, |cmd| {
+        cmd.env("FASTEXEC_TEST_MEMORY_LIMIT", "131072");
+    });
+    let (start, failed) = ep.call(json!({
+        "action": "start", "pty": true,
+        "command": "stty -echo icanon; echo READY; read -r line; printf '%040000d\\nDONE\\n' 0; read -r line",
+        "returnWhen": {"outputContains": ["READY"]}, "waitMs": 10000
+    }));
+    assert!(!failed && start.contains("READY"), "{start}");
+    let handle = Endpoint::task_id(&start);
+    let (error, failed) = ep.call(json!({
+        "action": "poll", "taskId": handle, "input": "hello", "keys": ["Enter"],
+        "maxBytes": 48000, "returnWhen": {"outputContains": ["DONE"]}, "waitMs": 10000
+    }));
+    assert!(failed, "{error}");
+    for hint in [
+        "receiving daemon response",
+        "Do not resend",
+        "reader may have advanced",
+        "bare task ID",
+        "smaller maxBytes",
+    ] {
+        assert!(error.contains(hint), "{error}");
+    }
+    let (list, failed) = ep.call(json!({"action": "list"}));
+    assert!(!failed, "{list}");
+    let bare = list.split_whitespace().next().unwrap();
+    assert_eq!(handle.split_once('.').unwrap().0, bare);
+    let (recovered, failed) = ep.call(json!({
+        "action": "poll", "taskId": bare, "maxBytes": 1000, "waitMs": 0
+    }));
+    assert!(!failed, "{recovered}");
+    for marker in [
+        "READY",
+        "DONE",
+        "new reader",
+        "Use pipe stdin or a file",
+        " · log ",
+    ] {
+        assert!(recovered.contains(marker), "{recovered}");
+    }
+    ep.call(json!({"action": "kill", "taskId": bare}));
 }
 
 #[cfg(debug_assertions)]

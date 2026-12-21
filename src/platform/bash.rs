@@ -15,8 +15,7 @@ pub fn resolve(launch: &LaunchContext) -> Result<PathBuf, String> {
     launch.cached_bash(find)
 }
 
-/// GNU bash for `ctx`: its override, then its PATH and the usual install roots. Everything comes
-/// from the context, so two sessions can find different bashes.
+/// Uses the session's `FASTEXEC_BASH` override or searches platform-specific locations and `PATH`.
 pub fn find(ctx: &LaunchContext) -> Result<PathBuf, String> {
     #[cfg(target_os = "android")]
     crate::platform::tree_linux::require_android_pidfd_api().map_err(|error| error.to_string())?;

@@ -735,6 +735,106 @@ mod stdio_transport_tests {
     }
 
     #[tokio::test]
+    async fn stdio_resumes_a_partial_error_reply_after_receive_is_cancelled() {
+        let main = lease::BytePool::new(4096);
+        let control = lease::BytePool::new(256);
+        let busy = main.try_acquire(main.limit()).unwrap();
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let (writer, mut reader) = tokio::io::duplex(8);
+        let mut transport = StdioTransport::with_pools(
+            &input[..],
+            writer,
+            Arc::new(RequestLeases::default()),
+            Arc::clone(&main),
+            Arc::clone(&control),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut reply = vec![0; 8];
+            tokio::select! {
+                _ = transport.receive() => panic!("advanced before the error was written"),
+                result = reader.read_exact(&mut reply) => { result.unwrap(); }
+            }
+            assert!(control.used() > 0);
+            drop(busy);
+            let resume = async {
+                let next = transport.receive().await.unwrap();
+                assert!(matches!(next, rmcp::model::JsonRpcMessage::Request(req)
+                    if req.id == rmcp::model::RequestId::Number(2)));
+                transport.close().await.unwrap();
+            };
+            let ((), rest) = tokio::join!(resume, reader.read_to_end(&mut reply));
+            rest.unwrap();
+            assert_eq!(reply.last(), Some(&b'\n'));
+            let error: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(error["id"], 1);
+            assert_eq!(error["error"]["code"], -32603);
+        })
+        .await
+        .unwrap();
+        assert_eq!(main.used(), 0);
+        assert_eq!(control.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn stdio_never_appends_to_a_cancelled_partial_frame() {
+        let (writer, mut reader) = tokio::io::duplex(8);
+        let mut transport = StdioTransport::new(
+            tokio::io::empty(),
+            writer,
+            Arc::new(RequestLeases::default()),
+        );
+        let reply = rmcp::model::ServerJsonRpcMessage::error(
+            rmcp::model::ErrorData::internal_error("busy", None),
+            Some(rmcp::model::RequestId::Number(1)),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = transport.send(reply.clone()) => panic!("the frame cannot fit"),
+                byte = reader.read_u8() => assert_eq!(byte.unwrap(), b'{'),
+            }
+            let err = transport.send(reply).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+            transport.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_stays_open_when_neither_pool_can_fit_an_error_reply() {
+        let main = lease::BytePool::new(4096);
+        let busy = main.try_acquire(main.limit()).unwrap();
+        let (mut client, input) = tokio::io::duplex(256);
+        let mut transport = StdioTransport::with_pools(
+            input,
+            tokio::io::sink(),
+            Arc::new(RequestLeases::default()),
+            main,
+            lease::BytePool::new(0),
+        );
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        tokio::select! {
+            biased;
+            _ = transport.receive() => panic!("the session should remain open"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(busy);
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        drop(client);
+        assert!(
+            matches!(transport.receive().await.unwrap(), rmcp::model::JsonRpcMessage::Request(req)
+            if req.id == rmcp::model::RequestId::Number(2))
+        );
+    }
+
+    #[tokio::test]
     async fn stdio_transport_survives_mid_line_overload_oversized_and_budget_errors() {
         use tokio::io::AsyncBufReadExt;
 

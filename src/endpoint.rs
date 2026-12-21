@@ -199,7 +199,8 @@ impl Drop for EndpointEventStream {
 
 /// A call waiting for its result.
 struct Pending {
-    result: oneshot::Sender<(CallToolResult, Option<crate::lease::Lease>)>,
+    // None means the daemon replied but the endpoint could not admit the frame.
+    result: oneshot::Sender<Option<(CallToolResult, crate::lease::Lease)>>,
     progress: Option<watch::Sender<Option<wait::Progress>>>,
     control: bool,
 }
@@ -408,14 +409,20 @@ impl Endpoint {
         let frame = call.frame(id, &request_id);
         let lost =
             || TrackedResult::plain(self.lost(&link, call.tool, call.action, id, &request_id));
-        let to_tracked =
-            |(result, lease): (CallToolResult, Option<crate::lease::Lease>)| TrackedResult {
+        let to_tracked = |frame| match frame {
+            Some((result, lease)) => TrackedResult {
                 result,
                 overload: false,
                 task_meta: None,
-                lease,
+                lease: Some(lease),
                 payload_owner: Default::default(),
-            };
+            },
+            None => plain_err(response_overload(
+                self.memory().limit(),
+                "receiving daemon response",
+                call.tool,
+            )),
+        };
         let mut attempted = false;
         let sent = tokio::select! {
             biased;
@@ -897,7 +904,7 @@ impl Endpoint {
         if tool == "exec" || tool == "codemode" {
             let action = if tool == "codemode" { tool } else { action };
             return error(format!(
-                "The connection to the fastexec daemon (epoch {}) closed during {action} call {id} (request {request_id}, session {}); the operation may have run. Use action list to check.",
+                "The connection to the fastexec daemon (epoch {}) closed during {action} call {id} (request {request_id}, session {}). Do not resend it blindly because the operation may have run.{READER_RECOVERY}",
                 link.epoch, self.session
             ));
         }
@@ -971,7 +978,7 @@ async fn read_loop(
                 // anyone's answer.
                 let entry = lock(&link.pending).remove(&id);
                 if let Some(entry) = entry {
-                    let _ = entry.result.send((result, Some(lease)));
+                    let _ = entry.result.send(Some((result, lease)));
                 } else {
                     // The unclaimed payload must die before its allocation owner.
                     drop(result);
@@ -1020,13 +1027,7 @@ async fn read_loop(
             Some(ipc::LeasedEndpointFrame::OverloadResult { id: Some(id) }) => {
                 let entry = lock(&link.pending).remove(&id);
                 if let Some(entry) = entry {
-                    let _ = entry.result.send((
-                        error(format!(
-                            "Endpoint active memory budget ({} bytes) is full while receiving daemon response; use action list or poll once in-flight transfers complete.",
-                            pool.limit()
-                        )),
-                        None,
-                    ));
+                    let _ = entry.result.send(None);
                 }
             }
             Some(ipc::LeasedEndpointFrame::OverloadEvent { id: Some(id) }) => {
@@ -1199,6 +1200,19 @@ async fn handshake_in(
 
 fn settled(outcome: &Identity) -> Result<&(runtime::Identity, runtime::Paths), String> {
     outcome.as_ref().map_err(|message| message.clone())
+}
+
+const READER_RECOVERY: &str = " The reader may have advanced. Use action list to check. If the original daemon still holds the log, poll the bare task ID without input, with waitMs 0 and a smaller maxBytes, to read from the start of the retained log. Check the log file for omitted output.";
+
+pub(crate) fn response_overload(limit: usize, stage: &str, tool: &str) -> String {
+    let recovery = if matches!(tool, "exec" | "codemode") {
+        READER_RECOVERY
+    } else {
+        ""
+    };
+    format!(
+        "Endpoint active memory budget ({limit} bytes) is full while {stage}. The call may have run. Do not resend it blindly.{recovery}"
+    )
 }
 
 fn error(text: impl Into<String>) -> CallToolResult {

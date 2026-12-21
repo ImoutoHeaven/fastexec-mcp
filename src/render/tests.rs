@@ -1737,10 +1737,12 @@ async fn critical_warnings_survive_small_budgets() {
         dropped: 128,
         evicted: true,
         output_open: true,
+        stdin_open: false,
         expired: false,
         log_error: None,
         capture_error: Some("read failed".into()),
         input_warning: Some("canonical input may be discarded".into()),
+        pty_input_risk: None,
         input_error: Some("stdin write failed".into()),
         leftovers: Vec::new(),
         kept: false,
@@ -2939,5 +2941,186 @@ async fn list_renders_repl_session_committed_rolled_back_none_and_tight_budget()
     assert!(tight.contains(" · session sess12345678"), "{tight}");
     assert!(tight.ends_with(" … [cut]"), "{tight}");
 
+    tasks.shutdown();
+}
+
+#[test]
+fn status_line_formats_stdin_state_and_poll_receipts() {
+    use crate::render::exec::{append_input_status, status_line};
+    use crate::service::core::PollInputReceipt;
+
+    let (_, tasks, session, _) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(list_fixture());
+    let script_task = tasks.all().pop().unwrap();
+    let script_entry = session.entry(&script_task);
+    let script_reader = script_entry.reader(Some("scr1")).unwrap();
+    let mut running_snap = script_task.snapshot();
+    running_snap.state = "running";
+    running_snap.stdin_open = true;
+    // Codemode tasks never show stdin state even when running.
+    let script_line = status_line(
+        &script_task,
+        &running_snap,
+        &script_reader,
+        false,
+        None,
+        None,
+    );
+    assert!(!script_line.contains("stdin:"), "{script_line}");
+    tasks.shutdown();
+
+    let fmt = |receipt: Option<PollInputReceipt>, show_stdin: bool, pty: bool, open: bool| {
+        let mut line = String::from("[running] id · 0.0s · 1 lines");
+        append_input_status(&mut line, receipt, show_stdin, pty, open);
+        line
+    };
+
+    assert_eq!(
+        fmt(None, true, false, true),
+        "[running] id · 0.0s · 1 lines · stdin: open"
+    );
+    assert_eq!(
+        fmt(None, true, false, false),
+        "[running] id · 0.0s · 1 lines · stdin: closed"
+    );
+    assert_eq!(
+        fmt(None, true, true, false),
+        "[running] id · 0.0s · 1 lines · stdin: pty"
+    );
+    assert_eq!(
+        fmt(
+            Some(PollInputReceipt {
+                input_bytes: Some(3),
+                keys_sent: 0,
+                eof_sent: false,
+                pty: false,
+            }),
+            true,
+            false,
+            true,
+        ),
+        "[running] id · 0.0s · 1 lines · wrote 3 B · stdin: open"
+    );
+    assert_eq!(
+        fmt(
+            Some(PollInputReceipt {
+                input_bytes: Some(10),
+                keys_sent: 0,
+                eof_sent: true,
+                pty: false,
+            }),
+            true,
+            false,
+            false,
+        ),
+        "[running] id · 0.0s · 1 lines · wrote 10 B, eof · stdin: closed"
+    );
+    assert_eq!(
+        fmt(
+            Some(PollInputReceipt {
+                input_bytes: None,
+                keys_sent: 0,
+                eof_sent: true,
+                pty: false,
+            }),
+            false,
+            false,
+            false,
+        ),
+        "[running] id · 0.0s · 1 lines · eof"
+    );
+    assert_eq!(
+        fmt(
+            Some(PollInputReceipt {
+                input_bytes: Some(5),
+                keys_sent: 0,
+                eof_sent: false,
+                pty: true,
+            }),
+            true,
+            true,
+            false,
+        ),
+        "[running] id · 0.0s · 1 lines · sent 5 B · stdin: pty"
+    );
+    assert_eq!(
+        fmt(
+            Some(PollInputReceipt {
+                input_bytes: None,
+                keys_sent: 1,
+                eof_sent: false,
+                pty: true,
+            }),
+            true,
+            true,
+            false,
+        ),
+        "[running] id · 0.0s · 1 lines · sent 1 key · stdin: pty"
+    );
+    assert_eq!(
+        fmt(
+            Some(PollInputReceipt {
+                input_bytes: Some(10),
+                keys_sent: 2,
+                eof_sent: false,
+                pty: true,
+            }),
+            true,
+            true,
+            false,
+        ),
+        "[running] id · 0.0s · 1 lines · sent 10 B + 2 keys · stdin: pty"
+    );
+}
+
+#[test]
+fn pty_warning_distinguishes_writes_unseen_retries_and_snapshot_reads() {
+    use crate::render::exec::reader_pty_warning;
+    use crate::service::core::PollInputReceipt;
+    use crate::tasks::input::PtyInputRisk;
+
+    let canonical = Some((PtyInputRisk::Canonical, 1));
+    let mut state = crate::tasks::state::ReadState::default();
+    let write = Some(PollInputReceipt {
+        input_bytes: Some(1),
+        pty: true,
+        ..Default::default()
+    });
+    assert_eq!(reader_pty_warning(canonical, &state, write), (None, None));
+    state.pending_pty_risk = canonical;
+    let full = Some(PtyInputRisk::Canonical.full_message());
+    assert_eq!(reader_pty_warning(None, &state, write), (full, canonical));
+    assert_eq!(reader_pty_warning(None, &state, None), (full, canonical));
+
+    state.seen_pty_risk = canonical;
+    let newer = Some((PtyInputRisk::Canonical, 2));
+    assert_eq!(reader_pty_warning(newer, &state, None), (full, newer));
+}
+
+#[tokio::test]
+async fn staged_read_drop_rolls_back_seen_pty_risk() {
+    use crate::service::StagedRead;
+    use crate::tasks::input::PtyInputRisk;
+
+    let tasks = Tasks::new(tasks::Limits::OFF).unwrap();
+    let launch = Arc::new(LaunchContext::new(std::env::temp_dir(), Vec::new()));
+    let session = Session::new("pty-rb".into(), "pty-rb".into(), launch);
+    let (task, _, _) = tasks.test_auto_encoding_task(&session, b"ok\n");
+    let entry = session.entry(&task);
+    let reader = entry.reader(Some("rb01")).unwrap();
+    {
+        let mut guard = reader.read_gate().lock_owned().await;
+        guard.pending_pty_risk = Some((PtyInputRisk::Canonical, 1));
+        let mut staged = StagedRead::new(guard);
+        assert_eq!(staged.state.seen_pty_risk, None);
+        staged.state.seen_pty_risk = staged.state.pending_pty_risk.take();
+    }
+    let state = reader.read_gate().lock_owned().await;
+    assert_eq!(state.seen_pty_risk, None);
+    assert_eq!(state.pending_pty_risk, Some((PtyInputRisk::Canonical, 1)));
+    drop(state);
     tasks.shutdown();
 }

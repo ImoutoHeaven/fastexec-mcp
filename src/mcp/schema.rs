@@ -91,8 +91,8 @@ pub(crate) fn exec_description_for(
         );
         replace_exact(
             &mut description,
-            " PTY tasks read their terminal: start takes no input, and polls type with input and keys. Canonical PTY input warns that long lines can be discarded across polls; use a pipe or file for long text.",
-            "",
+            " PTY tasks read their terminal: start takes no input, and polls type with input and keys. Canonical PTY input warns that long lines can be discarded across polls; use a pipe or file for long text. Running status lines show `stdin: open|closed|pty` and poll write counts; repeated PTY warnings shorten after the first notice.",
+            " Running status lines show `stdin: open|closed` and poll write counts.",
         );
         replace_exact(
             &mut description,

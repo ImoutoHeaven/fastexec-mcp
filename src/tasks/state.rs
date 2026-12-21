@@ -1,5 +1,6 @@
 //! Task runtime state, terminal snapshots, transcript spool, and attachment leases.
 
+use super::input::{PtyInputRisk, copy_pty_warning};
 pub(super) use super::quota::lock;
 use super::quota::{LogEvictor, LogQuota};
 use super::script::ScriptControl;
@@ -14,7 +15,7 @@ use encoding_rs::Encoding;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
@@ -87,6 +88,10 @@ pub struct ReadState {
     pub shown: (u64, u64),
     /// Sticky encoding latched by automatic detection for this reader.
     pub detected_encoding: Option<&'static Encoding>,
+    /// Last PTY input risk (and epoch) shown in full to this reader.
+    pub seen_pty_risk: Option<(PtyInputRisk, u64)>,
+    /// The writer's risk survives cancellation until a direct read commits or a new write supersedes it.
+    pub pending_pty_risk: Option<(PtyInputRisk, u64)>,
 }
 
 pub(super) struct WriterDone(Mutex<bool>, Condvar);
@@ -308,6 +313,8 @@ pub struct Task {
     pub(super) input: Mutex<Option<mpsc::Sender<Input>>>,
     pub(super) writer_done: Arc<WriterDone>,
     pub(super) input_warning: Mutex<Option<String>>,
+    pub(super) pty_input_risk: Mutex<Option<(PtyInputRisk, u64)>>,
+    pub(super) risk_epoch: AtomicU64,
     pub(super) input_error: Mutex<Option<String>>,
     pub(super) queued: AtomicUsize,
     /// One poll's `input`, `keys`, and `eof` go out as one sequence: this gate holds the next
@@ -466,10 +473,12 @@ pub struct Snapshot {
     pub dropped: u64,
     pub evicted: bool,
     pub output_open: bool,
+    pub stdin_open: bool,
     pub expired: bool,
     pub log_error: Option<String>,
     pub capture_error: Option<String>,
     pub input_warning: Option<String>,
+    pub pty_input_risk: Option<(PtyInputRisk, u64)>,
     pub input_error: Option<String>,
     /// Processes the root left running when it exited.
     pub leftovers: Vec<Member>,
@@ -631,6 +640,8 @@ impl Spool {
         }
     }
 }
+
+type InputDone = oneshot::Receiver<Result<(), String>>;
 
 impl Task {
     /// Counts `bytes` written to a task's transcript file; returns `false` without refunding when
@@ -854,26 +865,55 @@ impl Task {
         Ok(())
     }
 
+    pub fn pty_input_risk(&self) -> Option<(PtyInputRisk, u64)> {
+        *lock(&self.pty_input_risk)
+    }
+
+    fn apply_snapshot_io(
+        &self,
+        snapshot: &mut Snapshot,
+        reserve: &mut impl FnMut(usize) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let stdin_open = !self.pty && lock(&self.input).is_some();
+        let pty_input_risk = self.pty_input_risk();
+        let (lines, dropped, evicted, closed, log_error, capture_error) = {
+            let out = lock(&self.out);
+            let log_error = copy_snapshot_text(&out.log_error, reserve)?;
+            let capture_error = copy_snapshot_text(&out.capture_error, reserve)?;
+            (
+                out.lines,
+                out.dropped,
+                out.evicted,
+                out.closed,
+                log_error,
+                capture_error,
+            )
+        };
+        let input_warning = match copy_pty_warning(pty_input_risk, reserve)? {
+            Some(warning) => Some(warning),
+            None => copy_snapshot_text(&lock(&self.input_warning), reserve)?,
+        };
+        let input_error = copy_snapshot_text(&lock(&self.input_error), reserve)?;
+        snapshot.output_open &= !closed;
+        snapshot.lines = lines;
+        snapshot.dropped = dropped;
+        snapshot.evicted = evicted;
+        snapshot.stdin_open = stdin_open;
+        snapshot.pty_input_risk = pty_input_risk;
+        snapshot.log_error = log_error;
+        snapshot.capture_error = capture_error;
+        snapshot.input_warning = input_warning;
+        snapshot.input_error = input_error;
+        Ok(())
+    }
+
     /// Refreshes only the output fields that can change while a window is read.
     pub fn refresh_snapshot_output(
         &self,
         snapshot: &mut Snapshot,
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
     ) -> Result<(), String> {
-        let out = lock(&self.out);
-        let log_error = copy_snapshot_text(&out.log_error, reserve)?;
-        let capture_error = copy_snapshot_text(&out.capture_error, reserve)?;
-        let input_warning = copy_snapshot_text(&lock(&self.input_warning), reserve)?;
-        let input_error = copy_snapshot_text(&lock(&self.input_error), reserve)?;
-        snapshot.output_open &= !out.closed;
-        snapshot.lines = out.lines;
-        snapshot.dropped = out.dropped;
-        snapshot.evicted = out.evicted;
-        snapshot.log_error = log_error;
-        snapshot.capture_error = capture_error;
-        snapshot.input_warning = input_warning;
-        snapshot.input_error = input_error;
-        Ok(())
+        self.apply_snapshot_io(snapshot, reserve)
     }
 
     /// Whether the task has any condition that `task_warnings` reports, without cloning
@@ -892,6 +932,7 @@ impl Task {
         out_warn
             || (!tree_done && lock(&self.kill_error).is_some())
             || lock(&self.input_warning).is_some()
+            || self.pty_input_risk().is_some()
             || lock(&self.input_error).is_some()
     }
 
@@ -943,9 +984,11 @@ impl Task {
             dropped: 0,
             evicted: false,
             output_open: false,
+            stdin_open: false,
             log_error: None,
             capture_error: None,
             input_warning: None,
+            pty_input_risk: None,
             input_error: None,
             leftovers: Vec::new(),
         }
@@ -966,8 +1009,7 @@ impl Task {
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
     ) -> Result<Snapshot, String> {
         let held_past_exit = end.as_ref().is_some_and(|end| end.kept);
-        let out = lock(&self.out);
-        Ok(Snapshot {
+        let mut snapshot = Snapshot {
             state: match &end {
                 None => "running",
                 Some(end) if end.killed => "killed",
@@ -978,28 +1020,31 @@ impl Task {
             elapsed: end
                 .as_ref()
                 .map_or_else(|| self.started.elapsed(), |end| end.elapsed),
-            lines: out.lines,
-            dropped: out.dropped,
-            evicted: out.evicted,
-            output_open: end.as_ref().is_some_and(|end| end.output_open) && !out.closed,
+            lines: 0,
+            dropped: 0,
+            evicted: false,
+            output_open: end.as_ref().is_some_and(|end| end.output_open),
+            stdin_open: false,
             expired: end.as_ref().is_some_and(|end| end.expired),
-            log_error: copy_snapshot_text(&out.log_error, reserve)?,
-            capture_error: copy_snapshot_text(&out.capture_error, reserve)?,
-            input_warning: copy_snapshot_text(&lock(&self.input_warning), reserve)?,
-            input_error: copy_snapshot_text(&lock(&self.input_error), reserve)?,
-            // A kill can record an error after the ender confirms completion. Only an
-            // unconfirmed tree can still need a retry.
-            kill_error: if tree_done {
-                None
-            } else {
-                copy_snapshot_text(&lock(&self.kill_error), reserve)?
-            },
+            log_error: None,
+            capture_error: None,
+            input_warning: None,
+            pty_input_risk: None,
+            input_error: None,
+            kill_error: None,
             leftovers: end.map(|end| end.leftovers).unwrap_or_default(),
             kept: held_past_exit && !tree_done,
             tree_ended: held_past_exit && tree_done,
             held: Vec::new(),
             held_known: !held_past_exit || tree_done,
-        })
+        };
+        self.apply_snapshot_io(&mut snapshot, reserve)?;
+        snapshot.kill_error = if tree_done {
+            None
+        } else {
+            copy_snapshot_text(&lock(&self.kill_error), reserve)?
+        };
+        Ok(snapshot)
     }
 
     /// Reserves room in the input queue for `size` bytes.
@@ -1114,8 +1159,8 @@ impl Task {
         // screenGone, wakes now rather than at its deadline. A failure wakes it for the state it
         // has to report.
         self.activity.send_replace(());
+        self.risk_epoch.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = control.resize(cols, rows) {
-            // The program's terminal kept the size it had, so the task still reports that one.
             // The program's terminal kept the size it had, and a reflow cannot be reversed, so
             // the emulator's size and the program's disagree from here on. Screen and keys say
             // so; raw output capture continues, as it does after an internal emulator failure.
@@ -1237,16 +1282,16 @@ impl Task {
         })
     }
 
-    /// Queues one write and confirms its result; a timeout never claims delivery or safe retry.
+    /// Queues one write and confirms its result; returns `true` iff `eof` closed an open pipe.
     pub async fn send(
         &self,
         input: Option<&[u8]>,
         eof: bool,
         cancel: &CancellationToken,
         input_owner: crate::lease::Owner,
-    ) -> Result<(), TaskError> {
-        let Some(done) = self.queue_input(input, eof, input_owner)? else {
-            return Ok(());
+    ) -> Result<bool, TaskError> {
+        let Some((done, eof_sent)) = self.queue_input(input, eof, input_owner)? else {
+            return Ok(false);
         };
         let uncertain = tokio::select! {
             biased;
@@ -1257,7 +1302,7 @@ impl Task {
                 if let Err(error) = &result {
                     *lock(&self.input_error) = Some(error.clone());
                 }
-                return result.map_err(TaskError::Io);
+                return result.map(|()| eof_sent).map_err(TaskError::Io);
             },
             _ = cancel.cancelled() => "the call was cancelled",
             _ = tokio::time::sleep(INPUT_WRITE_LIMIT) => "the input writer did not finish within 5 s",
@@ -1274,7 +1319,7 @@ impl Task {
         input: Option<&[u8]>,
         eof: bool,
         input_owner: crate::lease::Owner,
-    ) -> Result<Option<oneshot::Receiver<Result<(), String>>>, TaskError> {
+    ) -> Result<Option<(InputDone, bool)>, TaskError> {
         // A pipe write, including an explicit empty string, requires writable stdin.
         let data = input.filter(|bytes| !self.pty || !bytes.is_empty());
         if eof && self.pty {
@@ -1284,28 +1329,14 @@ impl Task {
             return Ok(None);
         }
         let bytes = data.unwrap_or_default();
-        if self.pty && !bytes.is_empty() {
-            let mode = lock(&self.pty_control)
+        // Sample before enqueueing so the child cannot consume the write and toggle `stty` first.
+        let canonical = if self.pty && !bytes.is_empty() {
+            lock(&self.pty_control)
                 .as_ref()
-                .map(|control| control.canonical_input());
-            let warning = match mode {
-                Some(Ok(Some(false))) => None,
-                Some(Ok(Some(true))) => Some(
-                    "Canonical PTY input may silently discard long lines (Linux: over 4095 bytes), even across multiple polls. A terminal write does not confirm delivery to the program. Use pipe stdin or a file for long text.".to_owned()
-                ),
-                #[cfg(windows)]
-                _ => Some(
-                    "The Windows PTY input mode could not be verified. MSYS console readers may discard a leading input byte after a resize, even for short keys; terminal input can also transform or discard long lines across polls. A terminal write does not confirm delivery to the program. Use pipe stdin or a file when exact text delivery is required.".to_owned()
-                ),
-                #[cfg(not(windows))]
-                _ => Some(
-                    "The PTY input mode could not be verified; terminal input may be transformed or discarded, including long lines split across polls. A terminal write does not confirm delivery to the program. Use pipe stdin or a file for long text.".to_owned()
-                ),
-            };
-            if let Some(warning) = warning {
-                *lock(&self.input_warning) = Some(warning);
-            }
-        }
+                .and_then(|control| control.canonical_input().ok().flatten())
+        } else {
+            None
+        };
         let mut sender = lock(&self.input);
         let Some(tx) = sender.as_ref() else {
             return match data {
@@ -1342,7 +1373,17 @@ impl Task {
         if eof {
             *sender = None;
         }
-        Ok(Some(result))
+        drop(sender);
+        if self.pty && !bytes.is_empty() {
+            let mut slot = lock(&self.pty_input_risk);
+            *slot = PtyInputRisk::from_canonical(canonical).map(|risk| {
+                if slot.is_none() {
+                    self.risk_epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                (risk, self.risk_epoch.load(Ordering::SeqCst))
+            });
+        }
+        Ok(Some((result, eof)))
     }
 
     /// Terminates the task's tree. A running task is marked killed, and the waiter thread records

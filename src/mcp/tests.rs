@@ -383,6 +383,8 @@ mod portable_schema_tests {
             "screenContains",
             "tmux send-keys",
             "PTY size",
+            "|pty",
+            "PTY warnings",
             "omittedRows",
         ] {
             assert!(
@@ -394,7 +396,14 @@ mod portable_schema_tests {
                 "codemode description still contains {forbidden:?}"
             );
         }
-        for retained in ["eof: false", "outputContains", "outputMatches", "quietMs"] {
+        for retained in [
+            "eof: false",
+            "stdin: open|closed",
+            "poll write counts",
+            "outputContains",
+            "outputMatches",
+            "quietMs",
+        ] {
             assert!(
                 exec_desc.contains(retained),
                 "exec description lost pipe guidance {retained:?}"
