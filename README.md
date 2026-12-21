@@ -9,7 +9,7 @@
 
 ## Quick start
 
-Install GNU bash on Linux, macOS, or FreeBSD, or [Git for Windows](https://git-scm.com/downloads) on Windows. The default Linux build requires kernel `5.3` or newer, readable `/proc`, and pidfd syscalls. Set `FASTEXEC_BASH` to an absolute path if bash is not on `PATH`.
+Install GNU bash on Linux, macOS, or FreeBSD, or [Git for Windows](https://git-scm.com/downloads) on Windows. The default Linux build requires kernel `5.3` or newer, readable `/proc`, and pidfd syscalls. To select a specific GNU bash installation, set `FASTEXEC_BASH` to its absolute path.
 
 Download an archive from [Releases](https://github.com/ImoutoHeaven/fastexec-mcp/releases), verify it against `SHA256SUMS`, and extract `fastexec` (`fastexec.exe` on Windows). See [platform prerequisites](docs/fastexec-deployment.md#platform-prerequisites) for Alpine, Android, FreeBSD, and macOS quarantine notes, or [Tier 3 legacy platforms](docs/fastexec-deployment.md#tier-3-legacy-platforms) for `legacy-linux` and `legacy-windows` source builds.
 
@@ -54,7 +54,7 @@ Set environment variables on the client server entry for stdio, or in the daemon
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `FASTEXEC_BASH` | `PATH` | Absolute path to GNU bash when it is not on `PATH`. |
+| `FASTEXEC_BASH` | auto-detect | Set an absolute path to override the search for GNU bash in platform-specific locations and on `PATH`. |
 | `FASTEXEC_DAEMON` | `off` | Set `on` to share tasks across stdio sessions in one namespace and keep them running after disconnect. |
 | `FASTEXEC_NAMESPACE` | binary path | Namespace name used to group clients onto one daemon. |
 | `FASTEXEC_CODEMODE` | `false` | Set `true` to expose `codemode` for JavaScript workflows and stateful Python turns. |
