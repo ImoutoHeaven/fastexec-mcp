@@ -2993,7 +2993,6 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
-                pty_risk: None,
                 input_bytes: Some(3),
                 keys_sent: 0,
                 eof_sent: false,
@@ -3008,7 +3007,6 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
-                pty_risk: None,
                 input_bytes: Some(10),
                 keys_sent: 0,
                 eof_sent: true,
@@ -3023,7 +3021,6 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
-                pty_risk: None,
                 input_bytes: None,
                 keys_sent: 0,
                 eof_sent: true,
@@ -3038,7 +3035,6 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
-                pty_risk: None,
                 input_bytes: Some(5),
                 keys_sent: 0,
                 eof_sent: false,
@@ -3053,7 +3049,6 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
-                pty_risk: None,
                 input_bytes: None,
                 keys_sent: 1,
                 eof_sent: false,
@@ -3068,7 +3063,6 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
-                pty_risk: None,
                 input_bytes: Some(10),
                 keys_sent: 2,
                 eof_sent: false,
@@ -3083,29 +3077,27 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
 }
 
 #[test]
-fn pty_receipt_uses_the_writers_risk_even_if_another_writer_changes_modes() {
+fn pty_warning_distinguishes_writes_unseen_retries_and_snapshot_reads() {
     use crate::render::exec::reader_pty_warning;
     use crate::service::core::PollInputReceipt;
     use crate::tasks::input::PtyInputRisk;
 
     let canonical = Some((PtyInputRisk::Canonical, 1));
-    let raw_write = PollInputReceipt {
+    let mut state = crate::tasks::state::ReadState::default();
+    let write = Some(PollInputReceipt {
         input_bytes: Some(1),
         pty: true,
         ..Default::default()
-    };
-    assert_eq!(
-        reader_pty_warning(canonical, None, Some(raw_write)),
-        (None, None)
-    );
-    let canonical_write = PollInputReceipt {
-        pty_risk: canonical,
-        ..raw_write
-    };
-    assert_eq!(
-        reader_pty_warning(None, None, Some(canonical_write)),
-        (Some(PtyInputRisk::Canonical.full_message()), canonical)
-    );
+    });
+    assert_eq!(reader_pty_warning(canonical, &state, write), (None, None));
+    state.pending_pty_risk = canonical;
+    let full = Some(PtyInputRisk::Canonical.full_message());
+    assert_eq!(reader_pty_warning(None, &state, write), (full, canonical));
+    assert_eq!(reader_pty_warning(None, &state, None), (full, canonical));
+
+    state.seen_pty_risk = canonical;
+    let newer = Some((PtyInputRisk::Canonical, 2));
+    assert_eq!(reader_pty_warning(newer, &state, None), (full, newer));
 }
 
 #[tokio::test]
@@ -3120,14 +3112,15 @@ async fn staged_read_drop_rolls_back_seen_pty_risk() {
     let entry = session.entry(&task);
     let reader = entry.reader(Some("rb01")).unwrap();
     {
-        let guard = reader.read_gate().lock_owned().await;
+        let mut guard = reader.read_gate().lock_owned().await;
+        guard.pending_pty_risk = Some((PtyInputRisk::Canonical, 1));
         let mut staged = StagedRead::new(guard);
         assert_eq!(staged.state.seen_pty_risk, None);
-        staged.state.seen_pty_risk = Some((PtyInputRisk::Canonical, 1));
-        // Drop without commit() must roll back seen_pty_risk.
+        staged.state.seen_pty_risk = staged.state.pending_pty_risk.take();
     }
     let state = reader.read_gate().lock_owned().await;
     assert_eq!(state.seen_pty_risk, None);
+    assert_eq!(state.pending_pty_risk, Some((PtyInputRisk::Canonical, 1)));
     drop(state);
     tasks.shutdown();
 }

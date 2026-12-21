@@ -1165,3 +1165,46 @@ fn pty_status_shows_stdin_pty_and_sent_receipts() {
     );
     server.ok(json!({"action": "kill", "taskId": id}));
 }
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "android")))]
+#[test]
+fn rejected_mixed_mode_poll_preserves_the_warning_for_its_reader_once() {
+    let mut server = Server::start_with(|cmd| {
+        cmd.env("FASTEXEC_TEST_OUTBOUND_LIMIT", "4096");
+    });
+    server.ok(json!({
+        "action": "start", "pty": true,
+        "command": concat!(
+            "stty -echo icanon; echo READY; read -r _; ",
+            "stty -icanon min 1 time 0; dd bs=1 count=1 status=none; ",
+            "printf '%06000d\\n' 0; echo DONE; sleep 30"
+        ),
+        "returnWhen": {"outputContains": ["READY"]}, "waitMs": 10_000
+    }));
+    let handle = server.id(1);
+    let (refused, error) = server.call(json!({
+        "action": "poll", "taskId": handle, "input": "first\n", "keys": ["Enter"],
+        "keyDelayMs": 1000, "returnWhen": {"outputContains": ["DONE"]},
+        "waitMs": 10_000, "maxBytes": 8192
+    }));
+    assert!(error && refused.contains("frame limit"), "{refused}");
+
+    let other = server.ok(json!({
+        "action": "poll", "taskId": server.bare_id(1), "waitMs": 0, "maxBytes": 1000
+    }));
+    assert!(!other.contains("Canonical PTY"), "{other}");
+
+    let retry = json!({
+        "action": "poll", "taskId": handle, "maxBytes": 1000, "truncate": "tail", "waitMs": 0
+    });
+    let recovered = server.ok(retry.clone());
+    assert!(recovered.contains("DONE"), "{recovered}");
+    assert!(
+        recovered.contains("Use pipe stdin or a file"),
+        "{recovered}"
+    );
+    assert!(!status_line(&recovered).contains(" · sent "), "{recovered}");
+    let next = server.ok(retry);
+    assert!(!next.contains("Canonical PTY"), "{next}");
+    server.ok(json!({"action": "kill", "taskId": handle}));
+}

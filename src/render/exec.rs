@@ -24,7 +24,7 @@ use crate::service::{
 use crate::tasks;
 use crate::tasks::input::{PtyInputRisk, resolve_pty_warning};
 use crate::tasks::session::{OutsideClaim, Reader, Session, TaskEntry};
-use crate::tasks::state::{Snapshot, Task};
+use crate::tasks::state::{ReadState, Snapshot, Task};
 use crate::term::output::{self, Window, WindowSpec};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
@@ -234,12 +234,17 @@ pub(super) fn background<'a>(
 
 pub(super) fn reader_pty_warning(
     snapshot_risk: Option<(PtyInputRisk, u64)>,
-    seen: Option<(PtyInputRisk, u64)>,
+    state: &ReadState,
     receipt: Option<PollInputReceipt>,
 ) -> (Option<&'static str>, Option<(PtyInputRisk, u64)>) {
-    let sent = receipt.filter(|r| r.pty);
-    let risk = sent.map_or(snapshot_risk, |r| r.pty_risk);
-    resolve_pty_warning(risk, seen, sent.is_some())
+    let sent = receipt.is_some_and(|r| r.pty);
+    let pending = state.pending_pty_risk;
+    let risk = if sent || (pending.is_some() && pending != state.seen_pty_risk) {
+        pending
+    } else {
+        snapshot_risk
+    };
+    resolve_pty_warning(risk, state.seen_pty_risk, sent)
 }
 
 async fn render_window_agent(
@@ -291,11 +296,8 @@ async fn render_window_agent(
     let outbound_limit = launch.outbound_limit();
     let snapshot = &metadata.value;
     let delivered_warning = startup_warning.as_mut().and_then(ProbeWarning::message);
-    let (pty_warning, next_seen_pty_risk) = reader_pty_warning(
-        snapshot.pty_input_risk,
-        read.state.seen_pty_risk,
-        input_receipt,
-    );
+    let (pty_warning, next_seen_pty_risk) =
+        reader_pty_warning(snapshot.pty_input_risk, &read.state, input_receipt);
     let mut extra_kill_warnings: Vec<String> = Vec::new();
     if view.max_bytes < requested_max_bytes {
         extra_kill_warnings.push(
@@ -778,6 +780,7 @@ async fn render_window_agent(
     }
     let _permit = permit;
     read.state.attachments_seen = bundle.steps.last().map_or(initial_seen, PackStep::index);
+    read.state.pending_pty_risk = None;
     read.state.seen_pty_risk = next_seen_pty_risk;
     let state = read.commit();
     task_reader.mark_delivered();
@@ -840,7 +843,7 @@ async fn render_transcript_agent(
     let mut status_no_log = status_line(&task, snapshot, &task_reader, false, None, None);
     status_no_log.push_str(&transcript_note);
     let (pty_warning, next_seen_pty_risk) =
-        reader_pty_warning(snapshot.pty_input_risk, read.state.seen_pty_risk, None);
+        reader_pty_warning(snapshot.pty_input_risk, &read.state, None);
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {
         warnings_list.push(warning.to_owned());
@@ -880,6 +883,7 @@ async fn render_transcript_agent(
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, Action::Transcript)?;
     let (candidate, payload_owner) = result;
+    read.state.pending_pty_risk = None;
     read.state.seen_pty_risk = next_seen_pty_risk;
     let state = read.commit();
     task_reader.mark_delivered();
@@ -935,11 +939,8 @@ async fn render_screen_agent(
 
     let launch = ctx.launch();
     let snapshot = &metadata.value;
-    let (pty_warning, next_seen_pty_risk) = reader_pty_warning(
-        snapshot.pty_input_risk,
-        read.state.seen_pty_risk,
-        input_receipt,
-    );
+    let (pty_warning, next_seen_pty_risk) =
+        reader_pty_warning(snapshot.pty_input_risk, &read.state, input_receipt);
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {
         warnings_list.push(warning.to_owned());
@@ -988,6 +989,7 @@ async fn render_screen_agent(
     if let Some(warning) = startup_warning {
         warning.commit();
     }
+    read.state.pending_pty_risk = None;
     read.state.seen_pty_risk = next_seen_pty_risk;
     let state = read.commit();
     task_reader.mark_delivered();

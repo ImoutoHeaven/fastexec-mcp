@@ -7,7 +7,6 @@ use crate::id::parse_handle;
 use crate::lease::Lease;
 use crate::platform::members::{Member, MemberBudget};
 use crate::platform::process::Tree;
-use crate::tasks::input::PtyInputRisk;
 use crate::tasks::script::{CallInfo, ReplSessionReport, ReportSnapshot};
 use crate::tasks::state::{Snapshot, Task};
 use crate::tasks::{self, Tasks};
@@ -21,7 +20,6 @@ pub(crate) struct PollInputReceipt {
     pub keys_sent: usize,
     pub eof_sent: bool,
     pub pty: bool,
-    pub pty_risk: Option<(PtyInputRisk, u64)>,
 }
 
 #[derive(Debug)]

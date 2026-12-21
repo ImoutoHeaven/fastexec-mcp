@@ -90,6 +90,8 @@ pub struct ReadState {
     pub detected_encoding: Option<&'static Encoding>,
     /// Last PTY input risk (and epoch) shown in full to this reader.
     pub seen_pty_risk: Option<(PtyInputRisk, u64)>,
+    /// The writer's risk survives cancellation until a direct read commits or a new write supersedes it.
+    pub pending_pty_risk: Option<(PtyInputRisk, u64)>,
 }
 
 pub(super) struct WriterDone(Mutex<bool>, Condvar);

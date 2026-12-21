@@ -21,7 +21,6 @@ use crate::files;
 use crate::id;
 use crate::lease::{BytePool, Lease, Owned, Owner};
 use crate::platform::{conpty, process};
-use crate::tasks::input::PtyInputRisk;
 use crate::tasks::script::{QueuedStartGuard, ScriptControl};
 use crate::tasks::session::{Reader, Session, TaskEntry};
 use crate::tasks::state::{AttachmentLease, ReadState, Task};
@@ -500,7 +499,7 @@ impl Service {
                 let task_reader = entry
                     .reader(key)
                     .map_err(|error| task_error(error, &task))?;
-                let state = read_gate(&task_reader, &ctx.cancel).await?;
+                let mut state = read_gate(&task_reader, &ctx.cancel).await?;
                 let sends = request.input.is_some()
                     || request.keys.is_some()
                     || flag(request.eof)
@@ -562,12 +561,13 @@ impl Service {
                     .send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
                     .await
                     .map_err(|error| task_error(error, &task))?;
-                // Capture this poll's risk while the input gate still excludes other writers.
-                let mut pty_risk = if task.pty && bytes.is_some_and(|b| !b.is_empty()) {
-                    task.pty_input_risk()
-                } else {
-                    None
-                };
+                // Record each accepted write before another await can cancel this poll.
+                let mut writer = (task.pty && consumer == Consumer::Agent).then_some(&mut *state);
+                if bytes.is_some_and(|b| !b.is_empty())
+                    && let Some(reader) = writer.as_deref_mut()
+                {
+                    reader.pending_pty_risk = task.pty_input_risk();
+                }
                 if !delay.is_zero() && !names.is_empty() {
                     press(
                         &task,
@@ -576,7 +576,7 @@ impl Service {
                         delay,
                         &ctx.cancel,
                         &burst.owner,
-                        &mut pty_risk,
+                        writer,
                     )
                     .await?;
                 }
@@ -596,7 +596,6 @@ impl Service {
                         keys_sent,
                         eof_sent,
                         pty: task.pty,
-                        pty_risk,
                     },
                 );
                 drop(burst);
@@ -1368,7 +1367,7 @@ async fn press(
     delay: Duration,
     cancel: &CancellationToken,
     input_owner: &Owner,
-    pty_risk: &mut Option<(PtyInputRisk, u64)>,
+    mut writer: Option<&mut ReadState>,
 ) -> Result<(), ServiceError> {
     let mut size = input.len();
     for (index, name) in names.iter().enumerate() {
@@ -1412,8 +1411,13 @@ async fn press(
                 };
                 task_error(error, task)
             })?;
-        // A later raw key cannot undo the risk of an earlier canonical write.
-        *pty_risk = task.pty_input_risk().or(*pty_risk);
+        if let Some(reader) = writer.as_deref_mut() {
+            // The first write replaces any prior poll's risk. Later raw keys preserve it.
+            let risk = task.pty_input_risk();
+            if risk.is_some() || (index == 0 && input.is_empty()) {
+                reader.pending_pty_risk = risk;
+            }
+        }
     }
     Ok(())
 }
