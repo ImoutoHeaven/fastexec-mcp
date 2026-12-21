@@ -5893,6 +5893,10 @@ mod script_tests {
             (Some(PtyInputRisk::Canonical.compact_message()), active)
         );
         assert_eq!(resolve_pty_warning(active, active, false), (None, active));
+        assert_eq!(
+            PtyInputRisk::Canonical.compact_message().contains("4095"),
+            cfg!(any(target_os = "linux", target_os = "android"))
+        );
     }
 
     #[test]
@@ -5970,10 +5974,11 @@ mod script_tests {
     #[test]
     fn has_warnings_unlocked_detects_pty_input_risk() {
         use super::input::PtyInputRisk;
-        let (_runtime, tasks, session) = fixture(Limits::OFF);
-        let (task, _entry) =
-            make_synthetic_process_task(&tasks, &session, "sleep 1", None, None, true);
+        use crate::service::core::task_warnings;
+        let (_runtime, tasks, _session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
         assert!(!task.has_warnings_unlocked());
+        assert!(task_warnings(&task.snapshot()).is_empty());
         *lock(&task.pty_input_risk) = Some((PtyInputRisk::Canonical, 1));
         assert!(task.has_warnings_unlocked());
         let snap = task.snapshot();
@@ -5982,8 +5987,13 @@ mod script_tests {
             snap.input_warning.as_deref(),
             Some(PtyInputRisk::Canonical.full_message())
         );
+        assert_eq!(
+            task_warnings(&snap),
+            [PtyInputRisk::Canonical.full_message()]
+        );
         *lock(&task.pty_input_risk) = None;
         assert!(!task.has_warnings_unlocked());
+        assert!(task_warnings(&task.snapshot()).is_empty());
         tasks.shutdown();
     }
 
@@ -5992,7 +6002,6 @@ mod script_tests {
         let (runtime, tasks, _session) = fixture(Limits::OFF);
         let cancel = CancellationToken::new();
 
-        // Closed PTY input slot: write is rejected before probing/updating risk.
         let closed_pty = simulated_pty_task(&tasks, 80, 24, false);
         assert!(
             runtime
@@ -6002,7 +6011,6 @@ mod script_tests {
         assert_eq!(*lock(&closed_pty.pty_input_risk), None);
         assert_eq!(closed_pty.risk_epoch.load(Ordering::SeqCst), 0);
 
-        // Backpressured PTY: admit() fails before probing/updating risk.
         let full_pty = simulated_pty_task(&tasks, 80, 24, false);
         let (tx, _rx) = mpsc::channel();
         *lock(&full_pty.input) = Some(tx);

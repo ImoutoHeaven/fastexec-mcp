@@ -2993,6 +2993,7 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
+                pty_risk: None,
                 input_bytes: Some(3),
                 keys_sent: 0,
                 eof_sent: false,
@@ -3007,6 +3008,7 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
+                pty_risk: None,
                 input_bytes: Some(10),
                 keys_sent: 0,
                 eof_sent: true,
@@ -3021,6 +3023,7 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
+                pty_risk: None,
                 input_bytes: None,
                 keys_sent: 0,
                 eof_sent: true,
@@ -3035,6 +3038,7 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
+                pty_risk: None,
                 input_bytes: Some(5),
                 keys_sent: 0,
                 eof_sent: false,
@@ -3049,6 +3053,7 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
+                pty_risk: None,
                 input_bytes: None,
                 keys_sent: 1,
                 eof_sent: false,
@@ -3063,6 +3068,7 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
     assert_eq!(
         fmt(
             Some(PollInputReceipt {
+                pty_risk: None,
                 input_bytes: Some(10),
                 keys_sent: 2,
                 eof_sent: false,
@@ -3073,6 +3079,32 @@ fn status_line_formats_stdin_state_and_poll_receipts() {
             false,
         ),
         "[running] id · 0.0s · 1 lines · sent 10 B + 2 keys · stdin: pty"
+    );
+}
+
+#[test]
+fn pty_receipt_uses_the_writers_risk_even_if_another_writer_changes_modes() {
+    use crate::render::exec::reader_pty_warning;
+    use crate::service::core::PollInputReceipt;
+    use crate::tasks::input::PtyInputRisk;
+
+    let canonical = Some((PtyInputRisk::Canonical, 1));
+    let raw_write = PollInputReceipt {
+        input_bytes: Some(1),
+        pty: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        reader_pty_warning(canonical, None, Some(raw_write)),
+        (None, None)
+    );
+    let canonical_write = PollInputReceipt {
+        pty_risk: canonical,
+        ..raw_write
+    };
+    assert_eq!(
+        reader_pty_warning(None, None, Some(canonical_write)),
+        (Some(PtyInputRisk::Canonical.full_message()), canonical)
     );
 }
 

@@ -21,6 +21,7 @@ use crate::files;
 use crate::id;
 use crate::lease::{BytePool, Lease, Owned, Owner};
 use crate::platform::{conpty, process};
+use crate::tasks::input::PtyInputRisk;
 use crate::tasks::script::{QueuedStartGuard, ScriptControl};
 use crate::tasks::session::{Reader, Session, TaskEntry};
 use crate::tasks::state::{AttachmentLease, ReadState, Task};
@@ -543,7 +544,7 @@ impl Service {
                 }
                 let delay =
                     Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
-                let eof_sent = if delay.is_zero() {
+                let bytes = if delay.is_zero() {
                     if axes.is_some() && !names.is_empty() {
                         burst.value.truncate(input_bytes.len());
                         encode_keys(
@@ -552,20 +553,33 @@ impl Service {
                             task.modes().map_err(ServiceError::Io)?,
                         )?;
                     }
-                    let bytes = (input.is_some() || !burst.value.is_empty())
-                        .then_some(burst.value.as_slice());
-                    task.send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
-                        .await
-                        .map_err(|error| task_error(error, &task))?
+                    (input.is_some() || !burst.value.is_empty()).then_some(burst.value.as_slice())
                 } else {
                     drop(std::mem::take(&mut burst.value));
-                    let eof_sent = task
-                        .send(input, flag(request.eof), &ctx.cancel, burst.owner.clone())
-                        .await
-                        .map_err(|error| task_error(error, &task))?;
-                    press(&task, input_bytes, names, delay, &ctx.cancel, &burst.owner).await?;
-                    eof_sent
+                    input
                 };
+                let eof_sent = task
+                    .send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
+                    .await
+                    .map_err(|error| task_error(error, &task))?;
+                // Capture this poll's risk while the input gate still excludes other writers.
+                let mut pty_risk = if task.pty && bytes.is_some_and(|b| !b.is_empty()) {
+                    task.pty_input_risk()
+                } else {
+                    None
+                };
+                if !delay.is_zero() && !names.is_empty() {
+                    press(
+                        &task,
+                        input_bytes,
+                        names,
+                        delay,
+                        &ctx.cancel,
+                        &burst.owner,
+                        &mut pty_risk,
+                    )
+                    .await?;
+                }
                 let sent_bytes = if task.pty {
                     request
                         .input
@@ -582,6 +596,7 @@ impl Service {
                         keys_sent,
                         eof_sent,
                         pty: task.pty,
+                        pty_risk,
                     },
                 );
                 drop(burst);
@@ -1353,6 +1368,7 @@ async fn press(
     delay: Duration,
     cancel: &CancellationToken,
     input_owner: &Owner,
+    pty_risk: &mut Option<(PtyInputRisk, u64)>,
 ) -> Result<(), ServiceError> {
     let mut size = input.len();
     for (index, name) in names.iter().enumerate() {
@@ -1396,6 +1412,8 @@ async fn press(
                 };
                 task_error(error, task)
             })?;
+        // A later raw key cannot undo the risk of an earlier canonical write.
+        *pty_risk = task.pty_input_risk().or(*pty_risk);
     }
     Ok(())
 }

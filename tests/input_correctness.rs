@@ -401,13 +401,23 @@ fn canonical_read_only_poll_omits_warning_and_new_reader_sees_full_once() {
     let first_body = text(&first);
     assert!(first_body.contains("Use pipe stdin or a file"), "{first}");
 
-    // Read-only poll omits the repeated warning.
-    let readonly = server.exec(json!({
-        "action": "poll", "taskId": handle, "waitMs": 0
-    }));
-    assert_ne!(readonly["isError"], true, "{readonly}");
-    let readonly_body = text(&readonly);
-    assert!(!readonly_body.contains("Canonical PTY"), "{readonly}");
+    for request in [
+        json!({"action": "poll", "taskId": handle, "waitMs": 0}),
+        json!({"action": "poll", "taskId": handle, "screen": true, "waitMs": 0}),
+        json!({"action": "transcript", "taskId": handle}),
+    ] {
+        let result = server.exec(request);
+        assert_ne!(result["isError"], true, "{result}");
+        let body = text(&result);
+        assert!(status_line(&body).contains("stdin: pty"), "{result}");
+        assert!(!body.contains("Canonical PTY"), "{result}");
+    }
+    let listed = server.exec(json!({"action": "list"}));
+    assert_ne!(listed["isError"], true, "{listed}");
+    assert!(
+        text(&listed).contains("Use pipe stdin or a file"),
+        "{listed}"
+    );
 
     // Newly attached bare-ID reader sees the full warning once.
     let fresh = server.exec(json!({
@@ -493,4 +503,31 @@ fn canonical_raw_canonical_toggle_clears_and_reexpands_for_all_readers() {
     );
 
     let _ = server.exec(json!({"action": "kill", "taskId": handle, "waitMs": 10_000}));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn delayed_raw_key_preserves_the_same_polls_canonical_warning() {
+    let mut server = Server::start();
+    let task = server.task(json!({
+        "action": "start", "pty": true,
+        "command": concat!(
+            "stty -echo icanon; echo READY; read -r _; ",
+            "stty -icanon min 1 time 0; dd bs=1 count=1 status=none; echo DONE; sleep 30"
+        ),
+        "returnWhen": {"outputContains": ["READY"]}, "waitMs": 10_000
+    }));
+    let result = server.exec(json!({
+        "action": "poll", "taskId": task, "input": "first\n", "keys": ["Enter"],
+        "keyDelayMs": 1000, "returnWhen": {"outputContains": ["DONE"]}, "waitMs": 10_000
+    }));
+    assert_ne!(result["isError"], true, "{result}");
+    let body = text(&result);
+    assert!(body.contains("DONE"), "{result}");
+    assert!(status_line(&body).contains("sent 6 B + 1 key"), "{result}");
+    assert!(body.contains("Use pipe stdin or a file"), "{result}");
+    let listed = server.exec(json!({"action": "list"}));
+    assert_ne!(listed["isError"], true, "{listed}");
+    assert!(!text(&listed).contains("Canonical PTY"), "{listed}");
+    let _ = server.exec(json!({"action": "kill", "taskId": task}));
 }

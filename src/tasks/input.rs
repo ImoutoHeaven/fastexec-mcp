@@ -37,7 +37,12 @@ impl PtyInputRisk {
 
     pub fn compact_message(&self) -> &'static str {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Canonical => "Canonical PTY input (4095 B line limit; delivery unconfirmed).",
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Self::Canonical => {
+                "Canonical PTY input (long lines may be lost, delivery unconfirmed)."
+            }
             Self::WindowsUnverified => {
                 "Windows PTY input unverified (resize/line risk; delivery unconfirmed)."
             }

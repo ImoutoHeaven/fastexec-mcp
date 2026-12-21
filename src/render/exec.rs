@@ -22,7 +22,7 @@ use crate::service::{
     Service, StagedRead,
 };
 use crate::tasks;
-use crate::tasks::input::resolve_pty_warning;
+use crate::tasks::input::{PtyInputRisk, resolve_pty_warning};
 use crate::tasks::session::{OutsideClaim, Reader, Session, TaskEntry};
 use crate::tasks::state::{Snapshot, Task};
 use crate::term::output::{self, Window, WindowSpec};
@@ -232,6 +232,16 @@ pub(super) fn background<'a>(
     })
 }
 
+pub(super) fn reader_pty_warning(
+    snapshot_risk: Option<(PtyInputRisk, u64)>,
+    seen: Option<(PtyInputRisk, u64)>,
+    receipt: Option<PollInputReceipt>,
+) -> (Option<&'static str>, Option<(PtyInputRisk, u64)>) {
+    let sent = receipt.filter(|r| r.pty);
+    let risk = sent.map_or(snapshot_risk, |r| r.pty_risk);
+    resolve_pty_warning(risk, seen, sent.is_some())
+}
+
 async fn render_window_agent(
     service: &Service,
     prepared: PreparedWindow,
@@ -281,12 +291,10 @@ async fn render_window_agent(
     let outbound_limit = launch.outbound_limit();
     let snapshot = &metadata.value;
     let delivered_warning = startup_warning.as_mut().and_then(ProbeWarning::message);
-    let sent_pty_input =
-        input_receipt.is_some_and(|r| r.pty && (r.input_bytes.is_some() || r.keys_sent > 0));
-    let (pty_warning, next_seen_pty_risk) = resolve_pty_warning(
+    let (pty_warning, next_seen_pty_risk) = reader_pty_warning(
         snapshot.pty_input_risk,
         read.state.seen_pty_risk,
-        sent_pty_input,
+        input_receipt,
     );
     let mut extra_kill_warnings: Vec<String> = Vec::new();
     if view.max_bytes < requested_max_bytes {
@@ -832,7 +840,7 @@ async fn render_transcript_agent(
     let mut status_no_log = status_line(&task, snapshot, &task_reader, false, None, None);
     status_no_log.push_str(&transcript_note);
     let (pty_warning, next_seen_pty_risk) =
-        resolve_pty_warning(snapshot.pty_input_risk, read.state.seen_pty_risk, false);
+        reader_pty_warning(snapshot.pty_input_risk, read.state.seen_pty_risk, None);
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {
         warnings_list.push(warning.to_owned());
@@ -927,12 +935,10 @@ async fn render_screen_agent(
 
     let launch = ctx.launch();
     let snapshot = &metadata.value;
-    let sent_pty_input =
-        input_receipt.is_some_and(|r| r.pty && (r.input_bytes.is_some() || r.keys_sent > 0));
-    let (pty_warning, next_seen_pty_risk) = resolve_pty_warning(
+    let (pty_warning, next_seen_pty_risk) = reader_pty_warning(
         snapshot.pty_input_risk,
         read.state.seen_pty_risk,
-        sent_pty_input,
+        input_receipt,
     );
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {

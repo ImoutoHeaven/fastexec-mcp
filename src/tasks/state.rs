@@ -863,13 +863,17 @@ impl Task {
         Ok(())
     }
 
+    pub fn pty_input_risk(&self) -> Option<(PtyInputRisk, u64)> {
+        *lock(&self.pty_input_risk)
+    }
+
     fn apply_snapshot_io(
         &self,
         snapshot: &mut Snapshot,
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
     ) -> Result<(), String> {
         let stdin_open = !self.pty && lock(&self.input).is_some();
-        let pty_input_risk = *lock(&self.pty_input_risk);
+        let pty_input_risk = self.pty_input_risk();
         let (lines, dropped, evicted, closed, log_error, capture_error) = {
             let out = lock(&self.out);
             let log_error = copy_snapshot_text(&out.log_error, reserve)?;
@@ -926,7 +930,7 @@ impl Task {
         out_warn
             || (!tree_done && lock(&self.kill_error).is_some())
             || lock(&self.input_warning).is_some()
-            || lock(&self.pty_input_risk).is_some()
+            || self.pty_input_risk().is_some()
             || lock(&self.input_error).is_some()
     }
 
@@ -1155,7 +1159,6 @@ impl Task {
         self.activity.send_replace(());
         self.risk_epoch.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = control.resize(cols, rows) {
-            // The program's terminal kept the size it had, so the task still reports that one.
             // The program's terminal kept the size it had, and a reflow cannot be reversed, so
             // the emulator's size and the program's disagree from here on. Screen and keys say
             // so; raw output capture continues, as it does after an internal emulator failure.
