@@ -550,12 +550,14 @@ impl Service {
                     }
                     let bytes = (input.is_some() || !burst.value.is_empty())
                         .then_some(burst.value.as_slice());
-                    task.send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
+                    let _ = task
+                        .send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
                         .await
                         .map_err(|error| task_error(error, &task))?;
                 } else {
                     drop(std::mem::take(&mut burst.value));
-                    task.send(input, flag(request.eof), &ctx.cancel, burst.owner.clone())
+                    let _ = task
+                        .send(input, flag(request.eof), &ctx.cancel, burst.owner.clone())
                         .await
                         .map_err(|error| task_error(error, &task))?;
                     press(&task, input_bytes, names, delay, &ctx.cancel, &burst.owner).await?;
@@ -1348,7 +1350,8 @@ async fn press(
                 "Key {name:?} in the program's current keyboard mode takes input and keys past 16 KiB; send fewer keys per poll."
             ))));
         }
-        task.send(Some(&bytes), false, cancel, input_owner.clone())
+        let _ = task
+            .send(Some(&bytes), false, cancel, input_owner.clone())
             .await
             .map_err(|error| {
                 let error = match error {

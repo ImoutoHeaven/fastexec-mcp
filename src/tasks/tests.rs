@@ -17,7 +17,7 @@ use crate::term::terminal::Live;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
@@ -3127,6 +3127,8 @@ mod script_tests {
             input: Mutex::new(None),
             writer_done: WriterDone::new(finished),
             input_warning: Mutex::new(None),
+            pty_input_risk: Mutex::new(None),
+            risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
             input_gate: tokio::sync::Mutex::new(()),
@@ -3927,6 +3929,8 @@ mod script_tests {
                 input: Mutex::new(None),
                 writer_done: WriterDone::new(true),
                 input_warning: Mutex::new(None),
+                pty_input_risk: Mutex::new(None),
+                risk_epoch: AtomicU64::new(0),
                 input_error: Mutex::new(None),
                 queued: AtomicUsize::new(0),
                 input_gate: tokio::sync::Mutex::new(()),
@@ -4061,6 +4065,8 @@ mod script_tests {
             input: Mutex::new(None),
             writer_done: WriterDone::new(true),
             input_warning: Mutex::new(None),
+            pty_input_risk: Mutex::new(None),
+            risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
             input_gate: tokio::sync::Mutex::new(()),
@@ -5865,6 +5871,148 @@ mod script_tests {
                 "rbk123456789".into()
             ))
         );
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn resolve_pty_warning_covers_all_four_branches() {
+        use super::input::{PtyInputRisk, resolve_pty_warning};
+        let active = Some((PtyInputRisk::Canonical, 1));
+        assert_eq!(resolve_pty_warning(None, active, true), (None, None));
+        assert_eq!(
+            resolve_pty_warning(active, None, false),
+            (Some(PtyInputRisk::Canonical.full_message()), active)
+        );
+        assert_eq!(
+            resolve_pty_warning(active, Some((PtyInputRisk::Canonical, 0)), false),
+            (Some(PtyInputRisk::Canonical.full_message()), active)
+        );
+        assert_eq!(
+            resolve_pty_warning(active, active, true),
+            (Some(PtyInputRisk::Canonical.compact_message()), active)
+        );
+        assert_eq!(resolve_pty_warning(active, active, false), (None, active));
+    }
+
+    #[test]
+    fn snapshot_stdin_open_tracks_pipe_and_pty_states() {
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let cancel = CancellationToken::new();
+
+        // Default pipe task has stdin closed.
+        let (task, _entry) =
+            make_synthetic_process_task(&tasks, &session, "cat", None, None, false);
+        assert!(!task.snapshot().stdin_open);
+
+        // Open pipe with a live reader: stdin_open becomes true, first eof returns true and closes,
+        // second idempotent eof returns false.
+        let workers = Workers::new(true).unwrap();
+        let (pipe_reader, pipe_writer) = std::io::pipe().unwrap();
+        let (input_tx, input_rx) = mpsc::channel();
+        *lock(&task.input) = Some(input_tx);
+        let done_sig = WriterDone::new(false);
+        workers
+            .input
+            .unwrap()
+            .send(InputWork {
+                task: Arc::clone(&task),
+                input: Box::new(pipe_writer),
+                received: input_rx,
+                done_signal: Arc::clone(&done_sig),
+            })
+            .unwrap();
+        assert!(task.snapshot().stdin_open);
+        let first_eof = runtime
+            .block_on(task.send(None, true, &cancel, Default::default()))
+            .unwrap();
+        assert!(first_eof);
+        assert!(!task.snapshot().stdin_open);
+        let second_eof = runtime
+            .block_on(task.send(None, true, &cancel, Default::default()))
+            .unwrap();
+        assert!(!second_eof);
+        drop(pipe_reader);
+        done_sig.wait_until(Instant::now() + Duration::from_secs(2));
+
+        // Broken pipe clears stdin_open.
+        let (broken_task, _entry) =
+            make_synthetic_process_task(&tasks, &session, "true", None, None, false);
+        let broken_workers = Workers::new(true).unwrap();
+        let (broken_reader, broken_writer) = std::io::pipe().unwrap();
+        drop(broken_reader);
+        let (broken_tx, broken_rx) = mpsc::channel();
+        *lock(&broken_task.input) = Some(broken_tx);
+        let broken_done = WriterDone::new(false);
+        broken_workers
+            .input
+            .unwrap()
+            .send(InputWork {
+                task: Arc::clone(&broken_task),
+                input: Box::new(broken_writer),
+                received: broken_rx,
+                done_signal: Arc::clone(&broken_done),
+            })
+            .unwrap();
+        assert!(broken_task.snapshot().stdin_open);
+        let _ = runtime.block_on(broken_task.send(Some(b"x"), false, &cancel, Default::default()));
+        assert!(!broken_task.snapshot().stdin_open);
+
+        // PTY tasks always report stdin_open == false even when input slot is Some.
+        let pty_task = simulated_pty_task(&tasks, 80, 24, false);
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        *lock(&pty_task.input) = Some(pty_tx);
+        assert!(!pty_task.snapshot().stdin_open);
+
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn has_warnings_unlocked_detects_pty_input_risk() {
+        use super::input::PtyInputRisk;
+        let (_runtime, tasks, session) = fixture(Limits::OFF);
+        let (task, _entry) =
+            make_synthetic_process_task(&tasks, &session, "sleep 1", None, None, true);
+        assert!(!task.has_warnings_unlocked());
+        *lock(&task.pty_input_risk) = Some((PtyInputRisk::Canonical, 1));
+        assert!(task.has_warnings_unlocked());
+        let snap = task.snapshot();
+        assert_eq!(snap.pty_input_risk, Some((PtyInputRisk::Canonical, 1)));
+        assert_eq!(
+            snap.input_warning.as_deref(),
+            Some(PtyInputRisk::Canonical.full_message())
+        );
+        *lock(&task.pty_input_risk) = None;
+        assert!(!task.has_warnings_unlocked());
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn rejected_pty_write_leaves_input_risk_and_epoch_unchanged() {
+        let (runtime, tasks, _session) = fixture(Limits::OFF);
+        let cancel = CancellationToken::new();
+
+        // Closed PTY input slot: write is rejected before probing/updating risk.
+        let closed_pty = simulated_pty_task(&tasks, 80, 24, false);
+        assert!(
+            runtime
+                .block_on(closed_pty.send(Some(b"hello"), false, &cancel, Default::default()))
+                .is_err()
+        );
+        assert_eq!(*lock(&closed_pty.pty_input_risk), None);
+        assert_eq!(closed_pty.risk_epoch.load(Ordering::SeqCst), 0);
+
+        // Backpressured PTY: admit() fails before probing/updating risk.
+        let full_pty = simulated_pty_task(&tasks, 80, 24, false);
+        let (tx, _rx) = mpsc::channel();
+        *lock(&full_pty.input) = Some(tx);
+        full_pty.queued.store(1 << 20, Ordering::SeqCst);
+        let err = runtime
+            .block_on(full_pty.send(Some(b"x"), false, &cancel, Default::default()))
+            .unwrap_err();
+        assert!(matches!(err, TaskError::Overload(_)));
+        assert_eq!(*lock(&full_pty.pty_input_risk), None);
+        assert_eq!(full_pty.risk_epoch.load(Ordering::SeqCst), 0);
 
         tasks.shutdown();
     }

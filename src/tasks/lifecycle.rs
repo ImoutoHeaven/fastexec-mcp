@@ -12,7 +12,7 @@ use crate::term::terminal::Live;
 use encoding_rs::Encoding;
 use std::io::{PipeWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -334,6 +334,8 @@ impl Tasks {
             input: Mutex::new(keep_stdin_open.then(|| input_tx.clone())),
             writer_done: Arc::clone(&writer_done),
             input_warning: Mutex::new(None),
+            pty_input_risk: Mutex::new(None),
+            risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(initial_queued),
             input_gate: tokio::sync::Mutex::new(()),
@@ -467,6 +469,8 @@ impl Tasks {
             input: Mutex::new(None),
             writer_done: WriterDone::new(true),
             input_warning: Mutex::new(None),
+            pty_input_risk: Mutex::new(None),
+            risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
             input_gate: tokio::sync::Mutex::new(()),
@@ -639,6 +643,8 @@ impl Tasks {
             input: Mutex::new(None),
             writer_done: WriterDone::new(true),
             input_warning: Mutex::new(None),
+            pty_input_risk: Mutex::new(None),
+            risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
             input_gate: tokio::sync::Mutex::new(()),
