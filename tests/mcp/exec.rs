@@ -3243,9 +3243,11 @@ fn pipe_status_shows_stdin_state_and_poll_write_receipts() {
     server.ok(json!({"action": "kill", "taskId": closed_id}));
 
     // Streaming pipe start (`eof: false`) shows `stdin: open`.
+    // Wait for a full line before printing so partial-line writes deterministically
+    // keep the body clean (`(no new output)`) regardless of scheduler timing.
     let open_start = server.ok(json!({
         "action": "start",
-        "command": "cat",
+        "command": "IFS= read -r line; printf '%s\\n' \"$line\"",
         "eof": false,
         "waitMs": 0
     }));
