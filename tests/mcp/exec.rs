@@ -3223,3 +3223,90 @@ fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
     );
     server.ok(json!({"action": "kill", "taskId": twelve_handle}));
 }
+
+#[test]
+fn pipe_status_shows_stdin_state_and_poll_write_receipts() {
+    let mut server = Server::start();
+
+    // Default pipe start closes stdin immediately and shows `stdin: closed` while running.
+    let closed_start = server.ok(json!({
+        "action": "start",
+        "command": "echo READY; sleep 30",
+        "returnWhen": {"outputContains": ["READY"]},
+        "waitMs": 10000
+    }));
+    let closed_id = task_id_of(&closed_start).to_owned();
+    assert!(
+        closed_start.contains(" · stdin: closed · "),
+        "default pipe start must show stdin: closed:\n{closed_start}"
+    );
+    server.ok(json!({"action": "kill", "taskId": closed_id}));
+
+    // Streaming pipe start (`eof: false`) shows `stdin: open`.
+    let open_start = server.ok(json!({
+        "action": "start",
+        "command": "cat",
+        "eof": false,
+        "waitMs": 0
+    }));
+    let open_id = task_id_of(&open_start).to_owned();
+    assert!(
+        open_start.contains(" · stdin: open · "),
+        "eof: false pipe start must show stdin: open:\n{open_start}"
+    );
+
+    // Explicit empty write on open pipe shows `wrote 0 B`.
+    let zero_write = server.ok(json!({
+        "action": "poll",
+        "taskId": open_id,
+        "input": "",
+        "waitMs": 0
+    }));
+    assert!(
+        zero_write.contains(" · wrote 0 B · stdin: open · "),
+        "empty input on open pipe must show wrote 0 B:\n{zero_write}"
+    );
+
+    // Partial UTF-8 line without newline keeps body `(no new output)` and shows `wrote 3 B`.
+    let partial = server.ok(json!({
+        "action": "poll",
+        "taskId": open_id,
+        "input": "半",
+        "waitMs": 0
+    }));
+    assert!(
+        partial.starts_with("(no new output)\n\n["),
+        "body must stay clean:\n{partial}"
+    );
+    assert!(
+        partial.contains(" · wrote 3 B · stdin: open · "),
+        "partial UTF-8 write must show wrote 3 B · stdin: open:\n{partial}"
+    );
+
+    // Closing with final bytes reports `wrote 4 B, eof`.
+    let closing = server.ok(json!({
+        "action": "poll",
+        "taskId": open_id,
+        "input": "行\n",
+        "eof": true,
+        "waitMs": 10000
+    }));
+    assert!(closing.contains("半行"), "{closing}");
+    assert!(
+        closing.contains(" · wrote 4 B, eof"),
+        "closing poll must show wrote 4 B, eof:\n{closing}"
+    );
+    assert!(!closing.contains(" · stdin: "), "{closing}");
+
+    // Second idempotent `eof: true` emits no fresh `eof` receipt.
+    let second_eof = server.ok(json!({
+        "action": "poll",
+        "taskId": open_id,
+        "eof": true,
+        "waitMs": 0
+    }));
+    assert!(
+        !second_eof.contains(" · eof"),
+        "idempotent eof on closed pipe must emit no fresh receipt:\n{second_eof}"
+    );
+}

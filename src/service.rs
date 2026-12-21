@@ -7,9 +7,9 @@ pub(crate) mod schema;
 mod tests;
 
 use self::core::{
-    PreparedSnapshot, RenderSlot, ScriptReport, metadata_members, metadata_workspace_bytes,
-    overload_task_message, resize_metadata_workspace, script_report, text_workspace_bytes,
-    window_read_error,
+    PollInputReceipt, PreparedSnapshot, RenderSlot, ScriptReport, metadata_members,
+    metadata_workspace_bytes, overload_task_message, resize_metadata_workspace, script_report,
+    text_workspace_bytes, window_read_error,
 };
 use self::core::{ServiceError, TaskMeta};
 use self::schema::{
@@ -117,6 +117,7 @@ pub struct PreparedWindow {
     pub(crate) requested_max_bytes: usize,
     pub(crate) ended: Option<WaitEnd>,
     pub(crate) startup_warning: Option<ProbeWarning>,
+    pub(crate) input_receipt: Option<PollInputReceipt>,
     pub(crate) mark_session_entry: bool,
     // Drop data, its workspace and render permit before unlocking the reader.
     pub(crate) workspace: Lease,
@@ -159,6 +160,7 @@ pub struct PreparedScreen {
     pub(crate) view: View,
     pub(crate) ended: WaitEnd,
     pub(crate) startup_warning: Option<ProbeWarning>,
+    pub(crate) input_receipt: Option<PollInputReceipt>,
     pub(crate) mark_session_entry: bool,
     // Drop data, its workspace and render permit before unlocking the reader.
     pub(crate) workspace: Lease,
@@ -236,6 +238,7 @@ struct OutputRead {
     view: View,
     ended: Option<WaitEnd>,
     startup_warning: Option<ProbeWarning>,
+    input_receipt: Option<PollInputReceipt>,
 }
 
 struct ListFilter<'a> {
@@ -331,6 +334,7 @@ impl Service {
                     view,
                     ended: Some(ended),
                     startup_warning,
+                    input_receipt: None,
                 },
                 consumer,
             ),
@@ -539,7 +543,7 @@ impl Service {
                 }
                 let delay =
                     Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
-                if delay.is_zero() {
+                let eof_sent = if delay.is_zero() {
                     if axes.is_some() && !names.is_empty() {
                         burst.value.truncate(input_bytes.len());
                         encode_keys(
@@ -550,18 +554,36 @@ impl Service {
                     }
                     let bytes = (input.is_some() || !burst.value.is_empty())
                         .then_some(burst.value.as_slice());
-                    let _ = task
-                        .send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
+                    task.send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
                         .await
-                        .map_err(|error| task_error(error, &task))?;
+                        .map_err(|error| task_error(error, &task))?
                 } else {
                     drop(std::mem::take(&mut burst.value));
-                    let _ = task
+                    let eof_sent = task
                         .send(input, flag(request.eof), &ctx.cancel, burst.owner.clone())
                         .await
                         .map_err(|error| task_error(error, &task))?;
                     press(&task, input_bytes, names, delay, &ctx.cancel, &burst.owner).await?;
-                }
+                    eof_sent
+                };
+                let sent_bytes = if task.pty {
+                    request
+                        .input
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::len)
+                } else {
+                    request.input.as_deref().map(str::len)
+                };
+                let keys_sent = names.len();
+                let input_receipt = (sent_bytes.is_some() || keys_sent > 0 || eof_sent).then_some(
+                    PollInputReceipt {
+                        input_bytes: sent_bytes,
+                        keys_sent,
+                        eof_sent,
+                        pty: task.pty,
+                    },
+                );
                 drop(burst);
                 drop(gate);
                 let interacts = request.input.is_some() || request.keys.is_some() || axes.is_some();
@@ -595,6 +617,7 @@ impl Service {
                             view,
                             ended: Some(ended),
                             startup_warning: None,
+                            input_receipt,
                         },
                         consumer,
                     ),
@@ -660,6 +683,7 @@ impl Service {
                             view,
                             ended: None,
                             startup_warning: None,
+                            input_receipt: None,
                         },
                         consumer,
                     ),
@@ -747,6 +771,7 @@ impl Service {
             view,
             ended,
             startup_warning,
+            input_receipt,
         } = output_read;
         let reader = Arc::clone(&task);
         let launch = ctx.launch();
@@ -851,6 +876,7 @@ impl Service {
             requested_max_bytes,
             ended,
             startup_warning,
+            input_receipt,
             mark_session_entry,
             read,
         })))
@@ -875,6 +901,7 @@ impl Service {
             view,
             ended,
             startup_warning,
+            input_receipt,
         } = output_read;
         let ended = ended.expect("screen applies to start and poll");
         let launch = ctx.launch();
@@ -934,6 +961,7 @@ impl Service {
             view,
             ended,
             startup_warning,
+            input_receipt,
             mark_session_entry,
             read,
         })))

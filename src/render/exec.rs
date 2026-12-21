@@ -11,9 +11,10 @@ use crate::env::ProbeWarning;
 use crate::lease::Lease;
 use crate::media;
 use crate::service::core::{
-    PreparedSnapshot, ScriptReport, ServiceError, TaskMeta, encoding_warning, kill_pending_note,
-    metadata_members, metadata_workspace_bytes, output_incomplete, overload_task_message,
-    resize_metadata_workspace, task_io_ok, task_warnings, window_read_error,
+    PollInputReceipt, PreparedSnapshot, ScriptReport, ServiceError, TaskMeta, encoding_warning,
+    kill_pending_note, metadata_members, metadata_workspace_bytes, output_incomplete,
+    overload_task_message, resize_metadata_workspace, task_io_ok, task_warnings_for_agent,
+    window_read_error,
 };
 use crate::service::schema::{Action, ExecPolicy, Request};
 use crate::service::{
@@ -21,6 +22,7 @@ use crate::service::{
     Service, StagedRead,
 };
 use crate::tasks;
+use crate::tasks::input::resolve_pty_warning;
 use crate::tasks::session::{OutsideClaim, Reader, Session, TaskEntry};
 use crate::tasks::state::{Snapshot, Task};
 use crate::term::output::{self, Window, WindowSpec};
@@ -266,6 +268,7 @@ async fn render_window_agent(
         requested_max_bytes,
         ended,
         mut startup_warning,
+        input_receipt,
         mark_session_entry: _,
         read: r,
     } = prepared;
@@ -278,6 +281,13 @@ async fn render_window_agent(
     let outbound_limit = launch.outbound_limit();
     let snapshot = &metadata.value;
     let delivered_warning = startup_warning.as_mut().and_then(ProbeWarning::message);
+    let sent_pty_input =
+        input_receipt.is_some_and(|r| r.pty && (r.input_bytes.is_some() || r.keys_sent > 0));
+    let (pty_warning, next_seen_pty_risk) = resolve_pty_warning(
+        snapshot.pty_input_risk,
+        read.state.seen_pty_risk,
+        sent_pty_input,
+    );
     let mut extra_kill_warnings: Vec<String> = Vec::new();
     if view.max_bytes < requested_max_bytes {
         extra_kill_warnings.push(
@@ -292,9 +302,26 @@ async fn render_window_agent(
                            max_bytes: usize,
                            content_blocks: Vec<ContentBlock>|
      -> CallToolResult {
-        let mut status_with_log = status_line(&task, snapshot, &task_reader, true, script.as_ref());
-        let mut status_no_log = status_line(&task, snapshot, &task_reader, false, script.as_ref());
-        let mut warnings_list = task_warnings(snapshot);
+        let mut status_with_log = status_line(
+            &task,
+            snapshot,
+            &task_reader,
+            true,
+            script.as_ref(),
+            input_receipt,
+        );
+        let mut status_no_log = status_line(
+            &task,
+            snapshot,
+            &task_reader,
+            false,
+            script.as_ref(),
+            input_receipt,
+        );
+        let mut warnings_list = task_warnings_for_agent(snapshot);
+        if let Some(warning) = pty_warning {
+            warnings_list.push(warning.to_owned());
+        }
         if let Some(ended) = &ended {
             let note = wait_note(ended, view.conditions);
             status_with_log.push_str(&note);
@@ -743,6 +770,7 @@ async fn render_window_agent(
     }
     let _permit = permit;
     read.state.attachments_seen = bundle.steps.last().map_or(initial_seen, PackStep::index);
+    read.state.seen_pty_risk = next_seen_pty_risk;
     let state = read.commit();
     task_reader.mark_delivered();
     commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
@@ -768,7 +796,7 @@ async fn render_transcript_agent(
     ),
     ServiceError,
 > {
-    let read;
+    let mut read;
     let _permit;
     let workspace;
     let PreparedTranscript {
@@ -799,11 +827,16 @@ async fn render_transcript_agent(
     let transcript_note = format!(
         " · transcript {transcript_lines} lines, final through {final_lines}; this read starts at line {first_line} · {transcript_path}",
     );
-    let mut status_with_log = status_line(&task, snapshot, &task_reader, true, None);
+    let mut status_with_log = status_line(&task, snapshot, &task_reader, true, None, None);
     status_with_log.push_str(&transcript_note);
-    let mut status_no_log = status_line(&task, snapshot, &task_reader, false, None);
+    let mut status_no_log = status_line(&task, snapshot, &task_reader, false, None, None);
     status_no_log.push_str(&transcript_note);
-    let mut warnings_list = task_warnings(snapshot);
+    let (pty_warning, next_seen_pty_risk) =
+        resolve_pty_warning(snapshot.pty_input_risk, read.state.seen_pty_risk, false);
+    let mut warnings_list = task_warnings_for_agent(snapshot);
+    if let Some(warning) = pty_warning {
+        warnings_list.push(warning.to_owned());
+    }
     warnings_list.extend(transcript_warnings);
     if let Some(enc_warn) = encoding_warning(&window) {
         warnings_list.push(enc_warn);
@@ -839,6 +872,7 @@ async fn render_transcript_agent(
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, Action::Transcript)?;
     let (candidate, payload_owner) = result;
+    read.state.seen_pty_risk = next_seen_pty_risk;
     let state = read.commit();
     task_reader.mark_delivered();
     commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
@@ -864,7 +898,7 @@ async fn render_screen_agent(
     ),
     ServiceError,
 > {
-    let read;
+    let mut read;
     let _permit;
     let workspace;
     let PreparedScreen {
@@ -883,6 +917,7 @@ async fn render_screen_agent(
         view,
         ended,
         mut startup_warning,
+        input_receipt,
         mark_session_entry: _,
         read: r,
     } = prepared;
@@ -892,7 +927,17 @@ async fn render_screen_agent(
 
     let launch = ctx.launch();
     let snapshot = &metadata.value;
-    let mut warnings_list = task_warnings(snapshot);
+    let sent_pty_input =
+        input_receipt.is_some_and(|r| r.pty && (r.input_bytes.is_some() || r.keys_sent > 0));
+    let (pty_warning, next_seen_pty_risk) = resolve_pty_warning(
+        snapshot.pty_input_risk,
+        read.state.seen_pty_risk,
+        sent_pty_input,
+    );
+    let mut warnings_list = task_warnings_for_agent(snapshot);
+    if let Some(warning) = pty_warning {
+        warnings_list.push(warning.to_owned());
+    }
     if let Some(warning) = startup_warning.as_mut().and_then(ProbeWarning::message) {
         warnings_list.push(warning.to_owned());
     }
@@ -914,7 +959,7 @@ async fn render_screen_agent(
     let full_len =
         screen_rows.iter().map(String::len).sum::<usize>() + screen_rows.len().saturating_sub(1);
     let need_log = needs_log_in_status(snapshot, 0, None) || full_len > room;
-    let mut status = status_line(&task, snapshot, &task_reader, need_log, None);
+    let mut status = status_line(&task, snapshot, &task_reader, need_log, None, input_receipt);
     status.push_str(&screen_note);
     if task_reader.is_fresh() {
         status.push_str(NEW_READER_NOTE);
@@ -937,6 +982,7 @@ async fn render_screen_agent(
     if let Some(warning) = startup_warning {
         warning.commit();
     }
+    read.state.seen_pty_risk = next_seen_pty_risk;
     let state = read.commit();
     task_reader.mark_delivered();
     commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
@@ -993,12 +1039,13 @@ fn layout(
     format!("{body}\n\n{status}{footer}")
 }
 
-fn status_line(
+pub(super) fn status_line(
     task: &Task,
     snapshot: &Snapshot,
     reader: &Reader,
     include_log: bool,
     script: Option<&ScriptReport>,
+    input_receipt: Option<PollInputReceipt>,
 ) -> String {
     let state = match snapshot.exit_code {
         Some(code) if snapshot.state == "exited" => format!("exited {code}"),
@@ -1010,6 +1057,13 @@ fn status_line(
         reader.handle(&task.id),
         snapshot.elapsed.as_secs_f64(),
         snapshot.lines,
+    );
+    append_input_status(
+        &mut line,
+        input_receipt,
+        snapshot.state == "running" && !task.is_script(),
+        task.pty,
+        snapshot.stdin_open,
     );
     if include_log {
         line.push_str(&format!(
@@ -1078,6 +1132,42 @@ fn status_line(
         }
     }
     line
+}
+
+pub(super) fn append_input_status(
+    line: &mut String,
+    input_receipt: Option<PollInputReceipt>,
+    show_stdin: bool,
+    pty: bool,
+    stdin_open: bool,
+) {
+    if let Some(r) = input_receipt {
+        if r.pty {
+            let key_label = if r.keys_sent == 1 { "key" } else { "keys" };
+            match (r.input_bytes, r.keys_sent) {
+                (Some(n), 0) => line.push_str(&format!(" · sent {n} B")),
+                (None, k) if k > 0 => line.push_str(&format!(" · sent {k} {key_label}")),
+                (Some(n), k) if k > 0 => line.push_str(&format!(" · sent {n} B + {k} {key_label}")),
+                _ => {}
+            }
+        } else {
+            match (r.input_bytes, r.eof_sent) {
+                (Some(n), false) => line.push_str(&format!(" · wrote {n} B")),
+                (Some(n), true) => line.push_str(&format!(" · wrote {n} B, eof")),
+                (None, true) => line.push_str(" · eof"),
+                (None, false) => {}
+            }
+        }
+    }
+    if show_stdin {
+        line.push_str(if pty {
+            " · stdin: pty"
+        } else if stdin_open {
+            " · stdin: open"
+        } else {
+            " · stdin: closed"
+        });
+    }
 }
 
 fn task_handles(handles: &[String]) -> String {

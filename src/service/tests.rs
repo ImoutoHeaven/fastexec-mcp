@@ -366,6 +366,7 @@ async fn preparation_errors_release_workspace_before_waking_the_next_reader() {
                         view,
                         ended: None,
                         startup_warning: None,
+                        input_receipt: None,
                     },
                     Consumer::Program,
                 )

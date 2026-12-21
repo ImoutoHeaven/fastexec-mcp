@@ -211,28 +211,48 @@ fn windows_resize_input_risk_stays_explicit_for_short_keys_and_later_input() {
         "command": "printf 'READY\\n'; sleep 30",
         "returnWhen": {"outputContains": ["READY"]}, "waitMs": 10_000
     }));
-    for arguments in [
-        json!({"action": "poll", "taskId": task, "cols": 80, "rows": 20,
-               "keys": ["Up"], "keyDelayMs": 0, "waitMs": 0, "maxBytes": 100}),
-        json!({"action": "poll", "taskId": task, "input": "x",
-               "waitMs": 0, "maxBytes": 100, "raw": true}),
+    let first = server.exec(json!({
+        "action": "poll", "taskId": task, "cols": 80, "rows": 20,
+        "keys": ["Up"], "keyDelayMs": 0, "waitMs": 0, "maxBytes": 100
+    }));
+    assert_ne!(first["isError"], true, "{first}");
+    let first_body = text(&first);
+    assert!(
+        first_body.contains("Warning:"),
+        "full warning beyond maxBytes: {first}"
+    );
+    for risk in [
+        "leading input byte",
+        "after a resize",
+        "short keys",
+        "does not confirm delivery to the program",
     ] {
-        let result = server.exec(arguments);
-        assert_ne!(result["isError"], true, "{result}");
-        let body = text(&result);
-        assert!(
-            body.contains("Warning:"),
-            "full warning beyond maxBytes: {result}"
-        );
-        for risk in [
-            "leading input byte",
-            "after a resize",
-            "short keys",
-            "does not confirm delivery to the program",
-        ] {
-            assert!(body.contains(risk), "{result}");
-        }
+        assert!(first_body.contains(risk), "{first}");
     }
+
+    let second = server.exec(json!({
+        "action": "poll", "taskId": task, "input": "x",
+        "waitMs": 0, "maxBytes": 100, "raw": true
+    }));
+    assert_ne!(second["isError"], true, "{second}");
+    let second_body = text(&second);
+    assert!(
+        second_body
+            .contains("Windows PTY input unverified (resize/line risk; delivery unconfirmed)."),
+        "compact warning survives maxBytes: {second}"
+    );
+    assert!(!second_body.contains("leading input byte"), "{second}");
+
+    let third = server.exec(json!({
+        "action": "poll", "taskId": task, "cols": 90, "rows": 25,
+        "input": "y", "waitMs": 0, "maxBytes": 100
+    }));
+    assert_ne!(third["isError"], true, "{third}");
+    let third_body = text(&third);
+    assert!(
+        third_body.contains("leading input byte"),
+        "resize + input re-expands full warning: {third}"
+    );
     let ended = server.exec(json!({"action": "kill", "taskId": task, "waitMs": 10_000}));
     assert_ne!(ended["isError"], true, "{ended}");
 }
@@ -259,14 +279,29 @@ fn canonical_input_keys_and_cross_poll_lines_always_report_the_risk() {
                 }
             }
             1 => {
-                for _ in 0..4 {
+                for step in 0..4 {
                     let part = server.exec(json!({
                         "action": "poll", "taskId": task, "input": "a".repeat(2048),
                         "waitMs": 0, "maxBytes": 100
                     }));
                     assert_ne!(part["isError"], true, "{part}");
-                    assert!(text(&part).contains("Canonical PTY"), "{part}");
-                    assert!(text(&part).contains("Use pipe stdin or a file"), "{part}");
+                    let part_body = text(&part);
+                    assert!(part_body.contains("Canonical PTY"), "{part}");
+                    if step == 0 {
+                        assert!(
+                            part_body.contains("Use pipe stdin or a file"),
+                            "poll #1 must emit full warning: {part}"
+                        );
+                    } else {
+                        assert!(
+                            part_body.contains(
+                                "Canonical PTY input (4095 B line limit; delivery unconfirmed)."
+                            ),
+                            "poll #{} must emit compact warning: {part}",
+                            step + 1
+                        );
+                        assert!(!part_body.contains("Use pipe stdin or a file"), "{part}");
+                    }
                 }
                 poll["keys"] = json!(["Enter"]);
             }
@@ -282,14 +317,22 @@ fn canonical_input_keys_and_cross_poll_lines_always_report_the_risk() {
         let result = server.exec(poll);
         assert_ne!(result["isError"], true, "{result}");
         let body = text(&result);
-        assert!(
-            body.contains("across multiple polls"),
-            "the full warning survives maxBytes: {result}"
-        );
-        assert!(
-            body.contains("Use pipe stdin or a file"),
-            "the full warning survives maxBytes: {result}"
-        );
+        if mode == 1 {
+            assert!(
+                body.contains("Canonical PTY input (4095 B line limit; delivery unconfirmed)."),
+                "final Enter poll on same reader emits compact warning: {result}"
+            );
+            assert!(!body.contains("Use pipe stdin or a file"), "{result}");
+        } else {
+            assert!(
+                body.contains("across multiple polls"),
+                "the full warning survives maxBytes: {result}"
+            );
+            assert!(
+                body.contains("Use pipe stdin or a file"),
+                "the full warning survives maxBytes: {result}"
+            );
+        }
         assert!(status_line(&body).starts_with("[exited 0] "), "{result}");
     }
 }
@@ -338,4 +381,116 @@ fn a_blocked_writer_reports_uncertain_delivery_and_warns_against_retry() {
         }
     }
     panic!("the unread pipe unexpectedly accepted more than 1 MiB");
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn canonical_read_only_poll_omits_warning_and_new_reader_sees_full_once() {
+    let mut server = Server::start();
+    let handle = server.task(json!({
+        "action": "start", "pty": true,
+        "command": "stty -echo icanon; echo READY; sleep 30",
+        "returnWhen": {"outputContains": ["READY"]}, "waitMs": 10_000
+    }));
+    let bare = handle.split('.').next().unwrap().to_owned();
+
+    let first = server.exec(json!({
+        "action": "poll", "taskId": handle, "input": "hi", "waitMs": 0
+    }));
+    assert_ne!(first["isError"], true, "{first}");
+    let first_body = text(&first);
+    assert!(first_body.contains("Use pipe stdin or a file"), "{first}");
+
+    // Read-only poll omits the repeated warning.
+    let readonly = server.exec(json!({
+        "action": "poll", "taskId": handle, "waitMs": 0
+    }));
+    assert_ne!(readonly["isError"], true, "{readonly}");
+    let readonly_body = text(&readonly);
+    assert!(!readonly_body.contains("Canonical PTY"), "{readonly}");
+
+    // Newly attached bare-ID reader sees the full warning once.
+    let fresh = server.exec(json!({
+        "action": "poll", "taskId": bare, "waitMs": 0
+    }));
+    assert_ne!(fresh["isError"], true, "{fresh}");
+    let fresh_body = text(&fresh);
+    assert!(fresh_body.contains("Use pipe stdin or a file"), "{fresh}");
+    let fresh_handle = task_id(&fresh_body);
+
+    // Subsequent read-only poll on the new reader omits it again.
+    let fresh_ro = server.exec(json!({
+        "action": "poll", "taskId": fresh_handle, "waitMs": 0
+    }));
+    assert_ne!(fresh_ro["isError"], true, "{fresh_ro}");
+    assert!(!text(&fresh_ro).contains("Canonical PTY"), "{fresh_ro}");
+
+    let _ = server.exec(json!({"action": "kill", "taskId": handle, "waitMs": 10_000}));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn canonical_raw_canonical_toggle_clears_and_reexpands_for_all_readers() {
+    let mut server = Server::start();
+    let handle = server.task(json!({
+        "action": "start", "pty": true,
+        "command": concat!(
+            "stty -echo icanon; echo READY1; read -r _; ",
+            "stty -icanon min 1 time 0; echo RAW; dd bs=1 count=1 status=none; ",
+            "stty icanon; echo READY2; read -r _; echo DONE"
+        ),
+        "returnWhen": {"outputContains": ["READY1"]}, "waitMs": 10_000
+    }));
+    let bare = handle.split('.').next().unwrap().to_owned();
+
+    // Reader 1 sees full warning in canonical mode.
+    let p1 = server.exec(json!({
+        "action": "poll", "taskId": handle, "input": "x", "waitMs": 0
+    }));
+    assert!(text(&p1).contains("Use pipe stdin or a file"), "{p1}");
+
+    // Reader 2 attaches and sees full warning at the same epoch.
+    let r2 = server.exec(json!({
+        "action": "poll", "taskId": bare, "waitMs": 0
+    }));
+    let r2_body = text(&r2);
+    assert!(r2_body.contains("Use pipe stdin or a file"), "{r2}");
+    let handle2 = task_id(&r2_body);
+
+    // Reader 1 triggers transition into raw mode.
+    let to_raw = server.exec(json!({
+        "action": "poll", "taskId": handle, "keys": ["Enter"],
+        "returnWhen": {"outputContains": ["RAW"]}, "waitMs": 10_000
+    }));
+    assert_ne!(to_raw["isError"], true, "{to_raw}");
+
+    // Write 1 byte while in raw mode: clears pty_input_risk (no warning).
+    let in_raw = server.exec(json!({
+        "action": "poll", "taskId": handle, "input": "z",
+        "returnWhen": {"outputContains": ["READY2"]}, "waitMs": 10_000
+    }));
+    assert_ne!(in_raw["isError"], true, "{in_raw}");
+    assert!(!text(&in_raw).contains("Canonical PTY"), "{in_raw}");
+
+    // Write in canonical mode again: epoch bumped, so reader 2 (which never polled during raw mode)
+    // must re-expand the full warning once!
+    let back_canon = server.exec(json!({
+        "action": "poll", "taskId": handle, "input": "y", "waitMs": 0
+    }));
+    assert_ne!(back_canon["isError"], true, "{back_canon}");
+    assert!(
+        text(&back_canon).contains("Use pipe stdin or a file"),
+        "reader 1 re-expands full warning after raw->canonical: {back_canon}"
+    );
+
+    let r2_after = server.exec(json!({
+        "action": "poll", "taskId": handle2, "waitMs": 0
+    }));
+    assert_ne!(r2_after["isError"], true, "{r2_after}");
+    assert!(
+        text(&r2_after).contains("Use pipe stdin or a file"),
+        "reader 2 re-expands full warning after raw->canonical: {r2_after}"
+    );
+
+    let _ = server.exec(json!({"action": "kill", "taskId": handle, "waitMs": 10_000}));
 }

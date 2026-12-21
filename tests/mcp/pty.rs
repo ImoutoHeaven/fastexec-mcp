@@ -1120,3 +1120,48 @@ fn screen_appears_matches_ignores_scrolled_rows_and_matches_dynamic_tui_rows() {
     assert!(body.contains("Worked for 12s"), "{text}");
     server.ok(json!({"action": "kill", "taskId": server.id(1)}));
 }
+
+#[test]
+fn pty_status_shows_stdin_pty_and_sent_receipts() {
+    let mut server = Server::start();
+    let started = server.ok(json!({
+        "action": "start",
+        "command": "echo READY; IFS= read -r line; echo GOT:$line; sleep 30",
+        "pty": true,
+        "returnWhen": {"outputContains": ["READY"]},
+        "waitMs": 10000
+    }));
+    let id = server.id(1);
+    assert!(
+        started.contains(" · stdin: pty · "),
+        "running PTY start must show stdin: pty:\n{started}"
+    );
+
+    // No-op `input: ""` without `keys` emits no `sent` receipt.
+    let noop = server.ok(json!({
+        "action": "poll",
+        "taskId": id,
+        "input": "",
+        "waitMs": 0
+    }));
+    assert!(
+        !noop.contains(" · sent "),
+        "empty PTY input without keys must emit no sent receipt:\n{noop}"
+    );
+    assert!(noop.contains(" · stdin: pty · "), "{noop}");
+
+    // Text + Enter emits `sent N B + 1 key · stdin: pty`.
+    let sent = server.ok(json!({
+        "action": "poll",
+        "taskId": id,
+        "input": "hello",
+        "keys": ["Enter"],
+        "returnWhen": {"outputContains": ["GOT:hello"]},
+        "waitMs": 10000
+    }));
+    assert!(
+        sent.contains(" · sent 5 B + 1 key · stdin: pty · "),
+        "PTY input + Enter must show sent 5 B + 1 key · stdin: pty:\n{sent}"
+    );
+    server.ok(json!({"action": "kill", "taskId": id}));
+}

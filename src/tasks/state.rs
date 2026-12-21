@@ -89,7 +89,6 @@ pub struct ReadState {
     /// Sticky encoding latched by automatic detection for this reader.
     pub detected_encoding: Option<&'static Encoding>,
     /// Last PTY input risk (and epoch) shown in full to this reader.
-    #[expect(dead_code, reason = "wired by CP2 renderer")]
     pub seen_pty_risk: Option<(PtyInputRisk, u64)>,
 }
 
@@ -1325,6 +1324,14 @@ impl Task {
             return Ok(None);
         }
         let bytes = data.unwrap_or_default();
+        // Sample before enqueueing so the child cannot consume the write and toggle `stty` first.
+        let canonical = if self.pty && !bytes.is_empty() {
+            lock(&self.pty_control)
+                .as_ref()
+                .and_then(|control| control.canonical_input().ok().flatten())
+        } else {
+            None
+        };
         let mut sender = lock(&self.input);
         let Some(tx) = sender.as_ref() else {
             return match data {
@@ -1363,9 +1370,6 @@ impl Task {
         }
         drop(sender);
         if self.pty && !bytes.is_empty() {
-            let canonical = lock(&self.pty_control)
-                .as_ref()
-                .and_then(|control| control.canonical_input().ok().flatten());
             let mut slot = lock(&self.pty_input_risk);
             *slot = PtyInputRisk::from_canonical(canonical).map(|risk| {
                 if slot.is_none() {

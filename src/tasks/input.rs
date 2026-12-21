@@ -37,7 +37,6 @@ impl PtyInputRisk {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2 renderer"))]
     pub fn compact_message(&self) -> &'static str {
         match self {
             Self::Canonical => "Canonical PTY input (4095 B line limit; delivery unconfirmed).",
@@ -63,7 +62,6 @@ pub fn copy_pty_warning(
     Ok(Some(message.to_owned()))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2 renderer"))]
 pub fn resolve_pty_warning(
     current: Option<(PtyInputRisk, u64)>,
     seen: Option<(PtyInputRisk, u64)>,
