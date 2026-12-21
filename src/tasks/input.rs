@@ -3,11 +3,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PtyInputRisk {
     Canonical,
-    #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "constructed on Windows and in unit tests")
-    )]
+    #[cfg_attr(not(windows), expect(dead_code, reason = "constructed on Windows"))]
     WindowsUnverified,
+    #[cfg_attr(windows, expect(dead_code, reason = "constructed on non-Windows"))]
     Unverified,
 }
 
