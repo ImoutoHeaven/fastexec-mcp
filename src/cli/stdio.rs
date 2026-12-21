@@ -44,6 +44,7 @@ pub(crate) struct StdioTransport<R, W> {
     pub(super) max_line_length: usize,
     discarding: bool,
     ready: bool,
+    local_error: tokio::task::JoinSet<std::io::Result<()>>,
     write: Arc<tokio::sync::Mutex<Option<W>>>,
     leases: Arc<RequestLeases>,
 }
@@ -92,6 +93,7 @@ where
             max_line_length: STDIO_MAX_LINE_BYTES,
             discarding: false,
             ready: false,
+            local_error: tokio::task::JoinSet::new(),
             write: Arc::new(tokio::sync::Mutex::new(Some(write))),
             leases,
         }
@@ -184,15 +186,15 @@ where
     }
 }
 
-impl<R, W: tokio::io::AsyncWrite + Unpin> StdioTransport<R, W> {
-    async fn send_local_error(
+impl<R, W: tokio::io::AsyncWrite + Unpin + Send + 'static> StdioTransport<R, W> {
+    fn queue_local_error(
         &mut self,
         error: rmcp::model::ErrorData,
         id: Option<rmcp::model::RequestId>,
-    ) -> bool {
+    ) {
         let reply = rmcp::service::TxJsonRpcMessage::<RoleServer>::error(error, id);
         let Ok(size) = lease::json_len(&reply).map(|n| n.saturating_add(1)) else {
-            return true;
+            return;
         };
         let Some(mut lease) = self
             .line_buf
@@ -200,12 +202,17 @@ impl<R, W: tokio::io::AsyncWrite + Unpin> StdioTransport<R, W> {
             .try_acquire(size)
             .or_else(|| self.line_buf.pool().try_acquire(size))
         else {
-            return true;
+            // Keep unrelated tasks alive even if neither pool can fit an error reply.
+            return;
         };
         let Ok(bytes) = encode_stdio_frame(&reply, Some(&mut lease)) else {
-            return true;
+            return;
         };
-        write_stdio_frame(&self.write, &bytes).await.is_ok()
+        let write = Arc::clone(&self.write);
+        self.local_error.spawn(async move {
+            let _lease = lease;
+            write_stdio_frame(&write, &bytes).await
+        });
     }
 }
 
@@ -220,14 +227,17 @@ async fn write_stdio_frame<W: tokio::io::AsyncWrite + Unpin>(
     bytes: &[u8],
 ) -> std::io::Result<()> {
     let mut guard = write.lock().await;
-    let Some(writer) = guard.as_mut() else {
+    // A cancelled or failed write may leave a partial frame. Never append another frame to it.
+    let Some(mut writer) = guard.take() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "stdio transport is closed",
         ));
     };
-    tokio::io::AsyncWriteExt::write_all(writer, bytes).await?;
-    tokio::io::AsyncWriteExt::flush(writer).await
+    tokio::io::AsyncWriteExt::write_all(&mut writer, bytes).await?;
+    tokio::io::AsyncWriteExt::flush(&mut writer).await?;
+    *guard = Some(writer);
+    Ok(())
 }
 
 pub(super) fn encode_stdio_frame<T: serde::Serialize>(
@@ -337,36 +347,30 @@ where
 
     async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleServer>> {
         loop {
+            // rmcp can cancel receive mid-frame. Finish the one outstanding reply before reading again.
+            if let Some(result) = self.local_error.join_next().await {
+                result.ok()?.ok()?;
+            }
             match self.read_line().await {
                 StdioLine::Line => {}
                 StdioLine::Oversized(id) => {
-                    if !self
-                        .send_local_error(
-                            rmcp::model::ErrorData::invalid_request(
-                                "Request exceeds maximum stdio line size of 16 MiB.",
-                                None,
-                            ),
-                            id,
-                        )
-                        .await
-                    {
-                        return None;
-                    }
+                    self.queue_local_error(
+                        rmcp::model::ErrorData::invalid_request(
+                            "Request exceeds maximum stdio line size of 16 MiB.",
+                            None,
+                        ),
+                        id,
+                    );
                     continue;
                 }
                 StdioLine::Overloaded(id) => {
-                    if !self
-                        .send_local_error(
-                            rmcp::model::ErrorData::internal_error(
-                                "Server active memory budget is full while reading the request.",
-                                None,
-                            ),
-                            id,
-                        )
-                        .await
-                    {
-                        return None;
-                    }
+                    self.queue_local_error(
+                        rmcp::model::ErrorData::internal_error(
+                            "Server active memory budget is full while reading the request.",
+                            None,
+                        ),
+                        id,
+                    );
                     continue;
                 }
                 StdioLine::End => return None,
@@ -417,65 +421,40 @@ where
                 }
                 Ok(None) => continue,
                 Err(ingress::Failure::Budget { id }) => {
-                    if !self
-                        .send_local_error(
-                            rmcp::model::ErrorData::internal_error(
-                                "Server active memory budget is full while reading the request.",
-                                None,
-                            ),
-                            id,
-                        )
-                        .await
-                    {
-                        return None;
-                    }
+                    self.queue_local_error(
+                        rmcp::model::ErrorData::internal_error(
+                            "Server active memory budget is full while reading the request.",
+                            None,
+                        ),
+                        id,
+                    );
                 }
                 Err(ingress::Failure::Syntax) => {
-                    if !self
-                        .send_local_error(
-                            rmcp::model::ErrorData::parse_error("Parse error", None),
-                            None,
-                        )
-                        .await
-                    {
-                        return None;
-                    }
+                    self.queue_local_error(
+                        rmcp::model::ErrorData::parse_error("Parse error", None),
+                        None,
+                    );
                 }
                 Err(ingress::Failure::Limit) => {
-                    if !self
-                        .send_local_error(
-                            rmcp::model::ErrorData::invalid_request(
-                                "Request exceeds maximum stdio line size of 16 MiB.",
-                                None,
-                            ),
+                    self.queue_local_error(
+                        rmcp::model::ErrorData::invalid_request(
+                            "Request exceeds maximum stdio line size of 16 MiB.",
                             None,
-                        )
-                        .await
-                    {
-                        return None;
-                    }
+                        ),
+                        None,
+                    );
                 }
                 Err(ingress::Failure::InvalidRequest { id }) => {
-                    if !self
-                        .send_local_error(
-                            rmcp::model::ErrorData::invalid_request("Invalid request", None),
-                            id,
-                        )
-                        .await
-                    {
-                        return None;
-                    }
+                    self.queue_local_error(
+                        rmcp::model::ErrorData::invalid_request("Invalid request", None),
+                        id,
+                    );
                 }
                 Err(ingress::Failure::InvalidParams { id }) => {
-                    if !self
-                        .send_local_error(
-                            rmcp::model::ErrorData::invalid_params("Invalid params", None),
-                            Some(id),
-                        )
-                        .await
-                    {
-                        return None;
-                    }
+                    self.queue_local_error(
+                        rmcp::model::ErrorData::invalid_params("Invalid params", None),
+                        Some(id),
+                    );
                 }
             }
         }
@@ -483,6 +462,7 @@ where
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.leases.close();
+        self.local_error.shutdown().await;
         let mut guard = self.write.lock().await;
         drop(guard.take());
         Ok(())
