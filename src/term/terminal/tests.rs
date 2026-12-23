@@ -367,6 +367,27 @@ fn regression_internal_row_marks_remain_bounded() {
 }
 
 #[test]
+fn recycling_marks_keeps_a_moved_row_distinct() {
+    let mut live = Live::at(20, 5);
+    live.process(
+        b"fixed\x1b[?1049h\x1b[?1049l\x1b[H\x1b[L",
+        Instant::now(),
+        None,
+    );
+    let mut issued = std::collections::HashSet::new();
+    for n in 0..8 {
+        let frame = format!("\x1b[Hrow{n}\x1b[?1049h\x1b[?1049l");
+        live.process(frame.as_bytes(), Instant::now(), None);
+        issued.extend(live.recorder.marked.keys().copied());
+        assert!(live.pending().is_empty());
+    }
+    let text = live.take_written();
+    assert_eq!(text.lines().filter(|&line| line == "fixed").count(), 1);
+    assert!(issued.len() <= 3, "one fixed row and one changing row");
+    assert!(!live.stopped());
+}
+
+#[test]
 fn regression_combining_marks_are_bounded_per_cell() {
     let mut live = Live::at(PTY_COLS, PTY_ROWS);
     live.process(b"a", Instant::now(), None);
@@ -1361,6 +1382,31 @@ mod resize {
         assert_eq!(rows, ["READY"]);
         assert_eq!(cursor, (4, 19));
         assert_no_loss(&task.finish(), &["READY"]);
+    }
+
+    #[test]
+    fn identical_edits_after_resize_keep_both_rows() {
+        for (enter, leave, written, pending) in [
+            ("", "", "FOO\n", "FOX\nFOX\n"),
+            (
+                "\x1b[?1049h",
+                "\x1b[?1049l",
+                "FOO\n--- alternate screen ---\n",
+                "--- normal screen ---\nFOX\nFOX\n",
+            ),
+        ] {
+            let mut task = Written::new(80, 5);
+            task.feed("FOO");
+            task.feed(enter);
+            task.resize(80, 6);
+            task.feed(leave);
+            task.feed("\x1b[1;3HX\x1b[H\x1b[LFOX");
+            assert_eq!(task.live.screen().unwrap().0, ["FOX", "FOX"]);
+            assert_eq!(task.text, written);
+            assert_eq!(task.live.pending(), pending);
+            assert_eq!(task.finish(), format!("{written}{pending}"));
+            assert!(task.live.pending().is_empty());
+        }
     }
 
     #[test]
