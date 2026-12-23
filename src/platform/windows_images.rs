@@ -4,15 +4,31 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "legacy-windows")]
+use std::sync::Mutex;
 
 #[cfg(feature = "legacy-windows")]
-pub(super) fn winpty_agent() -> Result<&'static Path, String> {
+pub(super) fn winpty_agent() -> Result<PathBuf, String> {
     const AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/winpty-agent.exe"));
-    static IMAGE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-    IMAGE
-        .get_or_init(|| install("fastexec-winpty-x64-", &[("winpty-agent.exe", AGENT)]))
-        .as_deref()
-        .map_err(Clone::clone)
+    static IMAGE: Mutex<Option<PathBuf>> = Mutex::new(None);
+    cached_agent(&IMAGE, || {
+        install("fastexec-winpty-x64-", &[("winpty-agent.exe", AGENT)])
+    })
+}
+
+#[cfg(feature = "legacy-windows")]
+fn cached_agent(
+    image: &Mutex<Option<PathBuf>>,
+    extract: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    // A transient installation error must leave the next PTY free to retry.
+    let mut image = image.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = image.as_ref() {
+        return Ok(path.clone());
+    }
+    let path = extract()?;
+    *image = Some(path.clone());
+    Ok(path)
 }
 
 /// Extracts into an exclusively created private directory. The shared temp directory
@@ -130,4 +146,28 @@ fn holds(file: &mut File, bytes: &[u8]) -> bool {
         .read_to_end(&mut found)
         .is_ok()
         && found == bytes
+}
+
+#[cfg(all(test, feature = "legacy-windows"))]
+#[test]
+fn failed_agent_install_is_retried_once_across_concurrent_starts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let image = Mutex::new(None);
+    let calls = AtomicUsize::new(0);
+    let install = || match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => Err("disk full".into()),
+        _ => Ok(PathBuf::from("winpty-agent.exe")),
+    };
+    assert_eq!(cached_agent(&image, install).unwrap_err(), "disk full");
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                assert_eq!(
+                    cached_agent(&image, install).unwrap(),
+                    Path::new("winpty-agent.exe")
+                );
+            });
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
