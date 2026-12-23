@@ -3201,6 +3201,56 @@ mod script_tests {
         task
     }
 
+    #[test]
+    fn resize_ends_a_held_frame_without_a_second_quiet_reset_at_timeout() {
+        let (_runtime, tasks, _) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let terminal = task.terminal.as_ref().unwrap();
+        let (answer, _input) = mpsc::channel();
+        let begin = || {
+            let mut pty = lock(terminal);
+            pty.live.process(b"\x1b[?2026hheld", Instant::now(), None);
+            pty.live.sync_deadline().unwrap()
+        };
+        let deadline = begin();
+        let shown = task.started;
+        {
+            let mut pty = lock(terminal);
+            pty.live.resize(81, 24);
+            assert!(pty.live.sync_deadline().is_none());
+            lock(&task.out).last_output = Some(shown);
+        }
+        let activity = task.activity();
+        finish_sync_if_due(&tasks, &task, Some(&answer), deadline);
+        assert_eq!(task.last_output(), (Some(shown), false));
+        assert!(!activity.has_changed().unwrap());
+
+        let next = begin();
+        finish_sync_if_due(&tasks, &task, Some(&answer), next);
+        assert!(activity.has_changed().unwrap());
+        assert!(lock(terminal).live.sync_deadline().is_none());
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn queued_output_never_moves_quiet_time_before_a_frame_shown_by_resize() {
+        let (_runtime, tasks, _) = fixture(Limits::OFF);
+        for delay in [0, 2] {
+            let task = simulated_pty_task(&tasks, 80, 24, false);
+            let shown = task.started + Duration::from_millis(1);
+            let arrived = task.started + Duration::from_millis(delay);
+            lock(&task.out).last_output = Some(shown);
+            let log = File::create(&task.log_path).unwrap();
+            let (chunks, received) = mpsc::sync_channel(1);
+            chunks.send(Ok((arrived, b"next".to_vec()))).unwrap();
+            drop(chunks);
+            let (answer, _input) = mpsc::channel();
+            capture(&tasks, &task, received, log, Some(answer));
+            assert_eq!(task.last_output(), (Some(shown.max(arrived)), false));
+        }
+        tasks.shutdown();
+    }
+
     fn partial_log_write(tasks: &Tasks, rollback_fails: bool) {
         *lock(&tasks.quota.log_write_hook) = Some(Arc::new(|file, bytes| {
             file.write_all(&bytes[..bytes.len().min(2)])?;

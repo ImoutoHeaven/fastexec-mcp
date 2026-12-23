@@ -457,6 +457,30 @@ pub(super) fn read_chunks(
     }
 }
 
+pub(super) fn finish_sync_if_due(
+    shared: &Tasks,
+    task: &Task,
+    answer: Option<&mpsc::Sender<Input>>,
+    deadline: Instant,
+) {
+    let (Some(terminal), Some(answer)) = (&task.terminal, answer) else {
+        return;
+    };
+    {
+        let mut pty = lock(terminal);
+        // A resize can publish the frame while capture waits for more output.
+        if pty.live.sync_deadline() != Some(deadline) {
+            return;
+        }
+        answer_program(task, answer, pty.live.end_sync());
+        let written = pty.live.take_written();
+        pty.spool.append(&written, task, &shared.quota, shared);
+        // Quiet starts when the held frame becomes visible.
+        lock(&task.out).last_output = Some(Instant::now());
+    }
+    task.activity.send_replace(());
+}
+
 /// Drains one task's output into its log until EOF, never blocking the child on log limits.
 ///
 /// For a PTY, the output also feeds the task's terminal emulator, and `answer` carries its
@@ -483,16 +507,7 @@ pub(super) fn capture(
                 match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(chunk) => Some(chunk),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let (Some(terminal), Some(answer)) = (&task.terminal, &answer) {
-                            let mut pty = lock(terminal);
-                            answer_program(task, answer, pty.live.end_sync());
-                            let written = pty.live.take_written();
-                            pty.spool.append(&written, task, &shared.quota, shared);
-                            // The held frame shows now, so quiet counts from now; the time is
-                            // set under the terminal lock that `last_output` also takes.
-                            lock(&task.out).last_output = Some(Instant::now());
-                        }
-                        task.activity.send_replace(());
+                        finish_sync_if_due(shared, task, answer.as_ref(), deadline);
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => None,
@@ -585,7 +600,8 @@ pub(super) fn capture(
             out.readable = out.written - incomplete_utf8_suffix(&last) as u64;
         }
         out.dropped += (chunk.len() - stored.len()) as u64;
-        out.last_output = Some(arrived);
+        // A resize may have shown a held frame after this chunk was read.
+        out.last_output = out.last_output.max(Some(arrived));
         #[cfg(all(windows, feature = "legacy-windows"))]
         out.captured.notify_all();
         drop(out);
