@@ -66,6 +66,21 @@ static void widenedLines(Terminal &out, bool inView) {
     CHECK(bytes == start + "\r\n\r\n\x1b[0;37;40mLAST\x1b[0m\r\n");
 }
 
+static void widenedEdit(NamedPipe &pipe) {
+    for (bool idle : {false, true}) {
+        Terminal out(pipe);
+        auto old = frame(0, {L"ONE", L"", L"", L"", L""}, 80);
+        auto wide = frame(0, {L"ONE", L"", L"", L"", L""}, 90);
+        auto edit = frame(0, {L"TWO", L"", L"", L"", L""}, 90);
+        bytes.clear();
+        old.render(out, {}, false);
+        if (idle) wide.render(out, old, true);
+        edit.render(out, idle ? wide : old, !idle);
+        CHECK(bytes == "\x1b[0;37;40mONE\x1b[0m\x1b[?25l\x1b[1;1H"
+                       "\r\x1b[2K\x1b[0;37;40mTWO\x1b[0m");
+    }
+}
+
 static void indentation(Terminal &out) {
     auto first = frame(0, {L"FIRST", L"", L"", L""});
     first.cursor = {2, 2};
@@ -572,6 +587,7 @@ int main() {
     widenedLines(widened, true);
     Terminal hidden(pipe);
     widenedLines(hidden, false);
+    widenedEdit(pipe);
     upwardRedraw(pipe);
     history(a);
     firstBottom(a);

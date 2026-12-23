@@ -93,10 +93,14 @@ void Terminal::resized(Coord previous) {
     // Anchor the resized screen before moving down. When the console
     // cursor was outside the viewport, use the last row we wrote so
     // stripping cursor commands still leaves the intervening newlines.
-    if (previous.X < 0) previous = {0, m_cursor.Y};
+    const bool offscreen = previous.X < 0;
+    if (offscreen) previous = {0, m_cursor.Y};
     m_cursor = {-1, -1};
     m_atTextEnd = false;
     if (previous.Y >= 0) move(previous);
+    // The anchor sets the row only. A redraw on that row still needs
+    // a carriage return to overwrite the open line in cleaned output.
+    if (offscreen) m_cursor.X = -1;
 }
 
 void Terminal::move(Coord target) {

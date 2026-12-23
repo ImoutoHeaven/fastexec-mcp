@@ -1598,9 +1598,14 @@ mod tests {
         assert_eq!(out.newlines, 2);
     }
 
+    // The winpty replay's widenedEdit puts the cursor back on an open line.
+    const WIDENED_EDIT: &[u8] =
+        b"\x1b[0;37;40mONE\x1b[0m\x1b[?25l\x1b[1;1H\r\x1b[2K\x1b[0;37;40mTWO\x1b[0m";
+
     #[test]
     fn carriage_returns_survive_non_erasing_escapes() {
         for (input, expected) in [
+            (WIDENED_EDIT, "TWO"),
             (&b"kept\r\x1b[0m\nNEXT\n"[..], "kept\nNEXT"),
             (&b"kept\r\x1b[?25l\x1b[?25h\n"[..], "kept"),
             (&b"kept\r\x1b]0;title\x07\n"[..], "kept"),
@@ -2068,7 +2073,8 @@ mod tests {
     fn matcher_finds_text_in_cleaned_output_however_it_is_split() {
         let utf8 = encoding_rs::UTF_8;
         type Case<'a> = (&'a [u8], &'a [&'a str], &'static Encoding, Option<MatchHit>);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
+            (WIDENED_EDIT, &["ONETWO"], utf8, None),
             (
                 b"\x1b[32mServer\x1b[0m listening\r\n",
                 &["Server listening"],
