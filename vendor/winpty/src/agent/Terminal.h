@@ -28,7 +28,7 @@ class Terminal {
 public:
     explicit Terminal(NamedPipe &output) : m_output(output) {}
     void reset();
-    void resized() { m_cursor = {-1, -1}; }
+    void resized() { m_cursor = {-1, -1}; m_atTextEnd = false; }
     void scroll(int rows);
     void line(int row, const CHAR_INFO *cells, int width, int cursorColumn,
               const CHAR_INFO *oldCells, int oldWidth);
@@ -40,5 +40,6 @@ private:
     NamedPipe &m_output;
     Coord m_cursor{0, 0};
     bool m_visible = true;
+    bool m_atTextEnd = false;
     std::string m_bytes;
 };

@@ -73,6 +73,20 @@ fn sampled_rows_replay_color_wide_edits_hidden_cursor_and_repeated_scrolls() {
 }
 
 #[test]
+fn sampled_append_after_a_combining_cell_keeps_the_next_character_adjacent() {
+    let mut live = Live::at(20, 5);
+    for frame in [
+        "\x1b[0;37;40m\x1b[?7l中\u{301}\x1b[?7h\x1b[0m\x1b[1;4H",
+        "\r\x1b[2K\x1b[0;37;40m\x1b[?7l中\u{301}x\x1b[?7h\x1b[0m\x1b[1;5H",
+    ] {
+        live.process(frame.as_bytes(), Instant::now(), None);
+    }
+    let (rows, cursor) = live.screen().unwrap();
+    assert_eq!(rows, ["中\u{301}x"]);
+    assert_eq!(cursor, (0, 4));
+}
+
+#[test]
 fn an_internal_panic_stops_emulation_without_stopping_raw_progress() {
     let mut live = Live::at(PTY_COLS, PTY_ROWS);
     live.process(b"before\r\n", Instant::now(), None);
@@ -1282,10 +1296,10 @@ mod resize {
     #[test]
     fn sampled_resize_repaints_when_the_old_cursor_wraps_blank_columns() {
         let mut task = Written::new(80, 5);
-        task.feed("\x1b[0;37;40mREADY\x1b[0m\x1b[5;41H");
+        task.feed("\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;41H");
         assert_eq!(task.live.screen().unwrap().1, (4, 40));
         task.resize(20, 5);
-        task.feed("\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H");
+        task.feed("\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H");
         let (rows, cursor) = task.live.screen().unwrap();
         assert_eq!(rows, ["READY"]);
         assert_eq!(cursor, (4, 19));
@@ -1295,9 +1309,11 @@ mod resize {
     #[test]
     fn sampled_resize_repaints_after_the_console_cursor_leaves_the_viewport() {
         let mut task = Written::new(80, 6);
-        task.feed("\x1b[0;37;40mREADY\x1b[0m\x1b[6;20H\x1b[?25l");
+        task.feed("\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\r\n\x1b[6;20H\x1b[?25l");
         task.resize(80, 5);
-        task.feed("\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H\x1b[?25h");
+        task.feed(
+            "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H\x1b[?25h",
+        );
         let (rows, cursor) = task.live.screen().unwrap();
         assert_eq!(rows, ["READY"]);
         assert_eq!(cursor, (4, 19));

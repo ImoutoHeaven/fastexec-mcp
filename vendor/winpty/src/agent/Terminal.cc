@@ -84,14 +84,20 @@ int appendCharacter(std::string &bytes, const CHAR_INFO *cell, int remaining) {
 void Terminal::reset() {
     m_bytes += "\x1b[0m\x1b[H\x1b[2J";
     m_cursor = {0, 0};
+    m_atTextEnd = false;
 }
 
 void Terminal::move(Coord target) {
     if (target == m_cursor) return;
+    m_atTextEnd = false;
+    if (m_cursor.Y >= 0 && target.Y > m_cursor.Y) {
+        // Absolute positioning alone would join rows in the cleaned output.
+        for (int y = m_cursor.Y; y < target.Y; ++y) m_bytes += "\r\n";
+        m_cursor = {0, target.Y};
+        if (target == m_cursor) return;
+    }
     if (target.X == 0 && target.Y == m_cursor.Y) {
         m_bytes += '\r';
-    } else if (target.X == 0 && target.Y == m_cursor.Y + 1 && m_cursor.Y >= 0) {
-        m_bytes += "\r\n";
     } else {
         m_bytes += "\x1b[";
         m_bytes += std::to_string(target.Y + 1);
@@ -107,6 +113,7 @@ void Terminal::scroll(int rows) {
     if (m_cursor.Y != bottom.Y) move(bottom);
     m_bytes += "\r\n";
     m_cursor = bottom;
+    m_atTextEnd = false;
     flush();
 }
 
@@ -118,12 +125,15 @@ void Terminal::line(int row, const CHAR_INFO *cells, int width, int cursorColumn
     if (end > 0) end = std::max(end, cursorColumn);
     if (!previous && !end) return;
     int start = 0;
-    // An unfinished wide cell or high surrogate may now have its other
-    // half. The previous frame rendered that prefix as a different glyph.
-    if (previous && m_cursor.Y == row && m_cursor.X >= previous &&
+    // Only printable single-cell ASCII has the same prefix width in
+    // both terminals. Redraw other prefixes, including partial pairs.
+    if (previous && m_atTextEnd && m_cursor.Y == row && m_cursor.X >= previous &&
         m_cursor.X < end && m_cursor.X <= oldWidth &&
-        !IS_HIGH_SURROGATE(cells[m_cursor.X - 1].Char.UnicodeChar) &&
-        !(cells[m_cursor.X - 1].Attributes & COMMON_LVB_LEADING_BYTE) &&
+        std::all_of(cells, cells + m_cursor.X, [](const CHAR_INFO &cell) {
+            const auto c = cell.Char.UnicodeChar;
+            return c >= 0x20 && c < 0x7f &&
+                   !(cell.Attributes & (COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE));
+        }) &&
         std::memcmp(cells, oldCells, m_cursor.X * sizeof(CHAR_INFO)) == 0) {
         start = m_cursor.X;
     } else {
@@ -148,6 +158,7 @@ void Terminal::line(int row, const CHAR_INFO *cells, int width, int cursorColumn
     }
     if (!ascii) m_bytes += "\x1b[?7h";
     if (color != -1) m_bytes += "\x1b[0m";
+    m_atTextEnd = ascii;
     m_cursor = {SHORT(ascii ? end : -1), SHORT(row)};
     flush();
 }

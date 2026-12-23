@@ -7,6 +7,23 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[test]
+fn pty_output_preserves_blank_rows_for_cleaning_and_line_matches() {
+    let mut server = Server::start();
+    let text = server.ok(json!({
+        "action": "start", "pty": true, "loginShell": false,
+        "command": "printf 'FIRST\\n\\nLAST\\n'; read -rs line",
+        "waitMs": 15000,
+        "returnWhen": {"outputContains": ["FIRSTLAST"], "outputMatches": ["^LAST$"]}
+    }));
+    server.ok(json!({"action": "kill", "taskId": server.id(1)}));
+    assert!(text.contains("FIRST\n\nLAST"), "{text}");
+    assert!(
+        text.contains("wait: output matched regex \"^LAST$\""),
+        "{text}"
+    );
+}
+
+#[test]
 fn pty_task_sees_a_terminal_and_accepts_a_hidden_password() {
     let mut server = Server::start();
     let command = "[ -t 0 ] && echo tty; read -r -s -p 'Password: ' p; echo; echo \"len=${#p}\"";

@@ -39,6 +39,51 @@ static Frame frame(int top, std::initializer_list<std::wstring_view> rows, SHORT
     return f;
 }
 
+static void blankRows(Terminal &out) {
+    auto f = frame(0, {L"FIRST", L"", L"LAST", L""});
+    f.cursor = {0, 3};
+    f.visible = true;
+    bytes.clear();
+    f.render(out, {}, false);
+    CHECK(bytes == "\x1b[0;37;40mFIRST\x1b[0m\r\n\r\n\x1b[0;37;40mLAST\x1b[0m\r\n");
+    bytes.clear();
+    f.render(out, f, false);
+    CHECK(bytes.empty());
+}
+
+static void indentation(Terminal &out) {
+    auto first = frame(0, {L"FIRST", L"", L"", L""});
+    first.cursor = {2, 2};
+    first.visible = true;
+    bytes.clear();
+    first.render(out, {}, false);
+    auto next = frame(0, {L"FIRST", L"", L"  LAST", L""});
+    next.cursor = {0, 3};
+    next.visible = true;
+    next.render(out, first, false);
+    CHECK(bytes == "\x1b[0;37;40mFIRST\x1b[0m\r\n\r\n\x1b[3;3H\r\x1b[0;37;40m  LAST\x1b[0m\r\n");
+
+    auto left = frame(0, {L"FIRST"});
+    left.cursor = {5, 0};
+    left.render(out, {}, false);
+    auto spaces = left;
+    spaces.cursor.X = 8;
+    spaces.render(out, left, false);
+    auto right = frame(0, {L"FIRST   LAST"});
+    right.cursor = {12, 0};
+    bytes.clear();
+    right.render(out, spaces, false);
+    CHECK(bytes == "\r\x1b[2K\x1b[0;37;40mFIRST   LAST\x1b[0m");
+
+    // A trailing space already emitted with a prompt must not repeat it.
+    auto prompt = frame(0, {L"FIRST"});
+    prompt.cursor = {8, 0};
+    prompt.render(out, {}, false);
+    bytes.clear();
+    right.render(out, prompt, false);
+    CHECK(bytes == "\x1b[0;37;40mLAST\x1b[0m");
+}
+
 static void history(Terminal &out) {
     // The previous viewport already occurred just above it in scrollback.
     auto old = frame(4, {L"ONE", L"FIXED42", L"C", L"D", L"ONE", L"FIXED42", L"C", L"D"});
@@ -117,11 +162,11 @@ static void narrow(Terminal &out) {
     old.visible = next.visible = true;
     bytes.clear();
     old.render(out, {}, false);
-    CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m\x1b[5;41H");
+    CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;41H");
     out.resized();
     bytes.clear();
     next.render(out, old, true);
-    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H");
+    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H");
 
     old.cursor = {-1, -1};
     out.resized();
@@ -146,7 +191,7 @@ static void shorten(Terminal &out) {
     away.cursor = {-1, -1};
     away.visible = false;
     away.render(out, old, false);
-    CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m\x1b[6;20H\x1b[?25l");
+    CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\r\n\x1b[6;20H\x1b[?25l");
 
     auto next = frame(0, {L"READY", L"", L"", L"", L""}, 80);
     next.cursor = {19, 4};
@@ -154,7 +199,7 @@ static void shorten(Terminal &out) {
     out.resized();
     bytes.clear();
     next.render(out, away, true);
-    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H\x1b[?25h");
+    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H\x1b[?25h");
 }
 
 static void pairedCells(Terminal &out) {
@@ -185,8 +230,18 @@ static void pairedCells(Terminal &out) {
     CHECK(bytes.find("\x1b[2K") != bytes.npos);
     CHECK(bytes.find(u8"中\u0301") != bytes.npos);
     CHECK(bytes.find(u8"中") == bytes.rfind(u8"中"));
+
+    // In Live the combining accent takes no column, even though the
+    // console stored it in a cell and placed the cursor after that cell.
+    auto extended = joined;
+    extended.cells[3].Char.UnicodeChar = L'x';
+    extended.cursor.X = 4;
     bytes.clear();
-    frame(0, {L"x"}).render(out, joined, false);
+    extended.render(out, joined, false);
+    CHECK(bytes == u8"\r\x1b[2K\x1b[0;37;40m\x1b[?7l中\u0301x\x1b[?7h\x1b[0m\x1b[1;5H");
+
+    bytes.clear();
+    frame(0, {L"x"}).render(out, extended, false);
     CHECK(bytes.find("\x1b[2K") != bytes.npos && bytes.find('x') != bytes.npos);
 }
 
@@ -210,6 +265,10 @@ static void attributes(Terminal &out) {
 int main() {
     NamedPipe pipe;
     Terminal a(pipe), b(pipe), c(pipe), d(pipe), e(pipe);
+    Terminal gaps(pipe);
+    blankRows(gaps);
+    Terminal indented(pipe);
+    indentation(indented);
     history(a);
     firstBottom(a);
     pairedCells(b);
