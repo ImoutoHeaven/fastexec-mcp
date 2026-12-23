@@ -333,6 +333,10 @@ fn finish_tree(
     } else {
         *lock(&task.input) = None;
         *lock(&task.pty_control) = None;
+        #[cfg(all(windows, feature = "legacy-windows"))]
+        if let process::Child::Pty { terminal, .. } = &child {
+            terminal.finish();
+        }
         // Drop child before waiting on writer_done: on Windows ConPTY, Child::Pty holds an
         // Arc<Terminal>, and ClosePseudoConsole only closes the output pipe (releasing
         // capture's answer sender) once every Arc<Terminal> is dropped.
@@ -470,6 +474,13 @@ pub(super) fn capture(
             Ok(chunk) => chunk,
             Err(error) => {
                 lock(&task.out).capture_error = Some(error.to_string());
+                // A dead agent can leave bash blocked on its console.
+                #[cfg(all(windows, feature = "legacy-windows"))]
+                if task.pty
+                    && let Err(error) = task.root.kill()
+                {
+                    *lock(&task.kill_error) = Some(error.to_string());
+                }
                 break;
             }
         };

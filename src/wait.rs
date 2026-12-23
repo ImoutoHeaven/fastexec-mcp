@@ -47,14 +47,6 @@ pub struct ReturnWhen {
     quiet_ms: Option<u64>,
 }
 
-pub(crate) fn empty_return_when_error(pty_supported: bool) -> &'static str {
-    if pty_supported {
-        "returnWhen needs outputContains, outputMatches, screenContains, screenAppears, screenAppearsMatches, screenGone, or quietMs."
-    } else {
-        "returnWhen needs outputContains, outputMatches, or quietMs."
-    }
-}
-
 impl ReturnWhen {
     fn literal_texts(&self) -> [(&'static str, Option<&Vec<String>>); 4] {
         [
@@ -83,7 +75,7 @@ impl ReturnWhen {
                 .all(|(_, patterns)| patterns.is_none())
             && self.quiet_ms.is_none()
         {
-            return Err(empty_return_when_error(crate::tasks::PTY_SUPPORTED).into());
+            return Err("returnWhen needs outputContains, outputMatches, screenContains, screenAppears, screenAppearsMatches, screenGone, or quietMs.".into());
         }
         for (name, texts) in self.literal_texts() {
             let Some(texts) = texts else { continue };
@@ -1122,17 +1114,5 @@ mod tests {
         );
         let _ = task2.kill();
         tasks.shutdown();
-    }
-
-    #[test]
-    fn empty_return_when_error_follows_pty_support() {
-        assert_eq!(
-            empty_return_when_error(true),
-            "returnWhen needs outputContains, outputMatches, screenContains, screenAppears, screenAppearsMatches, screenGone, or quietMs."
-        );
-        assert_eq!(
-            empty_return_when_error(false),
-            "returnWhen needs outputContains, outputMatches, or quietMs."
-        );
     }
 }

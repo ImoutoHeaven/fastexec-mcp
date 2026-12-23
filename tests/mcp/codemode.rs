@@ -364,14 +364,7 @@ fn codemode_kill_reports_pending_calls_and_leaves_started_tasks_running() {
         );
     }
     let (text, error) = server.call(json!({"action":"transcript", "taskId":script}));
-    if cfg!(all(windows, feature = "legacy-windows")) {
-        assert!(
-            error && text.contains("PTY tasks are not supported in legacy-windows builds"),
-            "{text}"
-        );
-    } else {
-        assert!(error && text.to_lowercase().contains("terminal"), "{text}");
-    }
+    assert!(error && text.to_lowercase().contains("terminal"), "{text}");
     let text = server.ok(json!({"action":"kill", "taskId":script}));
     assert!(text.contains("[killed]"), "{text}");
     assert!(
@@ -1139,29 +1132,19 @@ fn codemode_preserves_long_json_raw_text_nested_windows_waits_and_sh_quote() {
                 });
                 if (!recovered.text.includes("4100:")) throw new Error("log recovery missed 4100");
 
-                if (/*PTY_RUN*/) {
-                    const ptyRun = await tools.exec({
-                        action: "start",
-                        pty: true,
-                        loginShell: false,
-                        command: "awk 'BEGIN { for (i = 1; i <= 200; i++) printf \"line-%03d-padding-text\\n\", i }'"
-                    });
-                    const tr = await tools.exec({
-                        action: "transcript",
-                        taskId: ptyRun.taskId,
-                        maxBytes: 400
-                    });
-                    if (!tr.output.includes("line-200-padding-text") || tr.output.includes("line-001-padding-text")) {
-                        throw new Error("transcript did not tail: " + tr.output);
-                    }
-                } else {
-                    for (const req of [{action:"start", command:"true", pty:true}, {action:"transcript"}]) {
-                        const err = await tools.exec(req).then(() => null, e => e);
-                        if (!(err instanceof ToolError) || err.code !== "VALIDATION" ||
-                            !err.message.includes("PTY tasks are not supported in legacy-windows builds")) {
-                            throw new Error("expected legacy PTY validation, got " + err);
-                        }
-                    }
+                const ptyRun = await tools.exec({
+                    action: "start",
+                    pty: true,
+                    loginShell: false,
+                    command: "awk 'BEGIN { for (i = 1; i <= 200; i++) printf \"line-%03d-padding-text\\n\", i }'"
+                });
+                const tr = await tools.exec({
+                    action: "transcript",
+                    taskId: ptyRun.taskId,
+                    maxBytes: 400
+                });
+                if (!tr.output.includes("line-200-padding-text") || tr.output.includes("line-001-padding-text")) {
+                    throw new Error("transcript did not tail: " + tr.output);
                 }
 
                 const tricky = "space 'quote' $HOME `uname` \\ \n end";
@@ -1198,7 +1181,7 @@ fn codemode_preserves_long_json_raw_text_nested_windows_waits_and_sh_quote() {
                     throw new Error("sh.join mismatch: " + JSON.stringify(rtJoin.output));
                 }
                 return "all-nested-checks-ok";
-            "#.replace("/*PTY_RUN*/", if cfg!(all(windows, feature = "legacy-windows")) { "false" } else { "true" })
+            "#
         }),
     );
     assert!(code_text(&nested).contains("[exited 0]"), "{nested}");
@@ -1239,7 +1222,29 @@ fn codemode_preserves_long_json_raw_text_nested_windows_waits_and_sh_quote() {
     assert!(polled_text.contains("long-wait-resolved"), "{polled_text}");
 }
 
-#[cfg(not(all(windows, feature = "legacy-windows")))]
+#[cfg(all(windows, feature = "legacy-windows"))]
+#[test]
+fn nested_winpty_transcripts_warn_on_every_read() {
+    let mut server = codemode_server();
+    let result = code_result(
+        &mut server,
+        json!({"waitMs": 30000, "code": r#"
+        const task = await tools.exec({
+            action: "start", pty: true, command: "printf settled", loginShell: false, waitMs: 10000
+        });
+        for (let i = 0; i < 2; i++) {
+            const tr = await tools.exec({action: "transcript", taskId: task.taskId});
+            if (tr.transcriptIncomplete !== true || !tr.warnings?.some(w => w.includes("winpty"))) {
+                throw new Error(JSON.stringify(tr));
+            }
+            if (i === 0 && !tr.output.includes("settled")) throw new Error("missing output");
+        }
+        return "checked";
+    "#}),
+    );
+    assert_eq!(body_of(code_text(&result)), "checked", "{result}");
+}
+
 #[test]
 fn completed_screen_follows_the_rendered_body() {
     let mut server = codemode_server();
@@ -2382,41 +2387,39 @@ fn program_channel_emits_pure_data_keeps_nul_and_enforces_program_validation() {
             throw new Error(`single-line metadata mismatch: ${JSON.stringify(single)}`);
         }
 
-        if (/*PTY_RUN*/) {
-            // PTY screen: true overflow drops top rows and slices wide rows with zero markers.
-            const ptyScreen = await tools.exec({
-                action: "start",
-                pty: true,
-                cols: 80,
-                rows: 12,
-                screen: true,
-                loginShell: false,
-                maxBytes: 100,
-                command: "for i in $(seq 1 12); do printf 'scr-%02d-%040d\\r\\n' \"$i\" 0; done; read -r _",
-                returnWhen: { screenContains: ["scr-12-"] },
-            });
-            await tools.exec({ action: "kill", taskId: ptyScreen.taskId });
-            checkNoMarkers("pty-screen-rows", ptyScreen.output);
-            if (ptyScreen.truncated !== true || !(ptyScreen.omittedRows > 0)) {
-                throw new Error(`pty-screen-rows metadata mismatch: ${JSON.stringify(ptyScreen)}`);
-            }
+        // PTY screen: true overflow drops top rows and slices wide rows with zero markers.
+        const ptyScreen = await tools.exec({
+            action: "start",
+            pty: true,
+            cols: 80,
+            rows: 12,
+            screen: true,
+            loginShell: false,
+            maxBytes: 100,
+            command: "for i in $(seq 1 12); do printf 'scr-%02d-%040d\\r\\n' \"$i\" 0; done; read -r _",
+            returnWhen: { screenContains: ["scr-12-"] },
+        });
+        await tools.exec({ action: "kill", taskId: ptyScreen.taskId });
+        checkNoMarkers("pty-screen-rows", ptyScreen.output);
+        if (ptyScreen.truncated !== true || !(ptyScreen.omittedRows > 0)) {
+            throw new Error(`pty-screen-rows metadata mismatch: ${JSON.stringify(ptyScreen)}`);
+        }
 
-            const ptyWide = await tools.exec({
-                action: "start",
-                pty: true,
-                cols: 200,
-                rows: 5,
-                screen: true,
-                loginShell: false,
-                maxBytes: 100,
-                command: "printf '%0180d' 0; read -r _",
-                returnWhen: { screenContains: ["0000000000"] },
-            });
-            await tools.exec({ action: "kill", taskId: ptyWide.taskId });
-            checkNoMarkers("pty-screen-wide", ptyWide.output);
-            if (ptyWide.truncated !== true || ptyWide.cutLines !== 1 || ptyWide.output.length > 100) {
-                throw new Error(`pty-screen-wide metadata mismatch: ${JSON.stringify(ptyWide)}`);
-            }
+        const ptyWide = await tools.exec({
+            action: "start",
+            pty: true,
+            cols: 200,
+            rows: 5,
+            screen: true,
+            loginShell: false,
+            maxBytes: 100,
+            command: "printf '%0180d' 0; read -r _",
+            returnWhen: { screenContains: ["0000000000"] },
+        });
+        await tools.exec({ action: "kill", taskId: ptyWide.taskId });
+        checkNoMarkers("pty-screen-wide", ptyWide.output);
+        if (ptyWide.truncated !== true || ptyWide.cutLines !== 1 || ptyWide.output.length > 100) {
+            throw new Error(`pty-screen-wide metadata mismatch: ${JSON.stringify(ptyWide)}`);
         }
 
         // keep_nul: true preserves NUL bytes in default non-raw Program exec output.
@@ -2446,7 +2449,7 @@ fn program_channel_emits_pure_data_keeps_nul_and_enforces_program_validation() {
             }
         }
         return "program-channel-ok";
-    "#.replace("/*PTY_RUN*/", if cfg!(all(windows, feature = "legacy-windows")) { "false" } else { "true" });
+    "#;
     let res = code_result(&mut server, json!({"code": code}));
     assert!(code_text(&res).contains("[exited 0]"), "{res}");
     assert_eq!(body_of(code_text(&res)), "program-channel-ok", "{res}");
@@ -2588,7 +2591,6 @@ fn program_tool_errors_file_shapes_and_outer_attached_summary() {
     );
 }
 
-#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn codemode_keep_tree_dtos_cover_lifecycle_and_omit_defaults() {
     let (dir, _) = scratch("keep-tree-dtos");

@@ -20,7 +20,7 @@ use crate::env::{LaunchContext, ProbeWarning};
 use crate::files;
 use crate::id;
 use crate::lease::{BytePool, Lease, Owned, Owner};
-use crate::platform::{conpty, process};
+use crate::platform::process;
 use crate::tasks::script::{QueuedStartGuard, ScriptControl};
 use crate::tasks::session::{Reader, Session, TaskEntry};
 use crate::tasks::state::{AttachmentLease, ReadState, Task};
@@ -369,12 +369,9 @@ impl Service {
                     .and_then(|when| when.screen_condition())
                     .is_some())
         {
-            let message = if crate::platform::PTY_SUPPORTED {
-                "A codemode task takes no input, eof, keys, resize, screen, raw, or encoding; poll it with waitMs and returnWhen."
-            } else {
-                "A codemode task takes no input, eof, raw, or encoding; poll it with waitMs and returnWhen."
-            };
-            return Err(ServiceError::Validation(message.into()));
+            return Err(ServiceError::Validation(
+                "A codemode task takes no input, eof, keys, resize, screen, raw, or encoding. Poll it with waitMs and returnWhen.".into()
+            ));
         }
         let view = validate(&request, policy).map_err(ServiceError::Validation)?;
         let session = Arc::clone(ctx.session);
@@ -504,7 +501,7 @@ impl Service {
                     || request.keys.is_some()
                     || flag(request.eof)
                     || axes.is_some();
-                let gate = if sends {
+                let mut gate = if sends {
                     Some(tokio::select! {
                         biased;
                         _ = ctx.cancel.cancelled() => {
@@ -512,7 +509,7 @@ impl Service {
                                 "Cancelled before the input was sent; the task keeps running.".into()
                             ));
                         }
-                        gate = task.input_gate.lock() => gate,
+                        gate = Arc::clone(&task.input_gate).lock_owned() => gate,
                     })
                 } else {
                     None
@@ -535,11 +532,18 @@ impl Service {
                     .map_err(|error| task_error(error, &task))?;
                 if let Some((cols_axis, rows_axis)) = axes {
                     let (current_cols, current_rows) = task.size();
-                    task.resize(
-                        &self.tasks,
-                        cols_axis.unwrap_or(current_cols),
-                        rows_axis.unwrap_or(current_rows),
-                    )?;
+                    let cols = cols_axis.unwrap_or(current_cols);
+                    let rows = rows_axis.unwrap_or(current_rows);
+                    if cfg!(all(windows, feature = "legacy-windows")) {
+                        let task = Arc::clone(&task);
+                        let tasks = Arc::clone(&self.tasks);
+                        gate = core::blocking_resize(gate, &ctx.cancel, move || {
+                            task.resize(&tasks, cols, rows)
+                        })
+                        .await?;
+                    } else {
+                        task.resize(&self.tasks, cols, rows)?;
+                    }
                 }
                 let delay =
                     Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
@@ -1027,8 +1031,9 @@ impl Service {
         let transcript_path = files::path::display_path(&transcript.path);
         let final_lines = transcript.lines;
         let first_line = transcript.first_line;
+        let terminal_warning = process::transcript_warning();
         let transcript_incomplete =
-            transcript.cut || transcript.stopped.is_some() || conpty::load().is_some();
+            transcript.cut || transcript.stopped.is_some() || terminal_warning.is_some();
         let transcript_error = transcript.stopped.clone();
         let mut transcript_warnings = Vec::new();
         if transcript.cut {
@@ -1041,7 +1046,7 @@ impl Service {
                 transcript.lines
             ));
         }
-        if let Some(warning) = conpty::load() {
+        if let Some(warning) = terminal_warning {
             transcript_warnings.push(format!("{warning}, so transcript lines may be missing"));
         }
         let spec = WindowSpec {
@@ -1294,9 +1299,6 @@ async fn task_render_permit(
         permit = slot.hold() => return Ok(Some(permit)),
     }
     let recovery = match action {
-        Action::Poll if !crate::platform::PTY_SUPPORTED => {
-            "Poll the same task for output only. Do not resend input."
-        }
         Action::Poll => "Poll the same task for output only. Do not resend input, keys, or resize.",
         Action::Transcript => "Repeat transcript for the same task or read its log.",
         _ => "Poll the task or read its log. Do not replay the original operation.",

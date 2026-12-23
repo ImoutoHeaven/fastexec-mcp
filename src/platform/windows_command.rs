@@ -4,11 +4,9 @@
 //! (https://github.com/wez/wezterm, `src/cmdbuilder.rs`), Copyright 2018 Wez Furlong,
 //! licensed under the MIT license in `vendor/conpty/LICENSE`; see NOTICE.
 
-#[cfg(any(test, not(feature = "legacy-windows")))]
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
-#[cfg(any(test, not(feature = "legacy-windows")))]
 use windows_sys::Win32::Globalization::{
     CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
 };
@@ -66,7 +64,6 @@ fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) -> std::io::Result<()> {
 /// regard to case, but msys bash imports the spelling it is given into its own case-sensitive
 /// environment, so a later pair of the same name replaces the whole entry, spelling included: a
 /// forced `LANG` reaches bash as `LANG`, never as the caller's `lang`.
-#[cfg(any(test, not(feature = "legacy-windows")))]
 pub(super) fn block<'a>(
     pairs: impl Iterator<Item = (&'a OsStr, &'a OsStr)>,
 ) -> std::io::Result<Vec<u16>> {
@@ -103,7 +100,6 @@ pub(super) fn block<'a>(
 /// A name is `name=value`, so it cannot be empty and cannot hold `=` after the first unit. A
 /// leading `=` is a name of its own, as in the per-drive current directory `=C:` other Windows
 /// entries use, and `std`'s own environment reader keeps such a name.
-#[cfg(any(test, not(feature = "legacy-windows")))]
 fn check_name(name: &[u16]) -> std::io::Result<()> {
     // A lone `=` is no name at all; every other leading `=` starts one.
     let valid = !name.is_empty()
@@ -119,7 +115,6 @@ fn check_name(name: &[u16]) -> std::io::Result<()> {
 }
 
 /// Whether two names are the same name, which Windows decides without regard to case.
-#[cfg(any(test, not(feature = "legacy-windows")))]
 fn same_name(left: &[u16], right: &[u16]) -> bool {
     matches!(compare(left, right), Some(Ordering::Equal))
 }
@@ -127,7 +122,6 @@ fn same_name(left: &[u16], right: &[u16]) -> bool {
 /// The order `CreateProcessW` wants environment names in: ordinal, without regard to case, on the
 /// UTF-16 units themselves, so an unpaired surrogate is a unit like any other. Units the system
 /// calls equal then fall back to their exact order, which keeps the sort total.
-#[cfg(any(test, not(feature = "legacy-windows")))]
 fn compare_names(left: &[u16], right: &[u16]) -> Ordering {
     match compare(left, right) {
         Some(order) => order.then_with(|| left.cmp(right)),
@@ -136,7 +130,6 @@ fn compare_names(left: &[u16], right: &[u16]) -> Ordering {
 }
 
 /// The system's ordinal comparison of two names, or `None` when it gives no answer.
-#[cfg(any(test, not(feature = "legacy-windows")))]
 fn compare(left: &[u16], right: &[u16]) -> Option<Ordering> {
     let (left_len, right_len) = (
         i32::try_from(left.len()).ok()?,
@@ -166,7 +159,6 @@ fn units(value: &OsStr) -> std::io::Result<Vec<u16>> {
     Ok(units)
 }
 
-#[cfg(not(feature = "legacy-windows"))]
 pub(super) fn nul_terminated(value: &OsStr) -> std::io::Result<Vec<u16>> {
     let mut units = units(value)?;
     units.push(0);

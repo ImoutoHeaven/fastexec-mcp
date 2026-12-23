@@ -226,7 +226,6 @@ fn return_when_scanning_rejects_a_short_log() {
     );
 }
 
-#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn a_short_transcript_fails_without_advancing_its_reader() {
     let mut server = Server::start();
@@ -303,7 +302,6 @@ fn encoding_warnings_survive_small_output_budget() {
         assert_encoding_warning(&server.exec(arguments));
     }
 
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         // ConPTY can normalize invalid program bytes; corrupt the retained files instead.
         let started = server.exec(json!({"action": "start", "pty": true,
@@ -734,7 +732,6 @@ fn auto_encoding_end_to_end_direct_codemode_pty_and_multi_poll() {
     assert!(p4_text.contains("中文恢复正常！"), "{p4_text}");
     assert!(!p4_text.contains("Warning:"), "{p4_text}");
 
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         // 5. PTY task with default encoding creates transcript.txt and prepare_screen stays locked to UTF-8.
         let pty_started = server.exec(json!({
@@ -1036,7 +1033,6 @@ fn return_when_auto_encoding_mid_stream_switch_and_screen_utf8_lock() {
     );
     let _ = server.exec(json!({"action": "kill", "taskId": handle}));
 
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         // 2. screen: true with outputContains stays locked to UTF-8 (matching prepare_screen).
         let pty_start = server.exec(json!({

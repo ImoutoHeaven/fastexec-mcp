@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Runs before a Windows ConPTY root's command, on its first line, so the script's exit status is
+/// Runs before a Windows PTY root's command, on its first line, so the script's exit status is
 /// on disk as the script ends. The root can deadlock inside its own exit; this file is what lets
 /// its task end anyway. A user's own EXIT cleanup is never overwritten, and a command that
 /// replaces the trap or execs keeps the plain wait.
@@ -127,6 +127,14 @@ pub(crate) struct ScriptIo {
     pub captured: mpsc::Receiver<()>,
 }
 
+fn stop_tree(task: &Task) {
+    let _ = task.root.kill();
+    // Windows 7 keeps a deleted transcript in the directory until
+    // the last handle closes, even for a finished task in the registry.
+    #[cfg(windows)]
+    drop(lock(&task.transcript_file).take());
+}
+
 impl Tasks {
     /// Takes a place against [`super::quota::Limits::max_running`] and the next task ID. The guard
     /// gives the place back on drop, so every failed start releases it.
@@ -226,7 +234,7 @@ impl Tasks {
         let log = private_file(&log_path)
             .map_err(|error| format!("Cannot create the task log: {error}."))?;
         let script_path = self.dir.join(format!("{id}.sh"));
-        // A Windows ConPTY root can deadlock inside its own exit and never terminate. Its script
+        // A Windows PTY root can deadlock inside its own exit and never terminate. Its script
         // records its status as it ends, so the task can end anyway; a command that replaces the
         // trap or execs keeps the plain wait.
         let exit_status = (args.pty && cfg!(windows)).then(|| self.dir.join(format!("{id}.exit")));
@@ -338,7 +346,7 @@ impl Tasks {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(initial_queued),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal,
             transcript_file: Mutex::new(initial_transcript_file),
             size: Mutex::new((args.cols, args.rows)),
@@ -359,7 +367,7 @@ impl Tasks {
             // The server began stopping while this tree was created: it ends now, and it joins
             // the registry anyway so the capture, input, and waiter threads clean up as usual.
             task.kill_requested.store(true, Ordering::SeqCst);
-            let _ = task.root.kill();
+            stop_tree(&task);
         }
         self.arm_deadline(&task, kill_after_ms);
 
@@ -473,7 +481,7 @@ impl Tasks {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: None,
             transcript_file: Mutex::new(None),
             size: Mutex::new((0, 0)),
@@ -576,7 +584,7 @@ impl Tasks {
             registry.tasks.clone()
         };
         for task in tasks {
-            let _ = task.root.kill();
+            stop_tree(&task);
         }
         #[cfg(windows)]
         // Capture workers still hold {id}.log open until the killed child's pipe hits EOF.
@@ -647,7 +655,7 @@ impl Tasks {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: None,
             transcript_file: Mutex::new(None),
             size: Mutex::new((0, 0)),

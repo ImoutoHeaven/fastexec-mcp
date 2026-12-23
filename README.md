@@ -11,7 +11,7 @@
 
 Install GNU bash on Linux, macOS, or FreeBSD, or [Git for Windows](https://git-scm.com/downloads) on Windows. The default Linux build requires kernel `5.3` or newer, readable `/proc`, and pidfd syscalls. To select a specific GNU bash installation, set `FASTEXEC_BASH` to its absolute path.
 
-Download an archive from [Releases](https://github.com/ImoutoHeaven/fastexec-mcp/releases), verify it against `SHA256SUMS`, and extract `fastexec` (`fastexec.exe` on Windows). See [platform prerequisites](docs/fastexec-deployment.md#platform-prerequisites) for Alpine, Android, FreeBSD, and macOS quarantine notes, or [Tier 3 legacy platforms](docs/fastexec-deployment.md#tier-3-legacy-platforms) for `legacy-linux` and `legacy-windows` source builds.
+Download an archive from [Releases](https://github.com/ImoutoHeaven/fastexec-mcp/releases), verify it against `SHA256SUMS`, and extract `fastexec` (`fastexec.exe` on Windows). See [platform prerequisites](docs/fastexec-deployment.md#platform-prerequisites) for Alpine, Android, FreeBSD, and macOS quarantine notes, or [Tier 3 legacy platforms](docs/fastexec-deployment.md#tier-3-legacy-platforms) for `legacy-linux` and `legacy-windows` source builds. Legacy Windows PTYs use winpty to sample a hidden console. Use pipe output for exact logs.
 
 To build from source with Rust 1.98 or newer:
 

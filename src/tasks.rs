@@ -23,4 +23,3 @@ pub use self::state::{DRAIN_CAP, EVICTED_TRANSCRIPT, TaskError};
 #[cfg(test)]
 pub(crate) use self::store::ONE_TASKS;
 pub use self::store::Tasks;
-pub(crate) use crate::platform::PTY_SUPPORTED;

@@ -1,5 +1,8 @@
-use super::common::{Server, log_path_of, scratch, status_line, task_id_of};
+use super::common::Server;
+#[cfg(not(all(windows, feature = "legacy-windows")))]
+use super::common::{log_path_of, scratch, status_line, task_id_of};
 use serde_json::json;
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,8 +26,11 @@ fn pty_task_sees_a_terminal_and_accepts_a_hidden_password() {
     );
 }
 
+// winpty reads visible cells. It cannot observe terminal protocol changes,
+// synchronized updates or lines that vanished between console snapshots.
 /// The bytes `od -An -tx1` printed, one space between them: BSD `od` pads its columns to the
 /// width of a full line and GNU `od` does not.
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 fn od(text: &str) -> String {
     let mut normalized = String::new();
     for line in text.split_inclusive('\n') {
@@ -46,6 +52,7 @@ fn od(text: &str) -> String {
     normalized
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn pty_keys_follow_input_and_the_programs_cursor_mode() {
     let mut server = Server::start();
@@ -101,6 +108,7 @@ fn ctrl_c_interrupts_the_program_of_a_pty_task() {
     }
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn up_follows_the_cursor_mode_set_after_input() {
     let mut server = Server::start();
@@ -131,6 +139,7 @@ fn up_follows_the_cursor_mode_set_after_input() {
     );
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn pty_keys_follow_the_kitty_keyboard_protocol_the_program_pushes() {
     let mut server = Server::start();
@@ -160,6 +169,7 @@ fn pty_keys_follow_the_kitty_keyboard_protocol_the_program_pushes() {
     assert!(text.contains("1b 09"), "legacy bytes once popped: {text}");
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn keyboard_stack_overflow_keeps_screen_keys_and_output_working() {
     let mut server = Server::start();
@@ -190,6 +200,7 @@ fn keyboard_stack_overflow_keeps_screen_keys_and_output_working() {
     );
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn screen_shows_the_rendered_terminal_and_marks_the_stream_read() {
     let mut server = Server::start();
@@ -227,6 +238,7 @@ fn screen_shows_the_rendered_terminal_and_marks_the_stream_read() {
     server.ok(json!({"action": "kill", "taskId": server.id(3)}));
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn screen_contains_and_quiet_see_only_committed_frames() {
     let mut server = Server::start();
@@ -318,6 +330,7 @@ fn screen_appears_and_gone_compare_with_the_screen_before_the_input() {
     server.ok(json!({"action": "kill", "taskId": server.id(2)}));
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn screen_and_transcript_render_the_same_terminal() {
     let mut server = Server::start();
@@ -378,6 +391,7 @@ fn screen_and_transcript_render_the_same_terminal() {
     server.ok(json!({"action": "kill", "taskId": server.id(1)}));
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn pty_programs_get_answers_to_terminal_queries() {
     let mut server = Server::start();
@@ -396,6 +410,7 @@ fn pty_programs_get_answers_to_terminal_queries() {
     assert!(text.contains("cpr=[1;3 da=[?"), "{text}");
 }
 
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn transcript_recovers_every_line_a_program_pushed_off_the_screen() {
     let mut server = Server::start();
@@ -573,6 +588,7 @@ fn transcript_recovers_every_line_a_program_pushed_off_the_screen() {
 
 /// Polls a task's screen until it and the cursor are exactly `rows` and `cursor`, with a bounded
 /// wait: the state the test means, not merely text that appears on the way there.
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 fn wait_for_screen(server: &mut Server, task: &str, rows: &str, cursor: &str) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -591,6 +607,7 @@ fn wait_for_screen(server: &mut Server, task: &str, rows: &str, cursor: &str) ->
 
 /// The transcript of a PTY task, read in windows until a call adds nothing: a task that ended
 /// hands out its last window, then an empty one.
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 fn transcript_body(server: &mut Server, id: &str) -> String {
     let mut body = String::new();
     for _ in 0..20 {
@@ -657,6 +674,7 @@ fn a_pty_task_starts_at_the_default_size_and_the_program_sees_it() {
 
 /// A resize in the same poll as a zero-delay key applies a synchronized update's held modes
 /// before encoding the burst, including application-cursor mode.
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn a_zero_delay_burst_carries_the_declared_keyboard_mode() {
     let (ready, ready_bash) = scratch("keyboard-mode-ready");
@@ -944,6 +962,7 @@ fn a_resize_after_exit_is_refused() {
 /// Sustained output through fifty resizes: the settled contract, on the product's own path. The
 /// producer prints a fixed payload of 20 000 lines, is still printing for every resize, and its
 /// transcript then holds every one of those lines, whole and in order, in over a megabyte.
+#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 #[ignore = "heavy: opt in with --ignored"]
 fn sustained_output_through_resizes_keeps_every_line() {
@@ -1207,4 +1226,95 @@ fn rejected_mixed_mode_poll_preserves_the_warning_for_its_reader_once() {
     let next = server.ok(retry);
     assert!(!next.contains("Canonical PTY"), "{next}");
     server.ok(json!({"action": "kill", "taskId": handle}));
+}
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+#[test]
+fn winpty_reports_a_stable_screen_and_warns_on_every_transcript() {
+    let mut server = Server::start();
+    let started = server.ok(json!({
+        "action": "start", "pty": true, "cols": 80, "rows": 24,
+        "command": "printf 'CHECKPOINT\\n'; read -rs line; printf 'length %d\\n' \"${#line}\"; exit 17",
+        "waitMs": 15000, "returnWhen": {"screenContains": ["CHECKPOINT"]}
+    }));
+    assert!(started.contains("[running]"), "{started}");
+    let id = server.id(1);
+    let screen = server.ok(json!({
+        "action": "poll", "taskId": id, "screen": true, "waitMs": 0
+    }));
+    assert!(
+        screen.contains("CHECKPOINT") && screen.contains("screen 80x24"),
+        "{screen}"
+    );
+    let end = server.ok(json!({
+        "action": "poll", "taskId": id, "input": "hidden", "keys": ["Enter"],
+        "cols": 90, "rows": 25, "waitMs": 15000
+    }));
+    assert!(
+        end.contains("[exited 17]") && end.contains("length 6"),
+        "{end}"
+    );
+    assert!(!end.contains("hidden"), "{end}");
+    for first in [true, false] {
+        let text = server.ok(json!({"action":"transcript", "taskId":id}));
+        assert!(
+            text.contains("winpty") && text.contains("lines may be missing"),
+            "{text}"
+        );
+        assert!(!text.contains("hidden"), "{text}");
+        if first {
+            assert!(
+                text.contains("CHECKPOINT") && text.contains("length 6"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+#[test]
+fn only_pty_tasks_install_one_pinned_agent_per_server() {
+    let temp = super::common::Scratch::new("winpty images");
+    std::fs::create_dir(&*temp).unwrap();
+    let images = || {
+        std::fs::read_dir(&*temp)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("winpty-agent.exe"))
+            .filter(|image| image.is_file())
+            .collect::<Vec<_>>()
+    };
+    let mut server = Server::start_with_temp(&temp);
+    let run = |pty| {
+        json!({
+            "action": "start", "command": "echo LAST", "pty": pty, "loginShell": false, "waitMs": 15000
+        })
+    };
+    let pipe = server.ok(run(false));
+    assert!(pipe.contains("LAST"));
+    let logs = std::path::Path::new(super::common::log_path_of(&pipe).unwrap())
+        .parent()
+        .unwrap();
+    assert!(images().is_empty());
+    for _ in 0..2 {
+        let text = server.ok(run(true));
+        assert!(
+            text.contains("[exited 0]") && text.contains("LAST"),
+            "{text}"
+        );
+        let files = images();
+        assert_eq!(files.len(), 1);
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&files[0])
+                .is_err()
+        );
+        assert!(std::fs::remove_file(&files[0]).is_err());
+    }
+    drop(server);
+    assert!(
+        !logs.try_exists().unwrap(),
+        "retained logs at {}",
+        logs.display()
+    );
 }

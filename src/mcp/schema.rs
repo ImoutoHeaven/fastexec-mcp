@@ -20,254 +20,35 @@ impl schemars::JsonSchema for CodemodeArguments {
     }
 }
 
-/// The `exec` tool's description: the static text, the Windows paragraph on Windows, and one
-/// line saying where this server's tasks run. Nothing in it changes while the server runs.
+const WINPTY_NOTE: &str = "winpty samples the console and can miss redraws. Raw PTY output is reconstructed VT. Color, key and terminal query support is limited. Use pipes for exact logs.";
+
 pub(super) fn exec_description(launch: &LaunchContext, codemode: bool) -> String {
-    exec_description_for(launch, codemode, crate::tasks::PTY_SUPPORTED)
-}
-
-pub(super) fn codemode_description() -> String {
-    codemode_description_for(crate::tasks::PTY_SUPPORTED)
-}
-
-pub(crate) fn windows_description_for(pty_supported: bool) -> String {
-    let mut description = include_str!("../description-windows.md")
-        .trim_end()
-        .to_owned();
-    if !pty_supported {
-        description = description.replace("\r\n", "\n");
-        replace_exact(
-            &mut description,
-            "Windows: a resize repaints the whole screen from ConPTY, so the output after it carries a redraw. File tools",
-            "Windows: file tools",
-        );
-    }
-    description
-}
-
-pub(crate) fn exec_description_for(
-    launch: &LaunchContext,
-    codemode: bool,
-    pty_supported: bool,
-) -> String {
     let mut description = include_str!("../description.md").trim_end().to_owned();
-    if !pty_supported {
-        description = description.replace("\r\n", "\n");
-        replace_exact(
-            &mut description,
-            "Run bash commands as tasks: Git Bash on Windows, system bash elsewhere. Write POSIX bash.",
-            "Run bash commands as tasks: Git Bash on Windows, system bash elsewhere. Write POSIX bash.\nLegacy Windows build supports pipe-based execution only. Interactive terminal programs requiring a TTY are unsupported.",
-        );
-        replace_exact(
-            &mut description,
-            "resizes the terminal (PTY only) with cols and/or rows, ",
-            "",
-        );
-        replace_exact(&mut description, "presses `keys` (PTY only), ", "");
-        replace_exact(
-            &mut description,
-            "(default 2000 with resize, input, or keys and no returnWhen, 30000 otherwise)",
-            "(default 2000 with input and no returnWhen, 30000 otherwise)",
-        );
-        replace_exact(
-            &mut description,
-            "for servers, prompts, and TUIs",
-            "for servers and prompts",
-        );
-        replace_exact(
-            &mut description,
-            "\n- transcript: a PTY task's output as a terminal shows it, each scrolled-off line once, with alternate-screen sessions merged where they ran; for reading a long TUI conversation. Returns lines since the last transcript call, then pending on-screen lines (waitMs is ignored); the status line's file holds the full text for grep and sed -n. Unshown text is absent.",
-            "",
-        );
-        replace_exact(
-            &mut description,
-            "delivered output, transcript, or screen result.",
-            "delivered output.",
-        );
-        replace_exact(
-            &mut description,
-            "(default; tail for transcript)",
-            "(default)",
-        );
-        replace_exact(
-            &mut description,
-            " PTY tasks read their terminal: start takes no input, and polls type with input and keys. Canonical PTY input warns that long lines can be discarded across polls; use a pipe or file for long text. Running status lines show `stdin: open|closed|pty` and poll write counts; repeated PTY warnings shorten after the first notice.",
-            " Running status lines show `stdin: open|closed` and poll write counts.",
-        );
-        replace_exact(
-            &mut description,
-            "\n\nPTY (pty: true): for programs needing a terminal, including ssh password prompts. Type text with input and press keys with keys (tmux send-keys names: \"Enter\", \"C-c\", \"C-d\", \"Up\", \"Escape\"). Use keys, not input, for Enter and control keys. Pass screen: true for full-screen TUIs (vim, top, less). Transcripts record echoed input, including passwords. Keys go out keyDelayMs (default 150) apart, including the first after input, so paste detection (Codex) treats Enter as a key press; exceed a program's escape timeout when Escape precedes another key.",
-            "",
-        );
-        replace_exact(
-            &mut description,
-            "\n\nPTY size: cols 20-500 and rows 5-200, default 120x30; a poll resizes before input and keys, reflowing wrapped rows on width changes.",
-            "",
-        );
-        replace_exact(
-            &mut description,
-            r#" For TUIs that redraw old text, watch the screen: screenAppears / screenAppearsMatches for a new completion line (Codex: "Worked for" or "Worked for \\d+s"), screenGone for a busy indicator (pi: "Working"), both compared against the screen before input, or screenContains for a state already shown."#,
-            "",
-        );
-        replace_exact(
-            &mut description,
-            "Add quietMs (~3000) as a fallback when animations stop. Send prompt and Enter in the waiting poll.",
-            "Add quietMs (~3000) as a fallback when output stops.",
-        );
-    }
     if cfg!(windows) {
         description.push_str("\n\n");
-        description.push_str(&windows_description_for(pty_supported));
+        description.push_str(if cfg!(feature = "legacy-windows") {
+            WINPTY_NOTE
+        } else {
+            "ConPTY repaints the whole screen after a resize."
+        });
+        description.push(' ');
+        description.push_str(include_str!("../description-windows.md").trim_end());
     }
     if codemode {
-        if pty_supported {
-            description.push_str("\n\npoll, kill, and list also take codemode tasks. A codemode task takes no input, eof, keys,\nresize, screen, raw, encoding, or transcript; killing it cancels only the calls the script is\nawaiting, and the tasks it started keep running.");
-        } else {
-            description.push_str("\n\npoll, kill, and list also take codemode tasks. A codemode task takes no input, eof, raw, or\nencoding; killing it cancels only the calls the script is awaiting, and the tasks it started\nkeep running.");
-        }
+        description.push_str("\n\npoll, kill, and list also take codemode tasks. A codemode task takes no input, eof, keys,\nresize, screen, raw, encoding, or transcript; killing it cancels only the calls the script is\nawaiting, and the tasks it started keep running.");
     }
     description.push_str("\n\nHost: ");
     description.push_str(&host_line(launch));
     description
 }
 
-pub(crate) fn codemode_description_for(pty_supported: bool) -> String {
+pub(super) fn codemode_description() -> String {
     let mut description = include_str!("../description-codemode.md").to_owned();
-    if !pty_supported {
-        description = description.replace("\r\n", "\n");
-        replace_exact(
-            &mut description,
-            "Nested exec defaults to head (transcript: tail) and maxBytes 4194304.",
-            "Nested exec defaults to head and maxBytes 4194304.",
-        );
-        replace_exact(
-            &mut description,
-            "omittedLines, omittedRange, cutLines and\n  omittedRows describe",
-            "omittedLines, omittedRange and cutLines describe",
-        );
-        replace_exact(
-            &mut description,
-            "except with resize/input/keys (2000 ms).",
-            "except with input (2000 ms).",
-        );
-        replace_exact(
-            &mut description,
-            " For a PTY, start with pty and returnWhen, then poll with input or keys.",
-            "",
-        );
-        replace_exact(
-            &mut description,
-            "8 file/transcript operations",
-            "8 file operations",
-        );
+    if cfg!(all(windows, feature = "legacy-windows")) {
+        description.push('\n');
+        description.push_str(WINPTY_NOTE);
     }
     description
-}
-
-fn replace_exact(text: &mut String, from: &str, to: &str) {
-    assert_eq!(
-        text.matches(from).count(),
-        1,
-        "legacy-windows text drift: expected exactly one match for {from:?}"
-    );
-    *text = text.replacen(from, to, 1);
-}
-
-fn edit_description(
-    props: &mut serde_json::Map<String, serde_json::Value>,
-    name: &str,
-    edit: impl FnOnce(&mut String),
-) {
-    let prop = props
-        .get_mut(name)
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap_or_else(|| panic!("legacy-windows schema drift: missing property {name:?}"));
-    let mut updated = prop
-        .get("description")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_else(|| panic!("legacy-windows schema drift: missing description for {name:?}"))
-        .to_owned();
-    edit(&mut updated);
-    prop.insert("description".into(), serde_json::Value::String(updated));
-}
-
-pub(crate) fn prune_legacy_windows_exec_schema(schema: &mut serde_json::Value) {
-    let props = schema
-        .get_mut("properties")
-        .and_then(serde_json::Value::as_object_mut)
-        .expect("legacy-windows schema drift: missing top-level properties");
-    for name in ["pty", "keys", "keyDelayMs", "screen", "cols", "rows"] {
-        assert!(
-            props.remove(name).is_some(),
-            "legacy-windows schema drift: missing property {name:?}"
-        );
-    }
-
-    let rw_props = props
-        .get_mut("returnWhen")
-        .and_then(|value| value.get_mut("properties"))
-        .and_then(serde_json::Value::as_object_mut)
-        .expect("legacy-windows schema drift: missing returnWhen.properties");
-    for name in [
-        "screenContains",
-        "screenAppears",
-        "screenAppearsMatches",
-        "screenGone",
-    ] {
-        assert!(
-            rw_props.remove(name).is_some(),
-            "legacy-windows schema drift: missing returnWhen property {name:?}"
-        );
-    }
-    edit_description(rw_props, "quietMs", |desc| {
-        replace_exact(desc, "(after input and keys)", "(after input)");
-    });
-
-    let action_enum = props
-        .get_mut("action")
-        .and_then(|value| value.get_mut("enum"))
-        .and_then(serde_json::Value::as_array_mut)
-        .expect("legacy-windows schema drift: missing action.enum");
-    let before = action_enum.len();
-    action_enum.retain(|value| value.as_str() != Some("transcript"));
-    assert_eq!(
-        before - action_enum.len(),
-        1,
-        "legacy-windows schema drift: expected exactly one \"transcript\" in action.enum"
-    );
-
-    edit_description(props, "action", |desc| {
-        replace_exact(
-            desc,
-            " transcript returns new PTY scrollback and the current screen.",
-            "",
-        );
-    });
-    edit_description(props, "taskId", |desc| {
-        replace_exact(desc, "poll, kill, transcript:", "poll, kill:");
-    });
-    edit_description(props, "input", |desc| {
-        replace_exact(desc, "start, pipe only:", "start:");
-        replace_exact(desc, "before keys and waiting.", "before waiting.");
-        replace_exact(
-            desc,
-            "; terminal line discipline can transform or discard PTY input, which is warned separately.",
-            ".",
-        );
-    });
-    edit_description(props, "eof", |desc| {
-        replace_exact(desc, "start, pipe only:", "start:");
-    });
-    edit_description(props, "waitMs", |desc| {
-        replace_exact(desc, "Ignored by kill and transcript.", "Ignored by kill.");
-    });
-    edit_description(props, "truncate", |desc| {
-        replace_exact(
-            desc,
-            "Default head_tail, tail for transcript, head for nested.",
-            "Default head_tail, head for nested.",
-        );
-    });
 }
 
 /// `os arch · hostname · user <user> · home <home> · default cwd <cwd>`, with `unknown` for a
@@ -320,11 +101,7 @@ fn hostname(launch: &LaunchContext) -> Option<String> {
 
 pub(super) fn prepare_tool(mut attr: rmcp::model::Tool, yolo: bool) -> rmcp::model::Tool {
     let raw = serde_json::Value::Object((*attr.input_schema).clone());
-    let mut portable = portable_schema(raw);
-    if attr.name == "exec" && !crate::tasks::PTY_SUPPORTED {
-        prune_legacy_windows_exec_schema(&mut portable);
-    }
-    if let serde_json::Value::Object(portable) = portable {
+    if let serde_json::Value::Object(portable) = portable_schema(raw) {
         attr.input_schema = Arc::new(portable);
     }
     if yolo {

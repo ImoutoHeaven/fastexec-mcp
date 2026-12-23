@@ -12,7 +12,8 @@ use crate::tasks::state::{Snapshot, Task};
 use crate::tasks::{self, Tasks};
 use crate::term::output::Window;
 use std::sync::Arc;
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PollInputReceipt {
@@ -479,5 +480,32 @@ pub(crate) fn encoding_warning(window: &Window) -> Option<String> {
         ))
     } else {
         None
+    }
+}
+
+/// winpty waits for a reply from its agent. Keep the gate on the blocking worker
+/// until the resize finishes, even if the caller drops the poll in the meantime.
+pub(super) async fn blocking_resize(
+    gate: Option<OwnedMutexGuard<()>>,
+    cancel: &CancellationToken,
+    resize: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<Option<OwnedMutexGuard<()>>, ServiceError> {
+    let queued = cancel.child_token();
+    let _stop_on_drop = queued.clone().drop_guard();
+    let worker = tokio::task::spawn_blocking(move || {
+        if queued.is_cancelled() {
+            return Err(ServiceError::Cancelled(
+                "Cancelled before resizing the terminal.".into(),
+            ));
+        }
+        resize()?;
+        Ok(gate)
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ServiceError::Cancelled(
+            "Cancelled while resizing the terminal. The size may change. No input or keys were sent.".into(),
+        )),
+        result = worker => result.map_err(|error| format!("Internal failure while resizing: {error}."))?,
     }
 }

@@ -2,7 +2,11 @@
 
 #[cfg(windows)]
 use crate::env::var_in;
+#[cfg(all(windows, not(feature = "legacy-windows")))]
+use crate::platform::conpty_native::Terminal;
 use crate::platform::members::Member;
+#[cfg(all(windows, feature = "legacy-windows"))]
+use crate::platform::winpty::Terminal;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -155,7 +159,7 @@ pub struct Launch<'a> {
     /// The terminal's size: columns, then screen rows.
     pub cols: u16,
     pub rows: u16,
-    /// Where a Windows ConPTY root's script writes its exit status, so a root that never
+    /// Where a Windows PTY root's script writes its exit status, so a root that never
     /// terminates still ends its task. `None` for pipe roots and other platforms.
     pub exit_status: Option<&'a Path>,
 }
@@ -174,17 +178,15 @@ pub struct Spawned {
 /// while the task's tree runs and is dropped with the terminal, so a resize that arrives after
 /// the tree ended finds it taken.
 pub struct PtyControl {
-    #[cfg(all(windows, not(feature = "legacy-windows")))]
-    terminal: std::sync::Arc<crate::platform::conpty_native::Terminal>,
+    #[cfg(windows)]
+    terminal: std::sync::Arc<Terminal>,
     #[cfg(unix)]
     master: std::os::fd::OwnedFd,
 }
 
 impl PtyControl {
-    #[cfg(all(windows, not(feature = "legacy-windows")))]
-    pub(crate) fn new(
-        terminal: std::sync::Arc<crate::platform::conpty_native::Terminal>,
-    ) -> PtyControl {
+    #[cfg(windows)]
+    pub(crate) fn new(terminal: std::sync::Arc<Terminal>) -> PtyControl {
         PtyControl { terminal }
     }
 
@@ -198,7 +200,7 @@ impl PtyControl {
         })
     }
 
-    /// Whether the current line discipline is canonical; ConPTY does not expose Unix termios.
+    /// Whether the current line discipline is canonical; Windows consoles do not expose Unix termios.
     pub fn canonical_input(&self) -> std::io::Result<Option<bool>> {
         #[cfg(windows)]
         {
@@ -219,17 +221,9 @@ impl PtyControl {
     /// The terminal is `cols` by `rows` from now on, and the program is told: Unix sends
     /// SIGWINCH to its process group, and ConPTY repaints the whole screen.
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
-        #[cfg(all(windows, not(feature = "legacy-windows")))]
+        #[cfg(windows)]
         {
             self.terminal.resize(cols, rows)
-        }
-        #[cfg(all(windows, feature = "legacy-windows"))]
-        {
-            let _ = (cols, rows);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "PTY tasks are not supported in legacy-windows builds",
-            ))
         }
         #[cfg(unix)]
         {
@@ -254,16 +248,18 @@ impl PtyControl {
 #[cfg(windows)]
 pub enum Child {
     Pipe(std::process::Child),
-    #[cfg(not(feature = "legacy-windows"))]
     Pty {
         process: std::os::windows::io::OwnedHandle,
         /// Held until the tree ends; dropping it closes the terminal so output reaches EOF. The
         /// task's size control holds another reference while the tree runs.
-        #[expect(
-            dead_code,
-            reason = "held for the console's lifetime until the tree ends"
+        #[cfg_attr(
+            not(feature = "legacy-windows"),
+            expect(
+                dead_code,
+                reason = "held for the console's lifetime until the tree ends"
+            )
         )]
-        terminal: std::sync::Arc<crate::platform::conpty_native::Terminal>,
+        terminal: std::sync::Arc<Terminal>,
         /// Where the script records its exit status, so a root that never terminates can still
         /// end its task.
         exit_status: Option<std::path::PathBuf>,

@@ -740,3 +740,31 @@ async fn cancelling_queued_render_releases_reader_and_permit_without_commit() {
     assert!(!entry.is_reported());
     tasks.shutdown();
 }
+
+#[tokio::test]
+async fn cancelling_a_running_resize_keeps_the_input_gate_until_the_agent_replies() {
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let held = Arc::clone(&gate).lock_owned().await;
+    let cancel = CancellationToken::new();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let resize = blocking_resize(Some(held), &cancel, move || {
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    });
+    tokio::pin!(resize);
+    tokio::select! {
+        result = &mut resize => panic!("resize ended early: {result:?}"),
+        result = ready => result.unwrap(),
+    }
+    cancel.cancel();
+    assert!(matches!(resize.await, Err(ServiceError::Cancelled(_))));
+    assert!(gate.try_lock().is_err());
+    release.send(()).unwrap();
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), gate.lock())
+            .await
+            .unwrap(),
+    );
+}

@@ -1,9 +1,8 @@
 //! OS-gated platform modules for process execution, PTYs, shell launch, and runtime paths.
 
-pub(crate) const PTY_SUPPORTED: bool = !cfg!(all(windows, feature = "legacy-windows"));
-
 pub(crate) mod bash;
-pub(crate) mod conpty;
+#[cfg(all(windows, not(feature = "legacy-windows")))]
+mod conpty;
 #[cfg(all(windows, not(feature = "legacy-windows")))]
 pub(crate) mod conpty_native;
 pub(crate) mod dirfd;
@@ -26,6 +25,10 @@ pub(crate) mod tree_macos;
 pub(crate) mod unix_pty;
 #[cfg(windows)]
 pub(crate) mod windows_command;
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod windows_images;
+#[cfg(all(windows, feature = "legacy-windows"))]
+pub(crate) mod winpty;
 
 // Darwin creates pipes before setting close-on-exec. Keep our forks out of that gap.
 #[cfg(target_os = "macos")]

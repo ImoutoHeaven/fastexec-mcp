@@ -472,7 +472,7 @@ mod windows_tests {
     }
 }
 
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 mod pty_tests {
     use super::super::types::{Launch, PTY_COLS, PTY_ROWS};
     use super::super::windows::create_in_job;
@@ -508,15 +508,22 @@ mod pty_tests {
         };
         let suspended = create_in_job(&launch).expect("a suspended PTY root");
         let pid = pid_of(&suspended.process);
-        assert!(
-            suspended
-                .tree
-                .members()
-                .unwrap_or_default()
-                .iter()
-                .any(|member| member.pid == pid),
-            "the root is in the job before it runs"
-        );
+        let in_job = suspended
+            .tree
+            .members()
+            .expect("inspect the suspended root")
+            .iter()
+            .any(|member| member.pid == pid);
+        #[cfg(feature = "legacy-windows")]
+        if let super::super::types::TreeBackend::PidFallback { root_pid, .. } =
+            &suspended.tree.backend
+        {
+            assert_eq!(*root_pid, pid);
+        } else {
+            assert!(in_job, "the root is in the job before it runs");
+        }
+        #[cfg(not(feature = "legacy-windows"))]
+        assert!(in_job, "the root is in the job before it runs");
         // SAFETY: the handle is the suspended root's own thread, and the calls balance.
         let previous = unsafe { SuspendThread(suspended.thread.as_raw_handle()) };
         assert_eq!(previous, 1, "the root is still suspended");
@@ -593,13 +600,14 @@ mod legacy_windows_tests {
     }
 
     #[test]
-    fn pty_spawn_returns_unsupported() {
+    fn winpty_drains_a_short_command_and_reports_its_exit_code() {
+        use std::io::Read;
         let context = LaunchContext::current().expect("this process's context");
         let bash = crate::platform::bash::resolve(&context).expect("bash for this context");
         let cwd = std::env::current_dir().expect("a working directory");
         let launch = Launch {
             bash: &bash,
-            command: "echo hi",
+            command: "printf winpty-final-marker; exit 37",
             script: None,
             cwd: &cwd,
             base_env: &context.env,
@@ -611,11 +619,27 @@ mod legacy_windows_tests {
             rows: PTY_ROWS,
             exit_status: None,
         };
-        let err = match spawn(&launch) {
-            Ok(_) => panic!("PTY spawn must fail under legacy-windows"),
-            Err(err) => err,
+        let mut started = spawn(&launch).expect("winpty launch");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = tx.send(started.output.read_to_end(&mut bytes).map(|_| bytes));
+        });
+        assert_eq!(started.child.wait(&started.tree), (37, false));
+        assert!(started.child.wait_tree(&started.tree));
+        drop(started.pty);
+        let Child::Pty { terminal, .. } = &started.child else {
+            panic!("expected winpty");
         };
-        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        terminal.finish();
+        drop(started.child);
+        let bytes = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("winpty EOF")
+            .expect("final capture");
+        reader.join().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("winpty-final-marker"), "{text:?}");
     }
 
     #[test]

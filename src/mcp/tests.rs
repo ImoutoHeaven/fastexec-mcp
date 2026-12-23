@@ -1,9 +1,6 @@
 use super::events::{build_event_notification, send_event_notification};
 use super::leases::{Principal, application_input_owner, inferred_base, reserve_response_content};
-use super::schema::{
-    codemode_description_for, exec_description_for, portable_schema,
-    prune_legacy_windows_exec_schema, windows_description_for,
-};
+use super::schema::portable_schema;
 use super::server::{Backend, Server};
 use crate::config::{InstructionsToolMode, Tools, compose_instructions};
 use crate::env::LaunchContext;
@@ -165,6 +162,24 @@ mod portable_schema_tests {
                 desc
             };
             assert!(!prose.contains("libproc"));
+            if matches!(tool.name.as_ref(), "exec" | "codemode") {
+                assert_eq!(
+                    prose.contains("winpty samples"),
+                    cfg!(all(windows, feature = "legacy-windows"))
+                );
+                assert!(
+                    prose.contains("transcript") && prose.contains("keys"),
+                    "{prose}"
+                );
+            }
+            if tool.name == "exec" {
+                assert_eq!(
+                    prose.contains("ConPTY"),
+                    cfg!(all(windows, not(feature = "legacy-windows")))
+                );
+                assert_eq!(prose.contains("MSYS_NO_PATHCONV=1"), cfg!(windows));
+                assert_eq!(prose.contains("PowerShell"), cfg!(windows));
+            }
             by_name.insert(tool.name.into_owned(), (schema, gemini));
         }
         let (exec_s, exec_g) = &by_name["exec"];
@@ -181,11 +196,35 @@ mod portable_schema_tests {
             json!(["js", "python"])
         );
         let (edit_s, edit_g) = &by_name["edit"];
-        let expected_actions = if crate::platform::PTY_SUPPORTED {
-            json!(["start", "poll", "kill", "list", "transcript"])
-        } else {
-            json!(["start", "poll", "kill", "list"])
-        };
+        let expected_actions = json!(["start", "poll", "kill", "list", "transcript"]);
+        for name in ["pty", "keys", "keyDelayMs", "screen", "cols", "rows"] {
+            assert!(exec_s["properties"][name].is_object(), "{name}");
+        }
+        for name in [
+            "screenContains",
+            "screenAppears",
+            "screenAppearsMatches",
+            "screenGone",
+        ] {
+            assert!(
+                exec_s["properties"]["returnWhen"]["properties"][name].is_object(),
+                "{name}"
+            );
+        }
+        if cfg!(all(windows, feature = "legacy-windows")) {
+            assert!(
+                exec_s["properties"]["pty"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("winpty")
+            );
+            assert!(
+                exec_s["properties"]["raw"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reconstructed VT")
+            );
+        }
         assert_eq!(exec_s["properties"]["action"]["enum"], expected_actions);
         assert_eq!(exec_g["properties"]["action"]["type"], json!("STRING"));
         assert_eq!(exec_g["properties"]["action"]["enum"], expected_actions);
@@ -263,228 +302,6 @@ mod portable_schema_tests {
             json!("Run mode. fast: quick full: complete")
         );
         assert_eq!(tricky["properties"]["format"]["type"], json!("string"));
-    }
-
-    fn assert_pruned_pipe_only_exec_schema(schema: &Value) {
-        let gemini = gemini_convert(schema);
-        assert_portable_and_gemini_typed("exec-legacy", schema, &gemini);
-        assert_eq!(schema["additionalProperties"], json!(false));
-
-        let props = schema["properties"].as_object().expect("exec properties");
-        for removed in ["pty", "keys", "keyDelayMs", "screen", "cols", "rows"] {
-            assert!(
-                !props.contains_key(removed),
-                "exec.{removed} should be removed on legacy-windows"
-            );
-        }
-
-        let rw_props = props["returnWhen"]["properties"]
-            .as_object()
-            .expect("returnWhen properties");
-        for removed in [
-            "screenContains",
-            "screenAppears",
-            "screenAppearsMatches",
-            "screenGone",
-        ] {
-            assert!(
-                !rw_props.contains_key(removed),
-                "returnWhen.{removed} should be removed on legacy-windows"
-            );
-        }
-
-        assert_eq!(
-            props["action"]["enum"],
-            json!(["start", "poll", "kill", "list"])
-        );
-
-        let retained = [
-            "action",
-            "command",
-            "cwd",
-            "loginShell",
-            "killAfterMs",
-            "keepTree",
-            "taskId",
-            "input",
-            "eof",
-            "waitMs",
-            "returnWhen",
-            "truncate",
-            "maxBytes",
-            "raw",
-            "encoding",
-            "scope",
-            "state",
-            "limit",
-            "parentTaskId",
-        ];
-        for name in retained {
-            let prop = props
-                .get(name)
-                .unwrap_or_else(|| panic!("retained property exec.{name} is missing"));
-            let desc = prop
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            for forbidden in ["PTY", "transcript", "screen", "keys", "resize"] {
-                assert!(
-                    !desc.contains(forbidden),
-                    "exec.{name} description still contains {forbidden:?}: {desc}"
-                );
-            }
-        }
-
-        for name in ["outputContains", "outputMatches", "quietMs"] {
-            let prop = rw_props
-                .get(name)
-                .unwrap_or_else(|| panic!("retained property returnWhen.{name} is missing"));
-            let desc = prop
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            for forbidden in ["PTY", "transcript", "screen", "keys", "resize"] {
-                assert!(
-                    !desc.contains(forbidden),
-                    "returnWhen.{name} description still contains {forbidden:?}: {desc}"
-                );
-            }
-        }
-
-        assert!(
-            props["input"]["description"]
-                .as_str()
-                .unwrap()
-                .ends_with("Write failures are reported.")
-        );
-        let truncate_desc = props["truncate"]["description"].as_str().unwrap();
-        for variant in ["head_tail:", "head:", "tail:"] {
-            assert!(
-                truncate_desc.contains(variant),
-                "exec.truncate description lost {variant:?}: {truncate_desc}"
-            );
-        }
-    }
-
-    fn assert_legacy_windows_description_text(exec_desc: &str, codemode_desc: &str) {
-        let exec_desc = exec_prose(exec_desc);
-        let boundary = "Legacy Windows build supports pipe-based execution only. Interactive terminal programs requiring a TTY are unsupported.";
-        assert!(
-            exec_desc.contains(boundary),
-            "exec description missing capability boundary: {exec_desc}"
-        );
-        for forbidden in [
-            "ConPTY",
-            "pty: true",
-            "transcript",
-            "keyDelayMs",
-            "screenAppears",
-            "screenGone",
-            "screenContains",
-            "tmux send-keys",
-            "PTY size",
-            "|pty",
-            "PTY warnings",
-            "omittedRows",
-        ] {
-            assert!(
-                !exec_desc.contains(forbidden),
-                "exec description still contains {forbidden:?}"
-            );
-            assert!(
-                !codemode_desc.contains(forbidden),
-                "codemode description still contains {forbidden:?}"
-            );
-        }
-        for retained in [
-            "eof: false",
-            "stdin: open|closed",
-            "poll write counts",
-            "outputContains",
-            "outputMatches",
-            "quietMs",
-        ] {
-            assert!(
-                exec_desc.contains(retained),
-                "exec description lost pipe guidance {retained:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_windows_exec_schema_pruning_keeps_portable_pipe_contract() {
-        let mut schema = portable_schema(serde_json::Value::Object(
-            (*Server::exec_tool_attr().input_schema).clone(),
-        ));
-        prune_legacy_windows_exec_schema(&mut schema);
-        assert_pruned_pipe_only_exec_schema(&schema);
-    }
-
-    #[test]
-    fn legacy_windows_descriptions_remove_pty_terms_and_keep_pipe_guidance() {
-        let launch = LaunchContext::current().unwrap();
-        let launch = launch.with_cwd(launch.cwd.join("transcript-work"));
-        let exec_legacy = exec_description_for(&launch, true, false);
-        let codemode_legacy = codemode_description_for(false);
-        assert_legacy_windows_description_text(&exec_legacy, &codemode_legacy);
-
-        let windows_legacy = windows_description_for(false);
-        assert!(!windows_legacy.contains("ConPTY"));
-        assert!(windows_legacy.contains("Windows: file tools"));
-        assert!(windows_legacy.contains("MSYS_NO_PATHCONV=1"));
-        assert!(windows_legacy.contains("PowerShell"));
-
-        let exec_default = exec_description_for(&launch, true, true);
-        let codemode_default = codemode_description_for(true);
-        let windows_default = windows_description_for(true);
-        assert!(exec_default.contains("PTY (pty: true):"));
-        assert_eq!(
-            Server::codemode_tool_attr().description.as_deref(),
-            Some(codemode_default.as_str())
-        );
-        assert_eq!(
-            windows_default,
-            include_str!("../description-windows.md").trim_end()
-        );
-        let mut base = include_str!("../description.md").trim_end().to_owned();
-        if cfg!(windows) {
-            base.push_str("\n\n");
-            base.push_str(&windows_default);
-        }
-        assert_eq!(
-            exec_prose(&exec_description_for(&launch, false, true)),
-            base
-        );
-    }
-
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    #[test]
-    fn live_router_exposes_pipe_only_contract_on_legacy_windows() {
-        let launch = LaunchContext::current().unwrap();
-        let router = Server::build_router(
-            &launch,
-            Tools {
-                codemode: true,
-                transfer: false,
-                yolo: false,
-            },
-            None,
-        );
-        let tools = router.list_all();
-        let exec = tools.iter().find(|t| t.name == "exec").expect("exec tool");
-        let codemode = tools
-            .iter()
-            .find(|t| t.name == "codemode")
-            .expect("codemode tool");
-        assert_pruned_pipe_only_exec_schema(&Value::Object((*exec.input_schema).clone()));
-        assert_legacy_windows_description_text(
-            exec.description.as_deref().unwrap_or_default(),
-            codemode.description.as_deref().unwrap_or_default(),
-        );
-        let exec_desc = exec.description.as_deref().unwrap_or_default();
-        assert!(exec_desc.contains("Windows: file tools"));
-        assert!(exec_desc.contains("MSYS_NO_PATHCONV=1"));
-        assert!(exec_desc.contains("PowerShell"));
     }
 }
 

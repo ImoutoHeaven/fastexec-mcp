@@ -785,11 +785,7 @@ mod tests {
         };
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         // A pipe task and a PTY task see the same environment and the same default directory.
-        #[cfg(not(feature = "legacy-windows"))]
-        let modes = [false, true];
-        #[cfg(feature = "legacy-windows")]
-        let modes = [false];
-        for pty in modes {
+        for pty in [false, true] {
             let result = runtime
                 .block_on(crate::render::exec_agent_json(
                     &service,
@@ -828,7 +824,6 @@ mod tests {
     /// ended, was retired, and every owner dropped. A stored answer sender kept the writer
     /// thread's receiver connected, and the writer thread held the task: the weak reference
     /// never expired.
-    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_finished_pty_task_is_released() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -869,14 +864,12 @@ mod tests {
     }
 
     /// The permanent state a failed native resize leaves: the size is unknown from then on.
-    #[cfg(not(feature = "legacy-windows"))]
     fn size_unknown(error: &str) -> bool {
         error.contains("size is unknown")
     }
 
     /// A resize racing a kill: the two run concurrently, every resize either applies or is
     /// refused with the reason the terminal gives, and a resize after the end always refuses.
-    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_resize_racing_a_kill_applies_or_refuses_and_never_breaks_the_task() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -964,7 +957,6 @@ mod tests {
     /// only the resize can wake it: the wake carries the reflowed screen, where a shrunk terminal
     /// no longer shows the rows that scrolled out. Dropping the resize's own wake leaves the wait
     /// asleep and this fails on the deadline.
-    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_resize_wakes_a_wait_with_the_reflowed_screen() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -3131,7 +3123,7 @@ mod script_tests {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: Some(Mutex::new(Pty {
                 live: Live::at(cols, rows),
                 spool: Spool {
@@ -3360,7 +3352,6 @@ mod script_tests {
         }
     }
 
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     #[test]
     fn poll_keys_use_the_live_mode_at_each_deadline_and_zero_delay_writes_one_burst() {
         use crate::service::{Consumer, Service, schema::ExecPolicy};
@@ -3933,7 +3924,7 @@ mod script_tests {
                 risk_epoch: AtomicU64::new(0),
                 input_error: Mutex::new(None),
                 queued: AtomicUsize::new(0),
-                input_gate: tokio::sync::Mutex::new(()),
+                input_gate: Arc::default(),
                 terminal: None,
                 transcript_file: Mutex::new(None),
                 size: Mutex::new((0, 0)),
@@ -4069,7 +4060,7 @@ mod script_tests {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: None,
             transcript_file: Mutex::new(None),
             size: Mutex::new((0, 0)),

@@ -317,9 +317,8 @@ pub struct Task {
     pub(super) risk_epoch: AtomicU64,
     pub(super) input_error: Mutex<Option<String>>,
     pub(super) queued: AtomicUsize,
-    /// One poll's `input`, `keys`, and `eof` go out as one sequence: this gate holds the next
-    /// sequence out, so a delayed key press cannot land in the middle of another write.
-    pub input_gate: tokio::sync::Mutex<()>,
+    /// A poll owns this gate through its resize, input, delayed keys and EOF.
+    pub input_gate: Arc<tokio::sync::Mutex<()>>,
     /// PTY tasks: a terminal emulator fed with every output byte, and the transcript it
     /// records. Its replies to terminal queries, such as the cursor-position report and device
     /// attributes ConPTY waits for at startup, go to the program as input.
@@ -332,9 +331,7 @@ pub struct Task {
     /// before the terminal closes. A resize holds it while it runs, so the ender's close waits
     /// for it and the console's last reference stays on the ender.
     pub(super) pty_control: Mutex<Option<process::PtyControl>>,
-    /// Why the terminal's state is no longer trustworthy: a native resize failed, so the
-    /// emulator and the program's terminal disagree. Screen and keys report it; raw output
-    /// capture continues.
+    /// Screen and keys report this error when the terminal's size is unknown.
     pub(super) size_error: Mutex<Option<String>>,
 }
 
@@ -1161,17 +1158,17 @@ impl Task {
         self.activity.send_replace(());
         self.risk_epoch.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = control.resize(cols, rows) {
-            // The program's terminal kept the size it had, and a reflow cannot be reversed, so
-            // the emulator's size and the program's disagree from here on. Screen and keys say
-            // so; raw output capture continues, as it does after an internal emulator failure.
+            // Reflow is irreversible. A failed resize can leave the native size unknown
+            // or mean the terminal has closed.
+            let advice = "Poll with just taskId to check the task's status.";
             *lock(&self.size_error) = Some(format!(
-                "The terminal's size is unknown: a resize to {cols}x{rows} failed ({error}), so the screen may not match the program. Raw output capture continues; start a new task for a terminal of a known size."
+                "The terminal's size is unknown: a resize to {cols}x{rows} failed ({error}), so the screen may not match the program. {advice}"
             ));
             // A waiter may have taken the wake above before the failure landed; this one wakes
             // the state it has to report.
             self.activity.send_replace(());
             return Err(format!(
-                "Cannot resize the terminal to {cols}x{rows}: {error}. The task keeps running and its output is captured; start a new task for a terminal of a known size."
+                "Cannot resize the terminal to {cols}x{rows}: {error}. The terminal's size is unknown. {advice}"
             ));
         }
         *lock(&self.size) = (cols, rows);
