@@ -25,6 +25,56 @@ mod portable_schema_tests {
         text.split_once("\n\nHost: ").expect("exec host footer").0
     }
 
+    #[test]
+    fn router_keeps_the_full_descriptions_without_codemode_instructions_on_plain_exec() {
+        let launch = LaunchContext::current().unwrap();
+        let tools = Tools {
+            codemode: false,
+            transfer: false,
+            yolo: false,
+        };
+        let plain = Server::build_router(&launch, tools, None).list_all();
+        assert!(!plain.iter().any(|tool| tool.name == "codemode"));
+        let exec = plain.iter().find(|tool| tool.name == "exec").unwrap();
+        let enabled = Server::build_router(
+            &launch,
+            Tools {
+                codemode: true,
+                ..tools
+            },
+            None,
+        )
+        .list_all();
+        let code = enabled.iter().find(|tool| tool.name == "codemode").unwrap();
+        let description = code.description.as_deref().unwrap();
+        let mut expected = include_str!("../description.md").trim_end().to_owned();
+        let script = include_str!("../description-codemode.md");
+        assert_eq!(
+            Server::codemode_tool_attr().description.as_deref(),
+            Some(script)
+        );
+        if cfg!(all(windows, feature = "legacy-windows")) {
+            let sampling = description
+                .strip_prefix(script)
+                .unwrap()
+                .strip_prefix('\n')
+                .unwrap();
+            assert!(sampling.starts_with("winpty samples the console."));
+            expected.push_str("\n\n");
+            expected.push_str(sampling);
+            expected.push(' ');
+        } else {
+            assert_eq!(description, script);
+            if cfg!(windows) {
+                expected.push_str("\n\nConPTY repaints the whole screen after a resize. ");
+            }
+        }
+        if cfg!(windows) {
+            expected.push_str(include_str!("../description-windows.md").trim_end());
+        }
+        assert_eq!(exec_prose(exec.description.as_deref().unwrap()), expected);
+    }
+
     /// Simulates Gemini web's MCP JSON Schema -> OpenAPI 3.0 declaration converter.
     fn gemini_convert(node: &Value) -> Value {
         let Some(obj) = node.as_object() else {
@@ -173,6 +223,7 @@ mod portable_schema_tests {
                 );
             }
             if tool.name == "exec" {
+                assert!(prose.contains("PTY (pty: true):"), "{prose}");
                 assert_eq!(
                     prose.contains("ConPTY"),
                     cfg!(all(windows, not(feature = "legacy-windows")))

@@ -2421,8 +2421,22 @@ fn fresh_reader_notice_survives_kill_and_fits_every_result_mode() {
             "{mode}: {text}"
         );
         request["taskId"] = json!(handle);
-        // Transcript warnings follow the background footer.
-        let report = text.split("\n\nWarning: ").next().unwrap();
+        let report = if mode == "transcript" && cfg!(all(windows, feature = "legacy-windows")) {
+            text.strip_suffix(
+                "\n\nWarning: winpty samples the console, so transcript lines may be missing",
+            )
+            .unwrap_or_else(|| panic!("missing winpty notice: {text}"))
+        } else if mode == "transcript"
+            && cfg!(all(
+                windows,
+                not(any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))
+        {
+            text.strip_suffix("\n\nWarning: this build bundles no ConPTY for its architecture; using the system ConPTY, so transcript lines may be missing")
+                .unwrap_or_else(|| panic!("missing system ConPTY notice: {text}"))
+        } else {
+            &text
+        };
         assert!(
             report.lines().last().unwrap().starts_with("(Background: "),
             "{mode}: {text}"
