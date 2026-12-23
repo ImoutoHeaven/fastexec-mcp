@@ -845,7 +845,8 @@ impl Service {
         let window = pending
             .0
             .map_err(|error| window_read_error(error, launch, &task))?;
-        metadata.refresh(&task, launch, action)?;
+        let (_, _, read) = &pending.3;
+        metadata.refresh(&task, launch, action, read.state.cursor)?;
         let script = script_report(&self.tasks, &task, &metadata.value, launch, action)?;
         let (_, unseen, had_new_text, (workspace, permit, read), budget) = pending;
         view.max_bytes = budget;

@@ -1344,7 +1344,7 @@ async fn cancellation_keeps_attachment_worker_memory_and_reader_pinned() {
             .await
             .unwrap();
         metadata
-            .refresh(&task, &session.launch, Action::Poll)
+            .refresh(&task, &session.launch, Action::Poll, 0)
             .unwrap();
         let charge = pool.used() - before;
         assert!(charge > 0);

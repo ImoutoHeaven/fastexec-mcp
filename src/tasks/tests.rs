@@ -2654,6 +2654,7 @@ mod script_tests {
         let member_ptr = snapshot.leftovers[0].name.as_ptr();
         let kill_ptr = snapshot.kill_error.as_ref().unwrap().as_ptr();
         let old_lines = snapshot.lines;
+        let cursor = lock(&task.out).written;
         snapshot.output_open = true;
         let diagnostic = |text: &str| {
             let mut value = String::with_capacity(64);
@@ -2675,7 +2676,7 @@ mod script_tests {
             let pool = BytePool::new(limit);
             let mut lease = crate::lease::Lease::empty(&pool);
             let mut copies = 0;
-            let refreshed = task.refresh_snapshot_output(&mut snapshot, &mut |bytes| {
+            let refreshed = task.refresh_snapshot_output(&mut snapshot, cursor, &mut |bytes| {
                 copies += 1;
                 assert_eq!(bytes, 64 + 128);
                 lease
@@ -3245,6 +3246,56 @@ mod script_tests {
             .unwrap();
         drop(chunks);
         capture(tasks, task, received, log, None);
+    }
+
+    #[test]
+    fn late_output_after_exit_keeps_the_poll_hint_until_the_tail_is_read() {
+        use crate::term::output::{Truncate, WindowSpec};
+
+        let (_runtime, tasks, _) = fixture(Limits::OFF);
+        let task = finished_pty_task(&tasks, 40, 10);
+        let log = seed_capture_prefix(&tasks, &task);
+        let spec = WindowSpec {
+            truncate: Truncate::Head,
+            budget: 1024,
+            raw: false,
+            clean: true,
+            keep_nul: false,
+            include_markers: true,
+            encoding: encoding_rs::UTF_8,
+            source: "log",
+        };
+        let read = |state: &mut ReadState| {
+            let mut workspace = crate::lease::Lease::empty(crate::lease::process_pool());
+            task.read_window_with_markers(state, spec, None, None, &mut workspace)
+                .unwrap()
+                .text
+        };
+        let mut state = ReadState::default();
+        let mut snapshot = task.snapshot();
+        assert_eq!(snapshot.state, "exited");
+        assert!(snapshot.output_open);
+        assert_eq!(read(&mut state), "ok");
+
+        capture_small_tail(&tasks, &task, log);
+        assert!(task.output_closed());
+        let prefix_end = state.cursor;
+        task.refresh_snapshot_output(&mut snapshot, prefix_end, &mut |_| Ok(()))
+            .unwrap();
+        assert!(snapshot.output_open, "the reader has not seen the tail");
+        let mut evicted = snapshot.clone();
+        assert_eq!(read(&mut state), "tail\nlater");
+        task.refresh_snapshot_output(&mut snapshot, state.cursor, &mut |_| Ok(()))
+            .unwrap();
+        assert!(!snapshot.output_open);
+        assert_eq!(read(&mut state), "");
+
+        tasks.evict_log(&task);
+        task.refresh_snapshot_output(&mut evicted, prefix_end, &mut |_| Ok(()))
+            .unwrap();
+        assert!(evicted.evicted);
+        assert!(!evicted.output_open);
+        tasks.shutdown();
     }
 
     #[test]

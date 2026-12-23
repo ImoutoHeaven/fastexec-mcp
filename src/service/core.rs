@@ -303,9 +303,10 @@ impl PreparedSnapshot {
         task: &Task,
         launch: &LaunchContext,
         action: Action,
+        cursor: u64,
     ) -> Result<(), ServiceError> {
         let workspace = &mut self.workspace;
-        task.refresh_snapshot_output(&mut self.value, &mut |bytes| {
+        task.refresh_snapshot_output(&mut self.value, cursor, &mut |bytes| {
             let target = workspace
                 .bytes()
                 .saturating_add(metadata_workspace_bytes(bytes));

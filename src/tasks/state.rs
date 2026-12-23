@@ -873,19 +873,22 @@ impl Task {
     fn apply_snapshot_io(
         &self,
         snapshot: &mut Snapshot,
+        cursor: Option<u64>,
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
     ) -> Result<(), String> {
         let stdin_open = !self.pty && lock(&self.input).is_some();
         let pty_input_risk = self.pty_input_risk();
-        let (lines, dropped, evicted, closed, log_error, capture_error) = {
+        let (lines, dropped, evicted, pending, log_error, capture_error) = {
             let out = lock(&self.out);
+            // Capture can append and close after the reader picked the end of its window.
+            let unread = !out.evicted && cursor.is_some_and(|at| at < out.written);
             let log_error = copy_snapshot_text(&out.log_error, reserve)?;
             let capture_error = copy_snapshot_text(&out.capture_error, reserve)?;
             (
                 out.lines,
                 out.dropped,
                 out.evicted,
-                out.closed,
+                !out.closed || unread,
                 log_error,
                 capture_error,
             )
@@ -895,7 +898,7 @@ impl Task {
             None => copy_snapshot_text(&lock(&self.input_warning), reserve)?,
         };
         let input_error = copy_snapshot_text(&lock(&self.input_error), reserve)?;
-        snapshot.output_open &= !closed;
+        snapshot.output_open &= pending;
         snapshot.lines = lines;
         snapshot.dropped = dropped;
         snapshot.evicted = evicted;
@@ -912,9 +915,10 @@ impl Task {
     pub fn refresh_snapshot_output(
         &self,
         snapshot: &mut Snapshot,
+        cursor: u64,
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.apply_snapshot_io(snapshot, reserve)
+        self.apply_snapshot_io(snapshot, Some(cursor), reserve)
     }
 
     /// Whether the task has any condition that `task_warnings` reports, without cloning
@@ -1039,7 +1043,7 @@ impl Task {
             held: Vec::new(),
             held_known: !held_past_exit || tree_done,
         };
-        self.apply_snapshot_io(&mut snapshot, reserve)?;
+        self.apply_snapshot_io(&mut snapshot, None, reserve)?;
         snapshot.kill_error = if tree_done {
             None
         } else {
