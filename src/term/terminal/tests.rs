@@ -76,8 +76,8 @@ fn sampled_rows_replay_color_wide_edits_hidden_cursor_and_repeated_scrolls() {
 fn sampled_append_after_a_combining_cell_keeps_the_next_character_adjacent() {
     let mut live = Live::at(20, 5);
     for frame in [
-        "\x1b[0;37;40m\x1b[?7l中\u{301}\x1b[?7h\x1b[0m\x1b[1;4H",
-        "\r\x1b[2K\x1b[0;37;40m\x1b[?7l中\u{301}x\x1b[?7h\x1b[0m\x1b[1;5H",
+        "\x1b[0;37;40m\x1b[?7l中\u{301}\x1b[0m\x1b[?7h\x1b[1;4H",
+        "\r\x1b[2K\x1b[0;37;40m\x1b[?7l中\u{301}x\x1b[0m\x1b[?7h\x1b[1;5H",
     ] {
         live.process(frame.as_bytes(), Instant::now(), None);
     }
@@ -1291,6 +1291,49 @@ mod resize {
                 });
             at += found + 1;
         }
+    }
+
+    #[test]
+    fn sampled_padding_leaves_the_last_wide_character_intact() {
+        let mut task = Written::new(20, 5);
+        let line = "中".repeat(10);
+        task.feed(&format!(
+            "\x1b[0;37;40m\x1b[?7l{line}\x1b[0m\x1b[?7h\x1b[1;12H"
+        ));
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, [line.as_str()]);
+        assert_eq!(cursor, (0, 11));
+    }
+
+    #[test]
+    fn sampled_narrowing_repaints_glyphs_wider_in_live() {
+        let mut task = Written::new(80, 5);
+        let line = "中".repeat(11);
+        let paint = format!("\x1b[0;37;40m\x1b[?7l{line}\x1b[0m\x1b[?7h\r");
+        task.feed(&paint);
+        task.resize(20, 5);
+        task.feed(&format!("\x1b[0m\x1b[H\x1b[2J{paint}"));
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["中".repeat(10)]);
+        assert_eq!(cursor, (0, 0));
+        task.resize(80, 5);
+        task.feed(&format!("\x1b[0m\x1b[H\x1b[2J{paint}"));
+        assert_eq!(task.live.screen().unwrap().0, [line.as_str()]);
+        assert_no_loss(&task.finish(), &[&line]);
+    }
+
+    #[test]
+    fn sampled_prompt_padding_does_not_wrap_after_the_cursor_returns() {
+        let mut task = Written::new(80, 5);
+        task.feed(&format!("\x1b[0;37;40mREADY\x1b[0m{}", " ".repeat(35)));
+        assert_eq!(task.live.screen().unwrap().1, (0, 40));
+        task.feed("\r");
+        task.resize(20, 5);
+        task.feed("\x1b[1;1H");
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["READY"]);
+        assert_eq!(cursor, (0, 0));
+        assert_no_loss(&task.finish(), &["READY"]);
     }
 
     #[test]

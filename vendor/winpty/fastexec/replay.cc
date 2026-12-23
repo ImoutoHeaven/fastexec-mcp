@@ -154,6 +154,56 @@ static void firstBottom(Terminal &out) {
     CHECK(bytes.find("\x1b[2K") != bytes.npos);
 }
 
+static void promptPadding(Terminal &out) {
+    auto prompt = frame(0, {L"READY", L"", L"", L"", L""}, 80);
+    prompt.cursor = {40, 0};
+    prompt.visible = true;
+    bytes.clear();
+    prompt.render(out, {}, false);
+    CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m" + std::string(35, ' '));
+    auto home = prompt;
+    home.cursor.X = 0;
+    bytes.clear();
+    home.render(out, prompt, false);
+    CHECK(bytes == "\r");
+    auto next = frame(0, {L"READY", L"", L"", L"", L""}, 20);
+    next.cursor = home.cursor;
+    next.visible = true;
+    out.resized();
+    bytes.clear();
+    next.render(out, home, true);
+    CHECK(bytes == "\x1b[1;1H");
+}
+
+static void widePrompt(Terminal &out) {
+    auto prompt = frame(0, {L"中中中中中中中中中中", L"", L"", L"", L""}, 20);
+    prompt.cursor = {11, 0};
+    prompt.visible = true;
+    bytes.clear();
+    prompt.render(out, {}, false);
+    CHECK(bytes == u8"\x1b[0;37;40m\x1b[?7l中中中中中中中中中中\x1b[0m\x1b[?7h\x1b[1;12H");
+}
+
+static void wideResize(Terminal &out) {
+    // The console allocated one cell per glyph. Live uses two.
+    auto wide = frame(0, {L"中中中中中中中中中中中", L"", L"", L"", L""}, 80);
+    auto narrowed = frame(0, {L"中中中中中中中中中中中", L"", L"", L"", L""}, 20);
+    wide.cursor = narrowed.cursor = {0, 0};
+    wide.visible = narrowed.visible = true;
+    const std::string line = u8"\x1b[0;37;40m\x1b[?7l中中中中中中中中中中中\x1b[0m\x1b[?7h\r";
+    bytes.clear();
+    wide.render(out, {}, false);
+    CHECK(bytes == line);
+    out.resized();
+    bytes.clear();
+    narrowed.render(out, wide, true);
+    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J" + line);
+    out.resized();
+    bytes.clear();
+    wide.render(out, narrowed, true);
+    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J" + line);
+}
+
 static void narrow(Terminal &out) {
     auto old = frame(0, {L"READY", L"", L"", L"", L""}, 80);
     auto next = frame(0, {L"READY", L"", L"", L"", L""}, 20);
@@ -238,7 +288,7 @@ static void pairedCells(Terminal &out) {
     extended.cursor.X = 4;
     bytes.clear();
     extended.render(out, joined, false);
-    CHECK(bytes == u8"\r\x1b[2K\x1b[0;37;40m\x1b[?7l中\u0301x\x1b[?7h\x1b[0m\x1b[1;5H");
+    CHECK(bytes == u8"\r\x1b[2K\x1b[0;37;40m\x1b[?7l中\u0301x\x1b[0m\x1b[?7h\x1b[1;5H");
 
     bytes.clear();
     frame(0, {L"x"}).render(out, extended, false);
@@ -273,6 +323,12 @@ int main() {
     firstBottom(a);
     pairedCells(b);
     attributes(c);
+    Terminal prompt(pipe);
+    promptPadding(prompt);
+    Terminal wide(pipe);
+    wideResize(wide);
+    Terminal padded(pipe);
+    widePrompt(padded);
     narrow(d);
     shorten(e);
     std::puts("PASS snapshot history, resize, redraws, paired cells, colors, controls and cursor");

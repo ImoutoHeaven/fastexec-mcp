@@ -120,9 +120,9 @@ void Terminal::scroll(int rows) {
 void Terminal::line(int row, const CHAR_INFO *cells, int width, int cursorColumn,
                     const CHAR_INFO *oldCells, int oldWidth) {
     const int previous = used(oldCells, oldWidth);
-    int end = used(cells, width);
+    const int content = used(cells, width);
     // Keep a prompt's trailing space in the output stream.
-    if (end > 0) end = std::max(end, cursorColumn);
+    const int end = content ? std::max(content, cursorColumn) : 0;
     if (!previous && !end) return;
     int start = 0;
     // Only printable single-cell ASCII has the same prefix width in
@@ -141,8 +141,9 @@ void Terminal::line(int row, const CHAR_INFO *cells, int width, int cursorColumn
         if (previous) m_bytes += "\x1b[2K";
     }
     int color = -1;
+    int maxColumns = start;
     bool ascii = true;
-    for (int i = start; i < end;) {
+    for (int i = start; i < content;) {
         const WORD attributes = cells[i].Attributes &
             (0xff | COMMON_LVB_REVERSE_VIDEO | COMMON_LVB_UNDERSCORE);
         if (attributes != color) {
@@ -154,10 +155,15 @@ void Terminal::line(int row, const CHAR_INFO *cells, int width, int cursorColumn
             m_bytes += "\x1b[?7l";
             ascii = false;
         }
-        i += appendCharacter(m_bytes, cells + i, end - i);
+        maxColumns += cells[i].Char.UnicodeChar >= 0x80 ? 2 : 1;
+        i += appendCharacter(m_bytes, cells + i, content - i);
     }
-    if (!ascii) m_bytes += "\x1b[?7h";
     if (color != -1) m_bytes += "\x1b[0m";
+    // Styled padding would reflow as text after the cursor moves away.
+    // With wrapping off, an extra space would overwrite the last glyph.
+    const int padding = end - std::max(start, content);
+    m_bytes.append(std::min(padding, std::max(0, width - maxColumns)), ' ');
+    if (!ascii) m_bytes += "\x1b[?7h";
     m_atTextEnd = ascii;
     m_cursor = {SHORT(ascii ? end : -1), SHORT(row)};
     flush();

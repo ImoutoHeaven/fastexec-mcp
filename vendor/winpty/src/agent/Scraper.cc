@@ -207,7 +207,17 @@ bool Scraper::Frame::stableResize(const Frame &previous) const {
     const int limit = std::min(width, previous.width) - 1;
     for (int y = 0; y < previous.height; ++y) {
         const int from = y < height ? limit : 0;
-        if (!blank(previous.row(y) + from, previous.width - from)) return false;
+        const auto *line = previous.row(y);
+        if (!blank(line + from, previous.width - from)) return false;
+        // Live can use two columns for a single native cell. A narrower
+        // viewport may wrap it, or a wider one may expose clipped text.
+        if (width != previous.width) {
+            int extra = 0;
+            for (int x = 0; x < from; ++x) {
+                if (line[x].Char.UnicodeChar >= 0x80) ++extra;
+                if (x + extra >= limit && !blank(line + x, 1)) return false;
+            }
+        }
     }
     return true;
 }
