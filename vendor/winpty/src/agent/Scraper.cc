@@ -220,17 +220,23 @@ bool Scraper::Frame::hasMotion(const Frame &previous, int y) const {
     const int overlap = std::min(previous.top - previous.first, y - first);
     const int start = std::max(previous.first, y - overlap);
     const int end = y + height - 1;
+    auto changes = [&](int from, int to, int stride) {
+        int count = 0;
+        for (int i = from; i < to && count < 2; i += stride) {
+            if (!sameRow(row(i), previous.row(i), width)) ++count;
+        }
+        return count;
+    };
     if (start >= end) {
-        // Outside the old sample, require the history kept above the viewport.
-        return overlap && overlap >= std::min(height, previous.top - previous.first);
+        // An unseen copy can match the whole prefix. A single history
+        // edit needs more evidence than a change to the title row.
+        const int history = std::min(height, previous.top - previous.first);
+        if (overlap < history) return false;
+        const int moved = changes(previous.top - history, previous.top, 1);
+        return moved > 1 || (moved == 1 && changes(previous.top, end + step, 1) > 1);
     }
     for (int dest = start; dest < end && dest < start + step; ++dest) {
-        bool changed = false;
-        for (int i = dest; i < end + step; i += step) {
-            if (sameRow(row(i), previous.row(i), width)) continue;
-            if (changed) return true;
-            changed = true;
-        }
+        if (changes(dest, end + step, step) > 1) return true;
     }
     return false;
 }

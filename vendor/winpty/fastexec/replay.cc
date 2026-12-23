@@ -202,6 +202,30 @@ static void history(Terminal &out) {
     CHECK(bytes.find('F') != bytes.npos && bytes.find('O') != bytes.npos);
     CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 10);
 
+    // The same block can be a stationary copy outside the previous sample.
+    for (bool editTitle : {false, true}) {
+        old.render(out, {}, false);
+        bytes.clear();
+        frame(15, {L"a", L"b", L"c", L"d", L"e", L"ONE", L"FIXED42", L"C", L"D", L"E",
+                   L"a", L"b", L"c", L"d", L"X", editTitle ? L"TWO" : L"ONE", L"FIXED42",
+                   L"C", L"D", L"E"}, 20).render(out, old, false);
+        CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+        CHECK(editTitle ? bytes.find("TWO") != bytes.npos : bytes.empty());
+    }
+
+    // The history moved ten rows even though all visible rows still say X.
+    old = frame(5, {L"a", L"b", L"c", L"d", L"e", L"X", L"X", L"X", L"X", L"X"}, 20);
+    old.first = 10;
+    old.top = 15;
+    old.buffer.Y = 20;
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(15, {L"a", L"b", L"c", L"d", L"e", L"X", L"X", L"X", L"X", L"X",
+               L"X", L"X", L"X", L"X", L"X", L"X", L"X", L"X", L"X", L"X"},
+          20).render(out, old, false);
+    CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 10);
+    CHECK(std::count(bytes.begin(), bytes.end(), 'X') == 10);
+
     // The last five history rows fit a four-row shift. The first
     // row of the extended read rules it out.
     old = frame(10, {L"p", L"a", L"ONE", L"FIXED42", L"C",
@@ -351,6 +375,17 @@ static void firstBottom(Terminal &out) {
     bytes.clear();
     next.render(out, brief, false);
     CHECK(bytes == "\r\n\x1b[0;37;40mE\x1b[0m\r\n\x1b[0;37;40mF\x1b[0m");
+
+    // The burst moves the entire sample, including its one history row.
+    brief.first = 5;
+    brief.top = 6;
+    brief.buffer.Y = 11;
+    brief.render(out, {}, false);
+    bytes.clear();
+    frame(7, {L"A", L"A", L"B", L"C", L"D", L"E", L"F", L"G", L"H", L"I", L"J"})
+        .render(out, brief, false);
+    CHECK(bytes.find('E') != bytes.npos && bytes.find('J') != bytes.npos);
+    CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 6);
 
     // The old rows still fit at their original coordinates.
     old.render(out, {}, false);
