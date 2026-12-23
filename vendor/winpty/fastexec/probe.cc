@@ -30,6 +30,11 @@ static void expectKey(HANDLE input, WORD vk, DWORD state, wchar_t ch) {
     }
 }
 
+static HANDLE interrupted;
+static BOOL WINAPI onInterrupt(DWORD event) {
+    return event == CTRL_C_EVENT && SetEvent(interrupted);
+}
+
 static int child(bool flood) {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -60,6 +65,15 @@ static int child(bool flood) {
     expectKey(input, VK_ESCAPE, 0, 27);
     expectKey(input, 'X', 0, 'x');
     expectKey(input, 'X', LEFT_ALT_PRESSED, 'x');
+    expectKey(input, 'C', LEFT_CTRL_PRESSED, 3);
+
+    interrupted = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(interrupted && SetConsoleCtrlHandler(onInterrupt, TRUE));
+    CHECK(SetConsoleMode(input, ENABLE_PROCESSED_INPUT));
+    CHECK(WriteConsoleA(output, "\r\nWP_CTRL", 9, &n, nullptr));
+    CHECK(WaitForSingleObject(interrupted, 5000) == WAIT_OBJECT_0);
+    CHECK(SetConsoleCtrlHandler(onInterrupt, FALSE));
+    CloseHandle(interrupted);
     if (!WriteConsoleA(output, "\r\nWP_FINAL", 10, &n, nullptr)) return 16;
     return 37;
 }
@@ -229,7 +243,10 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
         for (const auto &record : {std::string("\2\x72\4\0\0\0\0", 7),
              std::string("\2\x72\1\0\0\0\0", 7), std::string("\2\x1b\0\x1b\0\0\0", 7),
              std::string("\2X\0x\0\0\0", 7), std::string("\2X\2x\0\0\0", 7)}) keys += record;
-        sendBytes(input, keys);
+        const std::string ctrlC("\2C\4\3\0\0\0", 7);
+        sendBytes(input, keys + ctrlC);
+        readUntil(output, text, "WP_CTRL");
+        sendBytes(input, ctrlC);
         CloseHandle(input);
         input = nullptr;
         CHECK(WaitForSingleObject(process, 5000) == WAIT_OBJECT_0);
@@ -255,7 +272,7 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
          mode == LostReader ? "PASS idle output disconnect" :
          mode == Stalled ? "PASS stalled output cleanup" :
          mode == Truncated ? "PASS truncated input rejected" :
-         "PASS hidden input, key identity, resize, exit, final output and EOF");
+         "PASS hidden input, key identity, raw and processed Ctrl-C, resize, exit, final output and EOF");
 }
 
 int wmain(int argc, wchar_t **) {
