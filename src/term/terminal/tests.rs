@@ -73,6 +73,23 @@ fn sampled_rows_replay_color_wide_edits_hidden_cursor_and_repeated_scrolls() {
 }
 
 #[test]
+fn sampled_upward_redraw_at_the_bottom_does_not_scroll_or_duplicate_rows() {
+    let mut live = Live::at(20, 5);
+    let first = b"ONE\r\nB\r\nC\r\nD\r\nFIXED42";
+    let edit = b"\x1b[H\r\n\x1b[1;1H\x1b[2K\x1b[0;37;40mTWO\x1b[0m";
+    live.process(first, Instant::now(), None);
+    for chunk in edit.chunks(2) {
+        assert!(live.process(chunk, Instant::now(), None).is_empty());
+    }
+    let (rows, cursor) = live.screen().unwrap();
+    assert_eq!(rows, ["TWO", "B", "C", "D", "FIXED42"]);
+    assert_eq!(cursor, (0, 3));
+    live.finish();
+    let text = live.take_written() + &live.pending();
+    assert_eq!(text.lines().collect::<Vec<_>>(), rows);
+}
+
+#[test]
 fn sampled_append_after_a_combining_cell_keeps_the_next_character_adjacent() {
     let mut live = Live::at(20, 5);
     for frame in [
@@ -1333,12 +1350,12 @@ mod resize {
         let paint = format!("\x1b[0;37;40m\x1b[?7l{line}\x1b[0m\x1b[?7h\r");
         task.feed(&paint);
         task.resize(20, 5);
-        task.feed(&format!("\x1b[0m\x1b[H\x1b[2J{paint}"));
+        task.feed(&format!("\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J{paint}"));
         let (rows, cursor) = task.live.screen().unwrap();
         assert_eq!(rows, ["中".repeat(10)]);
         assert_eq!(cursor, (0, 0));
         task.resize(80, 5);
-        task.feed(&format!("\x1b[0m\x1b[H\x1b[2J{paint}"));
+        task.feed(&format!("\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J{paint}"));
         assert_eq!(task.live.screen().unwrap().0, [line.as_str()]);
         assert_no_loss(&task.finish(), &[&line]);
     }

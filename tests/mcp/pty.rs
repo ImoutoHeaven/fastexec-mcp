@@ -1397,6 +1397,44 @@ fn winpty_editing_one_row_does_not_repeat_a_ready_marker() {
 
 #[cfg(all(windows, feature = "legacy-windows"))]
 #[test]
+fn winpty_upward_redraw_keeps_unread_rows_separate_without_scrolling() {
+    use super::common::{bare_id, body_of, task_id_of};
+
+    let mut server = Server::start();
+    for below in ["FIXED42", "B\nC\nD\nFIXED42"] {
+        let initial = format!("ONE\n{below}");
+        let first = server.ok(json!({
+            "action": "start", "pty": true, "loginShell": false, "rows": 5, "screen": true,
+            "command": format!("stty -echo; printf '{initial}'; read -r a; printf '\\033[1;1HTWO'; read -r b"),
+            "waitMs": 15000, "returnWhen": {"screenContains": ["FIXED42"]}
+        }));
+        assert_eq!(body_of(&first), initial, "{first}");
+        let id = task_id_of(&first);
+
+        // A fresh reader sees both frames in one output window.
+        let edit = server.ok(json!({
+            "action": "poll", "taskId": bare_id(id), "keys": ["Enter"],
+            "waitMs": 15000, "returnWhen": {"outputContains": ["42TWO"], "outputMatches": ["^TWO"]}
+        }));
+        assert_eq!(body_of(&edit), format!("{initial}\nTWO"), "{edit}");
+        assert!(
+            edit.contains("wait: output matched regex \"^TWO\""),
+            "{edit}"
+        );
+
+        let screen = server.ok(json!({
+            "action": "poll", "taskId": id, "screen": true, "waitMs": 0
+        }));
+        let transcript = server.ok(json!({"action": "transcript", "taskId": id}));
+        server.ok(json!({"action": "kill", "taskId": id}));
+        assert_eq!(body_of(&screen), format!("TWO\n{below}"), "{screen}");
+        assert!(screen.contains("cursor row 1 col 4"), "{screen}");
+        assert_eq!(body_of(&transcript), body_of(&screen), "{transcript}");
+    }
+}
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+#[test]
 fn winpty_keeps_repeated_history_and_orders_combined_input() {
     let mut server = Server::start();
     let first = server.ok(json!({

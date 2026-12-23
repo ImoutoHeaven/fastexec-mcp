@@ -41,5 +41,6 @@ private:
     Coord m_cursor{0, 0};
     bool m_visible = true;
     bool m_atTextEnd = false;
+    int m_openRow = -1;
     std::string m_bytes;
 };

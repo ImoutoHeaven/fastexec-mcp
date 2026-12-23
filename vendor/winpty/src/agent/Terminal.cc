@@ -82,6 +82,8 @@ int appendCharacter(std::string &bytes, const CHAR_INFO *cell, int remaining) {
 } // namespace
 
 void Terminal::reset() {
+    if (m_openRow >= 0) m_bytes += "\x1b[H\r\n";
+    m_openRow = -1;
     m_bytes += "\x1b[0m\x1b[H\x1b[2J";
     m_cursor = {0, 0};
     m_atTextEnd = false;
@@ -103,6 +105,7 @@ void Terminal::move(Coord target) {
     if (m_cursor.Y >= 0 && target.Y > m_cursor.Y) {
         // Absolute positioning alone would join rows in the cleaned output.
         for (int y = m_cursor.Y; y < target.Y; ++y) m_bytes += "\r\n";
+        m_openRow = -1;
         m_cursor = {0, target.Y};
         if (target == m_cursor) return;
     }
@@ -122,6 +125,7 @@ void Terminal::scroll(int rows) {
     const Coord bottom{0, SHORT(rows - 1)};
     if (m_cursor.Y != bottom.Y) move(bottom);
     m_bytes += "\r\n";
+    m_openRow = -1;
     m_cursor = bottom;
     m_atTextEnd = false;
     flush();
@@ -147,6 +151,12 @@ void Terminal::line(int row, const CHAR_INFO *cells, int width, int cursorColumn
         std::memcmp(cells, oldCells, m_cursor.X * sizeof(CHAR_INFO)) == 0) {
         start = m_cursor.X;
     } else {
+        // The cursor can move up before a redraw. End the old line at
+        // the top of the screen so the line feed cannot scroll it.
+        if (m_openRow >= 0 && row != m_openRow && row <= m_cursor.Y) {
+            m_bytes += "\x1b[H\r\n";
+            m_cursor = {-1, -1};
+        }
         move({0, SHORT(row)});
         if (previous) m_bytes += "\x1b[2K";
     }
@@ -174,6 +184,7 @@ void Terminal::line(int row, const CHAR_INFO *cells, int width, int cursorColumn
     const int padding = end - std::max(start, content);
     m_bytes.append(std::min(padding, std::max(0, width - maxColumns)), ' ');
     if (!ascii) m_bytes += "\x1b[?7h";
+    m_openRow = end ? row : -1;
     m_atTextEnd = ascii;
     m_cursor = {SHORT(ascii ? end : -1), SHORT(row)};
     flush();

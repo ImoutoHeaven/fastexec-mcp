@@ -99,6 +99,25 @@ static void indentation(Terminal &out) {
     CHECK(bytes == "\x1b[0;37;40mLAST\x1b[0m");
 }
 
+// The only LF in this edit occurs at home. It ends the open output
+// line without scrolling the screen or writing any other row.
+static const std::string titleRedraw =
+    "\x1b[H\r\n\x1b[1;1H\x1b[2K\x1b[0;37;40mTWO\x1b[0m";
+
+static void upwardRedraw(NamedPipe &pipe) {
+    for (Coord cursor : {Coord{7, 4}, Coord{0, 0}}) {
+        Terminal out(pipe);
+        auto old = frame(0, {L"ONE", L"B", L"C", L"D", L"FIXED42"});
+        old.cursor = cursor;
+        old.render(out, {}, false);
+        auto next = frame(0, {L"TWO", L"B", L"C", L"D", L"FIXED42"});
+        next.cursor = {3, 0};
+        bytes.clear();
+        next.render(out, old, false);
+        CHECK(bytes == titleRedraw);
+    }
+}
+
 static void history(Terminal &out) {
     // The previous viewport already occurred just above it in scrollback.
     auto old = frame(4, {L"ONE", L"FIXED42", L"C", L"D", L"ONE", L"FIXED42", L"C", L"D"});
@@ -108,9 +127,7 @@ static void history(Terminal &out) {
     CHECK(bytes.empty());
     auto edit = frame(4, {L"ONE", L"FIXED42", L"C", L"D", L"TWO", L"FIXED42", L"C", L"D"});
     edit.render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos);
-    CHECK(bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     // Editing across the viewport edge does not move an earlier copy.
     old = frame(5, {L"ONE", L"FIXED42", L"C", L"D", L"E",
@@ -119,9 +136,7 @@ static void history(Terminal &out) {
     bytes.clear();
     frame(5, {L"ONE", L"FIXED42", L"C", L"D", L"X",
               L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos);
-    CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     // The second read can extend beyond the old snapshot.
     old.first = 1;
@@ -131,9 +146,7 @@ static void history(Terminal &out) {
     bytes.clear();
     frame(6, {L"E", L"ONE", L"FIXED42", L"C", L"D", L"X",
               L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos);
-    CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     // The earlier copy starts outside the old snapshot. Its visible
     // suffix still shows that this block did not move.
@@ -146,9 +159,7 @@ static void history(Terminal &out) {
     bytes.clear();
     frame(6, {L"ONE", L"FIXED42", L"C", L"D", L"E", L"X",
               L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos);
-    CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     // An extended read finds an older copy outside the entire previous
     // sample, with no earlier rows to corroborate a shift.
@@ -161,8 +172,7 @@ static void history(Terminal &out) {
     bytes.clear();
     frame(9, {L"ONE", L"FIXED42", L"C", L"D", L"a", L"b", L"c", L"d", L"X",
               L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     // Moving the window one row to the bottom does not establish that
     // the buffer scrolled as well.
@@ -174,9 +184,7 @@ static void history(Terminal &out) {
         bytes.clear();
         frame(10, {L"ONE", L"FIXED42", L"C", L"D", L"a", L"b", L"c", L"d", L"e",
                    L"TWO", L"FIXED42", L"C", L"D", L"E", L"F"}, 20).render(out, prior, false);
-        CHECK(bytes.find("TWO") != bytes.npos && bytes.find('F') != bytes.npos);
-        CHECK(bytes.find("FIXED42") == bytes.npos);
-        CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 5);
+        CHECK(bytes == titleRedraw + "\r\n\r\n\r\n\r\n\r\n\x1b[0;37;40mF\x1b[0m");
     }
 
     // A truncated prefix outside the old sample still cannot establish
@@ -190,8 +198,7 @@ static void history(Terminal &out) {
     frame(15, {L"e", L"ONE", L"FIXED42", L"C", L"D", L"E", L"f", L"g", L"h", L"i",
                L"a", L"b", L"c", L"d", L"X", L"TWO", L"FIXED42", L"C", L"D", L"E"},
           20).render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     old.render(out, {}, false);
     bytes.clear();
@@ -209,8 +216,8 @@ static void history(Terminal &out) {
         frame(15, {L"a", L"b", L"c", L"d", L"e", L"ONE", L"FIXED42", L"C", L"D", L"E",
                    L"a", L"b", L"c", L"d", L"X", editTitle ? L"TWO" : L"ONE", L"FIXED42",
                    L"C", L"D", L"E"}, 20).render(out, old, false);
-        CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
-        CHECK(editTitle ? bytes.find("TWO") != bytes.npos : bytes.empty());
+        if (editTitle) CHECK(bytes == titleRedraw);
+        else CHECK(bytes.empty());
     }
 
     // The history moved ten rows even though all visible rows still say X.
@@ -236,8 +243,7 @@ static void history(Terminal &out) {
     frame(10, {L"p", L"a", L"ONE", L"FIXED42", L"C",
                L"a", L"ONE", L"FIXED42", L"C", L"D",
                L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     // Editing just above an existing copy cannot prove it moved.
     old = frame(5, {L"Q", L"ONE", L"FIXED42", L"C", L"D",
@@ -250,8 +256,7 @@ static void history(Terminal &out) {
     bytes.clear();
     frame(5, {L"D", L"ONE", L"FIXED42", L"C", L"D",
               L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 
     // An isolated history edit just before or inside an earlier copy
     // of the screen does not establish that the copy moved.
@@ -264,9 +269,8 @@ static void history(Terminal &out) {
             frame(10, {L"C", L"X", L"ONE", L"FIXED42", L"C", inside ? L"X" : L"D", L"ONE",
                        L"FIXED42", L"C", L"D", title, L"FIXED42", L"C", L"D", L"E"}, 20)
                 .render(out, old, false);
-            CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
             if (std::wstring_view(title) == L"ONE") CHECK(bytes.empty());
-            else CHECK(bytes.find("TWO") != bytes.npos);
+            else CHECK(bytes == titleRedraw);
         }
     }
 
@@ -325,8 +329,7 @@ static void idleHistory(Terminal &out, bool sample) {
     frame(17, {L"p", L"q", L"a", L"b", L"c", L"d", L"e", L"ONE", L"FIXED42", L"C", L"D", L"E",
                L"a", L"b", L"c", L"d", L"X", L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20)
         .render(out, old, false);
-    CHECK(bytes.find("TWO") != bytes.npos);
-    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+    CHECK(bytes == titleRedraw);
 }
 
 static void idleBeforeBottom(Terminal &out, bool sample) {
@@ -444,10 +447,10 @@ static void wideResize(Terminal &out) {
     CHECK(bytes == line);
     bytes.clear();
     narrowed.render(out, wide, true);
-    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J" + line);
+    CHECK(bytes == "\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J" + line);
     bytes.clear();
     wide.render(out, narrowed, true);
-    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J" + line);
+    CHECK(bytes == "\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J" + line);
 }
 
 static void narrow(Terminal &out) {
@@ -569,6 +572,7 @@ int main() {
     widenedLines(widened, true);
     Terminal hidden(pipe);
     widenedLines(hidden, false);
+    upwardRedraw(pipe);
     history(a);
     firstBottom(a);
     pairedCells(b);
