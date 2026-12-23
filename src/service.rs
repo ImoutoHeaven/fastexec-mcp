@@ -515,6 +515,11 @@ impl Service {
                 } else {
                     None
                 };
+                // A known failed resize must reject a screen-dependent poll
+                // before it writes text, even when no keys need encoding.
+                if !input_bytes.is_empty() && (view.screen || watches_screen.is_some()) {
+                    task.check_screen().map_err(ServiceError::Io)?;
+                }
                 let console = WINPTY && task.pty;
                 let mut burst = poll_buffer(
                     input_bytes,

@@ -1126,6 +1126,20 @@ impl Task {
         self.resize_terminal(control, terminal, quota, evictor, cols, rows)
     }
 
+    /// Preflight a screen-dependent write without allocating a screen snapshot.
+    pub(crate) fn check_screen(&self) -> Result<(), String> {
+        let terminal = lock(
+            self.terminal
+                .as_ref()
+                .ok_or("screen applies to PTY tasks only.")?,
+        );
+        self.check_size()?;
+        if terminal.live.stopped() {
+            return Err("The terminal emulator stopped. Poll without screen or screen conditions to read raw output.".into());
+        }
+        Ok(())
+    }
+
     /// The rendered terminal of a PTY task.
     pub fn screen(&self, memory: &Arc<BytePool>) -> Result<Screen, TaskError> {
         let terminal = lock(

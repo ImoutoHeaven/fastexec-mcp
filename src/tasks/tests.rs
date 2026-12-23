@@ -3532,6 +3532,42 @@ mod script_tests {
     }
 
     #[test]
+    fn a_known_resize_failure_rejects_screen_polls_before_writing_text() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let service = Service::new(Arc::clone(&tasks), false);
+        let clipped = std::io::Error::other("clipped");
+        assert!(
+            task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                .is_err()
+        );
+        for screen in [true, false] {
+            let mut request = serde_json::json!({
+                "action":"poll", "taskId":task.id, "input":"x", "waitMs":0, "screen":screen
+            });
+            if !screen {
+                request["returnWhen"] = serde_json::json!({"screenContains":["ready"]});
+            }
+            let mut ctx = test_exec_context(&session);
+            let result = runtime.block_on(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            ));
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(
+                matches!(result, Err(ServiceError::Io(reason)) if reason.contains("size is unknown"))
+            );
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
     fn failed_resize_invalidates_watchers_before_new_output_is_released() {
         let (_runtime, tasks, _session) = fixture(Limits::OFF);
         for boundary in [Err(std::io::Error::other("clipped")), Ok(1)] {
