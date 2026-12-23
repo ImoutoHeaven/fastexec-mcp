@@ -305,9 +305,16 @@ impl Service {
             when,
         } = start;
         let state = read_gate(&reader, &ctx.cancel).await?;
-        let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
-            .map_err(|error| task_error(error, &task))?
-            .for_start();
+        let mark = wait::mark(
+            &task,
+            &reader,
+            &state,
+            when,
+            view.screen,
+            ctx.launch().memory(),
+        )
+        .map_err(|error| task_error(error, &task))?
+        .for_start();
         let ended = wait::wait(
             &task,
             wait_duration,
@@ -518,11 +525,6 @@ impl Service {
                     } else {
                         None
                     };
-                    // A known failed resize must reject a screen-dependent poll
-                    // before it writes text, even when no keys need encoding.
-                    if !input_bytes.is_empty() && (view.screen || watches_screen.is_some()) {
-                        task.check_screen().map_err(ServiceError::Io)?;
-                    }
                     let mut burst = poll_buffer(
                         input_bytes,
                         names.len(),
@@ -540,8 +542,15 @@ impl Service {
                             console,
                         )?;
                     }
-                    let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
-                        .map_err(|error| task_error(error, &task))?;
+                    let mark = wait::mark(
+                        &task,
+                        &reader,
+                        &state,
+                        when,
+                        view.screen,
+                        ctx.launch().memory(),
+                    )
+                    .map_err(|error| task_error(error, &task))?;
                     if ctx.cancel.is_cancelled() {
                         return Err(ServiceError::Cancelled(
                             "Poll cancelled. No input, keys or resize were sent.".into(),
@@ -1379,7 +1388,19 @@ async fn press(
 ) -> Result<(), ServiceError> {
     let mut size = input.len();
     for (index, name) in names.iter().enumerate() {
-        let sent = |error: String| format!("{error} The first {index} keys were sent.");
+        let sent = |error: String| {
+            let mut message = format!(
+                "Key {} was not confirmed. {error} The first {index} keys were sent.",
+                index + 1
+            );
+            if !input.is_empty() {
+                message.push_str(&format!(
+                    " The PTY accepted {} input bytes before the keys. This does not confirm the program read them. Do not resend the text.",
+                    input.len()
+                ));
+            }
+            message
+        };
         if index > 0 || !input.is_empty() {
             tokio::select! {
                 biased;
@@ -1405,19 +1426,11 @@ async fn press(
         let _ = task
             .send(Some(&bytes), false, cancel, input_owner.clone())
             .await
-            .map_err(|error| {
-                let error = match error {
-                    tasks::TaskError::Validation(message) => {
-                        tasks::TaskError::Validation(sent(message))
-                    }
-                    tasks::TaskError::Overload(message) => {
-                        tasks::TaskError::Overload(sent(message))
-                    }
-                    tasks::TaskError::Cancelled(message) => {
-                        tasks::TaskError::Cancelled(sent(message))
-                    }
-                    tasks::TaskError::Io(message) => tasks::TaskError::Io(sent(message)),
-                };
+            .map_err(|mut error| {
+                use tasks::TaskError::*;
+                let (Validation(message) | Overload(message) | Cancelled(message) | Io(message)) =
+                    &mut error;
+                *message = sent(std::mem::take(message));
                 task_error(error, task)
             })?;
         if let Some(reader) = writer.as_deref_mut() {

@@ -3617,6 +3617,49 @@ mod script_tests {
     }
 
     #[test]
+    fn delayed_key_failure_reports_confirmed_text_without_counting_wire_overhead() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        use std::task::{Context, Waker};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let service = Service::new(Arc::clone(&tasks), false);
+        runtime.block_on(async {
+            tokio::time::pause();
+            let mut ctx = test_exec_context(&session);
+            let request = serde_json::json!({
+                "action":"poll", "taskId":task.id, "input":"中\n",
+                "keys":["Enter"], "keyDelayMs":100, "waitMs":0
+            });
+            let mut poll = std::pin::pin!(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::PROGRAM,
+                Consumer::Program,
+                &mut ctx,
+                None,
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            let first = writes.try_recv().unwrap();
+            assert!(first.bytes.ends_with("中\n".as_bytes()));
+            task.queued.fetch_sub(first.bytes.len(), Ordering::SeqCst);
+            first.done.unwrap().send(Ok(())).unwrap();
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            lock(&task.input).take();
+            let Some(ServiceError::Io(message)) = poll.await.err() else {
+                panic!("expected a failed key write");
+            };
+            assert!(message.contains("stdin is closed"), "{message}");
+            assert!(message.contains("Key 1"), "{message}");
+            assert!(message.contains("4 input bytes"), "{message}");
+            assert!(message.contains("The first 0 keys were sent."), "{message}");
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
     fn cancellation_at_key_deadline_keeps_only_the_confirmed_key_and_its_warning() {
         use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
         use std::future::Future;
@@ -3963,6 +4006,66 @@ mod script_tests {
                         .any(|w| w.as_str().unwrap().contains(backend)),
                     "{value}"
                 );
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn program_screen_polls_fail_on_a_known_or_concurrent_resize_error() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = Service::new(Arc::clone(&tasks), false);
+        for concurrent in [false, true] {
+            for request in [
+                serde_json::json!({"screen":true}),
+                serde_json::json!({"returnWhen":{"screenContains":["ready"]}}),
+            ] {
+                let task = simulated_pty_task(&tasks, 80, 24, false);
+                let invalidate = || {
+                    let clipped = std::io::Error::other("clipped");
+                    task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                        .unwrap_err();
+                };
+                if !concurrent {
+                    invalidate();
+                }
+                let mut request = request;
+                request["action"] = "poll".into();
+                request["taskId"] = task.id.clone().into();
+                let mut ctx = test_exec_context(&session);
+                let poll = service.exec_core(
+                    serde_json::from_value(request).unwrap(),
+                    ExecPolicy::PROGRAM,
+                    Consumer::Program,
+                    &mut ctx,
+                    None,
+                );
+                runtime.block_on(async {
+                    tokio::pin!(poll);
+                    if concurrent {
+                        tokio::select! {
+                            biased;
+                            _ = &mut poll => panic!("screen poll did not wait"),
+                            _ = std::future::ready(()) => {}
+                        }
+                        assert!(session.existing(&task).is_some());
+                        invalidate();
+                    }
+                    let error = tokio::time::timeout(Duration::from_secs(2), poll)
+                        .await
+                        .expect("screen poll kept waiting after the size became unknown")
+                        .err();
+                    assert!(
+                        matches!(error, Some(ServiceError::Io(ref reason))
+                        if reason.contains("size is unknown")),
+                        "{error:?}"
+                    );
+                    if !concurrent {
+                        assert!(session.existing(&task).is_none());
+                    }
+                });
             }
         }
         tasks.shutdown();

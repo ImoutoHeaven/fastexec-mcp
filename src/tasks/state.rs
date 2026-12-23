@@ -1130,7 +1130,7 @@ impl Task {
         self.resize_terminal(control, terminal, quota, evictor, cols, rows)
     }
 
-    /// Preflight a screen-dependent write without allocating a screen snapshot.
+    /// Check a screen-dependent operation without allocating a screen snapshot.
     pub(crate) fn check_screen(&self) -> Result<(), String> {
         let terminal = lock(
             self.terminal

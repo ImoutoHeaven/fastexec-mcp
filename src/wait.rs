@@ -210,6 +210,7 @@ pub struct Mark {
     sticky_encoding: Option<&'static Encoding>,
     rows: Vec<String>,
     baseline: ScreenBaseline,
+    return_screen: bool,
     /// A result had shown the root's exit before this call, so the exit is not news to it.
     root_reported: bool,
     memory: Arc<BytePool>,
@@ -232,6 +233,7 @@ pub fn mark(
     reader: &Reader,
     state: &ReadState,
     when: Option<&ReturnWhen>,
+    return_screen: bool,
     memory: &Arc<BytePool>,
 ) -> Result<Mark, TaskError> {
     let overload = |what: &str| {
@@ -279,6 +281,11 @@ pub fn mark(
         let screen = task.screen(memory)?;
         (screen.rows, Some(screen._lease))
     } else {
+        // Validate before attaching a reader, resizing or sending input.
+        // A screen result or a contains check needs no baseline copy.
+        if return_screen || when.is_some_and(|w| w.screen_contains.is_some()) {
+            task.check_screen()?;
+        }
         (Vec::new(), None)
     };
     Ok(Mark {
@@ -287,6 +294,7 @@ pub fn mark(
         sticky_encoding: state.detected_encoding,
         rows,
         baseline: ScreenBaseline::Poll,
+        return_screen,
         root_reported: reader.is_reported(),
         memory: Arc::clone(memory),
         _lease: lease,
@@ -583,6 +591,11 @@ pub async fn wait(
         if let Some(end) = ended(task, root_reported, conditions) {
             return finish(task, end, deadline, cancel).await;
         }
+        // A program can wait indefinitely for a screen without a screen
+        // condition. A concurrent resize failure wakes us via activity.
+        if mark.return_screen && screen.is_none() {
+            task.check_screen()?;
+        }
         // Check in reverse precedence so the log scan includes what the screen showed.
         let (quiet_met, quiet_until) = quiet_status(task, quiet, started, last_quiet);
         let screen_met = match screen.as_mut() {
@@ -679,12 +692,12 @@ mod tests {
             "outputContains": ["accepted"]
         }))
         .unwrap();
-        let admitted = mark(&task, &reader, &state, Some(&when), launch.memory()).unwrap();
+        let admitted = mark(&task, &reader, &state, Some(&when), false, launch.memory()).unwrap();
         let needed = admitted.matcher_lease.as_ref().unwrap().bytes();
         drop(admitted);
         for limit in [needed - 1, needed, needed + 1] {
             let memory = BytePool::new(limit);
-            let result = mark(&task, &reader, &state, Some(&when), &memory);
+            let result = mark(&task, &reader, &state, Some(&when), false, &memory);
             assert_eq!(result.is_ok(), limit >= needed);
             assert_eq!(state.cursor, 0);
             if let Err(error) = &result {
@@ -966,12 +979,20 @@ mod tests {
             "outputMatches": [r"^__DONE__$"]
         }))
         .unwrap();
-        let admitted = mark(&task, &reader, &state, Some(&when_out), launch.memory()).unwrap();
+        let admitted = mark(
+            &task,
+            &reader,
+            &state,
+            Some(&when_out),
+            false,
+            launch.memory(),
+        )
+        .unwrap();
         let needed_out = admitted.matcher_lease.as_ref().unwrap().bytes();
         drop(admitted);
         for limit in [needed_out - 1, needed_out, needed_out + 1] {
             let memory = BytePool::new(limit);
-            let result = mark(&task, &reader, &state, Some(&when_out), &memory);
+            let result = mark(&task, &reader, &state, Some(&when_out), false, &memory);
             assert_eq!(result.is_ok(), limit >= needed_out);
             if let Err(error) = &result {
                 let TaskError::Overload(message) = error else {
@@ -995,7 +1016,7 @@ mod tests {
         .unwrap();
         for limit in [needed_screen_re - 1, needed_screen_re, needed_screen_re + 1] {
             let memory = BytePool::new(limit);
-            let err = mark(&task, &reader, &state, Some(&when_screen), &memory)
+            let err = mark(&task, &reader, &state, Some(&when_screen), false, &memory)
                 .err()
                 .expect("non-PTY script task cannot snapshot a screen");
             if limit < needed_screen_re {
@@ -1062,6 +1083,7 @@ mod tests {
                 &reader,
                 &ReadState::default(),
                 Some(&when),
+                false,
                 launch.memory(),
             )
             .unwrap();
@@ -1153,6 +1175,7 @@ mod tests {
                     &reader,
                     &ReadState::default(),
                     Some(&when),
+                    false,
                     crate::lease::process_pool(),
                 )
                 .unwrap()
@@ -1246,6 +1269,7 @@ mod tests {
             &reader,
             &ReadState::default(),
             None,
+            false,
             crate::lease::process_pool(),
         )
         .unwrap();
@@ -1285,6 +1309,7 @@ mod tests {
             &reader2,
             &ReadState::default(),
             None,
+            false,
             crate::lease::process_pool(),
         )
         .unwrap();
