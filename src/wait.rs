@@ -513,6 +513,7 @@ pub async fn wait(
     // The caller's forwarder sends the latest message; the loop only replaces it.
     let mut ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut done = task.done();
     let mut tree_done = task.tree_done();
     let mut activity = task.activity();
@@ -590,8 +591,6 @@ pub async fn wait(
             _ = done.changed() => {}
             _ = tree_done.changed() => {}
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
-            _ = activity.changed() => {}
-            _ = async { tokio::time::sleep_until(quiet_until.unwrap()).await }, if quiet_until.is_some() => {}
             _ = ticks.tick(), if progress.is_some() => {
                 let seconds = started.elapsed().as_secs_f64();
                 let message = match wait_duration {
@@ -602,6 +601,8 @@ pub async fn wait(
                     progress.send_replace(Some((seconds, message)));
                 }
             }
+            _ = activity.changed() => {}
+            _ = async { tokio::time::sleep_until(quiet_until.unwrap()).await }, if quiet_until.is_some() => {}
         }
     }
 }
@@ -901,6 +902,85 @@ mod tests {
 
         task.kill().unwrap();
         tasks.shutdown();
+    }
+
+    #[test]
+    fn due_progress_precedes_the_next_output_scan() {
+        use crate::tasks::ScriptPublishArgs;
+        use crate::tasks::script::ScriptControl;
+        use std::io::Write;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tasks = Tasks::new(Limits::OFF).unwrap();
+            let launch = Arc::new(LaunchContext::current().unwrap());
+            let session = Session::new("s".into(), "s".into(), Arc::clone(&launch));
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let (task, _, reader) = tasks
+                .publish_script(
+                    tasks.reserve_script_slot().unwrap(),
+                    ScriptPublishArgs {
+                        command: "[codemode] progress".into(),
+                        kill_after_ms: None,
+                        call_id: None,
+                        script: Arc::new(ScriptControl::new(std::thread::current())),
+                        key: "r001".into(),
+                    },
+                    &session,
+                    tx,
+                    (),
+                )
+                .unwrap();
+            let (mut io, ()) = rx.recv().unwrap();
+            let when = serde_json::from_value(serde_json::json!({
+                "outputContains": ["ready"]
+            }))
+            .unwrap();
+            let mark = mark(
+                &task,
+                &reader,
+                &ReadState::default(),
+                Some(&when),
+                launch.memory(),
+            )
+            .unwrap();
+            let (progress, latest) = watch::channel(None);
+            let cancel = CancellationToken::new();
+            let mut pending = std::pin::pin!(wait(
+                &task,
+                Some(PROGRESS_EVERY * 4),
+                Some(&when),
+                mark,
+                Some(encoding_rs::UTF_8),
+                &cancel,
+                Some(&progress),
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            // The only worker finishes the empty scan before we queue the next output.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            let mut activity = task.activity();
+            writeln!(io.writer, "ready").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), activity.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(PROGRESS_EVERY * 3).await;
+            tokio::time::resume();
+            assert_eq!(
+                pending.await.unwrap().parts(),
+                ("output_contains", Some("ready"))
+            );
+            assert!(latest.has_changed().unwrap());
+            drop(io.writer);
+            tasks.finish_script(&task, Some(0), io.captured);
+            tasks.shutdown();
+        });
     }
 
     #[test]
