@@ -86,24 +86,24 @@ fn poll_key_buffer_covers_reencoding_and_the_queued_copy() {
     let needed = 2 * names.len() * keys::MAX_ENCODED_BYTES;
     let short = BytePool::new(needed - 1);
     assert!(matches!(
-        poll_buffer(b"prefix", names.len(), &short, &Owner::default()),
+        poll_buffer(b"prefix", names.len(), false, &short, &Owner::default()),
         Err(tasks::TaskError::Overload(_))
     ));
     assert_eq!(short.used(), 0);
 
     let pool = BytePool::new(needed + 1);
     let input = Owner::new(pool.try_acquire(1).unwrap());
-    let mut burst = poll_buffer(b"prefix", names.len(), &pool, &input).unwrap();
+    let mut burst = poll_buffer(b"prefix", names.len(), false, &pool, &input).unwrap();
     drop(input);
     let allocation = burst.value.as_ptr();
-    encode_keys(&mut burst.value, &names, keys::Modes::default()).unwrap();
+    encode_keys(&mut burst.value, &names, keys::Modes::default(), false).unwrap();
     assert_eq!(burst.value.len(), 6 + names.len());
     burst.value.truncate(6);
     let modes = keys::Modes {
         kitty: 2 | 8, // EVENT_TYPES | ALL_KEYS
         ..Default::default()
     };
-    encode_keys(&mut burst.value, &names, modes).unwrap();
+    encode_keys(&mut burst.value, &names, modes, false).unwrap();
     assert_eq!(burst.value.len(), 6 + 14 * names.len());
     assert!(burst.value.starts_with(b"prefix"));
     assert_eq!(burst.value.as_ptr(), allocation);
@@ -116,19 +116,82 @@ fn poll_key_buffer_covers_reencoding_and_the_queued_copy() {
 }
 
 #[test]
+fn console_wire_keeps_text_keys_and_replies_distinct() {
+    let text = b"\x1b[1;5R\0";
+    let names = ["C-F3".into(), "Escape".into(), "x".into(), "M-x".into()];
+    let charge = 2 * (5 + 7 * names.len());
+    let pool = BytePool::new(charge);
+    let mut burst = poll_buffer(text, names.len(), true, &pool, &Owner::default()).unwrap();
+    let allocation = burst.value.as_ptr();
+    encode_keys(&mut burst.value, &names, keys::Modes::default(), true).unwrap();
+    assert_eq!(allocation, burst.value.as_ptr());
+    assert_eq!(burst.value[..5], [1, 7, 0, 0, 0]);
+    assert_eq!(&burst.value[5..12], text);
+    assert_eq!(
+        &burst.value[12..],
+        &[
+            2, 0x72, 4, 0, 0, 0, 0, 2, 27, 0, 27, 0, 0, 0, 2, b'X', 0, b'x', 0, 0, 0, 2, b'X', 2,
+            b'x', 0, 0, 0,
+        ]
+    );
+    assert_eq!(keys::console_header(text.len(), true), [3, 7, 0, 0, 0]);
+    let queued = burst.owner.clone();
+    drop(burst);
+    assert_eq!(pool.used(), charge);
+    drop(queued);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn console_limit_counts_logical_bytes_and_charges_wire_bytes() {
+    let names = vec!["x".to_owned(); MAX_INPUT_BYTES + 1];
+    let charge = 2 * 7 * MAX_INPUT_BYTES;
+    let short = BytePool::new(charge - 1);
+    assert!(poll_buffer(&[], names.len(), true, &short, &Owner::default()).is_err());
+    let pool = BytePool::new(charge);
+    let mut burst = poll_buffer(&[], names.len(), true, &pool, &Owner::default()).unwrap();
+    let allocation = burst.value.as_ptr();
+    encode_keys(
+        &mut burst.value,
+        &names[..MAX_INPUT_BYTES],
+        keys::Modes::default(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(burst.value.len(), 7 * MAX_INPUT_BYTES);
+    burst.value.clear();
+    let err = encode_keys(&mut burst.value, &names, keys::Modes::default(), true).unwrap_err();
+    assert!(err.message().contains("16 KiB"));
+    assert_eq!(allocation, burst.value.as_ptr());
+    drop(burst);
+    let input = vec![b'x'; MAX_INPUT_BYTES - 1];
+    let mut burst = poll_buffer(&input, 1, true, &pool, &Owner::default()).unwrap();
+    let err = encode_keys(
+        &mut burst.value,
+        &["Up".into()],
+        keys::Modes::default(),
+        true,
+    )
+    .unwrap_err();
+    assert!(err.message().contains("16 KiB"));
+    assert_eq!(burst.value.len(), 5 + input.len());
+}
+
+#[test]
 fn poll_key_limit_stops_growth_and_preserves_mode_errors() {
     let input = vec![b'x'; MAX_INPUT_BYTES - 1];
     let pool = BytePool::new(2);
-    let mut burst = poll_buffer(&input, 3, &pool, &Owner::default()).unwrap();
+    let mut burst = poll_buffer(&input, 3, false, &pool, &Owner::default()).unwrap();
     let names = ["a".to_owned(), "b".to_owned(), "C-Enter".to_owned()];
-    let error = encode_keys(&mut burst.value, &names, keys::Modes::default()).unwrap_err();
+    let error = encode_keys(&mut burst.value, &names, keys::Modes::default(), false).unwrap_err();
     assert!(error.message().contains("C-Enter"));
     assert_eq!(burst.value.capacity(), MAX_INPUT_BYTES);
     burst.value.truncate(input.len());
-    let error = encode_keys(&mut burst.value, &names[..2], keys::Modes::default()).unwrap_err();
+    let error =
+        encode_keys(&mut burst.value, &names[..2], keys::Modes::default(), false).unwrap_err();
     assert!(error.message().contains("16 KiB"));
     assert_eq!(burst.value.capacity(), MAX_INPUT_BYTES);
-    let plain = poll_buffer(&input, 0, &pool, &Owner::default()).unwrap();
+    let plain = poll_buffer(&input, 0, false, &pool, &Owner::default()).unwrap();
     assert_eq!(plain.value, input);
 }
 
@@ -678,6 +741,128 @@ async fn window_line_refusal_is_overload_and_kill_retries_the_control_pool() {
     tasks.shutdown();
 }
 
+// Keep the script's output and completion under test control after it receives kill.
+fn pending_script(tasks: &Arc<Tasks>, session: &Session) -> (tasks::Started, tasks::ScriptIo) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let started = tasks
+        .publish_script(
+            tasks.reserve_script_slot().unwrap(),
+            tasks::ScriptPublishArgs {
+                command: "[codemode] pending".into(),
+                kill_after_ms: None,
+                call_id: None,
+                script: Arc::new(ScriptControl::new(std::thread::current())),
+                key: "abcd".into(),
+            },
+            session,
+            sender,
+            (),
+        )
+        .unwrap();
+    (started, receiver.recv().unwrap().0)
+}
+
+#[tokio::test(start_paused = true)]
+async fn kill_requests_cleanup_even_when_all_readers_are_busy() {
+    let (service, tasks, session) = script_fixture();
+    let ((task, entry, first), io) = pending_script(&tasks, &session);
+    let busy: Vec<_> = (0..15)
+        .map(|index| entry.reader(Some(&format!("{index:04}"))).unwrap())
+        .collect();
+    let request = serde_json::from_value(json!({"action":"kill", "taskId":task.id})).unwrap();
+    let error = service
+        .exec_core(
+            request,
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut script_ctx(&session),
+            None,
+        )
+        .await
+        .err()
+        .expect("a bare task ID needs a free reader");
+    assert!(task.is_kill_requested() && task.script().unwrap().is_stopped());
+    assert!(matches!(&error, ServiceError::Overload(_, Some(meta))
+        if meta.bare_task_id == task.id && meta.log_path == files::path::display_path(&task.log_path)));
+    for part in [
+        "Cleanup was requested",
+        "output was not read",
+        "poll",
+        &task.id,
+    ] {
+        assert!(error.message().contains(part), "{error:?}");
+    }
+    assert!(entry.reader(None).is_err());
+    assert!(Arc::ptr_eq(&first, &entry.reader(Some("abcd")).unwrap()));
+    assert!(busy.iter().all(|reader| reader.is_fresh()));
+    assert!(!entry.is_reported());
+    drop(io.writer);
+    tasks.finish_script(&task, None, io.captured);
+    tasks.shutdown();
+}
+
+#[tokio::test(start_paused = true)]
+async fn kill_shares_its_deadline_with_an_unbounded_poll_on_the_same_reader() {
+    use std::io::Write;
+    let (service, tasks, session) = script_fixture();
+    let ((task, entry, reader), mut io) = pending_script(&tasks, &session);
+    let handle = reader.handle(&task.id);
+    let request =
+        |action| serde_json::from_value(json!({"action":action, "taskId":handle})).unwrap();
+    let mut ctx = script_ctx(&session);
+    let mut poll = Box::pin(service.exec_core(
+        request("poll"),
+        ExecPolicy::PROGRAM,
+        Consumer::Program,
+        &mut ctx,
+        None,
+    ));
+    assert!(
+        poll.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(reader.read.try_lock().is_err());
+
+    let start = tokio::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(6),
+        service.exec_core(
+            request("kill"),
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut script_ctx(&session),
+            None,
+        ),
+    )
+    .await
+    .expect("kill waited past the cleanup deadline for the reader")
+    .err()
+    .unwrap();
+    assert!((Duration::from_secs(5)..=Duration::from_millis(5001)).contains(&start.elapsed()));
+    assert!(
+        matches!(&error, ServiceError::Overload(_, Some(meta)) if meta.bare_task_id == task.id)
+    );
+    assert!(error.message().contains(&handle), "{error:?}");
+    assert_eq!(*reader.pending_kills().borrow(), 0);
+    assert!(!reader.is_reported() && !entry.is_reported());
+
+    writeln!(io.writer, "last output").unwrap();
+    drop(io.writer);
+    tasks.finish_script(&task, None, io.captured);
+    let PreparedExec::Window(result) = poll.await.unwrap() else {
+        panic!("expected a window")
+    };
+    assert_eq!(result.window.text, "last output");
+    assert_eq!(result.window.newlines, 1);
+    drop(result.read.commit());
+    assert_eq!(
+        reader.read.try_lock().unwrap().cursor,
+        b"last output\n".len() as u64
+    );
+    tasks.shutdown();
+}
+
 #[tokio::test]
 async fn render_wait_is_reader_local_and_counts_each_pending_kill() {
     let (_service, tasks, _session, entry) = list_fixture().await;
@@ -739,4 +924,32 @@ async fn cancelling_queued_render_releases_reader_and_permit_without_commit() {
     assert!(reader.is_fresh());
     assert!(!entry.is_reported());
     tasks.shutdown();
+}
+
+#[tokio::test]
+async fn cancelling_a_running_resize_keeps_the_input_gate_until_the_agent_replies() {
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let held = Arc::clone(&gate).lock_owned().await;
+    let cancel = CancellationToken::new();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let resize = blocking_resize(Some(held), &cancel, move || {
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    });
+    tokio::pin!(resize);
+    tokio::select! {
+        result = &mut resize => panic!("resize ended early: {result:?}"),
+        result = ready => result.unwrap(),
+    }
+    cancel.cancel();
+    assert!(matches!(resize.await, Err(ServiceError::Cancelled(_))));
+    assert!(gate.try_lock().is_err());
+    release.send(()).unwrap();
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), gate.lock())
+            .await
+            .unwrap(),
+    );
 }

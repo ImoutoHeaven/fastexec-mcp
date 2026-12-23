@@ -204,24 +204,33 @@ pub(super) fn action_hint(transfer: bool) -> &'static str {
     }
 }
 
-fn oversized_note(
-    kind: MediaKind,
-    shown_path: &str,
-    mime: &str,
+fn oversized_descriptor(
+    detected: DetectedMedia,
+    shown_path: String,
     source_bytes: Option<u64>,
     max_media_bytes: u64,
     transfer: bool,
-) -> String {
+) -> MediaPayload {
+    let DetectedMedia { kind, mime } = detected;
     let hint = action_hint(transfer);
-    match source_bytes {
+    let note = match source_bytes {
         Some(size) => format!(
             "Cannot attach {} file {shown_path} [{mime}]: its size ({size} bytes) exceeds FASTEXEC_MAX_MEDIA_BYTES ({max_media_bytes} bytes).{hint}",
             kind.as_str()
         ),
         None => format!(
-            "Cannot attach {} file {shown_path} [{mime}]: it grew past FASTEXEC_MAX_MEDIA_BYTES ({max_media_bytes} bytes) while reading.{hint}",
+            "Cannot attach {} file {shown_path} [{mime}]: it exceeded FASTEXEC_MAX_MEDIA_BYTES ({max_media_bytes} bytes). Its exact size could not be confirmed.{hint}",
             kind.as_str()
         ),
+    };
+    MediaPayload::Descriptor {
+        kind,
+        path: shown_path,
+        mime_type: mime.to_owned(),
+        bytes: None,
+        source_bytes,
+        attachable: false,
+        note: Some(note),
     }
 }
 
@@ -268,23 +277,13 @@ pub(super) fn read_media_core(
                 .ok()
                 .map(|m| m.len())
                 .filter(|&len| len == initial_len);
-            let note = oversized_note(
-                detected.kind,
-                &shown_path,
-                detected.mime,
+            return Ok(oversized_descriptor(
+                detected,
+                shown_path,
                 exact,
                 max_media_bytes,
                 transfer,
-            );
-            return Ok(MediaPayload::Descriptor {
-                kind: detected.kind,
-                path: shown_path,
-                mime_type: detected.mime.to_owned(),
-                bytes: None,
-                source_bytes: exact,
-                attachable: false,
-                note: Some(note),
-            });
+            ));
         }
         return Ok(MediaPayload::Descriptor {
             kind: detected.kind,
@@ -311,23 +310,13 @@ pub(super) fn read_media_core(
         Ok(MediaBytes::Oversized { exact_source_bytes }) => {
             let exact = exact_source_bytes
                 .filter(|&len| file.metadata().ok().map(|m| m.len()) == Some(len));
-            let note = oversized_note(
-                detected.kind,
-                &shown_path,
-                detected.mime,
+            return Ok(oversized_descriptor(
+                detected,
+                shown_path,
                 exact,
                 max_media_bytes,
                 transfer,
-            );
-            return Ok(MediaPayload::Descriptor {
-                kind: detected.kind,
-                path: shown_path,
-                mime_type: detected.mime.to_owned(),
-                bytes: None,
-                source_bytes: exact,
-                attachable: false,
-                note: Some(note),
-            });
+            ));
         }
         Err(MediaReadError::Io(error)) => {
             return Err(FileError::Io(format!("Cannot read {shown_path}: {error}.")));
@@ -433,4 +422,64 @@ pub(super) fn read_media_core(
         summary_line,
         lease,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::tests::Scratch;
+
+    #[test]
+    fn oversized_media_that_shrank_before_recheck_reports_unconfirmed_size() {
+        let scratch = Scratch::new("media-shrink");
+        let prefix = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        let path = scratch.file("shrinking.png", prefix);
+        let launch = LaunchContext::new(
+            path.parent().unwrap().to_path_buf(),
+            vec![(crate::env::MAX_MEDIA_BYTES.into(), "1048576".into())],
+        );
+        let mut file = File::options().read(true).write(true).open(&path).unwrap();
+        file.set_len(1_048_577).unwrap();
+        let initial_len = file.metadata().unwrap().len();
+        file.set_len(prefix.len() as u64).unwrap();
+
+        for media_mode in [MediaReadMode::DescriptorOnly, MediaReadMode::InlineBlock] {
+            let payload = read_media_core(
+                SniffedMedia {
+                    file: &mut file,
+                    initial_len,
+                    prefix,
+                    resolved: &path,
+                    shown_path: "shrinking.png".into(),
+                    detected: media::detect_path(prefix, Some(&path)).unwrap(),
+                },
+                MediaReadCtx {
+                    launch: &launch,
+                    transfer: false,
+                    media_mode,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+            let MediaPayload::Descriptor {
+                kind: MediaKind::Image,
+                path,
+                mime_type,
+                bytes: None,
+                source_bytes: None,
+                attachable: false,
+                note: Some(note),
+            } = payload
+            else {
+                panic!("{media_mode:?}: unexpected payload {payload:?}");
+            };
+            assert_eq!(path, "shrinking.png");
+            assert_eq!(mime_type, "image/png");
+            assert_eq!(
+                note,
+                "Cannot attach image file shrinking.png [image/png]: it exceeded FASTEXEC_MAX_MEDIA_BYTES (1048576 bytes). Its exact size could not be confirmed. Inspect it with exec.",
+                "{media_mode:?}"
+            );
+        }
+    }
 }

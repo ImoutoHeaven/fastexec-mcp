@@ -74,8 +74,9 @@ pub(super) struct WaitWork {
     pub(super) shared: Arc<Tasks>,
     pub(super) task: Arc<Task>,
     pub(super) child: process::Child,
-    pub(super) script: PathBuf,
+    pub(super) script: Option<PathBuf>,
     pub(super) exit_status: Option<PathBuf>,
+    pub(super) registered: mpsc::Receiver<()>,
     pub(super) eof: mpsc::Receiver<()>,
     pub(super) ender: mpsc::Sender<EndWork>,
 }
@@ -84,7 +85,7 @@ pub(super) struct EndWork {
     pub(super) shared: Arc<Tasks>,
     pub(super) task: Arc<Task>,
     pub(super) child: process::Child,
-    pub(super) script: PathBuf,
+    pub(super) script: Option<PathBuf>,
     pub(super) exit_status: Option<PathBuf>,
     pub(super) confirmed: Option<mpsc::Sender<()>>,
 }
@@ -134,6 +135,16 @@ impl Workers {
                         match input.as_mut() {
                             None => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
                             Some(writer) => (|| {
+                                // The only PTY writes without receipts are Live's replies.
+                                if cfg!(all(windows, feature = "legacy-windows"))
+                                    && job.task.pty
+                                    && message.done.is_none()
+                                    && !message.initial
+                                {
+                                    writer.write_all(&crate::term::keys::console_header(
+                                        total, true,
+                                    ))?;
+                                }
                                 while written < total {
                                     match writer.write(&message.bytes[written..]) {
                                         Ok(0) => {
@@ -210,7 +221,7 @@ impl Workers {
                     &job.shared,
                     &job.task,
                     job.child,
-                    &job.script,
+                    job.script.as_deref(),
                     job.exit_status.as_deref(),
                 );
                 if let Some(confirmed) = job.confirmed {
@@ -239,6 +250,23 @@ pub(super) fn root_leftovers(
     }
 }
 
+// Capture still holds a reply sender until output EOF. Close the legacy input
+// pipe in FIFO order so Finish can distinguish complete writes from truncation.
+fn close_input(task: &Task) {
+    if let Some(sender) = lock(&task.input).take()
+        && task.pty
+        && cfg!(all(windows, feature = "legacy-windows"))
+    {
+        let _ = sender.send(Input {
+            bytes: Vec::new(),
+            eof: true,
+            initial: false,
+            done: None,
+            _input_owner: Default::default(),
+        });
+    }
+}
+
 /// Waits for the root and publishes its result. The separately prepared ender owns the rest
 /// of the tree and closes the PTY in parallel: a slow OS wait or ConPTY close must not prevent
 /// the root result from being published after the bounded output drain.
@@ -249,6 +277,7 @@ fn wait_task(job: WaitWork) {
         mut child,
         script,
         exit_status,
+        registered,
         eof,
         ender,
     } = job;
@@ -261,6 +290,9 @@ fn wait_task(job: WaitWork) {
             task.expired.load(Ordering::SeqCst),
         )
     };
+    // Observe root exit before a deadline can overtake it during registration.
+    // Both the ender and the waiter publish events for registered tasks only.
+    let _ = registered.recv();
     let listed = if killed {
         Some(Vec::new())
     } else {
@@ -274,7 +306,7 @@ fn wait_task(job: WaitWork) {
         *lock(&task.kill_error) = Some(error.to_string());
     }
     if !kept && !preserve {
-        *lock(&task.input) = None;
+        close_input(&task);
     }
     // A process listing can miss a fork while the parent disappears. Keep the input and
     // lifetime alive while the ender independently waits for the operating system's proof.
@@ -324,23 +356,26 @@ fn finish_tree(
     shared: &Tasks,
     task: &Task,
     mut child: process::Child,
-    script: &Path,
+    script: Option<&Path>,
     exit_status: Option<&Path>,
 ) {
     let tree_ended = child.wait_tree(task.root.process());
     if !tree_ended {
         drop(child);
     } else {
-        *lock(&task.input) = None;
+        close_input(task);
         *lock(&task.pty_control) = None;
+        #[cfg(all(windows, feature = "legacy-windows"))]
+        if let process::Child::Pty { terminal, .. } = &child {
+            terminal.finish();
+        }
         // Drop child before waiting on writer_done: on Windows ConPTY, Child::Pty holds an
         // Arc<Terminal>, and ClosePseudoConsole only closes the output pipe (releasing
         // capture's answer sender) once every Arc<Terminal> is dropped.
         drop(child);
         task.writer_done.wait_until(Instant::now() + DRAIN_CAP);
-        let _ = std::fs::remove_file(script);
-        if let Some(status) = exit_status {
-            let _ = std::fs::remove_file(status);
+        for path in [script, exit_status].into_iter().flatten() {
+            let _ = std::fs::remove_file(path);
         }
     }
     let mut registry = lock(&shared.registry);
@@ -421,6 +456,30 @@ pub(super) fn read_chunks(
     }
 }
 
+pub(super) fn finish_sync_if_due(
+    shared: &Tasks,
+    task: &Task,
+    answer: Option<&mpsc::Sender<Input>>,
+    deadline: Instant,
+) {
+    let (Some(terminal), Some(answer)) = (&task.terminal, answer) else {
+        return;
+    };
+    {
+        let mut pty = lock(terminal);
+        // A resize can publish the frame while capture waits for more output.
+        if pty.live.sync_deadline() != Some(deadline) {
+            return;
+        }
+        answer_program(task, answer, pty.live.end_sync());
+        let written = pty.live.take_written();
+        pty.spool.append(&written, task, &shared.quota, shared);
+        // Quiet starts when the held frame becomes visible.
+        lock(&task.out).last_output = Some(Instant::now());
+    }
+    task.activity.send_replace(());
+}
+
 /// Drains one task's output into its log until EOF, never blocking the child on log limits.
 ///
 /// For a PTY, the output also feeds the task's terminal emulator, and `answer` carries its
@@ -447,16 +506,7 @@ pub(super) fn capture(
                 match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(chunk) => Some(chunk),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let (Some(terminal), Some(answer)) = (&task.terminal, &answer) {
-                            let mut pty = lock(terminal);
-                            answer_program(task, answer, pty.live.end_sync());
-                            let written = pty.live.take_written();
-                            pty.spool.append(&written, task, &shared.quota, shared);
-                            // The held frame shows now, so quiet counts from now; the time is
-                            // set under the terminal lock that `last_output` also takes.
-                            lock(&task.out).last_output = Some(Instant::now());
-                        }
-                        task.activity.send_replace(());
+                        finish_sync_if_due(shared, task, answer.as_ref(), deadline);
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => None,
@@ -470,6 +520,13 @@ pub(super) fn capture(
             Ok(chunk) => chunk,
             Err(error) => {
                 lock(&task.out).capture_error = Some(error.to_string());
+                // A dead agent can leave bash blocked on its console.
+                #[cfg(all(windows, feature = "legacy-windows"))]
+                if task.pty
+                    && let Err(error) = task.root.kill()
+                {
+                    *lock(&task.kill_error) = Some(error.to_string());
+                }
                 break;
             }
         };
@@ -542,7 +599,10 @@ pub(super) fn capture(
             out.readable = out.written - incomplete_utf8_suffix(&last) as u64;
         }
         out.dropped += (chunk.len() - stored.len()) as u64;
-        out.last_output = Some(arrived);
+        // A resize may have shown a held frame after this chunk was read.
+        out.last_output = out.last_output.max(Some(arrived));
+        #[cfg(all(windows, feature = "legacy-windows"))]
+        out.captured.notify_all();
         drop(out);
         drop(terminal);
         if reclaim_evicted {
@@ -566,6 +626,8 @@ pub(super) fn capture(
     let mut out = lock(&task.out);
     out.readable = out.written;
     out.closed = true;
+    #[cfg(all(windows, feature = "legacy-windows"))]
+    out.captured.notify_all();
     if held {
         out.last_output = Some(Instant::now());
     }

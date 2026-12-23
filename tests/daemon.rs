@@ -963,7 +963,6 @@ fn the_daemon_leaves_the_directory_it_was_started_from() {
     );
 }
 
-#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn two_sessions_send_their_input_whole() {
     let fixture = Fixture::new("e2e-input");
@@ -1023,16 +1022,26 @@ fn two_sessions_send_their_input_whole() {
     second.close();
 }
 
-#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn a_pending_watch_sees_another_sessions_resize() {
     let fixture = Fixture::new("e2e-watch-resize");
     let mut first = Endpoint::start(&fixture);
-    // At 20 columns the row wraps, so the token is split across rows and the program's "filler"
-    // text is what the screen shows. Widening the terminal rewraps the row and puts the token back
-    // together on one row, which is the change the pending watch is waiting for. Nothing else about
-    // the program changes: it prints once and then blocks.
-    let command = "stty -echo; printf 'prefix-padding-18SPLITTOKENfiller-filler-filler\r\n'; while IFS= read -r line; do :; done";
+    // winpty emits hard line breaks between sampled rows. Shrinking the
+    // viewport removes a marker even when widening cannot rejoin a word.
+    let sampled = cfg!(all(windows, feature = "legacy-windows"));
+    let (command, condition, rows) = if sampled {
+        (
+            "stty -echo; printf 'TOPMARK\\n1\\n2\\n3\\n4\\n5\\nfiller\\n'; read -r line",
+            json!({"screenGone": ["TOPMARK"]}),
+            5,
+        )
+    } else {
+        (
+            "stty -echo; printf 'prefix-padding-18SPLITTOKENfiller-filler-filler\r\n'; while IFS= read -r line; do :; done",
+            json!({"screenContains": ["SPLITTOKEN"]}),
+            30,
+        )
+    };
     let (text, error) = first.call(json!({
         "action": "start",
         "command": command,
@@ -1053,6 +1062,9 @@ fn a_pending_watch_sees_another_sessions_resize() {
         }));
         assert!(!error, "the screen never arrived: {screen}");
         if screen.lines().any(|line| line.contains("filler")) {
+            if sampled {
+                assert!(screen.contains("TOPMARK"), "{screen}");
+            }
             assert!(
                 !screen.lines().any(|line| line.contains("SPLITTOKEN")),
                 "the narrow screen splits the token: {screen}"
@@ -1070,7 +1082,7 @@ fn a_pending_watch_sees_another_sessions_resize() {
         "tools/call",
         json!({"name": "exec", "arguments": {
             "action": "poll", "taskId": id, "screen": true, "waitMs": 30000,
-            "returnWhen": {"screenContains": ["SPLITTOKEN"]}
+            "returnWhen": condition
         }}),
     );
     std::thread::sleep(Duration::from_millis(200));
@@ -1079,25 +1091,36 @@ fn a_pending_watch_sees_another_sessions_resize() {
     assert!(!error, "{listed}");
     assert!(listed.contains(" pty 20x30"), "{listed}");
     let (text, error) = second.call(json!({
-        "action": "poll", "taskId": id, "cols": 60, "rows": 30, "waitMs": 0
+        "action": "poll", "taskId": id, "cols": 60, "rows": rows, "waitMs": 0
     }));
     assert!(!error, "the resize failed: {text}");
-    // The pending watch ends on the condition, not on its timeout, and the screen it reads holds the
-    // token on one row again: the resize woke the wait and rewrapped the terminal.
     let message = first.response(watch);
     let (text, error) = Endpoint::answer(&message);
     assert!(!error, "{text}");
-    assert!(
-        Endpoint::status_line(&text).contains("wait: screen matched \"SPLITTOKEN\""),
-        "{text}"
-    );
-    assert!(
-        text.lines().any(|line| line.contains("SPLITTOKEN")),
-        "the wider terminal holds the token on one row: {text}"
-    );
+    let status = Endpoint::status_line(&text);
+    if sampled {
+        assert!(
+            status.contains("wait: screen text gone \"TOPMARK\""),
+            "{text}"
+        );
+        let body = Endpoint::split_output(&text).0;
+        assert!(
+            !body.contains("TOPMARK") && body.contains("filler"),
+            "{text}"
+        );
+    } else {
+        assert!(
+            status.contains("wait: screen matched \"SPLITTOKEN\""),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|line| line.contains("SPLITTOKEN")),
+            "the wider terminal holds the token on one row: {text}"
+        );
+    }
     let (listed, error) = second.call(json!({"action": "list"}));
     assert!(!error, "{listed}");
-    assert!(listed.contains(" pty 60x30"), "the task is 60x30: {listed}");
+    assert!(listed.contains(&format!(" pty 60x{rows}")), "{listed}");
     first.close();
     second.close();
 }

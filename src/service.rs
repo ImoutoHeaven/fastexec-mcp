@@ -20,7 +20,7 @@ use crate::env::{LaunchContext, ProbeWarning};
 use crate::files;
 use crate::id;
 use crate::lease::{BytePool, Lease, Owned, Owner};
-use crate::platform::{conpty, process};
+use crate::platform::process;
 use crate::tasks::script::{QueuedStartGuard, ScriptControl};
 use crate::tasks::session::{Reader, Session, TaskEntry};
 use crate::tasks::state::{AttachmentLease, ReadState, Task};
@@ -37,8 +37,8 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
+const WINPTY: bool = cfg!(all(windows, feature = "legacy-windows"));
 const RENDER_WAIT: Duration = Duration::from_millis(100);
-const KILL_WAIT: Duration = Duration::from_secs(5);
 const DEFAULT_LIST_LIMIT: u64 = 20;
 /// Screen reads only need stream decoding diagnostics and the updated cursor.
 const MIN_BODY_BUDGET: usize = 256;
@@ -74,11 +74,12 @@ impl<'a> ExecContext<'a> {
     }
 }
 
-fn wait_explicit_encoding(view: &View, task: &Task) -> Option<&'static encoding_rs::Encoding> {
-    view.screen
-        .then_some(encoding_rs::UTF_8)
-        .or(view.encoding)
-        .or(task.encoding)
+fn wait_output(view: &View, task: &Task) -> wait::Output {
+    let encoding = view.screen.then_some(encoding_rs::UTF_8).or(view.encoding);
+    wait::Output {
+        explicit_encoding: encoding.or(task.encoding),
+        keep_nul: view.keep_nul,
+    }
 }
 
 fn task_error(error: tasks::TaskError, task: &Task) -> ServiceError {
@@ -305,14 +306,22 @@ impl Service {
             when,
         } = start;
         let state = read_gate(&reader, &ctx.cancel).await?;
-        let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
-            .map_err(|error| task_error(error, &task))?;
+        let mark = wait::mark(
+            &task,
+            &reader,
+            &state,
+            when,
+            view.screen,
+            ctx.launch().memory(),
+        )
+        .map_err(|error| task_error(error, &task))?
+        .for_start();
         let ended = wait::wait(
             &task,
             wait_duration,
             when,
             mark,
-            wait_explicit_encoding(&view, &task),
+            wait_output(&view, &task),
             &ctx.cancel,
             ctx.progress.as_ref(),
         )
@@ -369,12 +378,9 @@ impl Service {
                     .and_then(|when| when.screen_condition())
                     .is_some())
         {
-            let message = if crate::platform::PTY_SUPPORTED {
-                "A codemode task takes no input, eof, keys, resize, screen, raw, or encoding; poll it with waitMs and returnWhen."
-            } else {
-                "A codemode task takes no input, eof, raw, or encoding; poll it with waitMs and returnWhen."
-            };
-            return Err(ServiceError::Validation(message.into()));
+            return Err(ServiceError::Validation(
+                "A codemode task takes no input, eof, keys, resize, screen, raw, or encoding. Poll it with waitMs and returnWhen.".into()
+            ));
         }
         let view = validate(&request, policy).map_err(ServiceError::Validation)?;
         let session = Arc::clone(ctx.session);
@@ -495,68 +501,101 @@ impl Service {
                 for name in names {
                     keys::parse(name).map_err(ServiceError::Validation)?;
                 }
-                let entry = session.entry(&task);
-                let task_reader = entry
-                    .reader(key)
-                    .map_err(|error| task_error(error, &task))?;
-                let mut state = read_gate(&task_reader, &ctx.cancel).await?;
                 let sends = request.input.is_some()
                     || request.keys.is_some()
                     || flag(request.eof)
                     || axes.is_some();
-                let gate = if sends {
-                    Some(tokio::select! {
-                        biased;
-                        _ = ctx.cancel.cancelled() => {
-                            return Err(ServiceError::Cancelled(
-                                "Cancelled before the input was sent; the task keeps running.".into()
-                            ));
-                        }
-                        gate = task.input_gate.lock() => gate,
-                    })
-                } else {
-                    None
-                };
-                let mut burst = poll_buffer(
-                    input_bytes,
-                    names.len(),
-                    ctx.launch().memory(),
-                    &ctx.input_owner,
-                )
-                .map_err(|error| task_error(error, &task))?;
-                if !names.is_empty() {
-                    encode_keys(
-                        &mut burst.value,
-                        names,
-                        task.modes().map_err(ServiceError::Io)?,
-                    )?;
-                }
-                let mark = wait::mark(&task, &task_reader, &state, when, ctx.launch().memory())
+                let console = WINPTY && task.pty;
+                let (entry, task_reader, mut state, mut gate, mut burst, text_end, mark) = loop {
+                    let reader = session
+                        .existing(&task)
+                        .unwrap_or_default()
+                        .poll_reader(key)
+                        .map_err(|error| task_error(error, &task))?;
+                    let state = read_gate(&reader, &ctx.cancel).await?;
+                    let gate = if sends {
+                        Some(tokio::select! {
+                            biased;
+                            _ = ctx.cancel.cancelled() => {
+                                return Err(ServiceError::Cancelled(
+                                    "Cancelled before the input was sent; the task keeps running.".into()
+                                ));
+                            }
+                            gate = Arc::clone(&task.input_gate).lock_owned() => gate,
+                        })
+                    } else {
+                        None
+                    };
+                    let mut burst = poll_buffer(
+                        input_bytes,
+                        names.len(),
+                        console,
+                        ctx.launch().memory(),
+                        &ctx.input_owner,
+                    )
                     .map_err(|error| task_error(error, &task))?;
-                if let Some((cols_axis, rows_axis)) = axes {
-                    let (current_cols, current_rows) = task.size();
-                    task.resize(
-                        &self.tasks,
-                        cols_axis.unwrap_or(current_cols),
-                        rows_axis.unwrap_or(current_rows),
-                    )?;
-                }
-                let delay =
-                    Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
-                let bytes = if delay.is_zero() {
-                    if axes.is_some() && !names.is_empty() {
-                        burst.value.truncate(input_bytes.len());
+                    let text_end = burst.value.len();
+                    if !names.is_empty() {
                         encode_keys(
                             &mut burst.value,
                             names,
                             task.modes().map_err(ServiceError::Io)?,
+                            console,
                         )?;
                     }
-                    (input.is_some() || !burst.value.is_empty()).then_some(burst.value.as_slice())
-                } else {
-                    drop(std::mem::take(&mut burst.value));
-                    input
+                    let mark = wait::mark(
+                        &task,
+                        &reader,
+                        &state,
+                        when,
+                        view.screen,
+                        ctx.launch().memory(),
+                    )
+                    .map_err(|error| task_error(error, &task))?;
+                    if ctx.cancel.is_cancelled() {
+                        return Err(ServiceError::Cancelled(
+                            "Poll cancelled. No input, keys or resize were sent.".into(),
+                        ));
+                    }
+                    let entry = session.entry(&task);
+                    if entry
+                        .try_attach(&reader)
+                        .map_err(|error| task_error(error, &task))?
+                    {
+                        break (entry, reader, state, gate, burst, text_end, mark);
+                    }
+                    // Release input before waiting for the reader that won the race.
                 };
+                if let Some((cols_axis, rows_axis)) = axes {
+                    let (current_cols, current_rows) = task.size();
+                    let cols = cols_axis.unwrap_or(current_cols);
+                    let rows = rows_axis.unwrap_or(current_rows);
+                    if cfg!(all(windows, feature = "legacy-windows")) {
+                        let task = Arc::clone(&task);
+                        let tasks = Arc::clone(&self.tasks);
+                        gate = core::blocking_resize(gate, &ctx.cancel, move || {
+                            task.resize(&tasks, cols, rows)
+                        })
+                        .await?;
+                    } else {
+                        task.resize(&self.tasks, cols, rows)?;
+                    }
+                }
+                let delay =
+                    Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
+                if !delay.is_zero() {
+                    burst.value.truncate(text_end);
+                } else if axes.is_some() && !names.is_empty() {
+                    burst.value.truncate(text_end);
+                    encode_keys(
+                        &mut burst.value,
+                        names,
+                        task.modes().map_err(ServiceError::Io)?,
+                        console,
+                    )?;
+                }
+                let bytes =
+                    (input.is_some() || !burst.value.is_empty()).then_some(burst.value.as_slice());
                 let eof_sent = task
                     .send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
                     .await
@@ -609,7 +648,7 @@ impl Service {
                     wait,
                     when,
                     mark,
-                    wait_explicit_encoding(&view, &task),
+                    wait_output(&view, &task),
                     &ctx.cancel,
                     ctx.progress.as_ref(),
                 )
@@ -641,46 +680,10 @@ impl Service {
             Action::Kill => {
                 let (task, key) = self.task(request.task_id.as_deref())?;
                 let entry = session.entry(&task);
-                let task_reader = entry
-                    .reader(key)
-                    .map_err(|error| task_error(error, &task))?;
-                let cleanup = task.start_kill(false);
-                let (mut done, mut tree_done) = (task.done(), task.tree_done());
-                let mut activity = task.activity();
-                let finished = async {
-                    if let Some(cleanup) = cleanup {
-                        let result = cleanup
-                            .await
-                            .map_err(|error| format!("Task cleanup stopped: {error}."))?;
-                        result.map_err(|error| format!(
-                            "Cannot terminate the process tree of {}: {error}. Poll to see its state, or retry kill.",
-                            task.id
-                        ))?;
-                    }
-                    let _ = done.wait_for(|done| *done).await;
-                    let _ = tree_done.wait_for(|done| *done).await;
-                    while !task.output_closed() {
-                        let _ = activity.changed().await;
-                    }
-                    Ok::<(), String>(())
-                };
-                tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => {
-                        return Err(ServiceError::Cancelled(
-                            "Cancelled while ending the task; use poll to see its state.".into()
-                        ));
-                    }
-                    result = tokio::time::timeout(KILL_WAIT, finished) => {
-                        if let Ok(result) = result {
-                            result?;
-                        }
-                    }
-                }
-                let state = {
-                    let _pending = task_reader.register_kill();
-                    read_gate(&task_reader, &ctx.cancel).await?
-                };
+                let (task_reader, state) =
+                    core::kill_and_lock_reader(&task, &entry, key, &ctx.cancel)
+                        .await
+                        .map_err(|error| task_error(error, &task))?;
                 read_result(
                     &ctx.cancel,
                     self.prepare_window_or_screen(
@@ -869,7 +872,8 @@ impl Service {
         let window = pending
             .0
             .map_err(|error| window_read_error(error, launch, &task))?;
-        metadata.refresh(&task, launch, action)?;
+        let (_, _, read) = &pending.3;
+        metadata.refresh(&task, launch, action, read.state.cursor)?;
         let script = script_report(&self.tasks, &task, &metadata.value, launch, action)?;
         let (_, unseen, had_new_text, (workspace, permit, read), budget) = pending;
         view.max_bytes = budget;
@@ -1027,8 +1031,6 @@ impl Service {
         let transcript_path = files::path::display_path(&transcript.path);
         let final_lines = transcript.lines;
         let first_line = transcript.first_line;
-        let transcript_incomplete =
-            transcript.cut || transcript.stopped.is_some() || conpty::load().is_some();
         let transcript_error = transcript.stopped.clone();
         let mut transcript_warnings = Vec::new();
         if transcript.cut {
@@ -1041,9 +1043,16 @@ impl Service {
                 transcript.lines
             ));
         }
-        if let Some(warning) = conpty::load() {
+        if let Some(warning) = process::transcript_warning() {
             transcript_warnings.push(format!("{warning}, so transcript lines may be missing"));
         }
+        if task.known_pty_size().is_none() {
+            transcript_warnings.push(
+                "terminal size is unknown after a failed resize, so the transcript may be inaccurate"
+                    .into(),
+            );
+        }
+        let transcript_incomplete = !transcript_warnings.is_empty();
         let spec = WindowSpec {
             truncate: view.truncate,
             budget: view.max_bytes,
@@ -1294,9 +1303,6 @@ async fn task_render_permit(
         permit = slot.hold() => return Ok(Some(permit)),
     }
     let recovery = match action {
-        Action::Poll if !crate::platform::PTY_SUPPORTED => {
-            "Poll the same task for output only. Do not resend input."
-        }
         Action::Poll => "Poll the same task for output only. Do not resend input, keys, or resize.",
         Action::Transcript => "Repeat transcript for the same task or read its log.",
         _ => "Poll the task or read its log. Do not replay the original operation.",
@@ -1314,23 +1320,31 @@ async fn task_render_permit(
 fn poll_buffer(
     input: &[u8],
     key_count: usize,
+    console: bool,
     pool: &Arc<BytePool>,
     owner: &Owner,
 ) -> Result<Owned<Vec<u8>>, tasks::TaskError> {
-    if key_count == 0 {
+    // The request owns the text copies. Reserve both the burst and queued
+    // copy of any additional framing and keys through writer completion.
+    let frame = console && !input.is_empty();
+    let room = MAX_INPUT_BYTES - input.len();
+    let extra = if console {
+        usize::from(frame) * keys::CONSOLE_HEADER_LEN + key_count.min(room) * keys::CONSOLE_KEY_LEN
+    } else {
+        key_count.saturating_mul(keys::MAX_ENCODED_BYTES).min(room)
+    };
+    if extra == 0 {
         return Ok(Owned::new(input.to_vec(), owner.clone()));
     }
-    // Input already has a copy allowance. Reserve key bytes for both this
-    // buffer and the writer queue, which can outlive a cancelled poll.
-    let extra = key_count
-        .saturating_mul(keys::MAX_ENCODED_BYTES)
-        .min(MAX_INPUT_BYTES - input.len());
     let held = pool.try_acquire(2 * extra).ok_or_else(|| {
         tasks::TaskError::Overload(
             "Server active memory budget is full. No input, keys or resize were sent.".into(),
         )
     })?;
     let mut data = Vec::with_capacity(input.len() + extra);
+    if frame {
+        data.extend_from_slice(&keys::console_header(input.len(), false));
+    }
     data.extend_from_slice(input);
     Ok(Owned::new(data, Owner::new((owner.clone(), held))))
 }
@@ -1339,18 +1353,22 @@ fn encode_keys(
     data: &mut Vec<u8>,
     names: &[String],
     modes: keys::Modes,
+    console: bool,
 ) -> Result<(), ServiceError> {
-    let mut too_long = false;
+    let mut size = data.len();
+    if console && size != 0 {
+        size -= keys::CONSOLE_HEADER_LEN;
+    }
     for name in names {
         // Mode errors take priority even after the buffer fills.
-        let bytes = keys::encode(name, modes).map_err(ServiceError::Validation)?;
-        if data.len() + bytes.len() > MAX_INPUT_BYTES {
-            too_long = true;
-        } else if !too_long {
+        let (bytes, logical) =
+            keys::encode(name, modes, console).map_err(ServiceError::Validation)?;
+        size = size.saturating_add(logical);
+        if size <= MAX_INPUT_BYTES {
             data.extend_from_slice(&bytes);
         }
     }
-    if too_long {
+    if size > MAX_INPUT_BYTES {
         return Err(ServiceError::Validation(
             "input and keys together exceed 16 KiB; send them in smaller pieces.".into(),
         ));
@@ -1371,9 +1389,22 @@ async fn press(
 ) -> Result<(), ServiceError> {
     let mut size = input.len();
     for (index, name) in names.iter().enumerate() {
-        let sent = |error: String| format!("{error} The first {index} keys were sent.");
+        let sent = |error: String| {
+            let mut message = format!(
+                "Key {} was not confirmed. {error} The first {index} keys were sent.",
+                index + 1
+            );
+            if !input.is_empty() {
+                message.push_str(&format!(
+                    " The PTY accepted {} input bytes before the keys. This does not confirm the program read them. Do not resend the text.",
+                    input.len()
+                ));
+            }
+            message
+        };
         if index > 0 || !input.is_empty() {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     return Err(ServiceError::Cancelled(sent(
                         "Cancelled; the task keeps running.".into(),
@@ -1385,9 +1416,9 @@ async fn press(
         let modes = task
             .modes()
             .map_err(|error| ServiceError::Io(sent(error)))?;
-        let bytes =
-            keys::encode(name, modes).map_err(|error| ServiceError::Validation(sent(error)))?;
-        size += bytes.len();
+        let (bytes, logical) = keys::encode(name, modes, WINPTY)
+            .map_err(|error| ServiceError::Validation(sent(error)))?;
+        size += logical;
         if size > MAX_INPUT_BYTES {
             return Err(ServiceError::Validation(sent(format!(
                 "Key {name:?} in the program's current keyboard mode takes input and keys past 16 KiB; send fewer keys per poll."
@@ -1396,19 +1427,11 @@ async fn press(
         let _ = task
             .send(Some(&bytes), false, cancel, input_owner.clone())
             .await
-            .map_err(|error| {
-                let error = match error {
-                    tasks::TaskError::Validation(message) => {
-                        tasks::TaskError::Validation(sent(message))
-                    }
-                    tasks::TaskError::Overload(message) => {
-                        tasks::TaskError::Overload(sent(message))
-                    }
-                    tasks::TaskError::Cancelled(message) => {
-                        tasks::TaskError::Cancelled(sent(message))
-                    }
-                    tasks::TaskError::Io(message) => tasks::TaskError::Io(sent(message)),
-                };
+            .map_err(|mut error| {
+                use tasks::TaskError::*;
+                let (Validation(message) | Overload(message) | Cancelled(message) | Io(message)) =
+                    &mut error;
+                *message = sent(std::mem::take(message));
                 task_error(error, task)
             })?;
         if let Some(reader) = writer.as_deref_mut() {

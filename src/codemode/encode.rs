@@ -494,11 +494,11 @@ fn io_failure_message(snapshot: &Snapshot) -> String {
 fn list_task_dto<'a>(
     task: &'a Task,
     snapshot: &'a Snapshot,
-    size: Option<(u16, u16)>,
     parent_task_id: Option<&'a str>,
     children: Option<ListChildrenDto<'a>>,
     repl_session: Option<&'a ReplSessionReport>,
 ) -> ListTaskDto<'a> {
+    let size = task.known_pty_size();
     let (repl_session_id, repl_session_rolled_back) = match repl_session {
         Some(ReplSessionReport::Committed(id)) => (Some(id.as_str()), false),
         Some(ReplSessionReport::RolledBack(id)) => (Some(id.as_str()), true),
@@ -651,6 +651,46 @@ pub(crate) fn encode_exec_program(
     }
 }
 
+fn admit_snapshot_result<T: Serialize>(
+    dto: &T,
+    snapshot: &Snapshot,
+    workspace: &mut Lease,
+    retained_data: usize,
+    ctx: &ExecContext<'_>,
+    delivery: &ProgramDelivery<'_>,
+    task_meta: (String, String),
+) -> Result<(String, Lease), ProgramOutcome> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum SnapshotEnvelope<'a, T: Serialize> {
+        Success(OkEnvelope<'a, T>),
+        Failure(ErrEnvelope<'a, T>),
+    }
+
+    let error = (!task_io_ok(snapshot)).then(|| io_failure_message(snapshot));
+    let envelope = match &error {
+        None => SnapshotEnvelope::Success(OkEnvelope {
+            ok: true,
+            value: dto,
+        }),
+        Some(error) => SnapshotEnvelope::Failure(ErrEnvelope {
+            ok: false,
+            code: "IO",
+            error,
+            result: Some(dto),
+        }),
+    };
+    admit_bridge_result(
+        &envelope,
+        Some(workspace),
+        retained_data,
+        ctx.launch(),
+        delivery,
+        Some(&ctx.cancel),
+        Some(task_meta),
+    )
+}
+
 fn encode_window(
     mut prepared: PreparedWindow,
     ctx: &ExecContext<'_>,
@@ -752,7 +792,7 @@ fn encode_window(
         .map_or(0, |(first, last)| last - first + 1);
     let omitted_range = prepared.window.omitted.map(|(first, last)| [first, last]);
     let log_path = files::path::display_path(&prepared.task.log_path);
-    let task_meta = Some((prepared.task.id.clone(), log_path.clone()));
+    let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecWindowDto {
         action: action_str(prepared.action),
         task_id: prepared.reader.handle(&prepared.task.id),
@@ -803,45 +843,16 @@ fn encode_window(
         codemode,
     };
 
-    let io_ok = task_io_ok(snapshot);
-    let io_msg = (!io_ok).then(|| io_failure_message(snapshot));
-    let retained_data = prepared.window.text.capacity();
-    let launch = ctx.launch();
-
-    let encoded = if io_ok {
-        let envelope = OkEnvelope {
-            ok: true,
-            value: &dto,
-        };
-        admit_bridge_result(
-            &envelope,
-            Some(&mut prepared.workspace),
-            retained_data,
-            launch,
-            delivery,
-            Some(&ctx.cancel),
-            task_meta,
-        )
-    } else {
-        let envelope = ErrEnvelope {
-            ok: false,
-            code: "IO",
-            error: io_msg.as_deref().unwrap_or("Tool operation failed."),
-            result: Some(&dto),
-        };
-        admit_bridge_result(
-            &envelope,
-            Some(&mut prepared.workspace),
-            retained_data,
-            launch,
-            delivery,
-            Some(&ctx.cancel),
-            task_meta,
-        )
-    };
-
+    let encoded = admit_snapshot_result(
+        &dto,
+        snapshot,
+        &mut prepared.workspace,
+        prepared.window.text.capacity(),
+        ctx,
+        delivery,
+        task_meta,
+    );
     drop(dto);
-    drop(io_msg);
     match encoded {
         Ok((text, mut lease)) => {
             registrations.disarm();
@@ -887,7 +898,7 @@ fn encode_transcript(
         .map_or(0, |(first, last)| last - first + 1);
     let omitted_range = prepared.window.omitted.map(|(first, last)| [first, last]);
     let log_path = files::path::display_path(&prepared.task.log_path);
-    let task_meta = Some((prepared.task.id.clone(), log_path.clone()));
+    let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecTranscriptDto {
         action: "transcript",
         task_id: prepared.reader.handle(&prepared.task.id),
@@ -934,45 +945,16 @@ fn encode_transcript(
         warnings,
     };
 
-    let io_ok = task_io_ok(snapshot);
-    let io_msg = (!io_ok).then(|| io_failure_message(snapshot));
-    let retained_data = prepared.window.text.capacity();
-    let launch = ctx.launch();
-
-    let encoded = if io_ok {
-        let envelope = OkEnvelope {
-            ok: true,
-            value: &dto,
-        };
-        admit_bridge_result(
-            &envelope,
-            Some(&mut prepared.workspace),
-            retained_data,
-            launch,
-            delivery,
-            Some(&ctx.cancel),
-            task_meta,
-        )
-    } else {
-        let envelope = ErrEnvelope {
-            ok: false,
-            code: "IO",
-            error: io_msg.as_deref().unwrap_or("Tool operation failed."),
-            result: Some(&dto),
-        };
-        admit_bridge_result(
-            &envelope,
-            Some(&mut prepared.workspace),
-            retained_data,
-            launch,
-            delivery,
-            Some(&ctx.cancel),
-            task_meta,
-        )
-    };
-
+    let encoded = admit_snapshot_result(
+        &dto,
+        snapshot,
+        &mut prepared.workspace,
+        prepared.window.text.capacity(),
+        ctx,
+        delivery,
+        task_meta,
+    );
     drop(dto);
-    drop(io_msg);
     match encoded {
         Ok((text, mut lease)) => {
             let state = prepared.read.commit();
@@ -1016,7 +998,7 @@ fn encode_screen(
         output::fit_screen_rows(&prepared.screen_rows, prepared.view.max_bytes, false);
     let (row, col) = (prepared.cursor.0 + 1, prepared.cursor.1 + 1);
     let log_path = files::path::display_path(&prepared.task.log_path);
-    let task_meta = Some((prepared.task.id.clone(), log_path.clone()));
+    let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecWindowDto {
         action: action_str(prepared.action),
         task_id: prepared.reader.handle(&prepared.task.id),
@@ -1064,46 +1046,17 @@ fn encode_screen(
         codemode: None,
     };
 
-    let io_ok = task_io_ok(snapshot);
-    let io_msg = (!io_ok).then(|| io_failure_message(snapshot));
-    let retained_data = body.capacity();
-    let launch = ctx.launch();
-
-    let encoded = if io_ok {
-        let envelope = OkEnvelope {
-            ok: true,
-            value: &dto,
-        };
-        admit_bridge_result(
-            &envelope,
-            Some(&mut prepared.workspace),
-            retained_data,
-            launch,
-            delivery,
-            Some(&ctx.cancel),
-            task_meta,
-        )
-    } else {
-        let envelope = ErrEnvelope {
-            ok: false,
-            code: "IO",
-            error: io_msg.as_deref().unwrap_or("Tool operation failed."),
-            result: Some(&dto),
-        };
-        admit_bridge_result(
-            &envelope,
-            Some(&mut prepared.workspace),
-            retained_data,
-            launch,
-            delivery,
-            Some(&ctx.cancel),
-            task_meta,
-        )
-    };
-
+    let encoded = admit_snapshot_result(
+        &dto,
+        snapshot,
+        &mut prepared.workspace,
+        body.capacity(),
+        ctx,
+        delivery,
+        task_meta,
+    );
     drop(dto);
     drop(body);
-    drop(io_msg);
     match encoded {
         Ok((text, mut lease)) => {
             if let Some(warning) = prepared.startup_warning.take() {
@@ -1138,16 +1091,12 @@ fn encode_list(
         .iter()
         .map(|item| {
             let running = item.snapshot.state == "running";
-            let size = item.task.pty.then(|| item.task.size());
             let children = item.children.as_ref().and_then(|c| {
                 c.should_show(running).then(|| {
                     let active_tasks = c
                         .active_tasks
                         .iter()
-                        .map(|(child, snap)| {
-                            let child_size = child.pty.then(|| child.size());
-                            list_task_dto(child, snap, child_size, None, None, None)
-                        })
+                        .map(|(child, snap)| list_task_dto(child, snap, None, None, None))
                         .collect();
                     ListChildrenDto {
                         total: c.total,
@@ -1165,7 +1114,6 @@ fn encode_list(
             list_task_dto(
                 &item.task,
                 &item.snapshot,
-                size,
                 item.parent_task_id.as_deref(),
                 children,
                 item.repl_session.as_ref(),

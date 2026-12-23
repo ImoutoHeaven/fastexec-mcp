@@ -1,10 +1,10 @@
-//! Lexical and module-path architecture gates for Phase 2 decoupling (Spec §3, §7.1, §7.2).
+//! Check module dependencies, crate boundaries and production file sizes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Final 24-module strict lower-triangular allowlist `D(u)` from Spec §2.1 (`rank(v) < rank(u)`).
+/// A module at rank u can depend only on listed modules at lower ranks.
 /// Every cross-top-module dependency in non-test `src/` code must appear in this table, and the
 /// set of top-level modules declared in `src/main.rs` must match these 24 entries one-to-one.
 const TARGET_DAG_ALLOWLIST: &[(&str, &[&str])] = &[
@@ -141,7 +141,7 @@ const TARGET_DAG_ALLOWLIST: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Cross-layer one-way edges eliminated in Checkpoint 1.
+/// Forbidden cross-layer dependencies.
 const CP1_FORBIDDEN_EDGES: &[(&str, &str)] = &[
     ("platform", "ipc"),
     ("files", "ipc"),
@@ -151,8 +151,7 @@ const CP1_FORBIDDEN_EDGES: &[(&str, &str)] = &[
     ("endpoint", "tasks"),
 ];
 
-/// Allowed sibling submodules inside `src/tasks/` and their exact permitted sibling directed edges
-/// `(from_sub, to_sub)` (Anti-Monolith Campaign Spec §4.5, §6.2).
+/// Sibling modules in `src/tasks/` and their allowed dependencies `(from_sub, to_sub)`.
 const TASKS_SUBMODULES: &[&str] = &[
     "input",
     "script",
@@ -747,7 +746,7 @@ fn skip_control_body(tokens: &[Token], start: usize, has_header: bool) -> usize 
 }
 
 /// Advances past an item, statement, control-flow block, or field/argument gated by a `False`
-/// `#[cfg(...)]` attribute (§7.2.3 four-category syntax-aware skipper).
+/// `#[cfg(...)]` attribute.
 fn skip_pure_test_target(tokens: &[Token], mut i: usize) -> usize {
     while let Some((after_attr, false, _)) = parse_attribute(tokens, i) {
         i = after_attr;
@@ -2336,7 +2335,7 @@ struct SubmoduleGraph {
 }
 
 /// Resolves each path to its longest declared module prefix, including inline and nested modules.
-/// Only the Spec's tasks aggregate root may be omitted; descendants remain distinct nodes.
+/// Only the `tasks` root may be omitted. Its descendants remain distinct nodes.
 fn submodule_directed_edges(report: &ScanReport, top: &str, include_root: bool) -> SubmoduleGraph {
     let modules: Vec<&Vec<String>> = report
         .modules
@@ -2429,7 +2428,7 @@ fn target_dag_allowlist_is_strictly_lower_triangular() {
     let actual_order: Vec<&str> = TARGET_DAG_ALLOWLIST.iter().map(|&(m, _)| m).collect();
     assert_eq!(
         actual_order, EXPECTED_RANK_ORDER,
-        "TARGET_DAG_ALLOWLIST must match the 24 Spec §2.1 modules in exact #1..#24 rank order"
+        "TARGET_DAG_ALLOWLIST must list all 24 modules in rank order"
     );
 
     let mut ranks: HashMap<&str, usize> = HashMap::new();
@@ -2874,7 +2873,7 @@ fn non_test_production_code_has_zero_allow_suppressions() {
 }
 
 // ---------------------------------------------------------------------------
-// Parser, Skipper, Path & SCC Self-Tests (§7.2.1 - §7.2.5)
+// Parser, skipper, path and cycle detection tests
 // ---------------------------------------------------------------------------
 
 #[test]

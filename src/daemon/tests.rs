@@ -1110,11 +1110,7 @@ async fn held_render_slots_leave_a_receipt_and_do_not_block_kill_or_list() {
         let poll_receipt = client.result(call_id + 3).await;
         assert_eq!(poll_receipt.is_error, Some(true));
         assert!(poll_receipt.structured_content.is_none());
-        let recovery = if crate::platform::PTY_SUPPORTED {
-            "Do not resend input, keys, or resize."
-        } else {
-            "Do not resend input."
-        };
+        let recovery = "Do not resend input, keys, or resize.";
         assert!(text_of(&poll_receipt).contains(recovery));
 
         // Read the same handle through the separate kill lane. The cursor was not advanced,
@@ -1133,7 +1129,7 @@ async fn held_render_slots_leave_a_receipt_and_do_not_block_kill_or_list() {
     drop(held);
 }
 
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 #[tokio::test]
 async fn render_timeout_preserves_pipe_input_and_terminal_views() {
     let fixture = fixture();

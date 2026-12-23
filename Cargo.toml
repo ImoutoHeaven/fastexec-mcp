@@ -27,7 +27,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 monty = "=1.7.0"
 monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
 monty-types = { version = "=1.7.0", features = ["tzdb"] }
-regex = "1"
+regex-automata = "0.4"
 rquickjs = "=0.14.0"
 rmcp = { version = "=3.9.0", features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"

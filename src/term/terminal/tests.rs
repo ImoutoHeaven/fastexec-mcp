@@ -47,6 +47,63 @@ fn render_text(log: &[u8]) -> String {
 }
 
 #[test]
+fn sampled_rows_replay_color_wide_edits_hidden_cursor_and_repeated_scrolls() {
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    let mut live = Live::at(20, 5);
+    let log = "\x1b[0;91;44m\x1b[?7l中\u{301}�\x1b[?7h\x1b[0m\
+               \r\nFIXED42\x1b[5;12H\x1b[?25l";
+    for chunk in log.as_bytes().chunks(2) {
+        assert!(live.process(chunk, Instant::now(), None).is_empty());
+    }
+    let (rows, cursor) = live.screen().unwrap();
+    assert_eq!(rows, ["中\u{301}�", "FIXED42"]);
+    assert_eq!(cursor, (4, 11));
+    let cell = &live.recorder.term.grid()[Line(0)][Column(0)];
+    assert_eq!(cell.fg, Color::Named(NamedColor::BrightRed));
+    assert_eq!(cell.bg, Color::Named(NamedColor::Blue));
+    live.process(b"\x1b[1;1H\x1b[2KX\x1b[5;12H", Instant::now(), None);
+    assert_eq!(live.screen().unwrap().0, ["X", "FIXED42"]);
+    for _ in 0..12 {
+        live.process(b"\r\nSAME\x1b[0m", Instant::now(), None);
+    }
+    live.finish();
+    let text = live.take_written() + &live.pending();
+    assert_eq!(text.matches("FIXED42").count(), 1, "{text}");
+    assert_eq!(text.matches("SAME").count(), 12, "{text}");
+}
+
+#[test]
+fn sampled_upward_redraw_at_the_bottom_does_not_scroll_or_duplicate_rows() {
+    let mut live = Live::at(20, 5);
+    let first = b"ONE\r\nB\r\nC\r\nD\r\nFIXED42";
+    let edit = b"\x1b[H\r\n\x1b[1;1H\x1b[2K\x1b[0;37;40mTWO\x1b[0m";
+    live.process(first, Instant::now(), None);
+    for chunk in edit.chunks(2) {
+        assert!(live.process(chunk, Instant::now(), None).is_empty());
+    }
+    let (rows, cursor) = live.screen().unwrap();
+    assert_eq!(rows, ["TWO", "B", "C", "D", "FIXED42"]);
+    assert_eq!(cursor, (0, 3));
+    live.finish();
+    let text = live.take_written() + &live.pending();
+    assert_eq!(text.lines().collect::<Vec<_>>(), rows);
+}
+
+#[test]
+fn sampled_append_after_a_combining_cell_keeps_the_next_character_adjacent() {
+    let mut live = Live::at(20, 5);
+    for frame in [
+        "\x1b[0;37;40m\x1b[?7l中\u{301}\x1b[0m\x1b[?7h\x1b[1;4H",
+        "\r\x1b[2K\x1b[0;37;40m\x1b[?7l中\u{301}x\x1b[0m\x1b[?7h\x1b[1;5H",
+    ] {
+        live.process(frame.as_bytes(), Instant::now(), None);
+    }
+    let (rows, cursor) = live.screen().unwrap();
+    assert_eq!(rows, ["中\u{301}x"]);
+    assert_eq!(cursor, (0, 4));
+}
+
+#[test]
 fn an_internal_panic_stops_emulation_without_stopping_raw_progress() {
     let mut live = Live::at(PTY_COLS, PTY_ROWS);
     live.process(b"before\r\n", Instant::now(), None);
@@ -324,6 +381,27 @@ fn regression_internal_row_marks_remain_bounded() {
             <= 1,
         "repeated marks must replace old marks"
     );
+}
+
+#[test]
+fn recycling_marks_keeps_a_moved_row_distinct() {
+    let mut live = Live::at(20, 5);
+    live.process(
+        b"fixed\x1b[?1049h\x1b[?1049l\x1b[H\x1b[L",
+        Instant::now(),
+        None,
+    );
+    let mut issued = std::collections::HashSet::new();
+    for n in 0..8 {
+        let frame = format!("\x1b[Hrow{n}\x1b[?1049h\x1b[?1049l");
+        live.process(frame.as_bytes(), Instant::now(), None);
+        issued.extend(live.recorder.marked.keys().copied());
+        assert!(live.pending().is_empty());
+    }
+    let text = live.take_written();
+    assert_eq!(text.lines().filter(|&line| line == "fixed").count(), 1);
+    assert!(issued.len() <= 3, "one fixed row and one changing row");
+    assert!(!live.stopped());
 }
 
 #[test]
@@ -1250,6 +1328,101 @@ mod resize {
                     panic!("{want:?} is written whole, after {at} lines: {written:?}")
                 });
             at += found + 1;
+        }
+    }
+
+    #[test]
+    fn sampled_padding_leaves_the_last_wide_character_intact() {
+        let mut task = Written::new(20, 5);
+        let line = "中".repeat(10);
+        task.feed(&format!(
+            "\x1b[0;37;40m\x1b[?7l{line}\x1b[0m\x1b[?7h\x1b[1;12H"
+        ));
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, [line.as_str()]);
+        assert_eq!(cursor, (0, 11));
+    }
+
+    #[test]
+    fn sampled_narrowing_repaints_glyphs_wider_in_live() {
+        let mut task = Written::new(80, 5);
+        let line = "中".repeat(11);
+        let paint = format!("\x1b[0;37;40m\x1b[?7l{line}\x1b[0m\x1b[?7h\r");
+        task.feed(&paint);
+        task.resize(20, 5);
+        task.feed(&format!("\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J{paint}"));
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["中".repeat(10)]);
+        assert_eq!(cursor, (0, 0));
+        task.resize(80, 5);
+        task.feed(&format!("\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J{paint}"));
+        assert_eq!(task.live.screen().unwrap().0, [line.as_str()]);
+        assert_no_loss(&task.finish(), &[&line]);
+    }
+
+    #[test]
+    fn sampled_prompt_padding_does_not_wrap_after_the_cursor_returns() {
+        let mut task = Written::new(80, 5);
+        task.feed(&format!("\x1b[0;37;40mREADY\x1b[0m{}", " ".repeat(35)));
+        assert_eq!(task.live.screen().unwrap().1, (0, 40));
+        task.feed("\r");
+        task.resize(20, 5);
+        task.feed("\x1b[1;1H");
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["READY"]);
+        assert_eq!(cursor, (0, 0));
+        assert_no_loss(&task.finish(), &["READY"]);
+    }
+
+    #[test]
+    fn sampled_resize_repaints_when_the_old_cursor_wraps_blank_columns() {
+        let mut task = Written::new(80, 5);
+        task.feed("\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;41H");
+        assert_eq!(task.live.screen().unwrap().1, (4, 40));
+        task.resize(20, 5);
+        task.feed("\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H");
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["READY"]);
+        assert_eq!(cursor, (4, 19));
+        assert_no_loss(&task.finish(), &["READY"]);
+    }
+
+    #[test]
+    fn sampled_resize_repaints_after_the_console_cursor_leaves_the_viewport() {
+        let mut task = Written::new(80, 6);
+        task.feed("\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\r\n\x1b[6;20H\x1b[?25l");
+        task.resize(80, 5);
+        task.feed(
+            "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H\x1b[?25h",
+        );
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["READY"]);
+        assert_eq!(cursor, (4, 19));
+        assert_no_loss(&task.finish(), &["READY"]);
+    }
+
+    #[test]
+    fn identical_edits_after_resize_keep_both_rows() {
+        for (enter, leave, written, pending) in [
+            ("", "", "FOO\n", "FOX\nFOX\n"),
+            (
+                "\x1b[?1049h",
+                "\x1b[?1049l",
+                "FOO\n--- alternate screen ---\n",
+                "--- normal screen ---\nFOX\nFOX\n",
+            ),
+        ] {
+            let mut task = Written::new(80, 5);
+            task.feed("FOO");
+            task.feed(enter);
+            task.resize(80, 6);
+            task.feed(leave);
+            task.feed("\x1b[1;3HX\x1b[H\x1b[LFOX");
+            assert_eq!(task.live.screen().unwrap().0, ["FOX", "FOX"]);
+            assert_eq!(task.text, written);
+            assert_eq!(task.live.pending(), pending);
+            assert_eq!(task.finish(), format!("{written}{pending}"));
+            assert!(task.live.pending().is_empty());
         }
     }
 

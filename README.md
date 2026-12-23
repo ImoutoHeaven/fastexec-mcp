@@ -11,7 +11,7 @@
 
 Install GNU bash on Linux, macOS, or FreeBSD, or [Git for Windows](https://git-scm.com/downloads) on Windows. The default Linux build requires kernel `5.3` or newer, readable `/proc`, and pidfd syscalls. To select a specific GNU bash installation, set `FASTEXEC_BASH` to its absolute path.
 
-Download an archive from [Releases](https://github.com/ImoutoHeaven/fastexec-mcp/releases), verify it against `SHA256SUMS`, and extract `fastexec` (`fastexec.exe` on Windows). See [platform prerequisites](docs/fastexec-deployment.md#platform-prerequisites) for Alpine, Android, FreeBSD, and macOS quarantine notes, or [Tier 3 legacy platforms](docs/fastexec-deployment.md#tier-3-legacy-platforms) for `legacy-linux` and `legacy-windows` source builds.
+Download an archive from [Releases](https://github.com/ImoutoHeaven/fastexec-mcp/releases), verify it against `SHA256SUMS`, and extract `fastexec` (`fastexec.exe` on Windows). See [platform prerequisites](docs/fastexec-deployment.md#platform-prerequisites) for Alpine, Android, FreeBSD, and macOS quarantine notes, or [Tier 3 legacy platforms](docs/fastexec-deployment.md#tier-3-legacy-platforms) for `legacy-linux` and `legacy-windows` source builds. Legacy Windows PTYs use a [private winpty fork](vendor/winpty/README.md) to sample a hidden console. Fast changes can disappear between samples. Use pipes for exact logs.
 
 To build from source with Rust 1.98 or newer:
 
@@ -113,4 +113,4 @@ Use `tools.exec` with `python3` when you need CPython or third-party packages. P
 
 Run `cargo test` for local tests. On Windows, run `cargo test --no-run` and execute daemon test binaries from a shell outside any Windows Job.
 
-Licensed under [Apache-2.0](LICENSE). Third-party notices are in [NOTICE](NOTICE). Windows builds embed [Microsoft ConPTY](vendor/conpty/README.md) under the MIT license.
+Licensed under [Apache-2.0](LICENSE). Third-party notices are in [NOTICE](NOTICE). Default Windows builds embed [Microsoft ConPTY](vendor/conpty/README.md). The legacy Windows build embeds the winpty agent. Both use the MIT license.

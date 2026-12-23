@@ -64,6 +64,9 @@ request tools/list '{}'
 for tool in exec read write edit; do
     [[ "$RESP" == *"\"name\":\"$tool\""* ]] || fail "tools/list missing $tool"
 done
+for field in pty rows cols screen keys transcript; do
+    [[ "$RESP" == *"\"$field\""* ]] || fail "tools/list missing $field"
+done
 echo 'PASS: tools/list'
 
 PROBE="$WORK_DIR/probe.txt"
@@ -82,9 +85,16 @@ ok exec "{\"action\":\"kill\",\"taskId\":\"$TASK_ID\"}"
 [[ "$RESP" == *"[killed] $TASK_ID"* || "$RESP" == *"[killed (exit "*")] $TASK_ID"* ]] || fail "pipe kill: $RESP"
 echo 'PASS: pipe exec (start, poll, kill)'
 
-call exec "{\"action\":\"start\",\"pty\":true,\"command\":\"echo hi\",\"cwd\":\"$WORK_DIR\",\"loginShell\":false}"
-[[ "$RESP" == *'"isError":true'* && "$RESP" == *'PTY tasks are not supported in legacy-windows builds'* ]] || fail "pty: $RESP"
-echo 'PASS: pty:true rejected cleanly'
+ok exec '{"action":"start","pty":true,"cols":80,"rows":24,"command":"test -t 0 || exit 11; read -rs -p WP_READY secret; echo; echo LENGTH=${#secret}; stty size; exit 17","loginShell":false,"returnWhen":{"screenContains":["WP_READY"]},"waitMs":15000,"killAfterMs":30000}'
+[[ "$RESP" == *WP_READY* && "$RESP" =~ \[running\][[:space:]]([[:alnum:]._-]+) ]] || fail "pty start: $RESP"
+TASK_ID=${BASH_REMATCH[1]}
+ok exec "{\"action\":\"poll\",\"taskId\":\"$TASK_ID\",\"cols\":90,\"rows\":25,\"screen\":true,\"waitMs\":100}"
+[[ "$RESP" == *WP_READY* && "$RESP" == *"screen 90x25"* ]] || fail "pty resize: $RESP"
+ok exec "{\"action\":\"poll\",\"taskId\":\"$TASK_ID\",\"input\":\"wp-sample\",\"keys\":[\"Enter\"],\"waitMs\":15000}"
+[[ "$RESP" == *"[exited 17]"* && "$RESP" == *"LENGTH=9"* && "$RESP" == *"25 90"* && "$RESP" != *wp-sample* ]] || fail "pty input or exit: $RESP"
+ok exec "{\"action\":\"transcript\",\"taskId\":\"$TASK_ID\"}"
+[[ "$RESP" == *winpty* && "$RESP" == *"lines may be missing"* && "$RESP" == *"LENGTH=9"* && "$RESP" != *wp-sample* ]] || fail "pty transcript: $RESP"
+echo 'PASS: winpty screen, resize, hidden input, Enter, exit and transcript'
 
 exec {SERVER_IN}>&-
 for ((i=0; i<100; i++)); do

@@ -225,6 +225,8 @@ fn assert_permission_denied(text: &str, context: &str) {
     assert!(
         lower.contains("permission denied")
             || lower.contains("access is denied")
+            // Win32 localizes the system message, but ERROR_ACCESS_DENIED is stable.
+            || (cfg!(windows) && lower.contains("(os error 5)"))
             || lower.contains("operation not permitted")
             || lower.contains("eacces")
             || lower.contains("eperm"),
@@ -338,19 +340,6 @@ fn ordinary_operations() {
         );
     }
 
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    {
-        let (text, is_error) = server.call(json!({
-            "action": "start",
-            "command": "echo hi",
-            "pty": true
-        }));
-        assert!(
-            is_error && text.contains("PTY tasks are not supported in legacy-windows builds"),
-            "expected legacy-windows PTY error, got: {text}"
-        );
-    }
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         let started = server.ok(json!({
             "action": "start",

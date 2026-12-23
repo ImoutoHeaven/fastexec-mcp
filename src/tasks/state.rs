@@ -1,5 +1,7 @@
 //! Task runtime state, terminal snapshots, transcript spool, and attachment leases.
 
+pub(super) mod resize;
+
 use super::input::{PtyInputRisk, copy_pty_warning};
 pub(super) use super::quota::lock;
 use super::quota::{LogEvictor, LogQuota};
@@ -317,9 +319,8 @@ pub struct Task {
     pub(super) risk_epoch: AtomicU64,
     pub(super) input_error: Mutex<Option<String>>,
     pub(super) queued: AtomicUsize,
-    /// One poll's `input`, `keys`, and `eof` go out as one sequence: this gate holds the next
-    /// sequence out, so a delayed key press cannot land in the middle of another write.
-    pub input_gate: tokio::sync::Mutex<()>,
+    /// A poll owns this gate through its resize, input, delayed keys and EOF.
+    pub input_gate: Arc<tokio::sync::Mutex<()>>,
     /// PTY tasks: a terminal emulator fed with every output byte, and the transcript it
     /// records. Its replies to terminal queries, such as the cursor-position report and device
     /// attributes ConPTY waits for at startup, go to the program as input.
@@ -332,9 +333,7 @@ pub struct Task {
     /// before the terminal closes. A resize holds it while it runs, so the ender's close waits
     /// for it and the console's last reference stays on the ender.
     pub(super) pty_control: Mutex<Option<process::PtyControl>>,
-    /// Why the terminal's state is no longer trustworthy: a native resize failed, so the
-    /// emulator and the program's terminal disagree. Screen and keys report it; raw output
-    /// capture continues.
+    /// Screen and keys report this error when the terminal's size is unknown.
     pub(super) size_error: Mutex<Option<String>>,
 }
 
@@ -401,6 +400,8 @@ pub struct Screen {
 
 #[derive(Default)]
 pub(super) struct Output {
+    #[cfg(any(test, all(windows, feature = "legacy-windows")))]
+    pub(super) captured: Arc<Condvar>,
     pub(super) written: u64,
     /// Reserved bytes past the confirmed prefix when a failed write could not be truncated.
     pub(super) log_tail: u64,
@@ -560,7 +561,6 @@ impl Spool {
         evictor: &dyn LogEvictor,
     ) -> bool {
         if lock(&task.out).evicted {
-            *lock(&task.transcript_file) = None;
             return false;
         }
         if lock(&task.transcript_file).is_none() {
@@ -858,7 +858,7 @@ impl Task {
         set_held(snapshot, listed);
         if *self.tree_done.borrow() {
             mark_tree_ended(snapshot);
-            snapshot.output_open &= !lock(&self.out).closed;
+            self.apply_snapshot_io(snapshot, None, reserve)?;
         } else if !snapshot.held_known && snapshot.kill_error.is_none() {
             snapshot.kill_error = copy_snapshot_text(&lock(&self.kill_error), reserve)?;
         }
@@ -872,19 +872,22 @@ impl Task {
     fn apply_snapshot_io(
         &self,
         snapshot: &mut Snapshot,
+        cursor: Option<u64>,
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
     ) -> Result<(), String> {
         let stdin_open = !self.pty && lock(&self.input).is_some();
         let pty_input_risk = self.pty_input_risk();
-        let (lines, dropped, evicted, closed, log_error, capture_error) = {
+        let (lines, dropped, evicted, pending, log_error, capture_error) = {
             let out = lock(&self.out);
+            // Capture can append and close after the reader picked the end of its window.
+            let unread = !out.evicted && cursor.is_some_and(|at| at < out.written);
             let log_error = copy_snapshot_text(&out.log_error, reserve)?;
             let capture_error = copy_snapshot_text(&out.capture_error, reserve)?;
             (
                 out.lines,
                 out.dropped,
                 out.evicted,
-                out.closed,
+                !out.closed || unread,
                 log_error,
                 capture_error,
             )
@@ -894,7 +897,7 @@ impl Task {
             None => copy_snapshot_text(&lock(&self.input_warning), reserve)?,
         };
         let input_error = copy_snapshot_text(&lock(&self.input_error), reserve)?;
-        snapshot.output_open &= !closed;
+        snapshot.output_open &= pending;
         snapshot.lines = lines;
         snapshot.dropped = dropped;
         snapshot.evicted = evicted;
@@ -911,9 +914,10 @@ impl Task {
     pub fn refresh_snapshot_output(
         &self,
         snapshot: &mut Snapshot,
+        cursor: u64,
         reserve: &mut impl FnMut(usize) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.apply_snapshot_io(snapshot, reserve)
+        self.apply_snapshot_io(snapshot, Some(cursor), reserve)
     }
 
     /// Whether the task has any condition that `task_warnings` reports, without cloning
@@ -1038,7 +1042,7 @@ impl Task {
             held: Vec::new(),
             held_known: !held_past_exit || tree_done,
         };
-        self.apply_snapshot_io(&mut snapshot, reserve)?;
+        self.apply_snapshot_io(&mut snapshot, None, reserve)?;
         snapshot.kill_error = if tree_done {
             None
         } else {
@@ -1058,12 +1062,13 @@ impl Task {
 
     /// The keyboard modes of a PTY task's program.
     pub fn modes(&self) -> Result<crate::term::keys::Modes, String> {
-        self.check_size()?;
         let terminal = self
             .terminal
             .as_ref()
             .ok_or("keys applies to PTY tasks only.")?;
-        lock(terminal).live.modes()
+        let terminal = lock(terminal);
+        self.check_size()?;
+        terminal.live.modes()
     }
 
     /// A terminal whose size the program never took has no screen or keyboard state to read.
@@ -1090,10 +1095,8 @@ impl Task {
         }
     }
 
-    /// The terminal is `cols` by `rows` from now on. The emulator settles the transcript at the
-    /// old size and reflows at the new one, the output's own replies go to the program, and then
-    /// the program is told through the terminal's own handle, outside the lock capture needs. On
-    /// failure the terminal's state is reported unusable while capture continues.
+    /// Keep the control alive while changing the emulator and the native viewport.
+    /// Only winpty holds the new frames until capture confirms the old width.
     pub(super) fn resize_with_quota(
         &self,
         quota: &LogQuota,
@@ -1120,72 +1123,34 @@ impl Task {
             // The size a task already has changes nothing: no SIGWINCH, no repaint.
             return Ok(());
         }
-        let replies = {
-            let mut pty = lock(terminal);
-            // A synchronized update the resize ends shows its frame now, so quiet counts from
-            // now, exactly as capture's own end of one does. An ordinary resize shows nothing.
-            let ended_frame = pty.live.sync_deadline().is_some();
-            if pty.live.stopped() {
-                return Err(
-                    "The terminal emulator stopped after an internal failure, so the size did not change; raw output capture continues."
-                        .into(),
-                );
-            }
-            let replies = pty.live.resize(cols, rows);
-            let written = pty.live.take_written();
-            pty.spool.append(&written, self, quota, evictor);
-            if ended_frame {
-                lock(&self.out).last_output = Some(Instant::now());
-            }
-            // The resize runs the emulator, which stops on an internal failure rather than
-            // unwinding: a stopped one never took the new size.
-            if pty.live.stopped() {
-                *lock(&self.size_error) = Some(
-                    "The terminal emulator stopped after an internal failure during a resize, so its size is unknown. Raw output capture continues; start a new task for a terminal of a known size."
-                        .into(),
-                );
-                self.activity.send_replace(());
-                return Err(
-                    "The terminal emulator stopped after an internal failure, so the size did not change; raw output capture continues."
-                        .into(),
-                );
-            }
-            replies
-        };
-        // The replies answer the output applied at the old size: they go to the program whatever
-        // happens to the native call below.
-        self.answer(replies);
-        // The screen changed under every reader: a wait in another call, on screenAppears or
-        // screenGone, wakes now rather than at its deadline. A failure wakes it for the state it
-        // has to report.
-        self.activity.send_replace(());
-        self.risk_epoch.fetch_add(1, Ordering::SeqCst);
-        if let Err(error) = control.resize(cols, rows) {
-            // The program's terminal kept the size it had, and a reflow cannot be reversed, so
-            // the emulator's size and the program's disagree from here on. Screen and keys say
-            // so; raw output capture continues, as it does after an internal emulator failure.
-            *lock(&self.size_error) = Some(format!(
-                "The terminal's size is unknown: a resize to {cols}x{rows} failed ({error}), so the screen may not match the program. Raw output capture continues; start a new task for a terminal of a known size."
-            ));
-            // A waiter may have taken the wake above before the failure landed; this one wakes
-            // the state it has to report.
-            self.activity.send_replace(());
-            return Err(format!(
-                "Cannot resize the terminal to {cols}x{rows}: {error}. The task keeps running and its output is captured; start a new task for a terminal of a known size."
-            ));
+        if lock(terminal).live.stopped() {
+            return Err("The terminal emulator stopped after an internal failure, so the size did not change; raw output capture continues.".into());
         }
-        *lock(&self.size) = (cols, rows);
-        Ok(())
+        self.resize_terminal(control, terminal, quota, evictor, cols, rows)
     }
 
-    /// The rendered terminal of a PTY task.
-    pub fn screen(&self, memory: &Arc<BytePool>) -> Result<Screen, TaskError> {
-        self.check_size()?;
+    /// Check a screen-dependent operation without allocating a screen snapshot.
+    pub(crate) fn check_screen(&self) -> Result<(), String> {
         let terminal = lock(
             self.terminal
                 .as_ref()
                 .ok_or("screen applies to PTY tasks only.")?,
         );
+        self.check_size()?;
+        if terminal.live.stopped() {
+            return Err("The terminal emulator stopped. Poll without screen or screen conditions to read raw output.".into());
+        }
+        Ok(())
+    }
+
+    /// The rendered terminal of a PTY task.
+    pub fn screen(&self, memory: &Arc<BytePool>) -> Result<Screen, TaskError> {
+        let terminal = lock(
+            self.terminal
+                .as_ref()
+                .ok_or("screen applies to PTY tasks only.")?,
+        );
+        self.check_size()?;
         let lease = memory
             .try_acquire(terminal.live.screen_snapshot_bytes())
             .ok_or_else(|| terminal_memory_error(memory, self))?;
@@ -1290,7 +1255,7 @@ impl Task {
         cancel: &CancellationToken,
         input_owner: crate::lease::Owner,
     ) -> Result<bool, TaskError> {
-        let Some((done, eof_sent)) = self.queue_input(input, eof, input_owner)? else {
+        let Some((done, eof_sent)) = self.queue_input(input, eof, cancel, input_owner)? else {
             return Ok(false);
         };
         let uncertain = tokio::select! {
@@ -1318,6 +1283,7 @@ impl Task {
         &self,
         input: Option<&[u8]>,
         eof: bool,
+        cancel: &CancellationToken,
         input_owner: crate::lease::Owner,
     ) -> Result<Option<(InputDone, bool)>, TaskError> {
         // A pipe write, including an explicit empty string, requires writable stdin.
@@ -1351,6 +1317,11 @@ impl Task {
         };
         if bytes.is_empty() && !eof {
             return Ok(None);
+        }
+        if cancel.is_cancelled() {
+            return Err(TaskError::Cancelled(
+                "Cancelled before this write was queued. The task keeps running.".into(),
+            ));
         }
         if !self.admit(bytes.len()) {
             return Err(TaskError::Overload("INPUT_BACKPRESSURE: 1 MiB of earlier input is still waiting for the program to read it. Poll for output, then retry.".into()));

@@ -682,9 +682,7 @@ impl Host {
                 Action::Start => queued_guard
                     .as_ref()
                     .map(|_| Arc::clone(&self.start_permits)),
-                Action::Transcript => {
-                    crate::tasks::PTY_SUPPORTED.then(|| Arc::clone(&self.io_permits))
-                }
+                Action::Transcript => Some(Arc::clone(&self.io_permits)),
                 Action::Poll | Action::Kill | Action::List => None,
             },
             ToolCall::Read(_) | ToolCall::Write(_) | ToolCall::Edit(_) => {
@@ -714,6 +712,9 @@ impl Host {
                     }),
                     None => None,
                 };
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let delivery = ProgramDelivery {
                     script: &script,
                     pending_id: id,

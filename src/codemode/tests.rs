@@ -4242,6 +4242,34 @@ async fn g13_program_exec_preserves_nul_bytes_defaults_to_head_and_rejects_head_
     assert_eq!(out, "g13-ok\n");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_before_first_poll_skips_nested_kill() {
+    let fixture = Fixture::new();
+    let ((target, _, _), _) = fixture.start("await sleep(60000);", None);
+    let (control, script, _worker) = prepare_worker().unwrap();
+    let mut host = bridge_host(
+        &fixture,
+        &script,
+        &BytePool::new(4096),
+        &BytePool::new(4096),
+    );
+    let args = json!({"action":"kill","taskId":target.id}).to_string();
+
+    unwrap_sync_ok(host.call("exec", &args));
+    control.cancel_token().cancel();
+    tokio::task::spawn_blocking(move || script.cancel_and_drain())
+        .await
+        .unwrap();
+
+    assert!(!target.is_kill_requested());
+    let cancelled = host.script.finish();
+    assert_eq!(cancelled.value.len(), 1);
+    assert_eq!(cancelled.value[0].action.as_deref(), Some("kill"));
+    assert_eq!(cancelled.value[0].task_id.as_ref(), Some(&target.id));
+    target.kill().unwrap();
+    complete(&target).await;
+}
+
 #[tokio::test]
 async fn cancellation_drains_dispatched_mutations_and_cancels_queued_ones() {
     let fixture = Fixture::new();

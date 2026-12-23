@@ -99,6 +99,7 @@ $seceditDb = Join-Path $policyDir 'secedit.sdb'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $runLogs = Join-Path $stage 'run-logs'
 $outLog = Join-Path $runLogs 'unprivileged.log'
+$cleanupLog = Join-Path $runLogs 'cleanup.log'
 $exitFile = Join-Path $runLogs 'run.exit'
 $exitTmp = Join-Path $runLogs 'run.exit.tmp'
 $cmdPath = Join-Path $stage 'run.cmd'
@@ -106,7 +107,7 @@ $cmdPath = Join-Path $stage 'run.cmd'
 $seenLines = 0
 function Stream-Output {
     if (Test-Path -LiteralPath $outLog) {
-        $lines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
+        $lines = @(Get-Content -LiteralPath $outLog -Encoding UTF8 -ErrorAction SilentlyContinue)
         if ($lines.Count -gt $script:seenLines) {
             for ($i = $script:seenLines; $i -lt $lines.Count; $i++) {
                 Write-Output $lines[$i]
@@ -284,7 +285,7 @@ for ($attempt = 1; ; $attempt++) {
         "cd /d `"$stage`"",
         "set `"TEMP=$homeDir`"",
         "set `"TMP=$homeDir`"",
-        "`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$cleanupPath`" >> `"$outLog`" 2>&1",
+        "`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$cleanupPath`" > `"$cleanupLog`" 2>&1",
         'if not "%ERRORLEVEL%"=="0" if "%rc%"=="0" set "rc=1"',
         ">`"$exitTmp`" echo %rc%",
         "move /Y `"$exitTmp`" `"$exitFile`" >nul"
@@ -312,6 +313,9 @@ for ($attempt = 1; ; $attempt++) {
         }
     }
     Stream-Output
+    if (Test-Path -LiteralPath $cleanupLog) {
+        Get-Content -LiteralPath $cleanupLog -ErrorAction SilentlyContinue
+    }
 
     if ($logAbs -ne '' -and (Test-Path -LiteralPath $outLog)) {
         Copy-Item -LiteralPath $outLog -Destination $logAbs -Force
@@ -330,7 +334,7 @@ for ($attempt = 1; ; $attempt++) {
         throw "FAIL: unprivileged Windows run exited with code $rc"
     }
 
-    $allLines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
+    $allLines = @(Get-Content -LiteralPath $outLog -Encoding UTF8 -ErrorAction SilentlyContinue)
     $required = @(
         'test unprivileged::ordinary_operations ... ok',
         'test unprivileged::permission_denied ... ok',

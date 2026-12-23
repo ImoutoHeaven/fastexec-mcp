@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import struct
@@ -51,6 +52,14 @@ class Tier3Tests(unittest.TestCase):
             manifest.write_text("\n".join(artifacts))
             command = [sys.executable, CI / "run-tests.py", "--prebuilt", manifest]
             self.assertEqual(subprocess.run(command, cwd=root, capture_output=True).returncode, 0)
+            # Rust diagnostics are UTF-8 even when stdout uses a legacy code page.
+            exe.write_text("#!/bin/sh\necho '中 🦀'\necho 'test result: ok. 1 passed; 0 failed;'\n",
+                           encoding="utf-8")
+            narrow = subprocess.run(command, cwd=root, capture_output=True,
+                                    env=dict(os.environ, PYTHONIOENCODING="gbk:strict"))
+            self.assertEqual(narrow.returncode, 0, narrow.stderr)
+            self.assertIn("中 🦀", (root / "ci-test.log").read_text(encoding="utf-8"))
+            self.assertIn(b"PASS", narrow.stdout)
             exe.write_text("#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed;'\n")
             result = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
@@ -312,6 +321,23 @@ class Tier3Tests(unittest.TestCase):
                     {"rel_path": "target/debug/deps/mcp-3333.exe", "kind": ["test"]},
                 ],
             })
+
+    def test_win7_reads_bomless_test_logs_as_utf8(self):
+        script = _load_win7_runner().build_guest_script({
+            "workspace": r"D:\a\fastexec\fastexec",
+            "executables": [{"rel_path": "target/debug/deps/mcp-2222.exe", "kind": ["test"]}],
+        })
+        for log in ("$logPath", "$smokeLog", "$unprivLog"):
+            with self.subTest(log=log):
+                self.assertEqual(script.count(f"Get-Content -LiteralPath {log} -Encoding UTF8"), 1)
+        self.assertIn("Get-Content -LiteralPath $unprivRunnerLog -ErrorAction", script)
+
+    def test_windows_user_keeps_cleanup_output_out_of_utf8_test_log(self):
+        script = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        self.assertEqual(script.count("Get-Content -LiteralPath $outLog -Encoding UTF8"), 2)
+        self.assertIn('--nocapture > `"$outLog`" 2>&1', script)
+        self.assertIn('-File `"$cleanupPath`" > `"$cleanupLog`" 2>&1', script)
+        self.assertIn("Get-Content -LiteralPath $cleanupLog -ErrorAction", script)
 
     def test_windows_user_cleans_runtime_before_publishing_exit_code(self):
         script = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")

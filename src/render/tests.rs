@@ -1344,7 +1344,7 @@ async fn cancellation_keeps_attachment_worker_memory_and_reader_pinned() {
             .await
             .unwrap();
         metadata
-            .refresh(&task, &session.launch, Action::Poll)
+            .refresh(&task, &session.launch, Action::Poll, 0)
             .unwrap();
         let charge = pool.used() - before;
         assert!(charge > 0);
@@ -1714,14 +1714,7 @@ async fn script_poll_rejects_presence_even_when_false_or_empty() {
     .result;
     assert!(result.structured_content.is_none());
     let content = serde_json::to_string(&result.content).unwrap();
-    if cfg!(all(windows, feature = "legacy-windows")) {
-        assert!(
-            content.contains("PTY tasks are not supported in legacy-windows builds"),
-            "{content}"
-        );
-    } else {
-        assert!(content.contains("has no terminal"), "{content}");
-    }
+    assert!(content.contains("has no terminal"), "{content}");
     tasks.shutdown();
 }
 
@@ -2367,11 +2360,7 @@ async fn busy_renderer_preserves_overload_and_task_recovery_metadata() {
         crate::files::path::display_path(&task.log_path)
     );
     assert!(text.contains("daemon is rendering other results"), "{text}");
-    let recovery = if crate::platform::PTY_SUPPORTED {
-        "Do not resend input, keys, or resize."
-    } else {
-        "Do not resend input."
-    };
+    let recovery = "Do not resend input, keys, or resize.";
     assert!(text.contains(recovery), "{text}");
     assert!(reader.is_fresh());
     assert!(!entry.is_reported());

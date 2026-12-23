@@ -193,8 +193,6 @@ pub(super) struct Recorder {
     partial_row: usize,
     /// The text of the lines written out while on screen, by the mark on their first row.
     pub(super) marked: HashMap<char, String>,
-    /// Marks issued.
-    marks: usize,
     /// An alternate-screen session ended, and no normal-screen line was written out since.
     after_session: bool,
     written: Written,
@@ -222,7 +220,6 @@ impl Recorder {
             partial: None,
             partial_row: 0,
             marked: HashMap::new(),
-            marks: 0,
             after_session: false,
             written: Written::default(),
             reprint: Reprint::Off,
@@ -266,6 +263,7 @@ impl Recorder {
             // over WRAPLINE, the partial line included.
             self.spill();
             self.write_screen();
+            self.clear_grid_marks();
             self.term.grid_mut().clear_history();
             self.term.resize(size);
             // The reflow's rows are rows already written.
@@ -275,10 +273,7 @@ impl Recorder {
         // most a screen of rows and the recorder takes them after each, so a pass through a
         // taller screen must not be truncated by the height it had before.
         self.set_history(rows);
-        // Fresh means fresh: the marks written at the old size stay on those cells, so the map
-        // starts empty and the counter at zero rather than carrying the old associations.
         self.marked.clear();
-        self.marks = 0;
         self.partial = None;
         self.partial_row = 0;
         self.region = (0, rows - 1);
@@ -325,6 +320,13 @@ impl Recorder {
         let lines = self.session.as_mut().map(History::commit);
         for line in lines.into_iter().flatten() {
             self.push(&line);
+        }
+    }
+
+    fn clear_grid_marks(&mut self) {
+        let grid = self.term.grid_mut();
+        for line in 0..grid.screen_lines() {
+            clear_row_marks(&mut grid[Line(line as i32)]);
         }
     }
 
@@ -512,6 +514,8 @@ impl Recorder {
     }
 
     fn write_screen_lines(&mut self, lines: Vec<ScreenLine>) {
+        // Reserve the old rows' marks until every line has been checked.
+        let mut marks = (0..self.marked.len() + lines.len()).map(mark_char);
         for line in lines {
             if !self.already_written(&line) {
                 self.write_checked(line.text.clone());
@@ -523,8 +527,9 @@ impl Recorder {
             {
                 continue;
             }
-            self.marks += 1;
-            let mark = mark_char(self.marks);
+            let mark = marks
+                .find(|mark| !self.marked.contains_key(mark))
+                .expect("one free mark per screen line");
             let row = &mut self.term.grid_mut()[Line(line.row as i32)];
             clear_row_marks(row);
             // A glyph is a base character other than whitespace, or a combining mark on a blank;
@@ -859,6 +864,10 @@ impl Handler for Recorder {
             // Rows the inactive grid's history holds came from rows the session start already
             // wrote, so they are dropped rather than written twice.
             self.term.grid_mut().clear_history();
+            // A resize could only clear the map while the normal grid was inactive.
+            if self.marked.is_empty() && self.session.is_some() {
+                self.clear_grid_marks();
+            }
         }
         self.end_session(false);
     }

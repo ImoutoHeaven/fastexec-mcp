@@ -110,6 +110,10 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cwd: Option<String>,
     /// start: run inside a pseudo-terminal (default false).
+    #[cfg_attr(
+        all(windows, feature = "legacy-windows"),
+        doc = "winpty samples console output and can miss redraws. Resync can repeat text. Prefer screenAppears for new rows."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pty: Option<bool>,
     /// start: run bash -lc to source login profiles (default false: bash --noprofile --norc -c with the session's login-environment snapshot).
@@ -127,7 +131,11 @@ pub struct Request {
     /// start, pipe only: text written to stdin, up to 1 MiB; stdin closes after it unless eof is false. poll: at most 16 KiB written to stdin before keys and waiting. Write failures are reported; terminal line discipline can transform or discard PTY input, which is warned separately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) input: Option<String>,
-    /// poll, PTY only: keys pressed after `input` is written, in array order, e.g. ["Enter"] or ["Escape", ":", "q", "Enter"]. One key per item, named as in tmux send-keys: Enter, Tab, BTab, Escape, Space, BSpace, Up, Down, Left, Right, Home, End, PageUp/PgUp/PPage, PageDown/PgDn/NPage, Insert/IC, Delete/DC, F1-F12, KP0-KP9, KP/, KP*, KP-, KP+, KP., KPEnter, [NUL]-[US] for C0 controls, 0xHH for a code point, or one character; prefixes C- (Ctrl), M- (Meta/Alt), S- (Shift) combine, as in C-c, M-x, C-M-a, S-Up, and ^c means C-c. Named keys ignore case; single characters retain their case. Arrow and keypad keys follow the program's cursor and keypad modes. An unknown name, or a modifier the key cannot carry (C-Enter, C-S-a) in the program's mode when the poll starts, is an error before anything is sent.
+    /// poll, PTY only: keys pressed after `input` is written, in array order, e.g. ["Enter"] or ["Escape", ":", "q", "Enter"]. One key per item, named as in tmux send-keys: Enter, Tab, BTab, Escape, Space, BSpace, Up, Down, Left, Right, Home, End, PageUp/PgUp/PPage, PageDown/PgDn/NPage, Insert/IC, Delete/DC, F1-F12, KP0-KP9, KP/, KP*, KP-, KP+, KP., KPEnter, [NUL]-[US] for C0 controls, 0xHH for a code point, or one character; prefixes C- (Ctrl), M- (Meta/Alt), S- (Shift) combine, as in C-c, M-x, C-M-a, S-Up, and ^c means C-c. Named keys ignore case; single characters retain their case. Arrow and keypad keys follow observed cursor and keypad modes. An unknown name, or a modifier the key cannot carry (C-Enter, C-S-a) in the program's mode when the poll starts, is an error before anything is sent.
+    #[cfg_attr(
+        all(windows, feature = "legacy-windows"),
+        doc = "winpty sends native key events. Programs can interpret them differently and mode changes may be invisible."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) keys: Option<Vec<String>>,
     /// poll: delay before each key, including the first after input, 0-2000 ms (default 150). Zero sends input and keys together. To separate Escape from the next key, exceed the program's escape timeout (often 500 ms).
@@ -152,6 +160,10 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_bytes: Option<u64>,
     /// start, poll: return output without cleaning (default false).
+    #[cfg_attr(
+        all(windows, feature = "legacy-windows"),
+        doc = "winpty returns reconstructed VT."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) raw: Option<bool>,
     /// start, poll: WHATWG label of the output encoding, e.g. "big5" or "gbk". On start it becomes the task default.
@@ -161,6 +173,10 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) screen: Option<bool>,
     /// start, poll, PTY only: terminal columns, 20-500. start defaults 120; poll keeps the current value when omitted.
+    #[cfg_attr(
+        all(windows, feature = "legacy-windows"),
+        doc = "The console can reject a size. Wrapped rows may stay split after widening."
+    )]
     #[schemars(range(min = 20, max = 500))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cols: Option<u16>,
@@ -217,32 +233,7 @@ pub(crate) fn normalize_request(request: &mut Request) {
     }
 }
 
-pub(crate) fn reject_legacy_windows_pty(request: &Request) -> Result<(), String> {
-    if request.action == Action::Transcript
-        || flag(request.pty)
-        || flag(request.screen)
-        || request.keys.as_ref().is_some_and(|keys| !keys.is_empty())
-        || request.key_delay_ms.is_some()
-        || request.cols.is_some()
-        || request.rows.is_some()
-        || request
-            .return_when
-            .as_ref()
-            .and_then(wait::ReturnWhen::screen_condition)
-            .is_some()
-    {
-        return Err(
-            "PTY tasks are not supported in legacy-windows builds (Windows 7/8/8.1 lack ConPTY); run without pty, keys, keyDelayMs, screen, cols, rows, returnWhen.screen*, or transcript."
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 pub(crate) fn validate(request: &Request, policy: ExecPolicy) -> Result<View, String> {
-    if !crate::platform::PTY_SUPPORTED {
-        reject_legacy_windows_pty(request)?;
-    }
     let present = [
         ("command", request.command.is_some()),
         ("cwd", request.cwd.is_some()),
@@ -412,7 +403,12 @@ pub(crate) fn validate(request: &Request, policy: ExecPolicy) -> Result<View, St
     }
     if let Some(keys) = &request.keys {
         let delay = request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS);
-        let pause = keys.len() as u64 * delay;
+        let gaps = if request.input.as_deref().is_none_or(str::is_empty) {
+            keys.len().saturating_sub(1)
+        } else {
+            keys.len()
+        };
+        let pause = gaps as u64 * delay;
         if pause > MAX_KEY_PAUSE_MS {
             return Err(format!(
                 "The keys would pause {pause} ms in all at keyDelayMs {delay}, over the {MAX_KEY_PAUSE_MS} ms limit; send fewer keys per poll or lower keyDelayMs."
@@ -569,26 +565,13 @@ mod tests {
             json!({"action": "start", "command": "true", "parentTaskId": "p1-1"}),
             json!({"action": "poll", "taskId": "p1-1", "parentTaskId": "p1-1"}),
             json!({"action": "kill", "taskId": "p1-1", "parentTaskId": "p1-1"}),
+            json!({"action": "transcript", "taskId": "p1-1", "parentTaskId": "p1-1"}),
         ] {
             let parsed = parse(req);
             let err = validate(&parsed, ExecPolicy::AGENT)
                 .err()
                 .expect("non-list action must reject parentTaskId");
             assert!(err.contains("`parentTaskId` does not apply"), "{err}");
-        }
-
-        let transcript =
-            parse(json!({"action": "transcript", "taskId": "p1-1", "parentTaskId": "p1-1"}));
-        let err = validate(&transcript, ExecPolicy::AGENT)
-            .err()
-            .expect("transcript must reject parentTaskId or PTY on legacy-windows");
-        if crate::platform::PTY_SUPPORTED {
-            assert!(err.contains("`parentTaskId` does not apply"), "{err}");
-        } else {
-            assert!(
-                err.contains("PTY tasks are not supported in legacy-windows builds"),
-                "{err}"
-            );
         }
     }
 
@@ -623,27 +606,13 @@ mod tests {
         assert_eq!(program_start.max_bytes, 4 << 20);
 
         let transcript = parse(json!({"action": "transcript", "taskId": "t1"}));
-        if crate::platform::PTY_SUPPORTED {
-            let agent_tr =
-                validate(&transcript, ExecPolicy::AGENT).expect("agent transcript valid");
-            assert_eq!(agent_tr.truncate, Truncate::Tail);
-            assert_eq!(agent_tr.max_bytes, 16_384);
-
-            let program_tr =
-                validate(&transcript, ExecPolicy::PROGRAM).expect("program transcript valid");
-            assert_eq!(program_tr.truncate, Truncate::Tail);
-            assert_eq!(program_tr.max_bytes, 4 << 20);
-        } else {
-            for policy in [ExecPolicy::AGENT, ExecPolicy::PROGRAM] {
-                let err = validate(&transcript, policy)
-                    .err()
-                    .expect("legacy-windows must reject transcript");
-                assert!(
-                    err.contains("PTY tasks are not supported in legacy-windows builds"),
-                    "{err}"
-                );
-            }
-        }
+        let agent_tr = validate(&transcript, ExecPolicy::AGENT).expect("agent transcript valid");
+        assert_eq!(agent_tr.truncate, Truncate::Tail);
+        assert_eq!(agent_tr.max_bytes, 16_384);
+        let program_tr =
+            validate(&transcript, ExecPolicy::PROGRAM).expect("program transcript valid");
+        assert_eq!(program_tr.truncate, Truncate::Tail);
+        assert_eq!(program_tr.max_bytes, 4 << 20);
 
         let cap_ok = parse(json!({"action": "start", "command": "true", "maxBytes": 4 << 20}));
         assert!(validate(&cap_ok, ExecPolicy::AGENT).is_ok());
@@ -716,6 +685,7 @@ mod tests {
             json!({"action": "start", "command": "true", "truncate": "head_tail"}),
             json!({"action": "poll", "taskId": "t1", "truncate": "head_tail"}),
             json!({"action": "kill", "taskId": "t1", "truncate": "head_tail"}),
+            json!({"action": "transcript", "taskId": "t1", "truncate": "head_tail"}),
         ] {
             let parsed = parse(req);
             assert!(validate(&parsed, ExecPolicy::AGENT).is_ok());
@@ -724,39 +694,15 @@ mod tests {
                 .expect("program policy must reject head_tail");
             assert!(err.contains("head") && err.contains("tail"), "{err}");
         }
-        let tr_ht = parse(json!({"action": "transcript", "taskId": "t1", "truncate": "head_tail"}));
-        if crate::platform::PTY_SUPPORTED {
-            assert!(validate(&tr_ht, ExecPolicy::AGENT).is_ok());
-            let err = validate(&tr_ht, ExecPolicy::PROGRAM)
-                .err()
-                .expect("program policy must reject head_tail");
-            assert!(err.contains("head") && err.contains("tail"), "{err}");
-        } else {
-            let err = validate(&tr_ht, ExecPolicy::AGENT)
-                .err()
-                .expect("legacy-windows must reject transcript");
-            assert!(
-                err.contains("PTY tasks are not supported in legacy-windows builds"),
-                "{err}"
-            );
-        }
 
         for mode in ["head", "tail"] {
             for req in [
                 json!({"action": "start", "command": "true", "truncate": mode}),
                 json!({"action": "poll", "taskId": "t1", "truncate": mode}),
                 json!({"action": "kill", "taskId": "t1", "truncate": mode}),
+                json!({"action": "transcript", "taskId": "t1", "truncate": mode}),
             ] {
                 assert!(validate(&parse(req), ExecPolicy::PROGRAM).is_ok());
-            }
-            if crate::platform::PTY_SUPPORTED {
-                assert!(
-                    validate(
-                        &parse(json!({"action": "transcript", "taskId": "t1", "truncate": mode})),
-                        ExecPolicy::PROGRAM
-                    )
-                    .is_ok()
-                );
             }
         }
     }
@@ -782,52 +728,33 @@ mod tests {
     }
 
     #[test]
-    fn reject_legacy_windows_pty_allows_pipe_and_rejects_pty_fields() {
-        for req in [
-            json!({"action": "start", "command": "echo hi"}),
-            json!({"action": "start", "command": "echo hi", "pty": false, "screen": false}),
-            json!({"action": "poll", "taskId": "t1", "input": "x", "eof": true}),
-            json!({"action": "poll", "taskId": "t1", "keys": []}),
-            json!({"action": "kill", "taskId": "t1"}),
-            json!({"action": "list"}),
-        ] {
-            let mut parsed = parse(req.clone());
-            assert!(reject_legacy_windows_pty(&parsed).is_ok(), "{req}");
-            normalize_request(&mut parsed);
-            assert!(reject_legacy_windows_pty(&parsed).is_ok(), "{req}");
-            assert!(validate(&parsed, ExecPolicy::AGENT).is_ok(), "{req}");
+    fn pause_budget_counts_only_the_gaps_before_keys() {
+        for policy in [ExecPolicy::AGENT, ExecPolicy::PROGRAM] {
+            for input in [None, Some(""), Some("x")] {
+                let limit = if input == Some("x") { 15 } else { 16 };
+                for count in [limit, limit + 1] {
+                    let poll = parse(json!({
+                        "action": "poll", "taskId": "t1", "input": input,
+                        "keys": vec!["a"; count], "keyDelayMs": 2000
+                    }));
+                    let result = validate(&poll, policy);
+                    if count == limit {
+                        assert!(result.is_ok(), "{input:?} with {count} keys");
+                    } else {
+                        assert!(result.err().unwrap().contains("32000 ms"));
+                    }
+                }
+            }
         }
+    }
 
-        let mut empty_keys_with_delay =
-            parse(json!({"action": "poll", "taskId": "t1", "keys": [], "keyDelayMs": 500}));
-        normalize_request(&mut empty_keys_with_delay);
-        assert!(reject_legacy_windows_pty(&empty_keys_with_delay).is_ok());
-        assert!(validate(&empty_keys_with_delay, ExecPolicy::AGENT).is_ok());
-
-        for req in [
-            json!({"action": "start", "command": "echo hi", "pty": true}),
-            json!({"action": "transcript"}),
-            json!({"action": "transcript", "taskId": "t1"}),
-            json!({"action": "start", "command": "echo hi", "screen": true}),
-            json!({"action": "poll", "taskId": "t1", "screen": true}),
-            json!({"action": "poll", "taskId": "t1", "keys": ["Enter"]}),
-            json!({"action": "poll", "taskId": "t1", "keyDelayMs": 100}),
-            json!({"action": "start", "command": "echo hi", "cols": 80}),
-            json!({"action": "start", "command": "echo hi", "rows": 24}),
-            json!({"action": "start", "command": "echo hi", "returnWhen": {"screenContains": ["x"]}}),
-            json!({"action": "start", "command": "echo hi", "returnWhen": {"screenAppears": ["x"]}}),
-            json!({"action": "start", "command": "echo hi", "returnWhen": {"screenAppearsMatches": ["x"]}}),
-            json!({"action": "start", "command": "echo hi", "returnWhen": {"screenGone": ["x"]}}),
-        ] {
-            let parsed = parse(req.clone());
-            let err = reject_legacy_windows_pty(&parsed)
-                .err()
-                .unwrap_or_else(|| panic!("expected rejection for {req}"));
-            assert!(
-                err.contains("PTY tasks are not supported in legacy-windows builds"),
-                "{req} -> {err}"
-            );
-            assert!(!err.contains("start with pty: true"), "{req} -> {err}");
+    #[test]
+    fn empty_keys_discard_their_delay_for_pipe_and_terminal_polls() {
+        let mut poll = parse(json!({"action":"poll", "taskId":"t1", "keys":[], "keyDelayMs":500}));
+        normalize_request(&mut poll);
+        assert!(poll.keys.is_none() && poll.key_delay_ms.is_none());
+        for policy in [ExecPolicy::AGENT, ExecPolicy::PROGRAM] {
+            assert!(validate(&poll, policy).is_ok());
         }
     }
 }

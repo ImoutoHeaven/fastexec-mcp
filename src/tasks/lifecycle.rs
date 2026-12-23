@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Runs before a Windows ConPTY root's command, on its first line, so the script's exit status is
+/// Runs before a Windows PTY root's command, on its first line, so the script's exit status is
 /// on disk as the script ends. The root can deadlock inside its own exit; this file is what lets
 /// its task end anyway. A user's own EXIT cleanup is never overwritten, and a command that
 /// replaces the trap or execs keeps the plain wait.
@@ -127,6 +127,14 @@ pub(crate) struct ScriptIo {
     pub captured: mpsc::Receiver<()>,
 }
 
+fn stop_tree(task: &Task) {
+    let _ = task.root.kill();
+    // Windows 7 keeps a deleted transcript in the directory until
+    // the last handle closes, even for a finished task in the registry.
+    #[cfg(windows)]
+    drop(lock(&task.transcript_file).take());
+}
+
 impl Tasks {
     /// Takes a place against [`super::quota::Limits::max_running`] and the next task ID. The guard
     /// gives the place back on drop, so every failed start releases it.
@@ -174,12 +182,17 @@ impl Tasks {
     /// Ends the task when `killAfterMs` elapses. The deadline belongs to the task, not to the
     /// request that started it: it survives that request's cancellation and every later wait,
     /// and bounds kept processes.
-    fn arm_deadline(&self, task: &Arc<Task>, kill_after_ms: Option<u64>) {
+    pub(super) fn arm_deadline(&self, task: &Arc<Task>, kill_after_ms: Option<u64>) {
         let Some(limit) = kill_after_ms.filter(|&limit| limit > 0) else {
             return;
         };
-        let Some(deadline) = tokio::time::Instant::now().checked_add(Duration::from_millis(limit))
-        else {
+        // Only the script worker waits for publication before it can run.
+        let launched = if task.is_script() {
+            tokio::time::Instant::now()
+        } else {
+            tokio::time::Instant::from_std(task.started)
+        };
+        let Some(deadline) = launched.checked_add(Duration::from_millis(limit)) else {
             return;
         };
         let (expiring, mut done) = (Arc::clone(task), task.tree_done());
@@ -200,7 +213,13 @@ impl Tasks {
         key: String,
     ) -> Result<(Started, Option<ProbeWarning>), TaskError> {
         let mut queued_guard = args.queued_guard;
-        let kill_after_ms = args.kill_after_ms;
+        let check_cancelled = || match &queued_guard {
+            Some(guard) if guard.is_cancelled() => Err(TaskError::Cancelled(
+                "Cancelled before the command was started.".into(),
+            )),
+            _ => Ok(()),
+        };
+        check_cancelled()?;
         // Admission holds a place against the running limit, so the bash lookup, the file
         // creation, and the spawn below all run without the registry lock.
         let (pipe_stdin, initial_input, keep_stdin_open) = if args.pty {
@@ -217,63 +236,54 @@ impl Tasks {
         };
         let need_input_worker = args.pty || keep_stdin_open || initial_input.is_some();
         let (id, mut pending) = self.admit(false)?;
-        let bash = crate::platform::bash::resolve(&args.launch)?;
+        let exit_status = (args.pty && cfg!(windows)).then(|| self.dir.join(format!("{id}.exit")));
+        if let Some(path) = &exit_status {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!("Cannot check the PTY exit status file: {error}.").into());
+                }
+                Ok(_) => return Err("The PTY exit status file already exists.".into()),
+            }
+        }
+        check_cancelled()?;
+        let bash = crate::platform::bash::resolve(&args.launch);
+        check_cancelled()?;
+        let bash = bash?;
         let (base_env, _used_snapshot, probe_warning) =
             process::task_env(&args.launch, &bash, args.login);
+        check_cancelled()?;
         let workers = Workers::new(need_input_worker)
             .map_err(|error| format!("Cannot prepare the task workers: {error}."))?;
         let log_path = self.dir.join(format!("{id}.log"));
         let log = private_file(&log_path)
             .map_err(|error| format!("Cannot create the task log: {error}."))?;
-        let script_path = self.dir.join(format!("{id}.sh"));
-        // A Windows ConPTY root can deadlock inside its own exit and never terminate. Its script
+        let cleanup = |log, script: Option<PathBuf>| {
+            drop(log);
+            let _ = std::fs::remove_file(&log_path);
+            if let Some(path) = script {
+                let _ = std::fs::remove_file(path);
+            }
+        };
+        // A Windows PTY root can deadlock inside its own exit and never terminate. Its script
         // records its status as it ends, so the task can end anyway; a command that replaces the
         // trap or execs keeps the plain wait.
-        let exit_status = (args.pty && cfg!(windows)).then(|| self.dir.join(format!("{id}.exit")));
         let command = match exit_status {
             Some(_) => format!("{EXIT_TRAP}{}", args.command),
             None => args.command.clone(),
         };
-        let script = if command.len() > process::SCRIPT_THRESHOLD_BYTES {
-            if let Err(error) =
-                private_file(&script_path).and_then(|mut file| file.write_all(command.as_bytes()))
-            {
-                let _ = std::fs::remove_file(&log_path);
-                let _ = std::fs::remove_file(&script_path);
+        let mut script = None;
+        if command.len() > process::SCRIPT_THRESHOLD_BYTES {
+            let path = self.dir.join(format!("{id}.sh"));
+            if let Err(error) = private_file(&path).and_then(|mut file| {
+                script = Some(path);
+                file.write_all(command.as_bytes())
+            }) {
+                cleanup(log, script);
                 return Err(TaskError::Io(format!(
                     "Cannot write the command script: {error}."
                 )));
             }
-            Some(script_path.as_path())
-        } else {
-            None
-        };
-        let launch = Launch {
-            bash: &bash,
-            command: &command,
-            script,
-            cwd: &args.cwd,
-            base_env,
-            #[cfg(windows)]
-            used_snapshot: _used_snapshot,
-            login: args.login,
-            pty: args.pty,
-            pipe_stdin,
-            cols: args.cols,
-            rows: args.rows,
-            exit_status: exit_status.as_deref(),
-        };
-        let mut spawned = match process::spawn(&launch) {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                let _ = std::fs::remove_file(&log_path);
-                let _ = std::fs::remove_file(&script_path);
-                return Err(TaskError::Io(format!("Cannot start the command: {error}.")));
-            }
-        };
-        if !need_input_worker {
-            // Explicit empty pipe (`input: ""`) closes its write end immediately here.
-            drop(spawned.input.take());
         }
         let (input_tx, input_rx) = mpsc::channel();
         let mut initial_queued = 0usize;
@@ -299,8 +309,9 @@ impl Tasks {
                 stopped: None,
             };
             if args.encoding.is_none_or(|e| e == encoding_rs::UTF_8) {
-                match private_file(&self.dir.join(format!("{id}.transcript.txt"))) {
-                    Ok(file) => initial_transcript_file = Some(file),
+                let path = self.dir.join(format!("{id}.transcript.txt"));
+                match private_file(&path) {
+                    Ok(file) => initial_transcript_file = Some((path, file)),
                     Err(error) => spool.stopped = Some(format!("it cannot be created: {error}")),
                 }
             }
@@ -309,6 +320,41 @@ impl Tasks {
                 spool,
             })
         });
+        let launch = Launch {
+            bash: &bash,
+            command: &command,
+            script: script.as_deref(),
+            cwd: &args.cwd,
+            base_env,
+            #[cfg(windows)]
+            used_snapshot: _used_snapshot,
+            login: args.login,
+            pty: args.pty,
+            pipe_stdin,
+            cols: args.cols,
+            rows: args.rows,
+            exit_status: exit_status.as_deref(),
+        };
+        // Once spawn succeeds the child must be registered even if its script has stopped.
+        let mut spawned = match check_cancelled().and_then(|()| {
+            process::spawn(&launch)
+                .map_err(|error| TaskError::Io(format!("Cannot start the command: {error}.")))
+        }) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                cleanup(log, script);
+                if let Some((path, file)) = initial_transcript_file {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        };
+        let started = Instant::now();
+        if !need_input_worker {
+            // Explicit empty pipe (`input: ""`) closes its write end immediately here.
+            drop(spawned.input.take());
+        }
         let task = Arc::new(Task {
             id,
             command: args.command,
@@ -320,7 +366,7 @@ impl Tasks {
             session_id: Some(session.id.clone()),
             started_by: args.started_by,
             parent_task_id: args.parent_task_id,
-            started: Instant::now(),
+            started,
             root: Root::Process(spawned.tree),
             tree_done: watch::Sender::new(false),
             tree_ended_at: OnceLock::new(),
@@ -338,13 +384,30 @@ impl Tasks {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(initial_queued),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal,
-            transcript_file: Mutex::new(initial_transcript_file),
+            transcript_file: Mutex::new(initial_transcript_file.map(|(_, file)| file)),
             size: Mutex::new((args.cols, args.rows)),
             pty_control: Mutex::new(spawned.pty),
             size_error: Mutex::new(None),
         });
+        self.arm_deadline(&task, args.kill_after_ms);
+        let (publish, registered) = mpsc::channel();
+        let (eof_tx, eof_rx) = mpsc::channel();
+        // A prepared worker waits for exactly one job and cannot fail before receiving it.
+        workers
+            .waiter
+            .send(WaitWork {
+                shared: Arc::clone(self),
+                task: Arc::clone(&task),
+                child: spawned.child,
+                script,
+                exit_status,
+                registered,
+                eof: eof_rx,
+                ender: workers.ender,
+            })
+            .unwrap_or_else(|_| unreachable!("prepared waiter worker stopped"));
         let mut registry = lock(&self.registry);
         let entry = session.entry(&task);
         let reader = entry.start_reader(key);
@@ -359,13 +422,10 @@ impl Tasks {
             // The server began stopping while this tree was created: it ends now, and it joins
             // the registry anyway so the capture, input, and waiter threads clean up as usual.
             task.kill_requested.store(true, Ordering::SeqCst);
-            let _ = task.root.kill();
+            stop_tree(&task);
         }
-        self.arm_deadline(&task, kill_after_ms);
 
-        let (eof_tx, eof_rx) = mpsc::channel::<()>();
         let (chunks, received) = mpsc::sync_channel(1);
-        // A prepared worker waits for exactly one job and cannot fail before receiving it.
         workers
             .output
             .reader
@@ -398,18 +458,7 @@ impl Tasks {
                 })
                 .unwrap_or_else(|_| unreachable!("prepared input worker stopped"));
         }
-        workers
-            .waiter
-            .send(WaitWork {
-                shared: Arc::clone(self),
-                task: Arc::clone(&task),
-                child: spawned.child,
-                script: script_path,
-                exit_status,
-                eof: eof_rx,
-                ender: workers.ender,
-            })
-            .unwrap_or_else(|_| unreachable!("prepared waiter worker stopped"));
+        let _ = publish.send(());
         Ok(((task, entry, reader), probe_warning))
     }
 
@@ -473,7 +522,7 @@ impl Tasks {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: None,
             transcript_file: Mutex::new(None),
             size: Mutex::new((0, 0)),
@@ -563,6 +612,8 @@ impl Tasks {
 
     /// Kills every tree, kept processes included, and removes the log directory.
     pub fn shutdown(&self) {
+        #[cfg(windows)]
+        let deadline = Instant::now() + super::state::DRAIN_CAP;
         self.stopping.store(true, Ordering::Release);
         let tasks = {
             let mut registry = lock(&self.registry);
@@ -576,17 +627,25 @@ impl Tasks {
             registry.tasks.clone()
         };
         for task in tasks {
-            let _ = task.root.kill();
+            stop_tree(&task);
         }
         #[cfg(windows)]
-        // Capture workers still hold {id}.log open until the killed child's pipe hits EOF.
-        for attempt in 0..25 {
-            match std::fs::remove_dir_all(&self.dir) {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) if attempt < 24 => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
+        // A start can still be handing its log to capture. Let it finish
+        // and give open logs the rest of the same drain budget on Win7.
+        loop {
+            let expired = Instant::now() >= deadline;
+            if expired || self.pending() == 0 {
+                match std::fs::remove_dir_all(&self.dir) {
+                    Ok(()) => break,
+                    Err(error) if expired || error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => {}
+                }
             }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20)),
+            );
         }
         #[cfg(not(windows))]
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -647,7 +706,7 @@ impl Tasks {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: None,
             transcript_file: Mutex::new(None),
             size: Mutex::new((0, 0)),
@@ -661,4 +720,34 @@ impl Tasks {
         drop(registry);
         (task, entry, reader)
     }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn shutdown_waits_for_an_admitted_start_and_its_last_log_handle() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tasks = Tasks::new(super::Limits::OFF).unwrap();
+    let (id, pending) = tasks.admit(false).unwrap();
+    let dir = &tasks.dir;
+    // Emulate Win7, where the directory cannot go away with an open log.
+    let log = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(dir.join(format!("{id}.log")))
+        .unwrap();
+    std::thread::scope(|scope| {
+        let closing = scope.spawn(|| tasks.shutdown());
+        while !tasks.stopping.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        drop(pending);
+        // The capture worker keeps the file until the last console output arrives.
+        std::thread::sleep(Duration::from_millis(600));
+        drop(log);
+        closing.join().unwrap();
+    });
+    assert!(!dir.try_exists().unwrap());
 }

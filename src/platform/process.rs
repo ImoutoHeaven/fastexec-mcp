@@ -16,6 +16,8 @@ mod unix;
 mod windows;
 #[cfg(any(all(windows, feature = "legacy-windows"), test))]
 mod windows_ancestry;
+#[cfg(windows)]
+mod windows_wait;
 
 pub(crate) use probe::bash_version;
 pub use probe::{dump_env, task_env};
@@ -32,3 +34,13 @@ pub use unix::kill_tree;
 pub use unix::spawn;
 #[cfg(windows)]
 pub use windows::spawn;
+
+/// Why a PTY transcript can be incomplete even when capture and storage succeeded.
+pub(crate) fn transcript_warning() -> Option<&'static str> {
+    #[cfg(all(windows, feature = "legacy-windows"))]
+    return Some("winpty samples the console");
+    #[cfg(all(windows, not(feature = "legacy-windows")))]
+    return super::conpty::load();
+    #[cfg(unix)]
+    return None;
+}

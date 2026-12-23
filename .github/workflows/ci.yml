@@ -480,6 +480,19 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_OBJ_PATH=$obj"
           Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_WIN7_CFG=$cfg"
 
+      - name: exercise the private console protocol
+        shell: pwsh
+        run: |
+          $env:FASTEXEC_YY_THUNKS_OBJ = $env:YY_THUNKS_OBJ_PATH
+          $out = Join-Path $env:RUNNER_TEMP "winpty-probe"
+          & .\vendor\winpty\fastexec\build.bat $out probe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($name in "probe", "queue", "replay") {
+            & "$out\winpty-$name.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python scripts/ci/check-win7-imports.py "$out\winpty-agent.exe" "$env:YY_THUNKS_WIN7_CFG"
+
       - name: cargo clippy -D warnings (legacy-windows)
         run: cargo clippy --locked --all-targets --features legacy-windows -- -D warnings
 
@@ -491,6 +504,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ci/check-win7-imports.py target/release/fastexec.exe "$env:YY_THUNKS_WIN7_CFG"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $agents = @(Get-ChildItem target/release/build -Recurse -Filter winpty-agent.exe)
+          if (!$agents.Count) { throw "missing embedded winpty-agent.exe" }
+          foreach ($agent in $agents) {
+            python scripts/ci/check-win7-imports.py $agent.FullName "$env:YY_THUNKS_WIN7_CFG"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: build prebuilt legacy-windows test suite
         shell: pwsh
@@ -500,6 +519,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ci/check-win7-imports.py target/debug/fastexec.exe "$env:YY_THUNKS_WIN7_CFG"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $agents = @(Get-ChildItem target/debug/build -Recurse -Filter winpty-agent.exe)
+          if (!$agents.Count) { throw "missing embedded winpty-agent.exe" }
+          foreach ($agent in $agents) {
+            python scripts/ci/check-win7-imports.py $agent.FullName "$env:YY_THUNKS_WIN7_CFG"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           cargo test --locked --no-run --features legacy-windows --message-format=json-render-diagnostics > ci-legacy-windows-artifacts.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $mcp = (python scripts/ci/run-tests.py --prebuilt ci-legacy-windows-artifacts.json --find-test mcp)

@@ -23,6 +23,43 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn resize_waits_for_old_frames_even_past_the_log_quota() {
+    let output = Mutex::new(Output::default());
+    let mut live = Live::at(40, 10);
+    let before = b"old-width-012345678901234567890";
+    let (send, receive) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = resize::wait_for_capture(&output, before.len() as u64);
+            send.send(result).unwrap();
+        });
+        // Simulate a control reply arriving before the last old-width data.
+        assert!(receive.recv_timeout(Duration::from_millis(20)).is_err());
+        live.process(before, Instant::now(), None);
+        assert_eq!(
+            live.screen().unwrap().0,
+            ["old-width-012345678901234567890"]
+        );
+        {
+            let mut out = lock(&output);
+            out.written = 8;
+            out.dropped = before.len() as u64 - 8;
+            out.captured.notify_all();
+        }
+        receive
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        live.resize(20, 10);
+        live.process(b"\r\nnew", Instant::now(), None);
+        assert_eq!(live.screen().unwrap().0.last().unwrap(), "new");
+    });
+    assert!(resize::wait_for_capture(&output, 1).is_err());
+    lock(&output).closed = true;
+    assert!(resize::wait_for_capture(&output, 999).is_err());
+}
+
 #[cfg(unix)]
 mod private_directory_tests {
     use super::*;
@@ -586,6 +623,63 @@ mod tests {
     }
 
     #[test]
+    fn pty_start_rejects_an_existing_exit_status_file() {
+        let _one_at_a_time = lock(&ONE_TASKS);
+        let (_runtime, tasks) = tasks();
+        for contents in ["", "37\n"] {
+            let id = task_id(&tasks.epoch, tasks.next.load(Ordering::Relaxed));
+            let status = tasks.dir.join(format!("{id}.exit"));
+            std::fs::write(&status, contents).unwrap();
+            let args = StartArgs {
+                pty: true,
+                command: format!("{}printf abc", " ".repeat(process::SCRIPT_THRESHOLD_BYTES)),
+                ..start_args()
+            };
+            let Err(error) = start(&tasks, args) else {
+                panic!("a PTY started with an existing exit status file");
+            };
+            assert!(error.message().contains("exit status"), "{error}");
+            assert!(tasks.idle());
+            assert_eq!(std::fs::read_to_string(&status).unwrap(), contents);
+            for suffix in ["log", "sh", "transcript.txt"] {
+                assert!(
+                    !tasks
+                        .dir
+                        .join(format!("{id}.{suffix}"))
+                        .try_exists()
+                        .unwrap()
+                );
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn tree_exit_removes_only_its_own_command_script() {
+        let _one_at_a_time = lock(&ONE_TASKS);
+        let (_runtime, tasks) = tasks();
+        for long in [false, true] {
+            let id = task_id(&tasks.epoch, tasks.next.load(Ordering::Relaxed));
+            let script = tasks.dir.join(format!("{id}.sh"));
+            let mut args = start_args();
+            if long {
+                args.command = format!("{}printf abc", " ".repeat(process::SCRIPT_THRESHOLD_BYTES));
+            } else {
+                std::fs::write(&script, b"keep").unwrap();
+            }
+            let task = start(&tasks, args).unwrap();
+            finish(&task);
+            assert_eq!(std::fs::read(&task.log_path).unwrap(), b"abc");
+            if long {
+                assert!(!script.try_exists().unwrap());
+            } else {
+                assert_eq!(std::fs::read(&script).unwrap(), b"keep");
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
     fn eviction_takes_the_log_that_ended_earliest_not_the_one_that_started_first() {
         let _one_at_a_time = lock(&ONE_TASKS);
         let (runtime, tasks) = tasks();
@@ -708,7 +802,7 @@ mod tests {
             Vec::new(),
             encoding_rs::UTF_8,
             Cleaner::default(),
-            true,
+            crate::term::output::MatchMode::Clean { keep_nul: false },
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut cursor = crate::term::detect::ScanCursor::new(
@@ -732,7 +826,7 @@ mod tests {
             Vec::new(),
             encoding_rs::UTF_8,
             Cleaner::default(),
-            true,
+            crate::term::output::MatchMode::Clean { keep_nul: false },
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut cursor = crate::term::detect::ScanCursor::new(
@@ -785,11 +879,7 @@ mod tests {
         };
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         // A pipe task and a PTY task see the same environment and the same default directory.
-        #[cfg(not(feature = "legacy-windows"))]
-        let modes = [false, true];
-        #[cfg(feature = "legacy-windows")]
-        let modes = [false];
-        for pty in modes {
+        for pty in [false, true] {
             let result = runtime
                 .block_on(crate::render::exec_agent_json(
                     &service,
@@ -828,7 +918,6 @@ mod tests {
     /// ended, was retired, and every owner dropped. A stored answer sender kept the writer
     /// thread's receiver connected, and the writer thread held the task: the weak reference
     /// never expired.
-    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_finished_pty_task_is_released() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -869,14 +958,12 @@ mod tests {
     }
 
     /// The permanent state a failed native resize leaves: the size is unknown from then on.
-    #[cfg(not(feature = "legacy-windows"))]
     fn size_unknown(error: &str) -> bool {
         error.contains("size is unknown")
     }
 
     /// A resize racing a kill: the two run concurrently, every resize either applies or is
     /// refused with the reason the terminal gives, and a resize after the end always refuses.
-    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_resize_racing_a_kill_applies_or_refuses_and_never_breaks_the_task() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -964,7 +1051,6 @@ mod tests {
     /// only the resize can wake it: the wake carries the reflowed screen, where a shrunk terminal
     /// no longer shows the rows that scrolled out. Dropping the resize's own wake leaves the wait
     /// asleep and this fails on the deadline.
-    #[cfg(not(feature = "legacy-windows"))]
     #[test]
     fn a_resize_wakes_a_wait_with_the_reflowed_screen() {
         let _one_at_a_time = lock(&ONE_TASKS);
@@ -1019,6 +1105,17 @@ mod tests {
             screen.rows
         );
         assert_eq!(task.size(), (60, 10), "the task reports the new size");
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+        task.resize(&tasks, 60, 10).unwrap();
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+        #[cfg(all(windows, feature = "legacy-windows"))]
+        {
+            // The native client rejects this width before the emulator can reflow.
+            assert!(size_unknown(&task.resize(&tasks, 501, 10).unwrap_err()));
+            assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+            assert!(size_unknown(&task.resize(&tasks, 60, 10).unwrap_err()));
+            assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+        }
         task.kill().unwrap();
         tasks.shutdown();
     }
@@ -1717,7 +1814,7 @@ mod auto_encoding_tests {
     ) -> crate::term::output::Matcher {
         let needle_strings: Vec<String> = needles.iter().map(|s| (*s).to_owned()).collect();
         let pat_strings: Vec<String> = patterns.iter().map(|s| (*s).to_owned()).collect();
-        let compiled: Vec<(String, regex::Regex)> = pat_strings
+        let compiled = pat_strings
             .iter()
             .map(|p| (p.clone(), crate::term::output::compile_regex(p).unwrap()))
             .collect();
@@ -1732,7 +1829,11 @@ mod auto_encoding_tests {
             compiled,
             encoding,
             crate::term::output::Cleaner::default(),
-            clean,
+            if clean {
+                crate::term::output::MatchMode::Clean { keep_nul: false }
+            } else {
+                crate::term::output::MatchMode::Verbatim
+            },
             lease,
         )
     }
@@ -2614,6 +2715,7 @@ mod script_tests {
         let member_ptr = snapshot.leftovers[0].name.as_ptr();
         let kill_ptr = snapshot.kill_error.as_ref().unwrap().as_ptr();
         let old_lines = snapshot.lines;
+        let cursor = lock(&task.out).written;
         snapshot.output_open = true;
         let diagnostic = |text: &str| {
             let mut value = String::with_capacity(64);
@@ -2635,7 +2737,7 @@ mod script_tests {
             let pool = BytePool::new(limit);
             let mut lease = crate::lease::Lease::empty(&pool);
             let mut copies = 0;
-            let refreshed = task.refresh_snapshot_output(&mut snapshot, &mut |bytes| {
+            let refreshed = task.refresh_snapshot_output(&mut snapshot, cursor, &mut |bytes| {
                 copies += 1;
                 assert_eq!(bytes, 64 + 128);
                 lease
@@ -2745,7 +2847,7 @@ mod script_tests {
             shared: Arc::clone(&tasks),
             task: Arc::clone(&task),
             child,
-            script: tasks.dir.join("unconfirmed-script.sh"),
+            script: Some(tasks.dir.join("unconfirmed-script.sh")),
             exit_status: None,
             confirmed: Some(confirmed),
         });
@@ -3079,6 +3181,16 @@ mod script_tests {
     }
 
     fn simulated_pty_task(tasks: &Arc<Tasks>, cols: u16, rows: u16, finished: bool) -> Arc<Task> {
+        simulated_pty_task_with_parent(tasks, cols, rows, finished, None)
+    }
+
+    fn simulated_pty_task_with_parent(
+        tasks: &Arc<Tasks>,
+        cols: u16,
+        rows: u16,
+        finished: bool,
+        parent_task_id: Option<String>,
+    ) -> Arc<Task> {
         let id = tasks.next_id();
         let log_path = tasks.dir.join(format!("{id}.log"));
         let _log = private_file(&log_path).unwrap();
@@ -3103,7 +3215,7 @@ mod script_tests {
             owner: "pty-test".into(),
             session_id: None,
             started_by: None,
-            parent_task_id: None,
+            parent_task_id,
             started: Instant::now(),
             root,
             tree_done: watch::Sender::new(finished),
@@ -3131,7 +3243,7 @@ mod script_tests {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: Some(Mutex::new(Pty {
                 live: Live::at(cols, rows),
                 spool: Spool {
@@ -3148,6 +3260,56 @@ mod script_tests {
         });
         lock(&tasks.registry).tasks.push(Arc::clone(&task));
         task
+    }
+
+    #[test]
+    fn resize_ends_a_held_frame_without_a_second_quiet_reset_at_timeout() {
+        let (_runtime, tasks, _) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let terminal = task.terminal.as_ref().unwrap();
+        let (answer, _input) = mpsc::channel();
+        let begin = || {
+            let mut pty = lock(terminal);
+            pty.live.process(b"\x1b[?2026hheld", Instant::now(), None);
+            pty.live.sync_deadline().unwrap()
+        };
+        let deadline = begin();
+        let shown = task.started;
+        {
+            let mut pty = lock(terminal);
+            pty.live.resize(81, 24);
+            assert!(pty.live.sync_deadline().is_none());
+            lock(&task.out).last_output = Some(shown);
+        }
+        let activity = task.activity();
+        finish_sync_if_due(&tasks, &task, Some(&answer), deadline);
+        assert_eq!(task.last_output(), (Some(shown), false));
+        assert!(!activity.has_changed().unwrap());
+
+        let next = begin();
+        finish_sync_if_due(&tasks, &task, Some(&answer), next);
+        assert!(activity.has_changed().unwrap());
+        assert!(lock(terminal).live.sync_deadline().is_none());
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn queued_output_never_moves_quiet_time_before_a_frame_shown_by_resize() {
+        let (_runtime, tasks, _) = fixture(Limits::OFF);
+        for delay in [0, 2] {
+            let task = simulated_pty_task(&tasks, 80, 24, false);
+            let shown = task.started + Duration::from_millis(1);
+            let arrived = task.started + Duration::from_millis(delay);
+            lock(&task.out).last_output = Some(shown);
+            let log = File::create(&task.log_path).unwrap();
+            let (chunks, received) = mpsc::sync_channel(1);
+            chunks.send(Ok((arrived, b"next".to_vec()))).unwrap();
+            drop(chunks);
+            let (answer, _input) = mpsc::channel();
+            capture(&tasks, &task, received, log, Some(answer));
+            assert_eq!(task.last_output(), (Some(shown.max(arrived)), false));
+        }
+        tasks.shutdown();
     }
 
     fn partial_log_write(tasks: &Tasks, rollback_fails: bool) {
@@ -3195,6 +3357,56 @@ mod script_tests {
             .unwrap();
         drop(chunks);
         capture(tasks, task, received, log, None);
+    }
+
+    #[test]
+    fn late_output_after_exit_keeps_the_poll_hint_until_the_tail_is_read() {
+        use crate::term::output::{Truncate, WindowSpec};
+
+        let (_runtime, tasks, _) = fixture(Limits::OFF);
+        let task = finished_pty_task(&tasks, 40, 10);
+        let log = seed_capture_prefix(&tasks, &task);
+        let spec = WindowSpec {
+            truncate: Truncate::Head,
+            budget: 1024,
+            raw: false,
+            clean: true,
+            keep_nul: false,
+            include_markers: true,
+            encoding: encoding_rs::UTF_8,
+            source: "log",
+        };
+        let read = |state: &mut ReadState| {
+            let mut workspace = crate::lease::Lease::empty(crate::lease::process_pool());
+            task.read_window_with_markers(state, spec, None, None, &mut workspace)
+                .unwrap()
+                .text
+        };
+        let mut state = ReadState::default();
+        let mut snapshot = task.snapshot();
+        assert_eq!(snapshot.state, "exited");
+        assert!(snapshot.output_open);
+        assert_eq!(read(&mut state), "ok");
+
+        capture_small_tail(&tasks, &task, log);
+        assert!(task.output_closed());
+        let prefix_end = state.cursor;
+        task.refresh_snapshot_output(&mut snapshot, prefix_end, &mut |_| Ok(()))
+            .unwrap();
+        assert!(snapshot.output_open, "the reader has not seen the tail");
+        let mut evicted = snapshot.clone();
+        assert_eq!(read(&mut state), "tail\nlater");
+        task.refresh_snapshot_output(&mut snapshot, state.cursor, &mut |_| Ok(()))
+            .unwrap();
+        assert!(!snapshot.output_open);
+        assert_eq!(read(&mut state), "");
+
+        tasks.evict_log(&task);
+        task.refresh_snapshot_output(&mut evicted, prefix_end, &mut |_| Ok(()))
+            .unwrap();
+        assert!(evicted.evicted);
+        assert!(!evicted.output_open);
+        tasks.shutdown();
     }
 
     #[test]
@@ -3360,7 +3572,6 @@ mod script_tests {
         }
     }
 
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     #[test]
     fn poll_keys_use_the_live_mode_at_each_deadline_and_zero_delay_writes_one_burst() {
         use crate::service::{Consumer, Service, schema::ExecPolicy};
@@ -3424,11 +3635,18 @@ mod script_tests {
                 let started = tokio::time::Instant::now();
                 let first = next_write(poll.as_mut(), &writes, &task).await;
                 assert_eq!(started.elapsed(), Duration::ZERO);
+                let (text, up, app_up): (&[u8], &[u8], &[u8]) =
+                    if cfg!(all(windows, feature = "legacy-windows")) {
+                        let up = &[2, 0x26, 8, 0, 0, 0, 0];
+                        (b"\x01\x02\0\0\0ab", up, up)
+                    } else {
+                        (b"ab", b"\x1b[A", b"\x1bOA")
+                    };
                 if delay == Some(0) {
-                    assert_eq!(first, b"ab\x1b[A\x1b[A");
+                    assert_eq!(first, [text, up, up].concat());
                 } else {
-                    assert_eq!(first, b"ab");
-                    for (change_mode, expected) in [(false, b"\x1b[A"), (true, b"\x1bOA")] {
+                    assert_eq!(first, text);
+                    for (change_mode, expected) in [(false, up), (true, app_up)] {
                         let before_key = tokio::time::Instant::now();
                         assert!(
                             poll.as_mut()
@@ -3460,6 +3678,191 @@ mod script_tests {
     }
 
     #[test]
+    fn delayed_key_failure_reports_confirmed_text_without_counting_wire_overhead() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        use std::task::{Context, Waker};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let service = Service::new(Arc::clone(&tasks), false);
+        runtime.block_on(async {
+            tokio::time::pause();
+            let mut ctx = test_exec_context(&session);
+            let request = serde_json::json!({
+                "action":"poll", "taskId":task.id, "input":"中\n",
+                "keys":["Enter"], "keyDelayMs":100, "waitMs":0
+            });
+            let mut poll = std::pin::pin!(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::PROGRAM,
+                Consumer::Program,
+                &mut ctx,
+                None,
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            let first = writes.try_recv().unwrap();
+            assert!(first.bytes.ends_with("中\n".as_bytes()));
+            task.queued.fetch_sub(first.bytes.len(), Ordering::SeqCst);
+            first.done.unwrap().send(Ok(())).unwrap();
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            lock(&task.input).take();
+            let Some(ServiceError::Io(message)) = poll.await.err() else {
+                panic!("expected a failed key write");
+            };
+            assert!(message.contains("stdin is closed"), "{message}");
+            assert!(message.contains("Key 1"), "{message}");
+            assert!(message.contains("4 input bytes"), "{message}");
+            assert!(message.contains("The first 0 keys were sent."), "{message}");
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn cancellation_at_key_deadline_keeps_only_the_confirmed_key_and_its_warning() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let reader = session.entry(&task).reader(Some("keys")).unwrap();
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let service = Service::new(Arc::clone(&tasks), false);
+        runtime.block_on(async {
+            tokio::time::pause();
+            let mut ctx = test_exec_context(&session);
+            let cancel = ctx.cancel.clone();
+            let request = serde_json::json!({
+                "action":"poll", "taskId":reader.handle(&task.id),
+                "keys":["Up","Enter"], "keyDelayMs":100, "waitMs":0
+            });
+            let mut poll = std::pin::pin!(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            let first = writes.try_recv().unwrap();
+            task.queued.fetch_sub(first.bytes.len(), Ordering::SeqCst);
+            first.done.unwrap().send(Ok(())).unwrap();
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            tokio::time::sleep(Duration::from_millis(101)).await;
+            cancel.cancel();
+            assert!(matches!(poll.await, Err(ServiceError::Cancelled(reason))
+                if reason.contains("The first 1 keys were sent.")));
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(lock(&task.input_error).is_none());
+            let risk = task.pty_input_risk().unwrap();
+            assert_eq!(
+                reader.read_gate().try_lock().unwrap().pending_pty_risk,
+                Some(risk)
+            );
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn cancellation_during_screen_baseline_does_not_attach_a_reader() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let service = Service::new(Arc::clone(&tasks), false);
+        let memory = BytePool::new(4 << 20);
+        let launch = Arc::new(
+            session
+                .launch
+                .for_session()
+                .with_memory(Arc::clone(&memory)),
+        );
+        let mut ctx = test_exec_context(&session);
+        ctx.launch = Some(&launch);
+        let cancel = ctx.cancel.clone();
+        let request = serde_json::from_value(serde_json::json!({
+            "action":"poll", "taskId":task.id, "cols":90, "waitMs":0,
+            "returnWhen":{"outputContains":["done"], "screenAppears":["ready"]}
+        }))
+        .unwrap();
+        let poll = service.exec_core(request, ExecPolicy::AGENT, Consumer::Agent, &mut ctx, None);
+        std::thread::scope(|scope| {
+            let terminal = lock(task.terminal.as_ref().unwrap());
+            let poll = scope.spawn(|| runtime.block_on(poll).err());
+            // wait::mark reserves the output matcher before it locks the terminal.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while memory.used() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "poll never reached the screen baseline"
+                );
+                std::thread::yield_now();
+            }
+            assert!(task.input_gate.try_lock().is_err());
+            cancel.cancel();
+            drop(terminal);
+            let error = poll.join().unwrap();
+            assert!(session.existing(&task).is_none(), "{error:?}");
+            assert!(
+                matches!(error, Some(ServiceError::Cancelled(_))),
+                "{error:?}"
+            );
+            assert!(task.input_gate.try_lock().is_ok());
+            assert_eq!(memory.used(), 0);
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn cancelled_before_enqueue_preserves_pipe_stdin() {
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let (task, _) = make_synthetic_process_task(&tasks, &session, "cat", None, None, false);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let send =
+            |bytes, eof| runtime.block_on(task.send(bytes, eof, &cancel, Default::default()));
+        assert!(!send(None, true).unwrap());
+
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        assert!(!send(Some(b""), false).unwrap());
+        for (bytes, eof) in [(None, true), (Some(b"x".as_slice()), false)] {
+            let error = send(bytes, eof).unwrap_err();
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(matches!(error, TaskError::Cancelled(_)));
+            assert!(task.snapshot().stdin_open);
+            assert!(lock(&task.input_error).is_none());
+            assert_eq!(task.queued.load(Ordering::SeqCst), 0);
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn cancelled_before_enqueue_preserves_pty_input_risk() {
+        let (runtime, tasks, _session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = runtime
+            .block_on(task.send(Some(b"x"), false, &cancel, Default::default()))
+            .unwrap_err();
+        assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(error, TaskError::Cancelled(_)));
+        assert!(lock(&task.input_error).is_none());
+        assert_eq!(task.queued.load(Ordering::SeqCst), 0);
+        assert_eq!(task.pty_input_risk(), None);
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 0);
+        tasks.shutdown();
+    }
+
+    #[test]
     fn input_capacity_is_overload_and_uncertain_delivery_is_io() {
         let (runtime, tasks, _session) = fixture(Limits::OFF);
         let task = finished_pty_task(&tasks, 12, 3);
@@ -3479,10 +3882,17 @@ mod script_tests {
         assert!(lock(&task.input_error).is_none());
 
         task.queued.store(0, Ordering::SeqCst);
-        cancel.cancel();
-        let uncertain = runtime
-            .block_on(task.send(Some(b"x"), false, &cancel, Default::default()))
-            .unwrap_err();
+        let uncertain = runtime.block_on(async {
+            let (result, ()) = tokio::join!(
+                biased;
+                task.send(Some(b"x"), false, &cancel, Default::default()),
+                async {
+                    assert_eq!(task.queued.load(Ordering::SeqCst), 1);
+                    cancel.cancel();
+                }
+            );
+            result.unwrap_err()
+        });
         assert!(matches!(&uncertain, TaskError::Io(_)), "{uncertain}");
         assert!(uncertain.message().contains("INPUT_DELIVERY_UNCONFIRMED"));
         assert_eq!(
@@ -3493,6 +3903,303 @@ mod script_tests {
         assert_eq!(queued.bytes, b"x");
         task.queued.fetch_sub(queued.bytes.len(), Ordering::SeqCst);
         drop(queued);
+        tasks.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_attempted_resizes_advance_the_pty_warning_epoch() {
+        let (_runtime, tasks, _session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        assert!(task.resize(&tasks, 90, 25).is_err());
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 0);
+
+        let (master, _slave) = crate::platform::unix_pty::open(80, 24).unwrap();
+        *lock(&task.pty_control) = Some(process::PtyControl::new(&master).unwrap());
+        task.resize(&tasks, 90, 25).unwrap();
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+        task.resize(&tasks, 90, 25).unwrap();
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+
+        // A regular file makes the native resize fail after Live reflows.
+        let file = File::open(&task.log_path).unwrap();
+        *lock(&task.pty_control) = Some(process::PtyControl::new(&file).unwrap());
+        assert!(task.resize(&tasks, 80, 24).is_err());
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+        assert!(task.resize(&tasks, 80, 24).is_err());
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn list_reports_only_confirmed_pty_sizes_in_flat_and_folded_rows() {
+        use crate::codemode::control::{Outcome, ProgramDelivery};
+        use serde_json::json;
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = crate::service::Service::new(Arc::clone(&tasks), false);
+        let top = simulated_pty_task(&tasks, 80, 24, false);
+        let (parent, _) = make_synthetic_task(&tasks, &session, "parent", None, None, false);
+        let child = simulated_pty_task_with_parent(&tasks, 80, 24, false, Some(parent.id.clone()));
+        let (_, script, _worker) = crate::codemode::prepare_worker().unwrap();
+        for (pending_id, known) in [(1, true), (2, false)] {
+            if !known {
+                for task in [&top, &child] {
+                    let clipped = std::io::Error::other("clipped");
+                    task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                        .unwrap_err();
+                }
+            }
+            let request = json!({"action":"list","scope":"all"});
+            let direct = runtime.block_on(crate::render::exec_agent_json(
+                &service,
+                request.clone(),
+                test_exec_context(&session),
+                crate::render::types::AgentDelivery::default(),
+            ));
+            let text = &direct.result.content[0].as_text().unwrap().text;
+            for task in [&top, &child] {
+                let line = text.lines().find(|line| line.contains(&task.id)).unwrap();
+                assert_eq!(line.contains(" pty 80x24"), known, "{line}");
+                assert_eq!(line.contains(" pty (size unknown)"), !known, "{line}");
+            }
+            script.test_pending_result(pending_id, 0, 16 << 10);
+            let nested = runtime.block_on(crate::codemode::bridge::exec_program(
+                &service,
+                serde_json::from_value(request).unwrap(),
+                test_exec_context(&session),
+                ProgramDelivery {
+                    script: &script,
+                    pending_id,
+                    is_control: true,
+                },
+            ));
+            let Outcome::Value(payload) = nested.outcome else {
+                panic!("nested list failed");
+            };
+            let result: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+            let rows = &result["value"]["tasks"];
+            for (task, row) in [
+                (&top, &rows[1]),
+                (&child, &rows[0]["children"]["activeTasks"][0]),
+            ] {
+                assert_eq!(row["taskId"], task.id, "{result}");
+                assert_eq!(row["pty"], true, "{row}");
+                assert_eq!(row.get("cols"), known.then_some(&json!(80)), "{row}");
+                assert_eq!(row.get("rows"), known.then_some(&json!(24)), "{row}");
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn failed_resize_warns_on_every_transcript_read_without_losing_history() {
+        use crate::codemode::control::{Outcome, ProgramDelivery};
+        use serde_json::json;
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = crate::service::Service::new(Arc::clone(&tasks), false);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (_, script, _worker) = crate::codemode::prepare_worker().unwrap();
+        let request =
+            |reader: &str| json!({"action":"transcript","taskId":format!("{}.{reader}", task.id)});
+        for (pending_id, output) in [(1, "healthy"), (2, "history"), (3, "")] {
+            if !output.is_empty() {
+                lock(task.terminal.as_ref().unwrap()).spool.append(
+                    &format!("{output}\n"),
+                    &task,
+                    &tasks.quota,
+                    &*tasks,
+                );
+            }
+            if pending_id == 2 {
+                let clipped = std::io::Error::other("clipped");
+                task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                    .unwrap_err();
+            }
+            let direct = runtime.block_on(crate::render::exec_agent_json(
+                &service,
+                request("aaaa"),
+                test_exec_context(&session),
+                crate::render::types::AgentDelivery::default(),
+            ));
+            let text = &direct.result.content[0].as_text().unwrap().text;
+            assert_ne!(direct.result.is_error, Some(true), "{text}");
+            let expected = if output.is_empty() {
+                "(no transcript lines since the last read)"
+            } else {
+                output
+            };
+            assert!(text.contains(expected), "{text}");
+
+            script.test_pending_result(pending_id, 0, 16 << 10);
+            let nested = runtime.block_on(crate::codemode::bridge::exec_program(
+                &service,
+                serde_json::from_value(request("bbbb")).unwrap(),
+                test_exec_context(&session),
+                ProgramDelivery {
+                    script: &script,
+                    pending_id,
+                    is_control: false,
+                },
+            ));
+            let Outcome::Value(payload) = nested.outcome else {
+                panic!("nested transcript failed");
+            };
+            let result: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+            let value = &result["value"];
+            assert_eq!(value["output"], output, "{result}");
+            assert!(value.get("transcriptError").is_none(), "{value}");
+            let failed = pending_id >= 2;
+            let backend = process::transcript_warning();
+            let warning = "terminal size is unknown after a failed resize, so the transcript may be inaccurate";
+            let warnings = value["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+            assert_eq!(text.contains(warning), failed, "{text}");
+            assert_eq!(warnings.contains(&json!(warning)), failed, "{value}");
+            assert_eq!(
+                value.get("transcriptIncomplete"),
+                (failed || backend.is_some()).then_some(&json!(true)),
+                "{value}"
+            );
+            if let Some(backend) = backend {
+                assert!(text.contains(backend), "{text}");
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.as_str().unwrap().contains(backend)),
+                    "{value}"
+                );
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn program_screen_polls_fail_on_a_known_or_concurrent_resize_error() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = Service::new(Arc::clone(&tasks), false);
+        for concurrent in [false, true] {
+            for request in [
+                serde_json::json!({"screen":true}),
+                serde_json::json!({"returnWhen":{"screenContains":["ready"]}}),
+            ] {
+                let task = simulated_pty_task(&tasks, 80, 24, false);
+                let invalidate = || {
+                    let clipped = std::io::Error::other("clipped");
+                    task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                        .unwrap_err();
+                };
+                if !concurrent {
+                    invalidate();
+                }
+                let mut request = request;
+                request["action"] = "poll".into();
+                request["taskId"] = task.id.clone().into();
+                let mut ctx = test_exec_context(&session);
+                let poll = service.exec_core(
+                    serde_json::from_value(request).unwrap(),
+                    ExecPolicy::PROGRAM,
+                    Consumer::Program,
+                    &mut ctx,
+                    None,
+                );
+                runtime.block_on(async {
+                    tokio::pin!(poll);
+                    if concurrent {
+                        tokio::select! {
+                            biased;
+                            _ = &mut poll => panic!("screen poll did not wait"),
+                            _ = std::future::ready(()) => {}
+                        }
+                        assert!(session.existing(&task).is_some());
+                        invalidate();
+                    }
+                    let error = tokio::time::timeout(Duration::from_secs(2), poll)
+                        .await
+                        .expect("screen poll kept waiting after the size became unknown")
+                        .err();
+                    assert!(
+                        matches!(error, Some(ServiceError::Io(ref reason))
+                        if reason.contains("size is unknown")),
+                        "{error:?}"
+                    );
+                    if !concurrent {
+                        assert!(session.existing(&task).is_none());
+                    }
+                });
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn a_known_resize_failure_rejects_screen_polls_before_writing_text() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let service = Service::new(Arc::clone(&tasks), false);
+        let clipped = std::io::Error::other("clipped");
+        assert!(
+            task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                .is_err()
+        );
+        for screen in [true, false] {
+            let mut request = serde_json::json!({
+                "action":"poll", "taskId":task.id, "input":"x", "waitMs":0, "screen":screen
+            });
+            if !screen {
+                request["returnWhen"] = serde_json::json!({"screenContains":["ready"]});
+            }
+            let mut ctx = test_exec_context(&session);
+            let result = runtime.block_on(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            ));
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(
+                matches!(result, Err(ServiceError::Io(reason)) if reason.contains("size is unknown"))
+            );
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn failed_resize_invalidates_watchers_before_new_output_is_released() {
+        let (_runtime, tasks, _session) = fixture(Limits::OFF);
+        for boundary in [Err(std::io::Error::other("clipped")), Ok(1)] {
+            let task = finished_pty_task(&tasks, 80, 24);
+            let mut watcher = task.activity.subscribe();
+            let memory = BytePool::new(4 << 20);
+            assert!(task.screen(&memory).is_ok());
+            assert!(task.modes().is_ok());
+            let assert_unavailable = || {
+                assert!(matches!(
+                    task.screen(&memory),
+                    Err(TaskError::Io(error)) if error.contains("size is unknown")
+                ));
+                assert!(matches!(
+                    task.modes(),
+                    Err(error) if error.contains("size is unknown")
+                ));
+            };
+            let log = seed_capture_prefix(&tasks, &task);
+            // The second boundary is already behind capture, as in a failed fence.
+            assert!(
+                task.settle_resize(90, 25, boundary, || panic!("invalid resize applied"))
+                    .is_err()
+            );
+            assert!(watcher.has_changed().unwrap());
+            watcher.borrow_and_update();
+            assert_unavailable();
+            capture_small_tail(&tasks, &task, log);
+            assert_eq!(std::fs::read(&task.log_path).unwrap(), b"ok\ntail\nlater\n");
+            assert_unavailable();
+        }
         tasks.shutdown();
     }
 
@@ -3718,6 +4425,143 @@ mod script_tests {
     }
 
     #[test]
+    fn nested_start_cancelled_during_login_probe_never_spawns() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        use std::task::{Context, Waker};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = Service::new(Arc::clone(&tasks), false);
+        let control = Arc::new(script::ScriptControl::new(std::thread::current()));
+        let mut ctx = test_exec_context(&session);
+        ctx.cancel = control.cancel_token().child_token();
+        ctx.queued_guard = Some(script::QueuedStartGuard::new(&control));
+        ctx.on_started = Some(&control);
+        session
+            .launch
+            .cached_bash(|_| Ok(tasks.dir.join("missing-bash")))
+            .unwrap();
+        let request = serde_json::json!({"action":"start", "command":"true", "pty":true});
+        runtime.block_on(async {
+            let mut start = std::pin::pin!(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::PROGRAM,
+                Consumer::Program,
+                &mut ctx,
+                None,
+            ));
+            // Hold the shared login probe until the blocking worker has taken a task slot.
+            session.launch.cached_task_env(false, |_| {
+                assert!(
+                    start
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while tasks.pending() == 0 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                control.cancel_token().cancel();
+                Ok(Vec::new())
+            });
+            let error = start.await.err();
+            assert!(
+                matches!(error, Some(ServiceError::Cancelled(_))),
+                "{error:?}"
+            );
+        });
+        assert_eq!(control.list_counts(), (0, 1));
+        assert!(tasks.idle());
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn failed_pty_spawn_removes_only_the_files_it_created() {
+        let (_runtime, tasks, session) = fixture(Limits::OFF);
+        session
+            .launch
+            .cached_bash(|_| Ok(tasks.dir.join("missing-bash")))
+            .unwrap();
+        for (existing_transcript, existing_script) in [(false, false), (true, false), (false, true)]
+        {
+            let id = task_id(&tasks.epoch, tasks.next.load(Ordering::Relaxed));
+            let script = tasks.dir.join(format!("{id}.sh"));
+            if existing_script {
+                std::fs::write(&script, b"keep").unwrap();
+            }
+            let transcript = tasks.dir.join(format!("{id}.transcript.txt"));
+            if existing_transcript {
+                std::fs::write(&transcript, b"keep").unwrap();
+            }
+            let args = StartArgs {
+                command: " ".repeat(process::SCRIPT_THRESHOLD_BYTES + 1),
+                cwd: tasks.dir.join("missing-cwd"),
+                pty: true,
+                cols: process::PTY_COLS,
+                rows: process::PTY_ROWS,
+                login: true,
+                keep: false,
+                input: None,
+                eof: None,
+                encoding: None,
+                kill_after_ms: Some(1),
+                owner: session.label.clone(),
+                started_by: None,
+                parent_task_id: None,
+                queued_guard: None,
+                launch: Arc::clone(&session.launch),
+                input_owner: Default::default(),
+            };
+            let Err(error) = tasks.start(args, &session, "test".into()) else {
+                panic!("a task started with a missing cwd");
+            };
+            assert!(tasks.idle());
+            assert!(!tasks.dir.join(format!("{id}.log")).try_exists().unwrap());
+            if existing_script {
+                assert!(
+                    error
+                        .message()
+                        .starts_with("Cannot write the command script"),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&script).unwrap(), b"keep");
+            } else {
+                assert!(
+                    error.message().starts_with("Cannot start the command"),
+                    "{error}"
+                );
+                assert!(!script.try_exists().unwrap());
+            }
+            if existing_transcript {
+                assert_eq!(std::fs::read(&transcript).unwrap(), b"keep");
+            } else {
+                assert!(!transcript.try_exists().unwrap());
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn process_deadline_counts_time_before_arming_but_script_waits_for_publication() {
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let process = simulated_pty_task(&tasks, 80, 24, false);
+        let (script, _) = make_synthetic_task(&tasks, &session, "queued", None, None, false);
+        runtime.block_on(async {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tasks.arm_deadline(&process, Some(30_000));
+            tasks.arm_deadline(&script, Some(30_000));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(process.expired.load(Ordering::SeqCst));
+            assert!(!script.is_kill_requested());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert!(script.expired.load(Ordering::SeqCst));
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
     fn eof_only_poll_after_initial_broken_pipe_stays_idempotent_and_huge_deadline_is_safe() {
         let (runtime, tasks, session) = fixture(Limits::OFF);
         let mut args = script_args(&tasks);
@@ -3933,7 +4777,7 @@ mod script_tests {
                 risk_epoch: AtomicU64::new(0),
                 input_error: Mutex::new(None),
                 queued: AtomicUsize::new(0),
-                input_gate: tokio::sync::Mutex::new(()),
+                input_gate: Arc::default(),
                 terminal: None,
                 transcript_file: Mutex::new(None),
                 size: Mutex::new((0, 0)),
@@ -4069,7 +4913,7 @@ mod script_tests {
             risk_epoch: AtomicU64::new(0),
             input_error: Mutex::new(None),
             queued: AtomicUsize::new(0),
-            input_gate: tokio::sync::Mutex::new(()),
+            input_gate: Arc::default(),
             terminal: None,
             transcript_file: Mutex::new(None),
             size: Mutex::new((0, 0)),
@@ -4995,15 +5839,25 @@ mod script_tests {
             &session,
             "sleep 0.1 &",
             None,
-            Some(finished_final(true)),
+            Some(Final {
+                output_open: true,
+                ..finished_final(true)
+            }),
             false,
         );
         let mut race_sampled = false;
         let mut raced = race_snap_task.snapshot_reserved(&mut |_| Ok(())).unwrap();
-        assert!(raced.kept);
+        assert!(raced.kept && raced.output_open);
         race_snap_task
             .sample_members(&mut raced, &mut |_| Ok(()), &mut |_| {
                 race_sampled = true;
+                {
+                    let mut out = lock(&race_snap_task.out);
+                    out.log_error = Some("log write failed".into());
+                    out.dropped = 17;
+                    out.capture_error = Some("capture failed".into());
+                    out.closed = true;
+                }
                 race_snap_task.tree_done.send_replace(true);
                 Ok(None)
             })
@@ -5011,6 +5865,10 @@ mod script_tests {
         assert!(race_sampled);
         assert!(!raced.kept && raced.tree_ended && raced.held_known && raced.held.is_empty());
         assert!(raced.kill_error.is_none());
+        assert!(!raced.output_open);
+        assert_eq!(raced.capture_error.as_deref(), Some("capture failed"));
+        assert_eq!(raced.log_error.as_deref(), Some("log write failed"));
+        assert_eq!(raced.dropped, 17);
         race_snap_entry.mark_reported(&raced);
 
         // 3. Prior Some([]) in keeps_reported must not suppress !held_known in Notice::Keeps,

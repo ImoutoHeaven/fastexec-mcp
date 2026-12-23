@@ -143,11 +143,7 @@ fn a_server_restores_waitable_child_statuses_before_starting_tasks() {
                 Ok(())
             });
         });
-        #[cfg(not(all(windows, feature = "legacy-windows")))]
-        let modes = [false, true];
-        #[cfg(all(windows, feature = "legacy-windows"))]
-        let modes = [false];
-        for pty in modes {
+        for pty in [false, true] {
             let text = server.ok(json!({
                 "action": "start", "command": "printf child-status; exit 17",
                 "pty": pty, "waitMs": 10000
@@ -176,11 +172,7 @@ fn short_command_returns_its_final_result_in_one_call() {
     );
     let text = server.ok(json!({"action": "start", "command": "true"}));
     assert!(text.starts_with("(no new output)"), "{text}");
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
-    let modes = [false, true];
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    let modes = [false];
-    for pty in modes {
+    for pty in [false, true] {
         let text = server.ok(json!({"action": "start", "command": "kill -INT $$", "pty": pty}));
         assert!(
             text.contains("[exited 130]"),
@@ -487,7 +479,6 @@ fn a_hundred_byte_result_keeps_the_whole_task_handle() {
     server.ok(json!({"action": "kill", "taskId": id}));
 }
 
-#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn tiny_stream_and_transcript_windows_keep_requested_ends_and_truthful_omissions() {
     let mut server = Server::start();
@@ -771,10 +762,7 @@ fn return_when_ends_a_wait_on_unseen_output_text_or_quiet() {
 fn kill_and_root_exit_end_the_whole_process_tree() {
     // Scratch guards are declared before the server so they outlive it, also when unwinding:
     // the server stops its writers before the files are removed.
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = [false, true];
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    let modes = [false];
     let files: Vec<_> = modes
         .iter()
         .map(|pty| {
@@ -833,7 +821,7 @@ fn kept_pipe_stdin_stays_open_after_root_exit() {
     kept_stdin_stays_open_after_root_exit(false);
 }
 
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 #[test]
 fn a_finished_script_ends_a_root_that_does_not_exit() {
     // The script's status is read as the script ends, so a complete record and an empty file
@@ -845,7 +833,7 @@ fn a_finished_script_ends_a_root_that_does_not_exit() {
 /// Starts a task whose script records its status, leaves a heartbeat in an independent
 /// subshell and then blocks, so only the grace after the script's end can end it, and only the
 /// tree kill can end the heartbeat.
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 fn finished_script_case(write_status: &str, expected: i32) {
     let beats = std::env::temp_dir().join(format!(
         "fastexec-heartbeat-{}-{expected}",
@@ -885,13 +873,13 @@ fn finished_script_case(write_status: &str, expected: i32) {
     assert_eq!(after, written, "the forced end ended the heartbeat too");
 }
 
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 #[test]
 fn a_child_process_does_not_record_the_roots_status() {
     root_only_case("bash \"$0\" child");
 }
 
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 #[test]
 fn a_child_subshell_does_not_record_the_roots_status() {
     root_only_case("( trap - EXIT; . \"$0\" child )");
@@ -899,7 +887,7 @@ fn a_child_subshell_does_not_record_the_roots_status() {
 
 /// Runs a command over the script threshold from its file, with a child that runs that file
 /// again, and requires the root to finish its own work with its own status.
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 fn root_only_case(invoker: &str) {
     let mut server = Server::start();
     let padding = "echo padding-line\n".repeat(700);
@@ -918,7 +906,7 @@ fn root_only_case(invoker: &str) {
     );
 }
 
-#[cfg(all(windows, not(feature = "legacy-windows")))]
+#[cfg(windows)]
 #[test]
 fn a_startup_exit_trap_keeps_its_own_cleanup() {
     // A profile-like startup file sets its own EXIT cleanup before the command runs; the status
@@ -951,7 +939,6 @@ fn a_startup_exit_trap_keeps_its_own_cleanup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(not(all(windows, feature = "legacy-windows")))]
 #[test]
 fn kept_pty_stdin_stays_open_after_root_exit() {
     kept_stdin_stays_open_after_root_exit(true);
@@ -995,10 +982,7 @@ fn kept_stdin_stays_open_after_root_exit(pty: bool) {
 
 #[test]
 fn keep_tree_keeps_what_bash_leaves_until_kill_or_deadline() {
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     let modes = [false, true];
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    let modes = [false];
     let files: Vec<_> = modes
         .iter()
         .map(|pty| {
@@ -1082,12 +1066,8 @@ fn log_eviction_spares_tasks_that_keep_processes() {
         command.env("FASTEXEC_TEST_TOTAL_LOG_LIMIT", "1048576");
     });
     let marker = "KEPT-MARKER";
-    let modes: &[bool] = if cfg!(all(windows, feature = "legacy-windows")) {
-        &[false]
-    } else {
-        &[false, true]
-    };
-    for &pty in modes {
+    let modes = [false, true];
+    for pty in modes {
         let command = format!("sleep 300 & echo {marker}");
         let text = server.ok(json!({"action": "start", "command": command, "pty": pty, "keepTree": true, "loginShell": false, "waitMs": 60000}));
         assert!(text.contains("keeps "), "pty={pty}: {text}");
@@ -1111,12 +1091,10 @@ fn log_eviction_spares_tasks_that_keep_processes() {
             let log = std::fs::read_to_string(log.unwrap()).unwrap();
             assert!(log.contains(marker), "{id}: {log}");
         }
-        if let Some(pty) = kept.get(1) {
-            assert!(
-                files(server, pty).2.unwrap().exists(),
-                "the transcript is gone"
-            );
-        }
+        assert!(
+            files(server, &kept[1]).2.unwrap().exists(),
+            "the transcript is gone"
+        );
     };
 
     // Nothing can be evicted: the running writer's excess is dropped, and the kept logs stay.
@@ -1153,12 +1131,10 @@ fn log_eviction_spares_tasks_that_keep_processes() {
         let text = status(&mut server, id);
         assert!(text.contains("log evicted") && !log.exists(), "{text}");
     }
-    if let Some(pty_log) = logs.get(1) {
-        assert!(
-            !pty_log.with_extension("transcript.txt").exists(),
-            "the transcript remains"
-        );
-    }
+    assert!(
+        !logs[1].with_extension("transcript.txt").exists(),
+        "the transcript remains"
+    );
 }
 
 /// A task that keeps processes finishes when they end, so it is not the first to be retired
@@ -1854,7 +1830,6 @@ fn output_window_respects_max_bytes_and_points_at_the_log() {
     assert_eq!(body_of(&text).len(), 70000);
     assert!(!text.contains("line cut at "), "{text}");
 
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         // Small body budgets still preserve status and background footer outside maxBytes.
         let pty = server.ok(json!({"action": "start", "command": "true", "pty": true}));
@@ -1977,11 +1952,7 @@ fn pty_and_pipe_tasks_inherit_the_server_path() {
             .env("MSYS2_PATH_TYPE", "inherit")
             .env_remove("ORIGINAL_PATH");
     });
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
-    let modes = [false, true];
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    let modes = [false];
-    for pty in modes {
+    for pty in [false, true] {
         let text = server.ok(json!({
             "action": "start",
             "command": "printf '%s:' \"$FASTEXEC_HOST_ENV_CHECK\"; fastexec_env_probe",
@@ -2055,14 +2026,7 @@ fn nul_commands_are_rejected_before_short_or_script_execution() {
                 "action": "start", "command": command, "pty": pty, "loginShell": false
             }));
             assert!(is_error, "{text}");
-            if pty && cfg!(all(windows, feature = "legacy-windows")) {
-                assert!(
-                    text.contains("PTY tasks are not supported in legacy-windows builds"),
-                    "{text}"
-                );
-            } else {
-                assert!(text.contains("NUL byte"), "{text}");
-            }
+            assert!(text.contains("NUL byte"), "{text}");
             assert!(!marker.exists(), "an invalid command ran before rejection");
         }
     }
@@ -2073,14 +2037,6 @@ fn nul_commands_are_rejected_before_short_or_script_execution() {
 #[test]
 fn invalid_parameters_are_rejected_and_null_means_omitted() {
     let mut server = Server::start();
-    let legacy_windows = cfg!(all(windows, feature = "legacy-windows"));
-    let pty_err = |normal: &'static str| {
-        if legacy_windows {
-            "PTY tasks are not supported in legacy-windows builds"
-        } else {
-            normal
-        }
-    };
     for (arguments, expected) in [
         (
             json!({"action": "start", "command": "true", "taskId": "t1"}),
@@ -2114,20 +2070,20 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         ),
         (
             json!({"action": "start", "command": "true", "keys": ["Enter"]}),
-            pty_err("`keys` does not apply"),
+            "`keys` does not apply",
         ),
         (
             json!({"action": "start", "command": "true", "screen": true}),
-            pty_err("screen needs a PTY"),
+            "screen needs a PTY",
         ),
         (
             json!({"action": "start", "command": "true", "pty": true, "screen": true, "raw": true}),
-            pty_err("does not apply with screen"),
+            "does not apply with screen",
         ),
-        (json!({"action": "transcript"}), pty_err("needs `taskId`")),
+        (json!({"action": "transcript"}), "needs `taskId`"),
         (
             json!({"action": "start", "command": "true", "returnWhen": {}}),
-            "returnWhen needs",
+            "returnWhen needs outputContains, outputMatches, screenContains, screenAppears, screenAppearsMatches, screenGone, or quietMs.",
         ),
         (
             json!({"action": "start", "command": "true", "returnWhen": {"outputContains": ["a\nb"]}}),
@@ -2139,15 +2095,15 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         ),
         (
             json!({"action": "start", "command": "true", "returnWhen": {"screenGone": ["x"]}}),
-            pty_err("screenGone needs a PTY"),
+            "screenGone needs a PTY",
         ),
         (
             json!({"action": "poll", "taskId": "t1", "keyDelayMs": 100}),
-            pty_err("keyDelayMs applies only with keys"),
+            "keyDelayMs applies only with keys",
         ),
         (
             json!({"action": "poll", "taskId": "t1", "input": "x", "keys": vec!["a"; 16], "keyDelayMs": 2000}),
-            pty_err("over the 30000 ms limit"),
+            "over the 30000 ms limit",
         ),
     ] {
         let (text, is_error) = server.call(arguments.clone());
@@ -2419,11 +2375,7 @@ fn reader_handles_keep_independent_cursors_with_bare_id_attaches() {
 fn fresh_reader_notice_survives_kill_and_fits_every_result_mode() {
     let mut server = Server::start();
     server.ok(json!({"action": "start", "command": "sleep 60", "loginShell": false, "waitMs": 0}));
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
-    let modes = ["stream", "screen", "transcript"];
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    let modes = ["stream"];
-    for mode in modes {
+    for mode in ["stream", "screen", "transcript"] {
         let text = server.ok(json!({
             "action": "start", "command": "printf 'reader-ready\\n'; sleep 60", "loginShell": false,
             "pty": mode != "stream", "waitMs": 10000,
@@ -2469,8 +2421,24 @@ fn fresh_reader_notice_survives_kill_and_fits_every_result_mode() {
             "{mode}: {text}"
         );
         request["taskId"] = json!(handle);
+        let report = if mode == "transcript" && cfg!(all(windows, feature = "legacy-windows")) {
+            text.strip_suffix(
+                "\n\nWarning: winpty samples the console, so transcript lines may be missing",
+            )
+            .unwrap_or_else(|| panic!("missing winpty notice: {text}"))
+        } else if mode == "transcript"
+            && cfg!(all(
+                windows,
+                not(any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))
+        {
+            text.strip_suffix("\n\nWarning: this build bundles no ConPTY for its architecture; using the system ConPTY, so transcript lines may be missing")
+                .unwrap_or_else(|| panic!("missing system ConPTY notice: {text}"))
+        } else {
+            &text
+        };
         assert!(
-            text.lines().last().unwrap().starts_with("(Background: "),
+            report.lines().last().unwrap().starts_with("(Background: "),
             "{mode}: {text}"
         );
         let text = server.ok(request);
@@ -2742,9 +2710,8 @@ fn cancelled_start_leaves_the_login_probe_warning_for_the_next_delivery() {
     let ended = code_result(&mut server, json!({"code": code}));
     assert!(code_text(&ended).contains("[exited 0]"), "{ended}");
     assert_eq!(body_of(code_text(&ended)), "registered", "{ended}");
-    let terminal = !cfg!(all(windows, feature = "legacy-windows"));
     let text = server.ok(json!({
-        "action": "start", "command": "true", "pty": terminal, "screen": terminal
+        "action": "start", "command": "true", "pty": true, "screen": true
     }));
     assert!(text.contains("Login environment probe failed"), "{text}");
     let once = server.ok(json!({"action": "start", "command": "true"}));
@@ -2840,7 +2807,6 @@ fn p1_1_login_environment_snapshot_bash_cache_and_fallbacks() {
 
     let pipe_term = s2.ok(json!({"action": "start", "command": "printf '%s' \"$TERM\""}));
     assert_eq!(body_of(&pipe_term), "dumb", "{pipe_term}");
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
     {
         let pty_term = s2.ok(json!({
             "action": "start",
@@ -2994,11 +2960,7 @@ fn task_exit_events_count_kept_children_until_the_tree_ends() {
 
 #[test]
 fn rejected_start_result_preserves_the_login_probe_warning() {
-    #[cfg(not(all(windows, feature = "legacy-windows")))]
-    let modes = [false, true];
-    #[cfg(all(windows, feature = "legacy-windows"))]
-    let modes = [false];
-    for screen in modes {
+    for screen in [false, true] {
         let home = Scratch::new(if screen {
             "login-warning-screen-refused"
         } else {

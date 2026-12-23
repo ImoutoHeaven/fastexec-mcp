@@ -202,7 +202,6 @@ fn the_first_write_to_closed_stdin_reports_the_writer_error() {
 }
 
 #[cfg(windows)]
-#[cfg(not(feature = "legacy-windows"))]
 #[test]
 fn windows_resize_input_risk_stays_explicit_for_short_keys_and_later_input() {
     let mut server = Server::start();
