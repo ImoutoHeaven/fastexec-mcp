@@ -1284,19 +1284,24 @@ fn only_pty_tasks_install_one_pinned_agent_per_server() {
             .collect::<Vec<_>>()
     };
     let mut server = Server::start_with_temp(&temp);
-    let run = |pty| {
-        json!({
-            "action": "start", "command": "echo LAST", "pty": pty, "loginShell": false, "waitMs": 15000
-        })
-    };
-    let pipe = server.ok(run(false));
-    assert!(pipe.contains("LAST"));
+    // A short completed task can omit the log path from its status.
+    let pipe = server.ok(json!({
+        "action": "start", "command": "echo PIPE; sleep 30", "loginShell": false,
+        "returnWhen": {"outputContains": ["PIPE"]}, "waitMs": 15000
+    }));
+    assert!(
+        pipe.contains("[running]") && pipe.contains("PIPE"),
+        "{pipe}"
+    );
     let logs = std::path::Path::new(super::common::log_path_of(&pipe).unwrap())
         .parent()
         .unwrap();
+    server.ok(json!({"action": "kill", "taskId": server.id(1)}));
     assert!(images().is_empty());
     for _ in 0..2 {
-        let text = server.ok(run(true));
+        let text = server.ok(json!({
+            "action": "start", "command": "echo LAST", "pty": true, "loginShell": false, "waitMs": 15000
+        }));
         assert!(
             text.contains("[exited 0]") && text.contains("LAST"),
             "{text}"
