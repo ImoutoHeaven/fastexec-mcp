@@ -36,9 +36,9 @@ pub struct ReturnWhen {
     output_matches: Option<Vec<String>>,
     /// PTY only: a row of the screen contains one of the texts now.
     screen_contains: Option<Vec<String>>,
-    /// PTY only: the screen shows a row containing one of the texts that it did not show before this call's input, such as a TUI's new completion line. Old rows that only scrolled do not count.
+    /// PTY only. A new row contains one of the texts. Start counts the first screen. Poll compares row counts before input, ignoring rows that only scrolled.
     screen_appears: Option<Vec<String>>,
-    /// PTY only: a new screen row (not present at the same count before this call's input) matches one of the Rust regexes.
+    /// PTY only. A new row matches a Rust regex. Start counts the first screen. Poll compares row counts before input.
     screen_appears_matches: Option<Vec<String>>,
     /// PTY only: one of the texts, on the screen before this call's input or during the wait, no longer is, such as a TUI's busy indicator.
     screen_gone: Option<Vec<String>>,
@@ -197,13 +197,18 @@ fn compile_patterns(patterns: &[String]) -> Result<Vec<(String, regex::Regex)>, 
         .collect()
 }
 
-/// What a call may observe, taken before it writes input: where its unseen output starts and,
-/// for `screenAppears`, `screenAppearsMatches`, and `screenGone`, the screen rows before input.
+enum ScreenBaseline {
+    Start,
+    Poll,
+}
+
+/// The unread output cursor and the screen observed before waiting or sending input.
 pub struct Mark {
     cursor: u64,
     cleaner: Cleaner,
     sticky_encoding: Option<&'static Encoding>,
     rows: Vec<String>,
+    baseline: ScreenBaseline,
     /// A result had shown the root's exit before this call, so the exit is not news to it.
     root_reported: bool,
     memory: Arc<BytePool>,
@@ -212,6 +217,13 @@ pub struct Mark {
     output_regexes: Vec<(String, regex::Regex)>,
     screen_appears_regexes: Vec<(String, regex::Regex)>,
     _screen_regex_lease: Option<Lease>,
+}
+
+impl Mark {
+    pub fn for_start(mut self) -> Self {
+        self.baseline = ScreenBaseline::Start;
+        self
+    }
 }
 
 pub fn mark(
@@ -273,6 +285,7 @@ pub fn mark(
         cleaner,
         sticky_encoding: state.detected_encoding,
         rows,
+        baseline: ScreenBaseline::Poll,
         root_reported: reader.is_reported(),
         memory: Arc::clone(memory),
         _lease: lease,
@@ -332,7 +345,7 @@ struct ScreenWatch<'a> {
     appears: &'a [String],
     appears_matches: Vec<(String, regex::Regex)>,
     gone: &'a [String],
-    /// How often each row shows on the screen before the input.
+    /// Row counts before poll input. A new task starts with an empty screen.
     before: HashMap<String, usize>,
     /// Per `gone` text: the screen has shown it.
     seen: Vec<bool>,
@@ -344,6 +357,7 @@ impl<'a> ScreenWatch<'a> {
     fn new(
         when: &'a ReturnWhen,
         before: Vec<String>,
+        baseline: ScreenBaseline,
         appears_matches: Vec<(String, regex::Regex)>,
         lease: Option<Lease>,
         regex_lease: Option<Lease>,
@@ -362,8 +376,11 @@ impl<'a> ScreenWatch<'a> {
             .map(|text| before.iter().any(|row| row.contains(text.as_str())))
             .collect();
         let mut counts = HashMap::new();
-        for row in before {
-            *counts.entry(row).or_insert(0) += 1;
+        // Capture can beat start to this snapshot. Those rows count as seen for screenGone.
+        if matches!(baseline, ScreenBaseline::Poll) {
+            for row in before {
+                *counts.entry(row).or_insert(0) += 1;
+            }
         }
         Some(Self {
             contains: texts(&when.screen_contains),
@@ -542,6 +559,7 @@ pub async fn wait(
         ScreenWatch::new(
             when,
             mark.rows,
+            mark.baseline,
             mark.screen_appears_regexes,
             mark._lease,
             mark._screen_regex_lease,
@@ -703,6 +721,58 @@ mod tests {
         assert_eq!(memory.used(), 0);
     }
 
+    fn check_first_screen(when: ReturnWhen, expected: (&str, Option<&str>)) {
+        let rows = vec!["READY".to_owned(), "Busy".to_owned()];
+        let patterns = when.screen_appears_matches.as_deref().unwrap_or_default();
+        let watch = |baseline| {
+            ScreenWatch::new(
+                &when,
+                rows.clone(),
+                baseline,
+                compile_patterns(patterns).unwrap(),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let mut start = watch(ScreenBaseline::Start);
+        assert_eq!(start.check(&rows).unwrap().parts(), expected);
+        assert_eq!(
+            watch(ScreenBaseline::Start).check(&[]).unwrap().parts(),
+            ("screen_gone", Some("Busy"))
+        );
+        let mut poll = watch(ScreenBaseline::Poll);
+        assert!(poll.check(&rows).is_none());
+        assert_eq!(
+            poll.check(&["READY".into(), "READY".into()])
+                .unwrap()
+                .parts(),
+            expected
+        );
+    }
+
+    #[test]
+    fn start_counts_a_literal_row_captured_before_the_wait() {
+        check_first_screen(
+            serde_json::from_value(serde_json::json!({
+                "screenAppears": ["READY"], "screenGone": ["Busy"]
+            }))
+            .unwrap(),
+            ("screen_appears", Some("READY")),
+        );
+    }
+
+    #[test]
+    fn start_counts_a_regex_row_captured_before_the_wait() {
+        check_first_screen(
+            serde_json::from_value(serde_json::json!({
+                "screenAppearsMatches": ["^READY$"], "screenGone": ["Busy"]
+            }))
+            .unwrap(),
+            ("screen_appears_matches", Some("^READY$")),
+        );
+    }
+
     #[test]
     fn screen_watch_keeps_the_snapshot_lease_with_its_rows() {
         let memory = BytePool::new(64);
@@ -714,6 +784,7 @@ mod tests {
         let mut watch = ScreenWatch::new(
             &when,
             vec!["ready".into(), "ready".into()],
+            ScreenBaseline::Poll,
             Vec::new(),
             Some(lease),
             None,
@@ -784,6 +855,7 @@ mod tests {
         let mut watch = ScreenWatch::new(
             &when,
             vec!["Worked for 3s".into(), "Busy".into()],
+            ScreenBaseline::Poll,
             compiled,
             None,
             Some(regex_lease),

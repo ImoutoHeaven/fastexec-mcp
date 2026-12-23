@@ -300,6 +300,34 @@ fn screen_contains_and_quiet_see_only_committed_frames() {
 }
 
 #[test]
+fn screen_appearance_counts_the_first_frame_only_on_start() {
+    let mut server = Server::start();
+    for (n, when, expected) in [
+        (
+            1,
+            json!({"screenAppears": ["READY"]}),
+            r#"wait: screen text appeared "READY""#,
+        ),
+        (
+            2,
+            json!({"screenAppearsMatches": ["^READY$"]}),
+            r#"wait: screen showed regex "^READY$""#,
+        ),
+    ] {
+        let started = server.ok(json!({
+            "action": "start", "command": "printf READY; read -r x", "pty": true,
+            "waitMs": 20000, "returnWhen": when
+        }));
+        assert!(started.contains(expected), "{started}");
+        let polled = server.ok(json!({
+            "action": "poll", "taskId": server.id(n), "waitMs": 0, "returnWhen": when
+        }));
+        assert!(polled.contains("wait: waitMs elapsed"), "{polled}");
+        server.ok(json!({"action": "kill", "taskId": server.id(n)}));
+    }
+}
+
+#[test]
 fn screen_appears_and_gone_compare_with_the_screen_before_the_input() {
     let mut server = Server::start();
     // Enter shows a busy line, then replaces it with a done line like the old one.

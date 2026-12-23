@@ -306,7 +306,8 @@ impl Service {
         } = start;
         let state = read_gate(&reader, &ctx.cancel).await?;
         let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
-            .map_err(|error| task_error(error, &task))?;
+            .map_err(|error| task_error(error, &task))?
+            .for_start();
         let ended = wait::wait(
             &task,
             wait_duration,
