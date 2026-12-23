@@ -97,6 +97,29 @@ static void history(Terminal &out) {
     CHECK(bytes.find("FIXED42") == bytes.npos);
     CHECK(bytes.find('\n') == bytes.npos);
 
+    // Editing across the viewport edge does not move an earlier copy.
+    old = frame(5, {L"ONE", L"FIXED42", L"C", L"D", L"E",
+                    L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(5, {L"ONE", L"FIXED42", L"C", L"D", L"X",
+              L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos);
+    CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
+
+    // The second read can extend beyond the old snapshot.
+    old.first = 1;
+    old.top = 6;
+    old.buffer.Y = 11;
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(6, {L"E", L"ONE", L"FIXED42", L"C", L"D", L"X",
+              L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos);
+    CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
+
     old = frame(4, {L"a", L"b", L"c", L"d", L"A", L"B", L"X", L"X"});
     old.render(out, {}, false);
     bytes.clear();
