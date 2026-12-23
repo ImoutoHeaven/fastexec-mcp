@@ -494,11 +494,11 @@ fn io_failure_message(snapshot: &Snapshot) -> String {
 fn list_task_dto<'a>(
     task: &'a Task,
     snapshot: &'a Snapshot,
-    size: Option<(u16, u16)>,
     parent_task_id: Option<&'a str>,
     children: Option<ListChildrenDto<'a>>,
     repl_session: Option<&'a ReplSessionReport>,
 ) -> ListTaskDto<'a> {
+    let size = task.known_pty_size();
     let (repl_session_id, repl_session_rolled_back) = match repl_session {
         Some(ReplSessionReport::Committed(id)) => (Some(id.as_str()), false),
         Some(ReplSessionReport::RolledBack(id)) => (Some(id.as_str()), true),
@@ -1138,16 +1138,12 @@ fn encode_list(
         .iter()
         .map(|item| {
             let running = item.snapshot.state == "running";
-            let size = item.task.pty.then(|| item.task.size());
             let children = item.children.as_ref().and_then(|c| {
                 c.should_show(running).then(|| {
                     let active_tasks = c
                         .active_tasks
                         .iter()
-                        .map(|(child, snap)| {
-                            let child_size = child.pty.then(|| child.size());
-                            list_task_dto(child, snap, child_size, None, None, None)
-                        })
+                        .map(|(child, snap)| list_task_dto(child, snap, None, None, None))
                         .collect();
                     ListChildrenDto {
                         total: c.total,
@@ -1165,7 +1161,6 @@ fn encode_list(
             list_task_dto(
                 &item.task,
                 &item.snapshot,
-                size,
                 item.parent_task_id.as_deref(),
                 children,
                 item.repl_session.as_ref(),

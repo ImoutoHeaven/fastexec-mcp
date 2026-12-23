@@ -26,6 +26,14 @@ pub fn wait_for_capture(output: &Mutex<Output>, through: u64) -> std::io::Result
 const ADVICE: &str = "Poll with just taskId to check the task's status.";
 
 impl Task {
+    pub(crate) fn known_pty_size(&self) -> Option<(u16, u16)> {
+        if !self.pty {
+            return None;
+        }
+        let size = self.size();
+        lock(&self.size_error).is_none().then_some(size)
+    }
+
     fn invalidate_size(&self, cols: u16, rows: u16, error: &std::io::Error) {
         *lock(&self.size_error) = Some(format!(
             "The terminal's size is unknown: a resize to {cols}x{rows} failed ({error}), so the screen may not match the program. {ADVICE}"
@@ -57,6 +65,8 @@ impl Task {
         cols: u16,
         rows: u16,
     ) -> Result<(), String> {
+        // A failed native resize can change input handling before Live reflows.
+        self.risk_epoch.fetch_add(1, Ordering::SeqCst);
         let apply = || -> std::io::Result<()> {
             let replies = {
                 let mut pty = lock(terminal);
@@ -86,7 +96,6 @@ impl Task {
                 replies
             };
             self.answer(replies);
-            self.risk_epoch.fetch_add(1, Ordering::SeqCst);
             self.activity.send_replace(());
             Ok(())
         };

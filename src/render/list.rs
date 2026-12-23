@@ -45,7 +45,6 @@ pub(super) fn render_list_agent(
     let mut blocks = Vec::with_capacity(items.len());
     for item in items {
         let running = item.snapshot.state == "running";
-        let size = item.task.pty.then(|| item.task.size());
         let summary_text = item
             .children
             .as_ref()
@@ -58,7 +57,6 @@ pub(super) fn render_list_agent(
         let top_row = TopRow::new(
             &item.task,
             &item.snapshot,
-            size,
             summary_text.as_deref(),
             via_parent,
             item.repl_session.as_ref(),
@@ -75,8 +73,7 @@ pub(super) fn render_list_agent(
             let active_shown = children.active_tasks.len();
             let mut child_rows = Vec::with_capacity(active_shown);
             for (child, child_snapshot) in children.active_tasks {
-                let child_size = child.pty.then(|| child.size());
-                block_lines.push(format_child_row(&child, &child_snapshot, child_size));
+                block_lines.push(format_child_row(&child, &child_snapshot));
                 child_rows.push((child, child_snapshot));
             }
             if state_filter != Some(ListState::Finished) && children.active > active_shown {
@@ -270,7 +267,6 @@ impl TopRow {
     fn new(
         task: &Task,
         snapshot: &Snapshot,
-        size: Option<(u16, u16)>,
         summary: Option<&str>,
         via_parent: Option<&str>,
         repl_session: Option<&ReplSessionReport>,
@@ -305,10 +301,7 @@ impl TopRow {
                 (None, None)
             };
         let sep = if tree_full.is_some() { " · " } else { " " };
-        let pty = match size {
-            Some((cols, rows)) => format!(" pty {cols}x{rows}"),
-            None => String::new(),
-        };
+        let pty = format_pty(task);
         let elapsed_pty = format!("{sep}{:.1}s{pty}", snapshot.elapsed.as_secs_f64());
         let summary = summary.map(|summary| format!(" · {summary}"));
         let owner = match &task.started_by {
@@ -444,16 +437,21 @@ fn format_child_summary(summary: &ChildSummary, running: bool) -> Option<String>
     Some(format!("{} {noun} ({})", summary.total, parts.join(", ")))
 }
 
-fn format_child_row(task: &Task, snapshot: &Snapshot, size: Option<(u16, u16)>) -> String {
+fn format_pty(task: &Task) -> String {
+    match task.known_pty_size() {
+        Some((cols, rows)) => format!(" pty {cols}x{rows}"),
+        None if task.pty => " pty (size unknown)".into(),
+        None => String::new(),
+    }
+}
+
+fn format_child_row(task: &Task, snapshot: &Snapshot) -> String {
     let code = snapshot
         .exit_code
         .map_or(String::new(), |code| format!(" {code}"));
     let tree = tree_marker(task, snapshot);
     let sep = if tree.is_some() { " · " } else { " " };
-    let pty = match size {
-        Some((cols, rows)) => format!(" pty {cols}x{rows}"),
-        None => String::new(),
-    };
+    let pty = format_pty(task);
     format!(
         "  └─ {} [{}{code}]{}{sep}{:.1}s{pty} · {}",
         task.id,

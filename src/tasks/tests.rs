@@ -1048,6 +1048,17 @@ mod tests {
             screen.rows
         );
         assert_eq!(task.size(), (60, 10), "the task reports the new size");
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+        task.resize(&tasks, 60, 10).unwrap();
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+        #[cfg(all(windows, feature = "legacy-windows"))]
+        {
+            // The native client rejects this width before the emulator can reflow.
+            assert!(size_unknown(&task.resize(&tasks, 501, 10).unwrap_err()));
+            assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+            assert!(size_unknown(&task.resize(&tasks, 60, 10).unwrap_err()));
+            assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+        }
         task.kill().unwrap();
         tasks.shutdown();
     }
@@ -3108,6 +3119,16 @@ mod script_tests {
     }
 
     fn simulated_pty_task(tasks: &Arc<Tasks>, cols: u16, rows: u16, finished: bool) -> Arc<Task> {
+        simulated_pty_task_with_parent(tasks, cols, rows, finished, None)
+    }
+
+    fn simulated_pty_task_with_parent(
+        tasks: &Arc<Tasks>,
+        cols: u16,
+        rows: u16,
+        finished: bool,
+        parent_task_id: Option<String>,
+    ) -> Arc<Task> {
         let id = tasks.next_id();
         let log_path = tasks.dir.join(format!("{id}.log"));
         let _log = private_file(&log_path).unwrap();
@@ -3132,7 +3153,7 @@ mod script_tests {
             owner: "pty-test".into(),
             session_id: None,
             started_by: None,
-            parent_task_id: None,
+            parent_task_id,
             started: Instant::now(),
             root,
             tree_done: watch::Sender::new(finished),
@@ -3528,6 +3549,91 @@ mod script_tests {
         assert_eq!(queued.bytes, b"x");
         task.queued.fetch_sub(queued.bytes.len(), Ordering::SeqCst);
         drop(queued);
+        tasks.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_attempted_resizes_advance_the_pty_warning_epoch() {
+        let (_runtime, tasks, _session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        assert!(task.resize(&tasks, 90, 25).is_err());
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 0);
+
+        let (master, _slave) = crate::platform::unix_pty::open(80, 24).unwrap();
+        *lock(&task.pty_control) = Some(process::PtyControl::new(&master).unwrap());
+        task.resize(&tasks, 90, 25).unwrap();
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+        task.resize(&tasks, 90, 25).unwrap();
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 1);
+
+        // A regular file makes the native resize fail after Live reflows.
+        let file = File::open(&task.log_path).unwrap();
+        *lock(&task.pty_control) = Some(process::PtyControl::new(&file).unwrap());
+        assert!(task.resize(&tasks, 80, 24).is_err());
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+        assert!(task.resize(&tasks, 80, 24).is_err());
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 2);
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn list_reports_only_confirmed_pty_sizes_in_flat_and_folded_rows() {
+        use crate::codemode::control::{Outcome, ProgramDelivery};
+        use serde_json::json;
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = crate::service::Service::new(Arc::clone(&tasks), false);
+        let top = simulated_pty_task(&tasks, 80, 24, false);
+        let (parent, _) = make_synthetic_task(&tasks, &session, "parent", None, None, false);
+        let child = simulated_pty_task_with_parent(&tasks, 80, 24, false, Some(parent.id.clone()));
+        let (_, script, _worker) = crate::codemode::prepare_worker().unwrap();
+        for (pending_id, known) in [(1, true), (2, false)] {
+            if !known {
+                for task in [&top, &child] {
+                    let clipped = std::io::Error::other("clipped");
+                    task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                        .unwrap_err();
+                }
+            }
+            let request = json!({"action":"list","scope":"all"});
+            let direct = runtime.block_on(crate::render::exec_agent_json(
+                &service,
+                request.clone(),
+                test_exec_context(&session),
+                crate::render::types::AgentDelivery::default(),
+            ));
+            let text = &direct.result.content[0].as_text().unwrap().text;
+            for task in [&top, &child] {
+                let line = text.lines().find(|line| line.contains(&task.id)).unwrap();
+                assert_eq!(line.contains(" pty 80x24"), known, "{line}");
+                assert_eq!(line.contains(" pty (size unknown)"), !known, "{line}");
+            }
+            script.test_pending_result(pending_id, 0, 16 << 10);
+            let nested = runtime.block_on(crate::codemode::bridge::exec_program(
+                &service,
+                serde_json::from_value(request).unwrap(),
+                test_exec_context(&session),
+                ProgramDelivery {
+                    script: &script,
+                    pending_id,
+                    is_control: true,
+                },
+            ));
+            let Outcome::Value(payload) = nested.outcome else {
+                panic!("nested list failed");
+            };
+            let result: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+            let rows = &result["value"]["tasks"];
+            for (task, row) in [
+                (&top, &rows[1]),
+                (&child, &rows[0]["children"]["activeTasks"][0]),
+            ] {
+                assert_eq!(row["taskId"], task.id, "{result}");
+                assert_eq!(row["pty"], true, "{row}");
+                assert_eq!(row.get("cols"), known.then_some(&json!(80)), "{row}");
+                assert_eq!(row.get("rows"), known.then_some(&json!(24)), "{row}");
+            }
+        }
         tasks.shutdown();
     }
 
