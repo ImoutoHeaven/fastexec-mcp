@@ -229,6 +229,31 @@ static void history(Terminal &out) {
     CHECK(bytes.find("TWO") != bytes.npos);
     CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
 
+    // An isolated history edit just before or inside an earlier copy
+    // of the screen does not establish that the copy moved.
+    for (bool inside : {false, true}) {
+        old = frame(10, {L"C", L"X", L"ONE", L"FIXED42", L"C", L"X", L"ONE", L"FIXED42", L"C",
+                         inside ? L"X" : L"D", L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+        for (const auto *title : {L"ONE", L"TWO"}) {
+            old.render(out, {}, false);
+            bytes.clear();
+            frame(10, {L"C", L"X", L"ONE", L"FIXED42", L"C", inside ? L"X" : L"D", L"ONE",
+                       L"FIXED42", L"C", L"D", title, L"FIXED42", L"C", L"D", L"E"}, 20)
+                .render(out, old, false);
+            CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+            if (std::wstring_view(title) == L"ONE") CHECK(bytes.empty());
+            else CHECK(bytes.find("TWO") != bytes.npos);
+        }
+    }
+
+    // Identical adjacent rows can move as a run with only its two edges changing.
+    old = frame(6, {L"a", L"a", L"b", L"b", L"c", L"c", L"X", L"X", L"X", L"X"});
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(6, {L"a", L"b", L"b", L"c", L"c", L"X", L"X", L"X", L"X", L"X"}).render(out, old, false);
+    CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 1);
+    CHECK(bytes.find('X') != bytes.npos && bytes.find('X') == bytes.rfind('X'));
+
     // The whole viewport repeats, but the history above it moved.
     old = frame(4, {L"a", L"b", L"c", L"X", L"X", L"X", L"X", L"X"});
     old.render(out, {}, false);

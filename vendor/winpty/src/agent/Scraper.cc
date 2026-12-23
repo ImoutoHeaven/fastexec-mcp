@@ -174,39 +174,75 @@ bool Scraper::Frame::mayHaveShifted(const Frame &previous) const {
     return count && !sameRow(row(start), previous.row(start), count * width);
 }
 
+// Search backwards from the last finished row. This puts the viewport
+// first and the older history last. KMP compares a linear number of rows
+// even when a single edit interrupts thousands of identical lines.
+int Scraper::Frame::findViewport(const Frame &previous) const {
+    const int rows = height - 1;
+    const int last = previous.top + rows - 1;
+    const int length = std::min(last - previous.first + 1, last - first);
+    if (length < rows) return -1;
+
+    std::vector<int> border(length);
+    auto extend = [&](int count, const CHAR_INFO *line) {
+        while (!sameRow(previous.row(last - count), line, width)) {
+            if (!count) return 0;
+            count = border[count - 1];
+        }
+        return count + 1;
+    };
+    for (int i = 1; i < length; ++i) {
+        border[i] = extend(border[i - 1], previous.row(last - i));
+    }
+
+    int match = -1;
+    int count = 0;
+    for (int y = last - 1; y >= first; --y) {
+        count = extend(count, row(y));
+        if (count == length) {
+            if (match != -1) return -1;
+            match = y + count - rows;
+            count = border[count - 1];
+        }
+    }
+    // A shorter match is valid only at the start of the current sample.
+    // Its longest proper border may contain another complete viewport.
+    if (count < rows) return match;
+    if (match != -1 || border[count - 1] >= rows) return -1;
+    return first + count - rows;
+}
+
+// A match alone can be an old copy with one line edited. Check whether
+// a row left its source and appeared at a different destination. Follow
+// the displacement through runs of equal rows to check both ends.
+bool Scraper::Frame::hasMotion(const Frame &previous, int y) const {
+    const int step = previous.top - y;
+    const int overlap = std::min(previous.top - previous.first, y - first);
+    const int start = std::max(previous.first, y - overlap);
+    const int end = y + height - 1;
+    if (start >= end) {
+        // Outside the old sample, require the history kept above the viewport.
+        return overlap && overlap >= std::min(height, previous.top - previous.first);
+    }
+    for (int dest = start; dest < end && dest < start + step; ++dest) {
+        bool changed = false;
+        for (int i = dest; i < end + step; i += step) {
+            if (sameRow(row(i), previous.row(i), width)) continue;
+            if (changed) return true;
+            changed = true;
+        }
+    }
+    return false;
+}
+
 int Scraper::Frame::scrollFrom(const Frame &previous) const {
     if (!fullHeight) return 0;
     if (!previous.width) return top - first;
     const int distance = top - previous.top;
     if (!mayHaveShifted(previous)) return distance;
-
-    // Match the old viewport (except its unfinished last line) and the
-    // available rows above it. Multiple offsets leave only window motion.
-    int match = -1;
-    for (int y = previous.top - 1; y >= first; --y) {
-        if (!sameRow(row(y), previous.row(previous.top), width * (height - 1))) continue;
-        // A single viewport is enough to trigger the extended read. Check
-        // every available history row before accepting a displacement.
-        const int overlap = std::min(previous.top - previous.first, y - first);
-        if (overlap && !sameRow(row(y - overlap), previous.row(previous.top - overlap),
-                                width * overlap)) continue;
-        // An existing copy of the viewport is ambiguous. History can
-        // confirm movement only where source and destination histories
-        // overlap. A change above that region might be an isolated edit.
-        const int historyStart = previous.top - overlap;
-        const int start = std::max(previous.first, std::min(y, historyStart));
-        const int end = y + height - 1;
-        if (start < end) {
-            if (sameRow(row(start), previous.row(start), width * (end - start))) return distance;
-        } else if (!overlap || overlap < std::min(height, previous.top - previous.first)) {
-            // Outside the old snapshot there is no original position to
-            // check. Require the history kept above the old viewport.
-            return distance;
-        }
-        if (match != -1) return distance;
-        match = y;
-    }
-    return match == -1 ? distance : top - match;
+    const int y = findViewport(previous);
+    if (y < 0 || !hasMotion(previous, y)) return distance;
+    return top - y;
 }
 
 bool Scraper::Frame::stableResize(const Frame &previous) const {

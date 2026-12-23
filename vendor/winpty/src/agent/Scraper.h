@@ -58,6 +58,8 @@ public:
     private:
         bool compatible(const Frame &other) const;
         bool mayHaveShifted(const Frame &previous) const;
+        int findViewport(const Frame &previous) const;
+        bool hasMotion(const Frame &previous, int y) const;
         int scrollFrom(const Frame &previous) const;
         bool stableResize(const Frame &previous) const;
     };
