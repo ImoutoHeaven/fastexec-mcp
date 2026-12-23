@@ -712,6 +712,9 @@ impl Host {
                     }),
                     None => None,
                 };
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let delivery = ProgramDelivery {
                     script: &script,
                     pending_id: id,
