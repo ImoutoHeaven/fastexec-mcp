@@ -1280,6 +1280,31 @@ mod resize {
     }
 
     #[test]
+    fn sampled_resize_repaints_when_the_old_cursor_wraps_blank_columns() {
+        let mut task = Written::new(80, 5);
+        task.feed("\x1b[0;37;40mREADY\x1b[0m\x1b[5;41H");
+        assert_eq!(task.live.screen().unwrap().1, (4, 40));
+        task.resize(20, 5);
+        task.feed("\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H");
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["READY"]);
+        assert_eq!(cursor, (4, 19));
+        assert_no_loss(&task.finish(), &["READY"]);
+    }
+
+    #[test]
+    fn sampled_resize_repaints_after_the_console_cursor_leaves_the_viewport() {
+        let mut task = Written::new(80, 6);
+        task.feed("\x1b[0;37;40mREADY\x1b[0m\x1b[6;20H\x1b[?25l");
+        task.resize(80, 5);
+        task.feed("\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H\x1b[?25h");
+        let (rows, cursor) = task.live.screen().unwrap();
+        assert_eq!(rows, ["READY"]);
+        assert_eq!(cursor, (4, 19));
+        assert_no_loss(&task.finish(), &["READY"]);
+    }
+
+    #[test]
     fn normal_text_reflows_without_splitting_the_line() {
         let mut task = Written::new(20, 6);
         task.feed("abcdefghijklmnopqrs\r\n");

@@ -21,9 +21,9 @@ static void check(bool ok, int line) {
 #define CHECK(expr) check(!!(expr), __LINE__)
 
 using Frame = Scraper::Frame;
-static Frame frame(int top, std::initializer_list<std::wstring_view> rows) {
+static Frame frame(int top, std::initializer_list<std::wstring_view> rows, SHORT width = 16) {
     Frame f;
-    f.buffer = {16, SHORT(rows.size())};
+    f.buffer = {width, SHORT(rows.size())};
     f.top = top;
     f.height = f.buffer.Y - top;
     f.width = f.buffer.X;
@@ -71,6 +71,90 @@ static void history(Terminal &out) {
     bytes.clear();
     scroll.render(out, {}, false);
     CHECK(bytes.find('a') == bytes.npos && bytes.find('d') == bytes.npos);
+}
+
+static void firstBottom(Terminal &out) {
+    auto old = frame(0, {L"A", L"B", L"C", L"D"});
+    old.first = old.top = 3;
+    old.buffer.Y = 8;
+    old.render(out, {}, false);
+    auto next = frame(4, {L"", L"A", L"A", L"B", L"C", L"D", L"E", L"F"});
+    bytes.clear();
+    next.render(out, old, false);
+    CHECK(bytes == "\r\n\x1b[0;37;40mE\x1b[0m\r\n\x1b[0;37;40mF\x1b[0m");
+
+    // One unchanged history row can be part of a run of identical rows.
+    auto brief = frame(1, {L"A", L"A", L"B", L"C", L"D"});
+    brief.first = 2;
+    brief.top = 3;
+    brief.buffer.Y = 8;
+    brief.render(out, {}, false);
+    bytes.clear();
+    next.render(out, brief, false);
+    CHECK(bytes == "\r\n\x1b[0;37;40mE\x1b[0m\r\n\x1b[0;37;40mF\x1b[0m");
+
+    // The old rows still fit at their original coordinates.
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(4, {L"A", L"B", L"C", L"A", L"B", L"C", L"D", L"E"}).render(out, old, false);
+    CHECK(bytes == "\r\n\x1b[0;37;40mE\x1b[0m");
+
+    // Both shifted positions fit. Only the window movement is certain.
+    old = frame(0, {L"A", L"B", L"A", L"B"});
+    old.first = old.top = 3;
+    old.buffer.Y = 8;
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(4, {L"A", L"B", L"A", L"B", L"A", L"B", L"E", L"F"}).render(out, old, false);
+    CHECK(bytes.find("\x1b[2K") != bytes.npos);
+}
+
+static void narrow(Terminal &out) {
+    auto old = frame(0, {L"READY", L"", L"", L"", L""}, 80);
+    auto next = frame(0, {L"READY", L"", L"", L"", L""}, 20);
+    old.cursor = {40, 4};
+    next.cursor = {19, 4};
+    old.visible = next.visible = true;
+    bytes.clear();
+    old.render(out, {}, false);
+    CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m\x1b[5;41H");
+    out.resized();
+    bytes.clear();
+    next.render(out, old, true);
+    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H");
+
+    old.cursor = {-1, -1};
+    out.resized();
+    bytes.clear();
+    next.render(out, old, true);
+    CHECK(bytes.find("READY") != bytes.npos);
+
+    old.cursor = next.cursor;
+    out.resized();
+    bytes.clear();
+    next.render(out, old, true);
+    CHECK(bytes == "\x1b[5;20H");
+}
+
+static void shorten(Terminal &out) {
+    auto old = frame(0, {L"READY", L"", L"", L"", L"", L""}, 80);
+    old.cursor = {19, 5};
+    old.visible = true;
+    bytes.clear();
+    old.render(out, {}, false);
+    auto away = old;
+    away.cursor = {-1, -1};
+    away.visible = false;
+    away.render(out, old, false);
+    CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m\x1b[6;20H\x1b[?25l");
+
+    auto next = frame(0, {L"READY", L"", L"", L"", L""}, 80);
+    next.cursor = {19, 4};
+    next.visible = true;
+    out.resized();
+    bytes.clear();
+    next.render(out, away, true);
+    CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\x1b[5;20H\x1b[?25h");
 }
 
 static void pairedCells(Terminal &out) {
@@ -125,9 +209,12 @@ static void attributes(Terminal &out) {
 
 int main() {
     NamedPipe pipe;
-    Terminal a(pipe), b(pipe), c(pipe);
+    Terminal a(pipe), b(pipe), c(pipe), d(pipe), e(pipe);
     history(a);
+    firstBottom(a);
     pairedCells(b);
     attributes(c);
-    std::puts("PASS snapshot history, redraws, paired cells, colors, controls and cursor");
+    narrow(d);
+    shorten(e);
+    std::puts("PASS snapshot history, resize, redraws, paired cells, colors, controls and cursor");
 }

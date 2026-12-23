@@ -3,6 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 rem Build out of tree. Only the standalone check needs the probe executable.
 if "%~1"=="" exit /b 2
 set "out=%~f1"
+if defined FASTEXEC_YY_THUNKS_OBJ for %%I in ("%FASTEXEC_YY_THUNKS_OBJ%") do set "FASTEXEC_YY_THUNKS_OBJ=%%~fI"
 set "src=%~dp0..\src"
 if /i "%VSCMD_ARG_TGT_ARCH%"=="x64" goto build
 set "vs="

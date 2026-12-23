@@ -151,36 +151,36 @@ void Scraper::Frame::read(Win32ConsoleBuffer &source, const ConsoleScreenBufferI
                     cells.data());
     };
     load();
-    if (continuous && bottom == buffer.Y && first > earliest &&
-        top >= previous.top && changedHistory(previous)) {
+    if (continuous && first > earliest && shiftHistory(previous)) {
         first = std::max(earliest, first - 2048);
         load();
     }
 }
 
-// A duplicate of the viewport may already be in scrollback. A change to
-// the visible rows alone cannot prove that anything moved into history.
-int Scraper::Frame::changedHistory(const Frame &previous) const {
-    const int count = std::min(height, previous.top - std::max(first, previous.first));
-    if (count <= 0) return 0;
-    const int start = previous.top - count;
-    return sameRow(row(start), previous.row(start), count * width) ? 0 : count;
+// The first move to the bottom can also shift the buffer, even with
+// zero history. Once stationary, only changed history warrants a search.
+std::optional<int> Scraper::Frame::shiftHistory(const Frame &previous) const {
+    if (top + height != buffer.Y || height < 3 ||
+        top < previous.top || previous.top < first) return std::nullopt;
+    const int history = std::min(height, previous.top - std::max(first, previous.first));
+    const int start = previous.top - history;
+    const int count = history + (top > previous.top ? height - 1 : 0);
+    if (!count || sameRow(row(start), previous.row(start), count * width)) return std::nullopt;
+    return history;
 }
 
 int Scraper::Frame::scrollFrom(const Frame &previous) const {
     if (!fullHeight) return 0;
     if (!previous.width) return top - first;
     const int distance = top - previous.top;
-    if (distance < 0 || previous.top < first) return 0;
-    if (top + height != buffer.Y || height < 3) return distance;
-    const int history = changedHistory(previous);
+    const auto history = shiftHistory(previous);
     if (!history) return distance;
 
     // Match the old viewport (except its unfinished last line) and the
     // available rows above it. Multiple offsets leave only window motion.
     int match = -1;
     for (int y = previous.top - 1; y >= first; --y) {
-        const int overlap = std::min(history, y - first);
+        const int overlap = std::min(*history, y - first);
         const int length = width * (height - 1 + overlap);
         if (!sameRow(row(y - overlap), previous.row(previous.top - overlap), length)) continue;
         if (match != -1) return distance;
@@ -190,8 +190,12 @@ int Scraper::Frame::scrollFrom(const Frame &previous) const {
 }
 
 bool Scraper::Frame::stableResize(const Frame &previous) const {
-    if (top || previous.top || left || previous.left || !previous.width ||
-        previous.cursor.Y >= height) return false;
+    if (top || previous.top || left || previous.left || !previous.width) return false;
+    // Live may wrap blank cells or scroll to keep its last cursor in view.
+    if ((width < previous.width && (previous.cursor.X < 0 || previous.cursor.X >= width)) ||
+        (height < previous.height && (previous.cursor.Y < 0 || previous.cursor.Y >= height))) {
+        return false;
+    }
     // A row that may have wrapped can move every subsequent row in Live.
     const int limit = std::min(width, previous.width) - 1;
     for (int y = 0; y < previous.height; ++y) {
