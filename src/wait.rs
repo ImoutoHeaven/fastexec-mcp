@@ -345,6 +345,8 @@ struct ScreenWatch<'a> {
     appears: &'a [String],
     appears_matches: Vec<(String, regex::Regex)>,
     gone: &'a [String],
+    /// A new task can repaint between the first snapshot and the wait loop.
+    first: Option<WaitEnd>,
     /// Row counts before poll input. A new task starts with an empty screen.
     before: HashMap<String, usize>,
     /// Per `gone` text: the screen has shown it.
@@ -371,27 +373,33 @@ impl<'a> ScreenWatch<'a> {
         }
         let texts = |texts: &'a Option<Vec<String>>| texts.as_deref().unwrap_or_default();
         let gone = texts(&when.screen_gone);
-        let seen = gone
-            .iter()
-            .map(|text| before.iter().any(|row| row.contains(text.as_str())))
-            .collect();
-        let mut counts = HashMap::new();
-        // Capture can beat start to this snapshot. Those rows count as seen for screenGone.
-        if matches!(baseline, ScreenBaseline::Poll) {
-            for row in before {
-                *counts.entry(row).or_insert(0) += 1;
-            }
-        }
-        Some(Self {
+        let mut watch = Self {
             contains: texts(&when.screen_contains),
             appears: texts(&when.screen_appears),
             appears_matches,
             gone,
-            before: counts,
-            seen,
-            _lease: lease,
+            first: None,
+            before: HashMap::new(),
+            seen: vec![false; gone.len()],
+            _lease: None,
             _regex_lease: regex_lease,
-        })
+        };
+        match baseline {
+            ScreenBaseline::Start => {
+                watch.first = watch.check(&before);
+                drop(before);
+            }
+            ScreenBaseline::Poll => {
+                for row in before {
+                    for (text, seen) in gone.iter().zip(&mut watch.seen) {
+                        *seen |= row.contains(text.as_str());
+                    }
+                    *watch.before.entry(row).or_insert(0) += 1;
+                }
+                watch._lease = lease;
+            }
+        }
+        Some(watch)
     }
 
     /// The first screen condition `rows` satisfy, in precedence order.
@@ -578,11 +586,15 @@ pub async fn wait(
         let (quiet_met, quiet_until) = quiet_status(task, quiet, started, last_quiet);
         let screen_met = match screen.as_mut() {
             Some(screen) if !past_deadline(condition_deadline) => {
-                let rows = task.screen(&mark.memory);
-                if past_deadline(condition_deadline) {
-                    None
+                if let Some(first) = screen.first.take() {
+                    Some(first)
                 } else {
-                    screen.check(&rows?.rows)
+                    let rows = task.screen(&mark.memory);
+                    if past_deadline(condition_deadline) {
+                        None
+                    } else {
+                        screen.check(&rows?.rows)
+                    }
                 }
             }
             _ => None,
@@ -735,6 +747,15 @@ mod tests {
             )
             .unwrap()
         };
+        // Capture has already replaced READY when the wait checks the live screen.
+        let mut changed = watch(ScreenBaseline::Start);
+        let busy = ["Busy".to_owned()];
+        assert_eq!(changed.first.take().unwrap().parts(), expected);
+        assert!(changed.first.is_none());
+        assert!(changed.check(&busy).is_none());
+        let mut unchanged = watch(ScreenBaseline::Poll);
+        assert!(unchanged.first.is_none());
+        assert!(unchanged.check(&busy).is_none());
         let mut start = watch(ScreenBaseline::Start);
         assert_eq!(start.check(&rows).unwrap().parts(), expected);
         assert_eq!(
@@ -770,6 +791,29 @@ mod tests {
             }))
             .unwrap(),
             ("screen_appears_matches", Some("^READY$")),
+        );
+    }
+
+    #[test]
+    fn start_releases_the_first_screen_before_the_next_snapshot() {
+        let memory = BytePool::new(64);
+        let when = serde_json::from_value(serde_json::json!({
+            "screenGone": ["Busy"]
+        }))
+        .unwrap();
+        let mut watch = ScreenWatch::new(
+            &when,
+            vec!["Busy".into()],
+            ScreenBaseline::Start,
+            Vec::new(),
+            Some(memory.try_acquire(64).unwrap()),
+            None,
+        )
+        .unwrap();
+        let _next = memory.try_acquire(64).expect("one snapshot at a time");
+        assert_eq!(
+            watch.check(&[]).unwrap().parts(),
+            ("screen_gone", Some("Busy"))
         );
     }
 
