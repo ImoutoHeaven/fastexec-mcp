@@ -571,6 +571,8 @@ impl Tasks {
 
     /// Kills every tree, kept processes included, and removes the log directory.
     pub fn shutdown(&self) {
+        #[cfg(windows)]
+        let deadline = Instant::now() + super::state::DRAIN_CAP;
         self.stopping.store(true, Ordering::Release);
         let tasks = {
             let mut registry = lock(&self.registry);
@@ -587,14 +589,22 @@ impl Tasks {
             stop_tree(&task);
         }
         #[cfg(windows)]
-        // Capture workers still hold {id}.log open until the killed child's pipe hits EOF.
-        for attempt in 0..25 {
-            match std::fs::remove_dir_all(&self.dir) {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) if attempt < 24 => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
+        // A start can still be handing its log to capture. Let it finish
+        // and give open logs the rest of the same drain budget on Win7.
+        loop {
+            let expired = Instant::now() >= deadline;
+            if expired || self.pending() == 0 {
+                match std::fs::remove_dir_all(&self.dir) {
+                    Ok(()) => break,
+                    Err(error) if expired || error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => {}
+                }
             }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20)),
+            );
         }
         #[cfg(not(windows))]
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -669,4 +679,34 @@ impl Tasks {
         drop(registry);
         (task, entry, reader)
     }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn shutdown_waits_for_an_admitted_start_and_its_last_log_handle() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tasks = Tasks::new(super::Limits::OFF).unwrap();
+    let (id, pending) = tasks.admit(false).unwrap();
+    let dir = &tasks.dir;
+    // Emulate Win7, where the directory cannot go away with an open log.
+    let log = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(dir.join(format!("{id}.log")))
+        .unwrap();
+    std::thread::scope(|scope| {
+        let closing = scope.spawn(|| tasks.shutdown());
+        while !tasks.stopping.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        drop(pending);
+        // The capture worker keeps the file until the last console output arrives.
+        std::thread::sleep(Duration::from_millis(600));
+        drop(log);
+        closing.join().unwrap();
+    });
+    assert!(!dir.try_exists().unwrap());
 }
