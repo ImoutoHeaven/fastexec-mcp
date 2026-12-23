@@ -76,6 +76,7 @@ pub(super) struct WaitWork {
     pub(super) child: process::Child,
     pub(super) script: PathBuf,
     pub(super) exit_status: Option<PathBuf>,
+    pub(super) registered: mpsc::Receiver<()>,
     pub(super) eof: mpsc::Receiver<()>,
     pub(super) ender: mpsc::Sender<EndWork>,
 }
@@ -276,6 +277,7 @@ fn wait_task(job: WaitWork) {
         mut child,
         script,
         exit_status,
+        registered,
         eof,
         ender,
     } = job;
@@ -288,6 +290,9 @@ fn wait_task(job: WaitWork) {
             task.expired.load(Ordering::SeqCst),
         )
     };
+    // Observe root exit before a deadline can overtake it during registration.
+    // Both the ender and the waiter publish events for registered tasks only.
+    let _ = registered.recv();
     let listed = if killed {
         Some(Vec::new())
     } else {

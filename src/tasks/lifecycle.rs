@@ -182,12 +182,17 @@ impl Tasks {
     /// Ends the task when `killAfterMs` elapses. The deadline belongs to the task, not to the
     /// request that started it: it survives that request's cancellation and every later wait,
     /// and bounds kept processes.
-    fn arm_deadline(&self, task: &Arc<Task>, kill_after_ms: Option<u64>) {
+    pub(super) fn arm_deadline(&self, task: &Arc<Task>, kill_after_ms: Option<u64>) {
         let Some(limit) = kill_after_ms.filter(|&limit| limit > 0) else {
             return;
         };
-        let Some(deadline) = tokio::time::Instant::now().checked_add(Duration::from_millis(limit))
-        else {
+        // Only the script worker waits for publication before it can run.
+        let launched = if task.is_script() {
+            tokio::time::Instant::now()
+        } else {
+            tokio::time::Instant::from_std(task.started)
+        };
+        let Some(deadline) = launched.checked_add(Duration::from_millis(limit)) else {
             return;
         };
         let (expiring, mut done) = (Arc::clone(task), task.tree_done());
@@ -208,7 +213,6 @@ impl Tasks {
         key: String,
     ) -> Result<(Started, Option<ProbeWarning>), TaskError> {
         let mut queued_guard = args.queued_guard;
-        let kill_after_ms = args.kill_after_ms;
         // Admission holds a place against the running limit, so the bash lookup, the file
         // creation, and the spawn below all run without the registry lock.
         let (pipe_stdin, initial_input, keep_stdin_open) = if args.pty {
@@ -256,33 +260,6 @@ impl Tasks {
         } else {
             None
         };
-        let launch = Launch {
-            bash: &bash,
-            command: &command,
-            script,
-            cwd: &args.cwd,
-            base_env,
-            #[cfg(windows)]
-            used_snapshot: _used_snapshot,
-            login: args.login,
-            pty: args.pty,
-            pipe_stdin,
-            cols: args.cols,
-            rows: args.rows,
-            exit_status: exit_status.as_deref(),
-        };
-        let mut spawned = match process::spawn(&launch) {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                let _ = std::fs::remove_file(&log_path);
-                let _ = std::fs::remove_file(&script_path);
-                return Err(TaskError::Io(format!("Cannot start the command: {error}.")));
-            }
-        };
-        if !need_input_worker {
-            // Explicit empty pipe (`input: ""`) closes its write end immediately here.
-            drop(spawned.input.take());
-        }
         let (input_tx, input_rx) = mpsc::channel();
         let mut initial_queued = 0usize;
         if let Some((bytes, eof)) = initial_input {
@@ -307,8 +284,9 @@ impl Tasks {
                 stopped: None,
             };
             if args.encoding.is_none_or(|e| e == encoding_rs::UTF_8) {
-                match private_file(&self.dir.join(format!("{id}.transcript.txt"))) {
-                    Ok(file) => initial_transcript_file = Some(file),
+                let path = self.dir.join(format!("{id}.transcript.txt"));
+                match private_file(&path) {
+                    Ok(file) => initial_transcript_file = Some((path, file)),
                     Err(error) => spool.stopped = Some(format!("it cannot be created: {error}")),
                 }
             }
@@ -317,6 +295,41 @@ impl Tasks {
                 spool,
             })
         });
+        let launch = Launch {
+            bash: &bash,
+            command: &command,
+            script,
+            cwd: &args.cwd,
+            base_env,
+            #[cfg(windows)]
+            used_snapshot: _used_snapshot,
+            login: args.login,
+            pty: args.pty,
+            pipe_stdin,
+            cols: args.cols,
+            rows: args.rows,
+            exit_status: exit_status.as_deref(),
+        };
+        let mut spawned = match process::spawn(&launch) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                drop(log);
+                let _ = std::fs::remove_file(&log_path);
+                if let Some(path) = script {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some((path, file)) = initial_transcript_file {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(TaskError::Io(format!("Cannot start the command: {error}.")));
+            }
+        };
+        let started = Instant::now();
+        if !need_input_worker {
+            // Explicit empty pipe (`input: ""`) closes its write end immediately here.
+            drop(spawned.input.take());
+        }
         let task = Arc::new(Task {
             id,
             command: args.command,
@@ -328,7 +341,7 @@ impl Tasks {
             session_id: Some(session.id.clone()),
             started_by: args.started_by,
             parent_task_id: args.parent_task_id,
-            started: Instant::now(),
+            started,
             root: Root::Process(spawned.tree),
             tree_done: watch::Sender::new(false),
             tree_ended_at: OnceLock::new(),
@@ -348,11 +361,28 @@ impl Tasks {
             queued: AtomicUsize::new(initial_queued),
             input_gate: Arc::default(),
             terminal,
-            transcript_file: Mutex::new(initial_transcript_file),
+            transcript_file: Mutex::new(initial_transcript_file.map(|(_, file)| file)),
             size: Mutex::new((args.cols, args.rows)),
             pty_control: Mutex::new(spawned.pty),
             size_error: Mutex::new(None),
         });
+        self.arm_deadline(&task, args.kill_after_ms);
+        let (publish, registered) = mpsc::channel();
+        let (eof_tx, eof_rx) = mpsc::channel();
+        // A prepared worker waits for exactly one job and cannot fail before receiving it.
+        workers
+            .waiter
+            .send(WaitWork {
+                shared: Arc::clone(self),
+                task: Arc::clone(&task),
+                child: spawned.child,
+                script: script_path,
+                exit_status,
+                registered,
+                eof: eof_rx,
+                ender: workers.ender,
+            })
+            .unwrap_or_else(|_| unreachable!("prepared waiter worker stopped"));
         let mut registry = lock(&self.registry);
         let entry = session.entry(&task);
         let reader = entry.start_reader(key);
@@ -369,11 +399,8 @@ impl Tasks {
             task.kill_requested.store(true, Ordering::SeqCst);
             stop_tree(&task);
         }
-        self.arm_deadline(&task, kill_after_ms);
 
-        let (eof_tx, eof_rx) = mpsc::channel::<()>();
         let (chunks, received) = mpsc::sync_channel(1);
-        // A prepared worker waits for exactly one job and cannot fail before receiving it.
         workers
             .output
             .reader
@@ -406,18 +433,7 @@ impl Tasks {
                 })
                 .unwrap_or_else(|_| unreachable!("prepared input worker stopped"));
         }
-        workers
-            .waiter
-            .send(WaitWork {
-                shared: Arc::clone(self),
-                task: Arc::clone(&task),
-                child: spawned.child,
-                script: script_path,
-                exit_status,
-                eof: eof_rx,
-                ender: workers.ender,
-            })
-            .unwrap_or_else(|_| unreachable!("prepared waiter worker stopped"));
+        let _ = publish.send(());
         Ok(((task, entry, reader), probe_warning))
     }
 

@@ -4211,6 +4211,76 @@ mod script_tests {
     }
 
     #[test]
+    fn failed_pty_spawn_removes_only_the_files_it_created() {
+        let (_runtime, tasks, session) = fixture(Limits::OFF);
+        session
+            .launch
+            .cached_bash(|_| Ok(tasks.dir.join("missing-bash")))
+            .unwrap();
+        for existing in [false, true] {
+            let id = task_id(&tasks.epoch, tasks.next.load(Ordering::Relaxed));
+            let transcript = tasks.dir.join(format!("{id}.transcript.txt"));
+            if existing {
+                std::fs::write(&transcript, b"keep").unwrap();
+            }
+            let args = StartArgs {
+                command: " ".repeat(process::SCRIPT_THRESHOLD_BYTES + 1),
+                cwd: tasks.dir.join("missing-cwd"),
+                pty: true,
+                cols: process::PTY_COLS,
+                rows: process::PTY_ROWS,
+                login: true,
+                keep: false,
+                input: None,
+                eof: None,
+                encoding: None,
+                kill_after_ms: Some(1),
+                owner: session.label.clone(),
+                started_by: None,
+                parent_task_id: None,
+                queued_guard: None,
+                launch: Arc::clone(&session.launch),
+                input_owner: Default::default(),
+            };
+            let Err(error) = tasks.start(args, &session, "test".into()) else {
+                panic!("a task started with a missing cwd");
+            };
+            assert!(
+                error.message().starts_with("Cannot start the command"),
+                "{error}"
+            );
+            assert!(tasks.idle());
+            assert!(!tasks.dir.join(format!("{id}.log")).try_exists().unwrap());
+            assert!(!tasks.dir.join(format!("{id}.sh")).try_exists().unwrap());
+            if existing {
+                assert_eq!(std::fs::read(&transcript).unwrap(), b"keep");
+            } else {
+                assert!(!transcript.try_exists().unwrap());
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn process_deadline_counts_time_before_arming_but_script_waits_for_publication() {
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let process = simulated_pty_task(&tasks, 80, 24, false);
+        let (script, _) = make_synthetic_task(&tasks, &session, "queued", None, None, false);
+        runtime.block_on(async {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tasks.arm_deadline(&process, Some(30_000));
+            tasks.arm_deadline(&script, Some(30_000));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(process.expired.load(Ordering::SeqCst));
+            assert!(!script.is_kill_requested());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert!(script.expired.load(Ordering::SeqCst));
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
     fn eof_only_poll_after_initial_broken_pipe_stays_idempotent_and_huge_deadline_is_safe() {
         let (runtime, tasks, session) = fixture(Limits::OFF);
         let mut args = script_args(&tasks);
