@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
 /// A directory of its own under the temp directory, removed when the test ends.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("fastexec-files-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -30,7 +30,7 @@ impl Scratch {
         Self(path)
     }
 
-    fn file(&self, name: &str, content: &[u8]) -> PathBuf {
+    pub(super) fn file(&self, name: &str, content: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("a parent directory");
