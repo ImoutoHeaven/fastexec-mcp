@@ -135,13 +135,16 @@ const TABLE: &[(&str, Base)] = &[
     ("[EOT]", Base::Char('\x04')),
     ("[ENQ]", Base::Char('\x05')),
     ("[ASC]", Base::Char('\x06')),
+    ("[ACK]", Base::Char('\x06')),
     ("[BEL]", Base::Char('\x07')),
     ("[BS]", Base::Char('\x08')),
     ("Tab", Base::Char('\t')),
+    ("[HT]", Base::Char('\t')),
     ("[LF]", Base::Char('\n')),
     ("[VT]", Base::Char('\x0b')),
     ("[FF]", Base::Char('\x0c')),
     ("Enter", Base::Char('\r')),
+    ("[CR]", Base::Char('\r')),
     ("[SO]", Base::Char('\x0e')),
     ("[SI]", Base::Char('\x0f')),
     ("[DLE]", Base::Char('\x10')),
@@ -156,6 +159,7 @@ const TABLE: &[(&str, Base)] = &[
     ("[EM]", Base::Char('\x19')),
     ("[SUB]", Base::Char('\x1a')),
     ("Escape", Base::Char('\x1b')),
+    ("[ESC]", Base::Char('\x1b')),
     ("[FS]", Base::Char('\x1c')),
     ("[GS]", Base::Char('\x1d')),
     ("[RS]", Base::Char('\x1e')),
@@ -665,6 +669,18 @@ mod tests {
 
     fn send(name: &str, modes: Modes) -> Result<Vec<u8>, String> {
         encode(name, modes, false).map(|(bytes, _)| bytes)
+    }
+
+    #[test]
+    fn c0_names_match_their_existing_keys() {
+        for (alias, key) in [
+            ("[ACK]", "[ASC]"),
+            ("[HT]", "Tab"),
+            ("[CR]", "Enter"),
+            ("[ESC]", "Escape"),
+        ] {
+            assert_eq!(parse(alias).unwrap(), parse(key).unwrap());
+        }
     }
 
     #[test]

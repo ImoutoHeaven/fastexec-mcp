@@ -403,7 +403,12 @@ pub(crate) fn validate(request: &Request, policy: ExecPolicy) -> Result<View, St
     }
     if let Some(keys) = &request.keys {
         let delay = request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS);
-        let pause = keys.len() as u64 * delay;
+        let gaps = if request.input.as_deref().is_none_or(str::is_empty) {
+            keys.len().saturating_sub(1)
+        } else {
+            keys.len()
+        };
+        let pause = gaps as u64 * delay;
         if pause > MAX_KEY_PAUSE_MS {
             return Err(format!(
                 "The keys would pause {pause} ms in all at keyDelayMs {delay}, over the {MAX_KEY_PAUSE_MS} ms limit; send fewer keys per poll or lower keyDelayMs."
@@ -719,6 +724,27 @@ mod tests {
                 .err()
                 .expect("program policy must reject list maxBytes/truncate");
             assert!(err.contains(field) && err.contains("list"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pause_budget_counts_only_the_gaps_before_keys() {
+        for policy in [ExecPolicy::AGENT, ExecPolicy::PROGRAM] {
+            for input in [None, Some(""), Some("x")] {
+                let limit = if input == Some("x") { 15 } else { 16 };
+                for count in [limit, limit + 1] {
+                    let poll = parse(json!({
+                        "action": "poll", "taskId": "t1", "input": input,
+                        "keys": vec!["a"; count], "keyDelayMs": 2000
+                    }));
+                    let result = validate(&poll, policy);
+                    if count == limit {
+                        assert!(result.is_ok(), "{input:?} with {count} keys");
+                    } else {
+                        assert!(result.err().unwrap().contains("32000 ms"));
+                    }
+                }
+            }
         }
     }
 
