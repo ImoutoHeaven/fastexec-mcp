@@ -1579,7 +1579,7 @@ mod tests {
         assert_eq!(back.env, [(OsString::from("TERM"), OsString::new())]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn idle_writes_reset_on_forward_progress_and_fail_on_stall() {
         assert_eq!(PROTOCOL, 6);
         assert_eq!(FRAME_LIMIT, 512 << 20);
@@ -1600,7 +1600,7 @@ mod tests {
             }
             received
         };
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let writing = async {
             write_raw_idle(&mut writer, &payload, idle).await.unwrap();
             drop(writer);
@@ -1678,6 +1678,8 @@ mod tests {
         .unwrap();
         assert_eq!(transient.written, payload);
 
+        // Repeated interrupts keep the task runnable, so paused time cannot advance.
+        tokio::time::resume();
         let mut endless_eintr = InterruptingWriter {
             written: Vec::new(),
             interrupts_left: 0,
