@@ -100,18 +100,14 @@ void Scraper::resizeWindow(Win32ConsoleBuffer &buffer, Coord size, ConsoleScreen
     if (m_previous.width) m_terminal->resized();
 }
 
-const CHAR_INFO *Scraper::Frame::row(int y) const {
+const CHAR_INFO *Scraper::Snapshot::row(int y) const {
     ASSERT(y >= first && y < top + height);
     return cells.data() + (y - first) * width;
 }
 
-bool Scraper::Frame::compatible(const Frame &other) const {
-    return buffer == other.buffer && width == other.width &&
-           height == other.height && left == other.left;
-}
-
-void Scraper::Frame::read(Win32ConsoleBuffer &source, const ConsoleScreenBufferInfo &info,
-                          Coord size, const Frame &previous, bool resized) {
+void Scraper::Snapshot::readGeometry(const Win32ConsoleBuffer &source,
+                                     ConsoleScreenBufferInfo &info, Coord size) {
+    info = source.bufferInfo();
     buffer = info.dwSize;
     const auto window = info.windowRect();
     left = window.Left;
@@ -130,30 +126,41 @@ void Scraper::Frame::read(Win32ConsoleBuffer &source, const ConsoleScreenBufferI
 
     // A line feed at a shorter application's bottom cannot scroll Live.
     fullHeight = height == size.Y;
-    const bool continuous = !resized && compatible(previous) && fullHeight;
-    first = continuous ? std::min(top, previous.top) : top;
-    if (!previous.width && !resized && fullHeight) first = 0;
+}
+
+// Returns whether earlier rows would still fit in this snapshot.
+bool Scraper::Snapshot::readRows(const Win32ConsoleBuffer &source, int start) {
     const int bottom = top + height;
     const int earliest = std::max(0, bottom - historyRows(width));
+    first = std::max(start, earliest);
+    ASSERT(first <= top);
+    const int count = (bottom - first) * width;
+    ASSERT(count > 0 && count <= maxCells);
+    if (size_t(count) > cells.capacity()) {
+        std::vector<CHAR_INFO>().swap(cells);
+    }
+    cells.resize(count);
+    source.read({SHORT(left), SHORT(first), SHORT(width), SHORT(bottom - first)},
+                cells.data());
+    return first > earliest;
+}
+
+bool Scraper::Frame::compatible(const Frame &other) const {
+    return buffer == other.buffer && width == other.width &&
+           height == other.height && left == other.left;
+}
+
+void Scraper::Frame::captureWithHistory(const Win32ConsoleBuffer &source,
+                                        const Frame &previous, bool resized) {
+    const bool continuous = !resized && compatible(previous) && fullHeight;
+    int start = continuous ? std::min(top, previous.top) : top;
+    if (!previous.width && !resized && fullHeight) start = 0;
     // At the bottom the buffer itself may shift. Keep one viewport of
     // history as evidence even across otherwise unchanged samples.
-    if (fullHeight && bottom == buffer.Y) first -= height;
-    first = std::max(first, earliest);
-
-    const auto load = [&] {
-        const int count = (bottom - first) * width;
-        ASSERT(count > 0 && count <= maxCells);
-        if (size_t(count) > cells.capacity()) {
-            std::vector<CHAR_INFO>().swap(cells);
-        }
-        cells.resize(count);
-        source.read({SHORT(left), SHORT(first), SHORT(width), SHORT(bottom - first)},
-                    cells.data());
-    };
-    load();
-    if (continuous && first > earliest && shiftHistory(previous)) {
-        first = std::max(earliest, first - 2048);
-        load();
+    if (fullHeight && top + height == buffer.Y) start -= height;
+    const bool canExtend = readRows(source, start);
+    if (continuous && canExtend && shiftHistory(previous)) {
+        readRows(source, first - 2048);
     }
 }
 
@@ -234,8 +241,8 @@ void Scraper::Frame::render(Terminal &output, const Frame &old, bool resized) co
 void Scraper::scrapeBuffer(Win32ConsoleBuffer &buffer, ConsoleScreenBufferInfo &info) {
     {
         Win32Console::FreezeGuard guard(m_console);
-        info = buffer.bufferInfo();
-        m_current.read(buffer, info, m_size, m_previous, m_resized);
+        m_current.readGeometry(buffer, info, m_size);
+        m_current.captureWithHistory(buffer, m_previous, m_resized);
     }
     m_current.render(*m_terminal, m_previous, m_resized);
     std::swap(m_previous, m_current);

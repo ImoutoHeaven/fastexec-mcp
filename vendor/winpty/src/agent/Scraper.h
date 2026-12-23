@@ -37,7 +37,7 @@ public:
     void resizeWindow(Win32ConsoleBuffer &buffer, Coord size, ConsoleScreenBufferInfo &info);
     void scrapeBuffer(Win32ConsoleBuffer &buffer, ConsoleScreenBufferInfo &info);
 
-    struct Frame {
+    struct Snapshot {
         Coord buffer{};
         Coord cursor{-1, -1};
         bool visible = false;
@@ -46,8 +46,14 @@ public:
         std::vector<CHAR_INFO> cells;
 
         const CHAR_INFO *row(int y) const;
-        void read(Win32ConsoleBuffer &source, const ConsoleScreenBufferInfo &info,
-                  Coord size, const Frame &previous, bool resized);
+        void readGeometry(const Win32ConsoleBuffer &source, ConsoleScreenBufferInfo &info,
+                          Coord size);
+        bool readRows(const Win32ConsoleBuffer &source, int start);
+    };
+
+    struct Frame : Snapshot {
+        void captureWithHistory(const Win32ConsoleBuffer &source, const Frame &previous,
+                                bool resized);
         void render(Terminal &output, const Frame &previous, bool resized) const;
     private:
         bool compatible(const Frame &other) const;
