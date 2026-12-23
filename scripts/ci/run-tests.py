@@ -30,7 +30,11 @@ BREAKAWAY = "FASTEXEC_CI_BREAKAWAY"
 
 
 def say(line, handle):
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding
+        print(line.encode(encoding, "backslashreplace").decode(encoding), flush=True)
     handle.write(line + "\n")
     handle.flush()
 
@@ -104,7 +108,7 @@ def run(executable, args, timeout, env, sudo, log_path, handle):
     command += [executable] + args
     say(f"$ {' '.join(command)}", handle)
     started = time.time()
-    with open(log_path, "w", errors="replace") as output:
+    with open(log_path, "wb") as output:
         process = subprocess.Popen(
             command,
             stdout=output,
@@ -144,7 +148,7 @@ def run(executable, args, timeout, env, sudo, log_path, handle):
                 except subprocess.TimeoutExpired as error:
                     say(f"FAIL: test process did not exit after cleanup; see {log_path}", handle)
                     raise RuntimeError("test process cleanup timed out") from error
-    with open(log_path, errors="replace") as output:
+    with open(log_path, encoding="utf-8", errors="replace") as output:
         say(output.read().rstrip("\n"), handle)
     say(f"exit {status} after {time.time() - started:.1f}s", handle)
     return status
@@ -230,7 +234,7 @@ def main():
     if options.save_artifacts and options.prebuilt:
         parser.error("--save-artifacts cannot be used with --prebuilt")
 
-    with open(LOG, "a", errors="replace") as handle:
+    with open(LOG, "a", encoding="utf-8", errors="replace") as handle:
         say(f"=== run-tests.py: {sys.platform} {' '.join(sys.argv[1:])}", handle)
         for note in options.note:
             say(f"not run here: {note}", handle)
@@ -267,7 +271,7 @@ def main():
         named = []
         passed_kinds = set()
         for path, log_path in logs.items():
-            with open(log_path, errors="replace") as log:
+            with open(log_path, encoding="utf-8", errors="replace") as log:
                 for line in log:
                     if re.search(r"\btest \S+ \.\.\. ignored\b", line):
                         named.append(line.strip())

@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import struct
@@ -51,6 +52,14 @@ class Tier3Tests(unittest.TestCase):
             manifest.write_text("\n".join(artifacts))
             command = [sys.executable, CI / "run-tests.py", "--prebuilt", manifest]
             self.assertEqual(subprocess.run(command, cwd=root, capture_output=True).returncode, 0)
+            # Rust diagnostics are UTF-8 even when stdout uses a legacy code page.
+            exe.write_text("#!/bin/sh\necho '中 🦀'\necho 'test result: ok. 1 passed; 0 failed;'\n",
+                           encoding="utf-8")
+            narrow = subprocess.run(command, cwd=root, capture_output=True,
+                                    env=dict(os.environ, PYTHONIOENCODING="gbk:strict"))
+            self.assertEqual(narrow.returncode, 0, narrow.stderr)
+            self.assertIn("中 🦀", (root / "ci-test.log").read_text(encoding="utf-8"))
+            self.assertIn(b"PASS", narrow.stdout)
             exe.write_text("#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed;'\n")
             result = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
