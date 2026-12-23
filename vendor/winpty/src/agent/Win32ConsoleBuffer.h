@@ -25,6 +25,11 @@
 struct ConsoleScreenBufferInfo : CONSOLE_SCREEN_BUFFER_INFO {
     Coord bufferSize() const { return dwSize; }
     SmallRect windowRect() const { return srWindow; }
+    bool matchesSize(Coord size) const {
+        // Vertical history is independent of the viewport. Horizontal
+        // overflow would hide output before the console wraps a line.
+        return dwSize.X == size.X && windowRect().size() == size;
+    }
     Coord cursorPosition() const { return dwCursorPosition; }
 };
 
@@ -40,7 +45,6 @@ public:
     HANDLE conout() const { return m_conout; }
     ConsoleScreenBufferInfo bufferInfo() const;
     Coord bufferSize() const { return bufferInfo().bufferSize(); }
-    SmallRect windowRect() const { return bufferInfo().windowRect(); }
     Coord cursorPosition() const { return bufferInfo().cursorPosition(); }
     void setCursorPosition(Coord position);
     bool resizeBuffer(Coord size);

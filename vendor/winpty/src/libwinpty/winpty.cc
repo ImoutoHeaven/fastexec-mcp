@@ -182,11 +182,18 @@ static void requireSize(int cols, int rows) {
         throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Requested console size out of range"};
 }
 
-static void checkSize(int cols, int rows, int width, int height) {
-    if (cols == width && rows == height) return;
+static winpty_resize_t readSize(ReadBuffer &reply) {
+    winpty_resize_t size{0, reply.getInt32(), reply.getInt32(), reply.getInt32()};
+    if (size.cols <= 0 || size.rows <= 0 || size.buffer_cols < size.cols)
+        throw ReadBuffer::DecodeError();
+    return size;
+}
+
+static void checkSize(int cols, int rows, const winpty_resize_t &size) {
+    if (cols == size.cols && rows == size.rows && cols == size.buffer_cols) return;
     winpty_error_s error{WINPTY_ERROR_UNSPECIFIED, {}};
-    swprintf(error.message, 192, L"Requested console size %dx%d unavailable, got %dx%d",
-             cols, rows, width, height);
+    swprintf(error.message, 192, L"Requested console size %dx%d unavailable, got %dx%d (buffer width %d)",
+             cols, rows, size.cols, size.rows, size.buffer_cols);
     throw error;
 }
 
@@ -250,10 +257,9 @@ winpty_t *winpty_open_at(LPCWSTR path, int cols, int rows, winpty_error_ptr_t *e
         auto reply = receive(*wp);
         wp->coninPipeName = pipeName(reply, L"\\\\.\\pipe\\winpty-conin-");
         wp->conoutPipeName = pipeName(reply, L"\\\\.\\pipe\\winpty-conout-");
-        const int width = reply.getInt32();
-        const int height = reply.getInt32();
+        const auto size = readSize(reply);
         reply.assertEof();
-        checkSize(cols, rows, width, height);
+        checkSize(cols, rows, size);
         return wp.release();
     });
 }
@@ -390,16 +396,14 @@ BOOL winpty_set_size(winpty_t *wp, int cols, int rows, winpty_resize_t *result,
         packet.putInt32(rows);
         sendPacket(*wp, std::move(packet));
         auto reply = receive(*wp);
-        const int width = reply.getInt32();
-        const int height = reply.getInt32();
-        const auto boundary = reply.getRawValue<uint64_t>();
+        auto size = readSize(reply);
+        size.through = reply.getRawValue<uint64_t>();
         reply.assertEof();
-        if (width <= 0 || height <= 0 || boundary < wp->watermark)
-            throw ReadBuffer::DecodeError();
+        if (size.through < wp->watermark) throw ReadBuffer::DecodeError();
         rpc.success();
         wp->held = true;
-        wp->watermark = boundary;
-        *result = {boundary, width, height};
+        wp->watermark = size.through;
+        *result = size;
         return TRUE;
     });
 }

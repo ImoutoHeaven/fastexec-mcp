@@ -109,6 +109,13 @@ static void detectNewWindows10Console(
     console.setNewW10(isNewW10);
 }
 
+void putSize(WriteBuffer &packet, const ConsoleScreenBufferInfo &info) {
+    const auto window = info.windowRect();
+    packet.putInt32(window.width());
+    packet.putInt32(window.height());
+    packet.putInt32(info.dwSize.X);
+}
+
 static inline WriteBuffer newPacket() {
     WriteBuffer packet;
     packet.putRawValue<uint64_t>(0); // Reserve space for size.
@@ -157,9 +164,7 @@ Agent::Agent(LPCWSTR name, int cols, int rows)
     auto setup = newPacket();
     setup.putWString(m_coninPipe->name());
     setup.putWString(m_conoutPipe->name());
-    const auto window = buffer->windowRect();
-    setup.putInt32(window.width());
-    setup.putInt32(window.height());
+    putSize(setup, buffer->bufferInfo());
     writePacket(setup);
 }
 
@@ -354,11 +359,10 @@ void Agent::handleSetSizePacket(ReadBuffer &packet)
     auto buffer = Win32ConsoleBuffer::openConout();
     ConsoleScreenBufferInfo info;
     m_scraper->resizeWindow(*buffer, Coord(cols, rows), info);
-    const auto actual = info.windowRect().size();
     // Even a clipped resize can have changed the viewport. Wait until the
     // client has invalidated its screen before emitting anything at that size.
     m_resizing = true;
-    if (m_adopted && cols == actual.X && rows == actual.Y) {
+    if (m_adopted && info.matchesSize({SHORT(cols), SHORT(rows)})) {
         INPUT_RECORD event{};
         event.EventType = WINDOW_BUFFER_SIZE_EVENT;
         event.Event.WindowBufferSizeEvent.dwSize = info.dwSize;
@@ -367,8 +371,7 @@ void Agent::handleSetSizePacket(ReadBuffer &packet)
                && written == 1);
     }
     auto reply = newPacket();
-    reply.putInt32(actual.X);
-    reply.putInt32(actual.Y);
+    putSize(reply, info);
     reply.putRawValue<uint64_t>(m_conoutPipe->totalWritten());
     writePacket(reply);
 }

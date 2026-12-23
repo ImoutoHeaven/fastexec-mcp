@@ -55,7 +55,7 @@ BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_config_t *cfg,
                   HANDLE *process, HANDLE *thread, DWORD *createError,
                   winpty_error_ptr_t *err);
 
-typedef struct { uint64_t through; int cols, rows; } winpty_resize_t;
+typedef struct { uint64_t through; int cols, rows, buffer_cols; } winpty_resize_t;
 /* On RPC success, drain at the old width and check actual dimensions.
  * Always resume after invalidating or updating the emulator. */
 BOOL winpty_set_size(winpty_t *wp, int cols, int rows, winpty_resize_t *result,

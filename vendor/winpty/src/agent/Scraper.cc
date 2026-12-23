@@ -68,7 +68,7 @@ Scraper::Scraper(Win32Console &console, Win32ConsoleBuffer &buffer,
 
 void Scraper::resizeWindow(Win32ConsoleBuffer &buffer, Coord size, ConsoleScreenBufferInfo &info) {
     info = buffer.bufferInfo();
-    if (size == m_size && size == info.windowRect().size()) return;
+    if (size == m_size && info.matchesSize(size)) return;
     if (size.X <= 0 || size.Y <= 0 || size.Y > historyRows(size.X)) return;
     const bool ownBuffer = !m_size.X ||
         (info.dwSize.X == m_size.X && info.dwSize.Y == historyRows(m_size.X));
@@ -264,14 +264,12 @@ bool Scraper::Frame::stableResize(const Frame &previous) const {
         const int from = y < height ? limit : 0;
         const auto *line = previous.row(y);
         if (!blank(line + from, previous.width - from)) return false;
-        // Live can use two columns for a single native cell. A narrower
-        // viewport may wrap it, or a wider one may expose clipped text.
-        if (width != previous.width) {
-            int extra = 0;
-            for (int x = 0; x < from; ++x) {
-                if (line[x].Char.UnicodeChar >= 0x80) ++extra;
-                if (x + extra >= limit && !blank(line + x, 1)) return false;
-            }
+        // Live can use two columns for a single native cell. Its width
+        // may change even when an app keeps the same narrow viewport.
+        int extra = 0;
+        for (int x = 0; x < from; ++x) {
+            if (line[x].Char.UnicodeChar >= 0x80) ++extra;
+            if (x + extra >= limit && !blank(line + x, 1)) return false;
         }
     }
     return true;

@@ -268,7 +268,8 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
         readUntil(output, text, "WP_READY");
         winpty_resize_t result{};
         CHECK(winpty_set_size(wp, 90, 25, &result, &error));
-        CHECK(result.cols == 90 && result.rows == 25 && result.through >= text.size());
+        CHECK(result.cols == 90 && result.rows == 25 && result.buffer_cols == 90);
+        CHECK(result.through >= text.size());
         CHECK(winpty_resume_output(wp, &error));
         const auto line = std::string(1400, 'x') + "hidden-check\r";
         const auto size = uint32_t(line.size());
@@ -353,7 +354,7 @@ int wmain(int argc, wchar_t **) {
     winpty_error_free(error);
     error = nullptr;
     CHECK(winpty_set_size(wp, 120, 30, &result, &error) && !result.through);
-    CHECK(result.cols == 120 && result.rows == 30);
+    CHECK(result.cols == 120 && result.rows == 30 && result.buffer_cols == 120);
     CHECK(winpty_resume_output(wp, &error));
     winpty_free(wp);
     puts("PASS bad path and impossible size");

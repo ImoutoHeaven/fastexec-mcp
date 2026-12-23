@@ -23,7 +23,9 @@ and primary thread. The caller handles process tracking before resume and
 keeps reading until EOF. The agent retains a handle to terminate the root on
 disconnect. Close the input pipe after the last whole record. Finish requests
 one final scrape and an output drain after the task exits.
-The initial response and resize report actual viewport sizes.
+The initial response and resize report the measured viewport and buffer
+width. Both widths must match the requested columns so the console wraps
+at the right edge. Buffer height can include scrollback.
 On a successful resize, apply all output through the returned byte count at
 the old size. If dimensions match, resize the Rust terminal. Otherwise
 invalidate the screen and keyboard state. Call winpty_resume_output in

@@ -24,6 +24,25 @@ struct Resize {
     through: u64,
     cols: i32,
     rows: i32,
+    buffer_cols: i32,
+}
+
+impl Resize {
+    fn boundary(self, columns: u16, rows: u16) -> io::Result<u64> {
+        if (self.cols, self.rows) != (columns.into(), rows.into()) {
+            return Err(io::Error::other(format!(
+                "winpty: requested {columns}x{rows}, got {}x{}",
+                self.cols, self.rows
+            )));
+        }
+        if self.buffer_cols != self.cols {
+            return Err(io::Error::other(format!(
+                "winpty: requested {columns} columns, console buffer wraps at {}",
+                self.buffer_cols
+            )));
+        }
+        Ok(self.through)
+    }
 }
 
 // vendor/winpty/src/include/winpty.h.
@@ -120,16 +139,7 @@ impl Terminal {
                 return Err(failure(error));
             }
         }
-        let applied = apply(
-            if (result.cols, result.rows) == (columns.into(), rows.into()) {
-                Ok(result.through)
-            } else {
-                Err(io::Error::other(format!(
-                    "winpty: requested {columns}x{rows}, got {}x{}",
-                    result.cols, result.rows
-                )))
-            },
-        );
+        let applied = apply(result.boundary(columns, rows));
         // Even if capture stopped, release the hold so raw output can drain.
         // SAFETY: resize holds the task control through both RPCs.
         unsafe {
@@ -324,6 +334,20 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_requires_both_the_viewport_and_the_wrap_column() {
+        let measured = |cols, buffer_cols| Resize {
+            through: 321,
+            cols,
+            rows: 24,
+            buffer_cols,
+        };
+        assert!(measured(80, 120).boundary(80, 24).is_err());
+        assert!(measured(79, 80).boundary(80, 24).is_err());
+        assert!(measured(80, 80).boundary(80, 25).is_err());
+        assert_eq!(measured(80, 80).boundary(80, 24).unwrap(), 321);
+    }
 
     #[test]
     fn eof_requires_a_confirmed_final_capture() {

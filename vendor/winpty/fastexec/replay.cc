@@ -464,6 +464,11 @@ static void wideResize(Terminal &out) {
     narrowed.render(out, wide, true);
     CHECK(bytes == "\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J" + line);
     bytes.clear();
+    // The app may have already narrowed its window before Live resizes.
+    // Both samples are 20 columns, but Live still has to reflow from 80.
+    narrowed.render(out, narrowed, true);
+    CHECK(bytes == "\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J" + line);
+    bytes.clear();
     wide.render(out, narrowed, true);
     CHECK(bytes == "\x1b[H\r\n\x1b[0m\x1b[H\x1b[2J" + line);
 }
@@ -572,7 +577,23 @@ static void attributes(Terminal &out) {
     CHECK(bytes.empty());
 }
 
+static void resizeGeometry() {
+    ConsoleScreenBufferInfo info{};
+    info.srWindow = SmallRect(0, 10, 80, 24);
+    info.dwSize = {120, 16384};
+    const Coord requested{80, 24};
+    // The temporary window shrank but the buffer still wraps at column 120.
+    CHECK(!info.matchesSize(requested));
+    info.dwSize.X = 80;
+    CHECK(info.matchesSize(requested));
+    info.srWindow.Right = 78;
+    CHECK(!info.matchesSize(requested));
+    info.srWindow = SmallRect(0, 10, 80, 23);
+    CHECK(!info.matchesSize(requested));
+}
+
 int main() {
+    resizeGeometry();
     NamedPipe pipe;
     Terminal a(pipe), b(pipe), c(pipe), d(pipe), e(pipe);
     Terminal gaps(pipe);
