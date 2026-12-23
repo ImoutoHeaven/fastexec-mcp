@@ -859,7 +859,7 @@ impl Task {
         set_held(snapshot, listed);
         if *self.tree_done.borrow() {
             mark_tree_ended(snapshot);
-            snapshot.output_open &= !lock(&self.out).closed;
+            self.apply_snapshot_io(snapshot, None, reserve)?;
         } else if !snapshot.held_known && snapshot.kill_error.is_none() {
             snapshot.kill_error = copy_snapshot_text(&lock(&self.kill_error), reserve)?;
         }

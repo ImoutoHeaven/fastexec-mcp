@@ -5357,15 +5357,25 @@ mod script_tests {
             &session,
             "sleep 0.1 &",
             None,
-            Some(finished_final(true)),
+            Some(Final {
+                output_open: true,
+                ..finished_final(true)
+            }),
             false,
         );
         let mut race_sampled = false;
         let mut raced = race_snap_task.snapshot_reserved(&mut |_| Ok(())).unwrap();
-        assert!(raced.kept);
+        assert!(raced.kept && raced.output_open);
         race_snap_task
             .sample_members(&mut raced, &mut |_| Ok(()), &mut |_| {
                 race_sampled = true;
+                {
+                    let mut out = lock(&race_snap_task.out);
+                    out.log_error = Some("log write failed".into());
+                    out.dropped = 17;
+                    out.capture_error = Some("capture failed".into());
+                    out.closed = true;
+                }
                 race_snap_task.tree_done.send_replace(true);
                 Ok(None)
             })
@@ -5373,6 +5383,10 @@ mod script_tests {
         assert!(race_sampled);
         assert!(!raced.kept && raced.tree_ended && raced.held_known && raced.held.is_empty());
         assert!(raced.kill_error.is_none());
+        assert!(!raced.output_open);
+        assert_eq!(raced.capture_error.as_deref(), Some("capture failed"));
+        assert_eq!(raced.log_error.as_deref(), Some("log write failed"));
+        assert_eq!(raced.dropped, 17);
         race_snap_entry.mark_reported(&raced);
 
         // 3. Prior Some([]) in keeps_reported must not suppress !held_known in Notice::Keeps,
