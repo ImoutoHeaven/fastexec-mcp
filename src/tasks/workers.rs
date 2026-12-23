@@ -74,7 +74,7 @@ pub(super) struct WaitWork {
     pub(super) shared: Arc<Tasks>,
     pub(super) task: Arc<Task>,
     pub(super) child: process::Child,
-    pub(super) script: PathBuf,
+    pub(super) script: Option<PathBuf>,
     pub(super) exit_status: Option<PathBuf>,
     pub(super) registered: mpsc::Receiver<()>,
     pub(super) eof: mpsc::Receiver<()>,
@@ -85,7 +85,7 @@ pub(super) struct EndWork {
     pub(super) shared: Arc<Tasks>,
     pub(super) task: Arc<Task>,
     pub(super) child: process::Child,
-    pub(super) script: PathBuf,
+    pub(super) script: Option<PathBuf>,
     pub(super) exit_status: Option<PathBuf>,
     pub(super) confirmed: Option<mpsc::Sender<()>>,
 }
@@ -221,7 +221,7 @@ impl Workers {
                     &job.shared,
                     &job.task,
                     job.child,
-                    &job.script,
+                    job.script.as_deref(),
                     job.exit_status.as_deref(),
                 );
                 if let Some(confirmed) = job.confirmed {
@@ -356,7 +356,7 @@ fn finish_tree(
     shared: &Tasks,
     task: &Task,
     mut child: process::Child,
-    script: &Path,
+    script: Option<&Path>,
     exit_status: Option<&Path>,
 ) {
     let tree_ended = child.wait_tree(task.root.process());
@@ -374,9 +374,8 @@ fn finish_tree(
         // capture's answer sender) once every Arc<Terminal> is dropped.
         drop(child);
         task.writer_done.wait_until(Instant::now() + DRAIN_CAP);
-        let _ = std::fs::remove_file(script);
-        if let Some(status) = exit_status {
-            let _ = std::fs::remove_file(status);
+        for path in [script, exit_status].into_iter().flatten() {
+            let _ = std::fs::remove_file(path);
         }
     }
     let mut registry = lock(&shared.registry);

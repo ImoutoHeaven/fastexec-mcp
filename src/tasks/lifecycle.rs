@@ -237,7 +237,13 @@ impl Tasks {
         let log_path = self.dir.join(format!("{id}.log"));
         let log = private_file(&log_path)
             .map_err(|error| format!("Cannot create the task log: {error}."))?;
-        let script_path = self.dir.join(format!("{id}.sh"));
+        let cleanup = |log, script: Option<PathBuf>| {
+            drop(log);
+            let _ = std::fs::remove_file(&log_path);
+            if let Some(path) = script {
+                let _ = std::fs::remove_file(path);
+            }
+        };
         // A Windows PTY root can deadlock inside its own exit and never terminate. Its script
         // records its status as it ends, so the task can end anyway; a command that replaces the
         // trap or execs keeps the plain wait.
@@ -246,20 +252,19 @@ impl Tasks {
             Some(_) => format!("{EXIT_TRAP}{}", args.command),
             None => args.command.clone(),
         };
-        let script = if command.len() > process::SCRIPT_THRESHOLD_BYTES {
-            if let Err(error) =
-                private_file(&script_path).and_then(|mut file| file.write_all(command.as_bytes()))
-            {
-                let _ = std::fs::remove_file(&log_path);
-                let _ = std::fs::remove_file(&script_path);
+        let mut script = None;
+        if command.len() > process::SCRIPT_THRESHOLD_BYTES {
+            let path = self.dir.join(format!("{id}.sh"));
+            if let Err(error) = private_file(&path).and_then(|mut file| {
+                script = Some(path);
+                file.write_all(command.as_bytes())
+            }) {
+                cleanup(log, script);
                 return Err(TaskError::Io(format!(
                     "Cannot write the command script: {error}."
                 )));
             }
-            Some(script_path.as_path())
-        } else {
-            None
-        };
+        }
         let (input_tx, input_rx) = mpsc::channel();
         let mut initial_queued = 0usize;
         if let Some((bytes, eof)) = initial_input {
@@ -298,7 +303,7 @@ impl Tasks {
         let launch = Launch {
             bash: &bash,
             command: &command,
-            script,
+            script: script.as_deref(),
             cwd: &args.cwd,
             base_env,
             #[cfg(windows)]
@@ -313,11 +318,7 @@ impl Tasks {
         let mut spawned = match process::spawn(&launch) {
             Ok(spawned) => spawned,
             Err(error) => {
-                drop(log);
-                let _ = std::fs::remove_file(&log_path);
-                if let Some(path) = script {
-                    let _ = std::fs::remove_file(path);
-                }
+                cleanup(log, script);
                 if let Some((path, file)) = initial_transcript_file {
                     drop(file);
                     let _ = std::fs::remove_file(path);
@@ -376,7 +377,7 @@ impl Tasks {
                 shared: Arc::clone(self),
                 task: Arc::clone(&task),
                 child: spawned.child,
-                script: script_path,
+                script,
                 exit_status,
                 registered,
                 eof: eof_rx,

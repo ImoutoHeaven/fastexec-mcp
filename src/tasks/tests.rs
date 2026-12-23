@@ -623,6 +623,31 @@ mod tests {
     }
 
     #[test]
+    fn tree_exit_removes_only_its_own_command_script() {
+        let _one_at_a_time = lock(&ONE_TASKS);
+        let (_runtime, tasks) = tasks();
+        for long in [false, true] {
+            let id = task_id(&tasks.epoch, tasks.next.load(Ordering::Relaxed));
+            let script = tasks.dir.join(format!("{id}.sh"));
+            let mut args = start_args();
+            if long {
+                args.command = format!("{}printf abc", " ".repeat(process::SCRIPT_THRESHOLD_BYTES));
+            } else {
+                std::fs::write(&script, b"keep").unwrap();
+            }
+            let task = start(&tasks, args).unwrap();
+            finish(&task);
+            assert_eq!(std::fs::read(&task.log_path).unwrap(), b"abc");
+            if long {
+                assert!(!script.try_exists().unwrap());
+            } else {
+                assert_eq!(std::fs::read(&script).unwrap(), b"keep");
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
     fn eviction_takes_the_log_that_ended_earliest_not_the_one_that_started_first() {
         let _one_at_a_time = lock(&ONE_TASKS);
         let (runtime, tasks) = tasks();
@@ -2786,7 +2811,7 @@ mod script_tests {
             shared: Arc::clone(&tasks),
             task: Arc::clone(&task),
             child,
-            script: tasks.dir.join("unconfirmed-script.sh"),
+            script: Some(tasks.dir.join("unconfirmed-script.sh")),
             exit_status: None,
             confirmed: Some(confirmed),
         });
@@ -4370,10 +4395,15 @@ mod script_tests {
             .launch
             .cached_bash(|_| Ok(tasks.dir.join("missing-bash")))
             .unwrap();
-        for existing in [false, true] {
+        for (existing_transcript, existing_script) in [(false, false), (true, false), (false, true)]
+        {
             let id = task_id(&tasks.epoch, tasks.next.load(Ordering::Relaxed));
+            let script = tasks.dir.join(format!("{id}.sh"));
+            if existing_script {
+                std::fs::write(&script, b"keep").unwrap();
+            }
             let transcript = tasks.dir.join(format!("{id}.transcript.txt"));
-            if existing {
+            if existing_transcript {
                 std::fs::write(&transcript, b"keep").unwrap();
             }
             let args = StartArgs {
@@ -4398,14 +4428,24 @@ mod script_tests {
             let Err(error) = tasks.start(args, &session, "test".into()) else {
                 panic!("a task started with a missing cwd");
             };
-            assert!(
-                error.message().starts_with("Cannot start the command"),
-                "{error}"
-            );
             assert!(tasks.idle());
             assert!(!tasks.dir.join(format!("{id}.log")).try_exists().unwrap());
-            assert!(!tasks.dir.join(format!("{id}.sh")).try_exists().unwrap());
-            if existing {
+            if existing_script {
+                assert!(
+                    error
+                        .message()
+                        .starts_with("Cannot write the command script"),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&script).unwrap(), b"keep");
+            } else {
+                assert!(
+                    error.message().starts_with("Cannot start the command"),
+                    "{error}"
+                );
+                assert!(!script.try_exists().unwrap());
+            }
+            if existing_transcript {
                 assert_eq!(std::fs::read(&transcript).unwrap(), b"keep");
             } else {
                 assert!(!transcript.try_exists().unwrap());
