@@ -74,11 +74,12 @@ impl<'a> ExecContext<'a> {
     }
 }
 
-fn wait_explicit_encoding(view: &View, task: &Task) -> Option<&'static encoding_rs::Encoding> {
-    view.screen
-        .then_some(encoding_rs::UTF_8)
-        .or(view.encoding)
-        .or(task.encoding)
+fn wait_output(view: &View, task: &Task) -> wait::Output {
+    let encoding = view.screen.then_some(encoding_rs::UTF_8).or(view.encoding);
+    wait::Output {
+        explicit_encoding: encoding.or(task.encoding),
+        keep_nul: view.keep_nul,
+    }
 }
 
 fn task_error(error: tasks::TaskError, task: &Task) -> ServiceError {
@@ -320,7 +321,7 @@ impl Service {
             wait_duration,
             when,
             mark,
-            wait_explicit_encoding(&view, &task),
+            wait_output(&view, &task),
             &ctx.cancel,
             ctx.progress.as_ref(),
         )
@@ -647,7 +648,7 @@ impl Service {
                     wait,
                     when,
                     mark,
-                    wait_explicit_encoding(&view, &task),
+                    wait_output(&view, &task),
                     &ctx.cancel,
                     ctx.progress.as_ref(),
                 )

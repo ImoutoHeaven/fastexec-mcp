@@ -152,6 +152,11 @@ impl Cleaner {
     }
 }
 
+pub(crate) enum MatchMode {
+    Clean { keep_nul: bool },
+    Verbatim,
+}
+
 /// Finds literal texts and/or Rust regexes in output as windows show it, fed in pieces of any
 /// size. Cleaned output counts every state before carriage-return rewrites and trailing-space
 /// trimming. Otherwise, only LF ends a line and every other byte is matched unchanged.
@@ -176,7 +181,7 @@ pub struct Matcher {
     has_c1_controls: bool,
     encoding: &'static Encoding,
     cleaner: Cleaner,
-    clean: bool,
+    mode: MatchMode,
     decoder: encoding_rs::Decoder,
     /// The decoded current line (or its tail when no regex is active or the line overflowed).
     line: String,
@@ -232,13 +237,13 @@ impl Matcher {
             .checked_add(4 * 1024)
     }
 
-    /// Continues the line state where output starts; `clean` also filters terminal controls.
+    /// Continues the line state where output starts.
     pub fn new(
         needles: &[String],
         regexes: Vec<(String, Regex)>,
         encoding: &'static Encoding,
         cleaner: Cleaner,
-        clean: bool,
+        mode: MatchMode,
         lease: Lease,
     ) -> Self {
         debug_assert!({
@@ -259,7 +264,7 @@ impl Matcher {
             has_c1_controls: false,
             encoding,
             cleaner,
-            clean,
+            mode,
             decoder: encoding.new_decoder_without_bom_handling(),
             line: String::new(),
             pending: Vec::new(),
@@ -335,17 +340,10 @@ impl Matcher {
 
     fn push_chunk(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            let (clear, step) = if self.clean {
-                self.cleaner.step(byte, false)
-            } else {
-                (
-                    false,
-                    if byte == b'\n' {
-                        Step::EndLine
-                    } else {
-                        Step::Append
-                    },
-                )
+            let (clear, step) = match self.mode {
+                MatchMode::Clean { keep_nul } => self.cleaner.step(byte, keep_nul),
+                MatchMode::Verbatim if byte == b'\n' => (false, Step::EndLine),
+                MatchMode::Verbatim => (false, Step::Append),
             };
             if clear {
                 self.rewrote_non_ascii |= self.line_has_non_ascii;
@@ -1398,16 +1396,7 @@ mod tests {
         encoding: &'static Encoding,
         cleaner: Option<Cleaner>,
     ) -> Matcher {
-        let lease = Matcher::reserve(needles, &[], crate::lease::process_pool()).unwrap();
-        let clean = cleaner.is_some();
-        Matcher::new(
-            needles,
-            Vec::new(),
-            encoding,
-            cleaner.unwrap_or_default(),
-            clean,
-            lease,
-        )
+        regex_matcher(needles, &[], encoding, cleaner)
     }
 
     fn regex_matcher(
@@ -1422,13 +1411,17 @@ mod tests {
             .map(|p| (p.clone(), compile_regex(p).unwrap()))
             .collect();
         let lease = Matcher::reserve(needles, &pat_strings, crate::lease::process_pool()).unwrap();
-        let clean = cleaner.is_some();
+        let mode = if cleaner.is_some() {
+            MatchMode::Clean { keep_nul: false }
+        } else {
+            MatchMode::Verbatim
+        };
         Matcher::new(
             needles,
             compiled,
             encoding,
             cleaner.unwrap_or_default(),
-            clean,
+            mode,
             lease,
         )
     }
@@ -2006,7 +1999,7 @@ mod tests {
                 Vec::new(),
                 encoding_rs::UTF_8,
                 Cleaner::default(),
-                true,
+                MatchMode::Clean { keep_nul: false },
                 lease.unwrap(),
             );
             let pointer = matcher.needles[1].as_ptr();
@@ -2053,7 +2046,7 @@ mod tests {
             Vec::new(),
             encoding_rs::UTF_8,
             Cleaner::default(),
-            false,
+            MatchMode::Verbatim,
             Matcher::reserve(&needles, &[], &memory).unwrap(),
         );
         let (entered, started) = tokio::sync::oneshot::channel();
@@ -2276,7 +2269,9 @@ mod tests {
                 window.push(prefix);
                 assert!(!window.finish().is_empty());
                 let mut matcher = regex_matcher(&[], &[r"^$"], encoding_rs::UTF_8, Some(cleaner));
-                matcher.clean = clean;
+                if !clean {
+                    matcher.mode = MatchMode::Verbatim;
+                }
                 assert_eq!(matcher.push(b"\n"), None, "{clean}: {prefix:?}");
                 assert_eq!(matcher.flush_partial(), None);
                 assert_eq!(matcher.push(b"\n"), Some(MatchHit::Regex(0)));
@@ -2349,7 +2344,7 @@ mod tests {
             compiled,
             encoding_rs::UTF_8,
             Cleaner::default(),
-            true,
+            MatchMode::Clean { keep_nul: false },
             lease,
         );
         // Line > 64 KiB of 'a' followed by TAIL_NEEDLE and 'b': regex must NOT fire at 64 KiB cut,
@@ -2426,7 +2421,7 @@ mod tests {
                 compiled,
                 encoding_rs::UTF_8,
                 Cleaner::default(),
-                true,
+                MatchMode::Clean { keep_nul: false },
                 lease.unwrap(),
             );
             assert_eq!(memory.used(), needed);

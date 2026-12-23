@@ -8,7 +8,7 @@ use crate::tasks::session::Reader;
 use crate::tasks::state::{ReadState, Task};
 use crate::term::detect::ScanCursor;
 use crate::term::output::{
-    Cleaner, MatchHit, Matcher, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, compile_regex,
+    Cleaner, MatchHit, MatchMode, Matcher, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, compile_regex,
 };
 use encoding_rs::Encoding;
 use regex_automata::meta::Regex;
@@ -526,15 +526,20 @@ fn quiet_status(
     )
 }
 
+pub(crate) struct Output {
+    pub explicit_encoding: Option<&'static Encoding>,
+    pub keep_nul: bool,
+}
+
 /// Waits until the task ends, `wait_duration` elapses (when `Some`), a `when` condition holds,
-/// or the call is cancelled, sending progress. `explicit_encoding` and `mark`'s sticky encoding
-/// control decoding for `outputContains` and `outputMatches`.
+/// or the call is cancelled, sending progress. Output matching uses the caller's cleaning
+/// policy and falls back to the reader's sticky encoding when no encoding is specified.
 pub async fn wait(
     task: &Arc<Task>,
     wait_duration: Option<Duration>,
     when: Option<&ReturnWhen>,
     mark: Mark,
-    explicit_encoding: Option<&'static Encoding>,
+    output: Output,
     cancel: &CancellationToken,
     progress: Option<&watch::Sender<Option<Progress>>>,
 ) -> Result<WaitEnd, TaskError> {
@@ -559,7 +564,7 @@ pub async fn wait(
         let cursor = ScanCursor::new(
             mark.cursor,
             mark.cleaner.clone(),
-            explicit_encoding,
+            output.explicit_encoding,
             mark.sticky_encoding,
         );
         let matcher = Matcher::new(
@@ -567,7 +572,13 @@ pub async fn wait(
             mark.output_regexes,
             cursor.active(),
             mark.cleaner,
-            !task.is_script(),
+            if task.is_script() {
+                MatchMode::Verbatim
+            } else {
+                MatchMode::Clean {
+                    keep_nul: output.keep_nul,
+                }
+            },
             lease,
         );
         (matcher, cursor)
@@ -661,6 +672,11 @@ mod tests {
     use crate::tasks::state::ReadState;
     use crate::tasks::{Limits, Tasks};
 
+    const SCRIPT_OUTPUT: Output = Output {
+        explicit_encoding: Some(encoding_rs::UTF_8),
+        keep_nul: false,
+    };
+
     #[tokio::test]
     async fn mark_admits_the_matcher_peak_without_advancing_the_reader() {
         let tasks = Tasks::new(Limits::OFF).unwrap();
@@ -731,7 +747,7 @@ mod tests {
             Vec::new(),
             encoding_rs::UTF_8,
             Cleaner::default(),
-            false,
+            MatchMode::Verbatim,
             Matcher::reserve(&needles, &[], &memory).unwrap(),
         );
         assert_eq!(
@@ -1094,7 +1110,7 @@ mod tests {
                 Some(PROGRESS_EVERY * 4),
                 Some(&when),
                 mark,
-                Some(encoding_rs::UTF_8),
+                SCRIPT_OUTPUT,
                 &cancel,
                 Some(&progress),
             ));
@@ -1187,7 +1203,7 @@ mod tests {
                 Some(Duration::from_millis(10)),
                 Some(&when),
                 mark(),
-                Some(encoding_rs::UTF_8),
+                SCRIPT_OUTPUT,
                 &cancel,
                 None
             ));
@@ -1207,7 +1223,7 @@ mod tests {
                 None,
                 Some(&when),
                 mark(),
-                Some(encoding_rs::UTF_8),
+                SCRIPT_OUTPUT,
                 &cancel,
                 None
             ));
@@ -1228,7 +1244,7 @@ mod tests {
                 Some(Duration::ZERO),
                 Some(&when),
                 mark(),
-                Some(encoding_rs::UTF_8),
+                SCRIPT_OUTPUT,
                 &CancellationToken::new(),
                 None,
             )
@@ -1274,17 +1290,9 @@ mod tests {
         )
         .unwrap();
         let cancel = CancellationToken::new();
-        let end = wait(
-            &task,
-            None,
-            None,
-            m,
-            Some(encoding_rs::UTF_8),
-            &cancel,
-            None,
-        )
-        .await
-        .unwrap();
+        let end = wait(&task, None, None, m, SCRIPT_OUTPUT, &cancel, None)
+            .await
+            .unwrap();
         assert!(matches!(end, WaitEnd::TaskEnded));
 
         let ((task2, _entry2, reader2), _) = spawn_script(
@@ -1324,7 +1332,7 @@ mod tests {
             Some(Duration::MAX),
             None,
             m2,
-            Some(encoding_rs::UTF_8),
+            SCRIPT_OUTPUT,
             &cancel2,
             None,
         )

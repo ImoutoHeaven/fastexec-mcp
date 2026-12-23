@@ -878,6 +878,37 @@ fn codemode_waits_match_verbatim_output_on_start_and_poll() {
 }
 
 #[test]
+fn nested_exec_waits_preserve_nul_on_start_and_poll() {
+    let mut server = codemode_server();
+    let code = r#"
+        for (const [field, patterns, condition] of [
+            ["outputContains", ["ab", "a\0b"], "output_contains"],
+            ["outputMatches", ["^ab$", "^a\\x00b$"], "output_matches"],
+        ]) {
+            const returnWhen = { [field]: patterns };
+            const start = await tools.exec({
+                action: "start", loginShell: false, eof: false, returnWhen,
+                command: "while :; do printf 'a\\033[31m\\0b\\033[0m\\n'; read -r _ || break; done",
+            });
+            const taskId = start.taskId;
+            try {
+                const poll = await tools.exec({action: "poll", taskId, input: "\n", returnWhen});
+                for (const result of [start, poll]) {
+                    if (result.output !== "a\0b" || result.waitEndedBy.condition !== condition ||
+                        result.waitEndedBy.text !== patterns[1]) {
+                        throw new Error(JSON.stringify(result));
+                    }
+                }
+            } finally {
+                await tools.exec({action: "poll", taskId, eof: true});
+            }
+        }
+    "#;
+    let result = code_result(&mut server, json!({"code": code}));
+    assert!(code_text(&result).contains("[exited 0]"), "{result}");
+}
+
+#[test]
 fn nested_list_marks_tasks_started_by_an_outer_call() {
     let mut server = codemode_server();
     let started = server.ok(json!({

@@ -802,7 +802,7 @@ mod tests {
             Vec::new(),
             encoding_rs::UTF_8,
             Cleaner::default(),
-            true,
+            crate::term::output::MatchMode::Clean { keep_nul: false },
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut cursor = crate::term::detect::ScanCursor::new(
@@ -826,7 +826,7 @@ mod tests {
             Vec::new(),
             encoding_rs::UTF_8,
             Cleaner::default(),
-            true,
+            crate::term::output::MatchMode::Clean { keep_nul: false },
             Matcher::reserve(&needles, &[], crate::lease::process_pool()).unwrap(),
         );
         let mut cursor = crate::term::detect::ScanCursor::new(
@@ -1829,7 +1829,11 @@ mod auto_encoding_tests {
             compiled,
             encoding,
             crate::term::output::Cleaner::default(),
-            clean,
+            if clean {
+                crate::term::output::MatchMode::Clean { keep_nul: false }
+            } else {
+                crate::term::output::MatchMode::Verbatim
+            },
             lease,
         )
     }

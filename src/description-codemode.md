@@ -24,10 +24,10 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   after exec overload). Codes include VALIDATION, NOT_FOUND, OVERLOAD, LIMIT, CANCELLED, EDIT_FAILED
   and IO. Wrong argument shapes can throw TypeError.
 - Nested exec defaults to head (transcript: tail) and maxBytes 4194304. It rejects head_tail and list
-  maxBytes/truncate. Clean output keeps NUL. raw preserves ANSI and line endings. encoding overrides
-  auto-detection. detectedEncoding, encodingErrors, omittedLines, omittedRange, cutLines and
-  omittedRows describe the window. Invalid decoded bytes become replacement characters. Read logPath
-  for captured bytes. With no waitMs or returnWhen, start waits until exit even with input. Poll
+  maxBytes/truncate. Clean output, outputContains and outputMatches keep NUL. raw preserves ANSI
+  and line endings. encoding overrides auto-detection. detectedEncoding, encodingErrors, omittedLines,
+  omittedRange, cutLines and omittedRows describe the window. Invalid bytes become U+FFFD. Read
+  logPath for captured bytes. With no waitMs or returnWhen, start waits until exit even with input. Poll
   waits until exit too, except with resize/input/keys (2000 ms). With returnWhen, waitMs defaults
   to 30000 for both. For a PTY, start with pty and returnWhen, then poll with input or keys. list
   returns {action, totalCount, tasks} with treeEnded/treeUnconfirmed and Python
