@@ -213,6 +213,13 @@ impl Tasks {
         key: String,
     ) -> Result<(Started, Option<ProbeWarning>), TaskError> {
         let mut queued_guard = args.queued_guard;
+        let check_cancelled = || match &queued_guard {
+            Some(guard) if guard.is_cancelled() => Err(TaskError::Cancelled(
+                "Cancelled before the command was started.".into(),
+            )),
+            _ => Ok(()),
+        };
+        check_cancelled()?;
         // Admission holds a place against the running limit, so the bash lookup, the file
         // creation, and the spawn below all run without the registry lock.
         let (pipe_stdin, initial_input, keep_stdin_open) = if args.pty {
@@ -239,9 +246,13 @@ impl Tasks {
                 Ok(_) => return Err("The PTY exit status file already exists.".into()),
             }
         }
-        let bash = crate::platform::bash::resolve(&args.launch)?;
+        check_cancelled()?;
+        let bash = crate::platform::bash::resolve(&args.launch);
+        check_cancelled()?;
+        let bash = bash?;
         let (base_env, _used_snapshot, probe_warning) =
             process::task_env(&args.launch, &bash, args.login);
+        check_cancelled()?;
         let workers = Workers::new(need_input_worker)
             .map_err(|error| format!("Cannot prepare the task workers: {error}."))?;
         let log_path = self.dir.join(format!("{id}.log"));
@@ -324,7 +335,11 @@ impl Tasks {
             rows: args.rows,
             exit_status: exit_status.as_deref(),
         };
-        let mut spawned = match process::spawn(&launch) {
+        // Once spawn succeeds the child must be registered even if its script has stopped.
+        let mut spawned = match check_cancelled().and_then(|()| {
+            process::spawn(&launch)
+                .map_err(|error| TaskError::Io(format!("Cannot start the command: {error}.")))
+        }) {
             Ok(spawned) => spawned,
             Err(error) => {
                 cleanup(log, script);
@@ -332,7 +347,7 @@ impl Tasks {
                     drop(file);
                     let _ = std::fs::remove_file(path);
                 }
-                return Err(TaskError::Io(format!("Cannot start the command: {error}.")));
+                return Err(error);
             }
         };
         let started = Instant::now();

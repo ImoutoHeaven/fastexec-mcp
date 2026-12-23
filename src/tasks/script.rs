@@ -222,6 +222,10 @@ impl QueuedStartGuard {
         }
     }
 
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.control.cancel.is_cancelled()
+    }
+
     pub(crate) fn disarm(&mut self) {
         if self.armed {
             self.armed = false;
@@ -235,7 +239,7 @@ impl Drop for QueuedStartGuard {
         if self.armed {
             self.armed = false;
             self.control.queued_starts.fetch_sub(1, Ordering::Relaxed);
-            if self.control.cancel.is_cancelled() {
+            if self.is_cancelled() {
                 self.control
                     .cancelled_starts
                     .fetch_add(1, Ordering::Relaxed);

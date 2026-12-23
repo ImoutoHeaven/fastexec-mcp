@@ -4425,6 +4425,58 @@ mod script_tests {
     }
 
     #[test]
+    fn nested_start_cancelled_during_login_probe_never_spawns() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        use std::task::{Context, Waker};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = Service::new(Arc::clone(&tasks), false);
+        let control = Arc::new(script::ScriptControl::new(std::thread::current()));
+        let mut ctx = test_exec_context(&session);
+        ctx.cancel = control.cancel_token().child_token();
+        ctx.queued_guard = Some(script::QueuedStartGuard::new(&control));
+        ctx.on_started = Some(&control);
+        session
+            .launch
+            .cached_bash(|_| Ok(tasks.dir.join("missing-bash")))
+            .unwrap();
+        let request = serde_json::json!({"action":"start", "command":"true", "pty":true});
+        runtime.block_on(async {
+            let mut start = std::pin::pin!(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::PROGRAM,
+                Consumer::Program,
+                &mut ctx,
+                None,
+            ));
+            // Hold the shared login probe until the blocking worker has taken a task slot.
+            session.launch.cached_task_env(false, |_| {
+                assert!(
+                    start
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while tasks.pending() == 0 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                control.cancel_token().cancel();
+                Ok(Vec::new())
+            });
+            let error = start.await.err();
+            assert!(
+                matches!(error, Some(ServiceError::Cancelled(_))),
+                "{error:?}"
+            );
+        });
+        assert_eq!(control.list_counts(), (0, 1));
+        assert!(tasks.idle());
+        tasks.shutdown();
+    }
+
+    #[test]
     fn failed_pty_spawn_removes_only_the_files_it_created() {
         let (_runtime, tasks, session) = fixture(Limits::OFF);
         session
