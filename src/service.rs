@@ -1005,9 +1005,6 @@ impl Service {
         let transcript_path = files::path::display_path(&transcript.path);
         let final_lines = transcript.lines;
         let first_line = transcript.first_line;
-        let terminal_warning = process::transcript_warning();
-        let transcript_incomplete =
-            transcript.cut || transcript.stopped.is_some() || terminal_warning.is_some();
         let transcript_error = transcript.stopped.clone();
         let mut transcript_warnings = Vec::new();
         if transcript.cut {
@@ -1020,9 +1017,16 @@ impl Service {
                 transcript.lines
             ));
         }
-        if let Some(warning) = terminal_warning {
+        if let Some(warning) = process::transcript_warning() {
             transcript_warnings.push(format!("{warning}, so transcript lines may be missing"));
         }
+        if task.known_pty_size().is_none() {
+            transcript_warnings.push(
+                "terminal size is unknown after a failed resize, so the transcript may be inaccurate"
+                    .into(),
+            );
+        }
+        let transcript_incomplete = !transcript_warnings.is_empty();
         let spec = WindowSpec {
             truncate: view.truncate,
             budget: view.max_bytes,

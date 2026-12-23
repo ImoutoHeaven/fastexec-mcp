@@ -3788,6 +3788,87 @@ mod script_tests {
     }
 
     #[test]
+    fn failed_resize_warns_on_every_transcript_read_without_losing_history() {
+        use crate::codemode::control::{Outcome, ProgramDelivery};
+        use serde_json::json;
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let service = crate::service::Service::new(Arc::clone(&tasks), false);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (_, script, _worker) = crate::codemode::prepare_worker().unwrap();
+        let request =
+            |reader: &str| json!({"action":"transcript","taskId":format!("{}.{reader}", task.id)});
+        for (pending_id, output) in [(1, "healthy"), (2, "history"), (3, "")] {
+            if !output.is_empty() {
+                lock(task.terminal.as_ref().unwrap()).spool.append(
+                    &format!("{output}\n"),
+                    &task,
+                    &tasks.quota,
+                    &*tasks,
+                );
+            }
+            if pending_id == 2 {
+                let clipped = std::io::Error::other("clipped");
+                task.settle_resize(90, 25, Err(clipped), || unreachable!())
+                    .unwrap_err();
+            }
+            let direct = runtime.block_on(crate::render::exec_agent_json(
+                &service,
+                request("aaaa"),
+                test_exec_context(&session),
+                crate::render::types::AgentDelivery::default(),
+            ));
+            let text = &direct.result.content[0].as_text().unwrap().text;
+            assert_ne!(direct.result.is_error, Some(true), "{text}");
+            let expected = if output.is_empty() {
+                "(no transcript lines since the last read)"
+            } else {
+                output
+            };
+            assert!(text.contains(expected), "{text}");
+
+            script.test_pending_result(pending_id, 0, 16 << 10);
+            let nested = runtime.block_on(crate::codemode::bridge::exec_program(
+                &service,
+                serde_json::from_value(request("bbbb")).unwrap(),
+                test_exec_context(&session),
+                ProgramDelivery {
+                    script: &script,
+                    pending_id,
+                    is_control: false,
+                },
+            ));
+            let Outcome::Value(payload) = nested.outcome else {
+                panic!("nested transcript failed");
+            };
+            let result: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+            let value = &result["value"];
+            assert_eq!(value["output"], output, "{result}");
+            assert!(value.get("transcriptError").is_none(), "{value}");
+            let failed = pending_id >= 2;
+            let backend = process::transcript_warning();
+            let warning = "terminal size is unknown after a failed resize, so the transcript may be inaccurate";
+            let warnings = value["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+            assert_eq!(text.contains(warning), failed, "{text}");
+            assert_eq!(warnings.contains(&json!(warning)), failed, "{value}");
+            assert_eq!(
+                value.get("transcriptIncomplete"),
+                (failed || backend.is_some()).then_some(&json!(true)),
+                "{value}"
+            );
+            if let Some(backend) = backend {
+                assert!(text.contains(backend), "{text}");
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.as_str().unwrap().contains(backend)),
+                    "{value}"
+                );
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
     fn a_known_resize_failure_rejects_screen_polls_before_writing_text() {
         use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
         let (runtime, tasks, session) = fixture(Limits::OFF);
