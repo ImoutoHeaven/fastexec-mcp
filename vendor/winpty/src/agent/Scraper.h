@@ -53,11 +53,13 @@ public:
     struct Frame : Snapshot {
         void captureWithHistory(const Win32ConsoleBuffer &source, const Frame &previous,
                                 bool resized);
+        int extendedStart(const Frame &previous) const;
         void advance(Frame &previous, bool resized);
         void render(Terminal &output, const Frame &previous, bool resized) const;
     private:
         bool compatible(const Frame &other) const;
-        bool mayHaveShifted(const Frame &previous) const;
+        bool canShift(const Frame &previous) const;
+        bool historyChanged(const Frame &previous) const;
         int findViewport(const Frame &previous) const;
         bool hasMotion(const Frame &previous, int y) const;
         int scrollFrom(const Frame &previous) const;

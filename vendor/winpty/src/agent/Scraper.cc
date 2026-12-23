@@ -158,19 +158,34 @@ void Scraper::Frame::captureWithHistory(const Win32ConsoleBuffer &source,
     // history as evidence even across otherwise unchanged samples.
     if (fullHeight && top + height == buffer.Y) start -= height;
     const bool canExtend = readRows(source, start);
-    if (continuous && canExtend && mayHaveShifted(previous)) {
-        readRows(source, first - 2048);
+    if (continuous && canExtend) {
+        const int earlier = extendedStart(previous);
+        if (earlier < first) readRows(source, earlier);
     }
+}
+
+int Scraper::Frame::extendedStart(const Frame &previous) const {
+    if (!canShift(previous)) return first;
+    const int limit = std::max(0, first - 2048);
+    if (historyChanged(previous)) return limit;
+    // A run of identical rows can hide a shift in the short sample.
+    if (previous.first < first &&
+        (top > previous.top || !sameRow(row(top), previous.row(top), height * width))) {
+        return std::max(previous.first, limit);
+    }
+    return first;
+}
+
+bool Scraper::Frame::canShift(const Frame &previous) const {
+    return top + height == buffer.Y && height >= 3 &&
+           top >= previous.top && previous.top >= first;
 }
 
 // The first move to the bottom can also shift the buffer, even with
 // zero history. Once stationary, only changed history warrants a search.
-bool Scraper::Frame::mayHaveShifted(const Frame &previous) const {
-    if (top + height != buffer.Y || height < 3 ||
-        top < previous.top || previous.top < first) return false;
-    const int history = std::min(height, previous.top - std::max(first, previous.first));
-    const int start = previous.top - history;
-    const int count = history + (top > previous.top ? height - 1 : 0);
+bool Scraper::Frame::historyChanged(const Frame &previous) const {
+    const int start = std::max(first, previous.first);
+    const int count = previous.top - start + (top > previous.top ? height - 1 : 0);
     return count && !sameRow(row(start), previous.row(start), count * width);
 }
 
@@ -245,7 +260,7 @@ int Scraper::Frame::scrollFrom(const Frame &previous) const {
     if (!fullHeight) return 0;
     if (!previous.width) return top - first;
     const int distance = top - previous.top;
-    if (!mayHaveShifted(previous)) return distance;
+    if (!canShift(previous) || !historyChanged(previous)) return distance;
     const int y = findViewport(previous);
     if (y < 0 || !hasMotion(previous, y)) return distance;
     return top - y;

@@ -347,6 +347,69 @@ static void idleHistory(Terminal &out, bool sample) {
     CHECK(bytes == titleRedraw);
 }
 
+static Frame shortSample(Frame f, int first) {
+    f.first = first;
+    f.cells.erase(f.cells.begin(), f.cells.begin() + first * f.width);
+    return f;
+}
+
+static void repeatedHistory(NamedPipe &pipe) {
+    for (bool moved : {false, true}) {
+        Terminal out(pipe);
+        auto old = frame(7, {L"P", L"Q", L"X", L"X", L"X", L"X", L"X",
+                             L"X", L"B", L"C", L"D", L"E"}, 80);
+        old.render(out, {}, false);
+        auto idle = shortSample(old, old.top - old.height);
+        CHECK(idle.extendedStart(old) == idle.first);
+        bytes.clear();
+        idle.render(out, old, false);
+        CHECK(bytes.empty());
+        idle.advance(old, false);
+        CHECK(old.first == 0);
+        idle.cursor = {1, 4};
+        CHECK(idle.extendedStart(old) == idle.first);
+
+        auto next = frame(7, {moved ? L"Q" : L"P", moved ? L"X" : L"Q",
+                              L"X", L"X", L"X", L"X", L"X", L"B", L"C", L"D", L"E", L"F"}, 80);
+        auto brief = shortSample(next, old.top - old.height);
+        CHECK(brief.extendedStart(idle) == brief.first);
+        CHECK(brief.extendedStart(old) == next.first);
+        next.render(out, old, false);
+        if (moved) {
+            CHECK(bytes == "\r\n\x1b[0;37;40mF\x1b[0m");
+        } else {
+            for (char c : std::string_view("BCDEF")) {
+                CHECK(std::count(bytes.begin(), bytes.end(), c) == 1);
+            }
+        }
+    }
+}
+
+static void repeatedBeforeBottom(NamedPipe &pipe) {
+    for (bool moved : {false, true}) {
+        Terminal out(pipe);
+        auto old = frame(7, {L"P", L"Q", L"X", L"X", L"X", L"X", L"X",
+                             L"X", L"X", L"X", L"X", L"X"}, 80);
+        old.buffer.Y = 13;
+        old.render(out, {}, false);
+        auto idle = shortSample(old, old.top);
+        CHECK(idle.extendedStart(old) == idle.first);
+        bytes.clear();
+        idle.render(out, old, false);
+        CHECK(bytes.empty());
+        idle.advance(old, false);
+        CHECK(old.first == 0);
+
+        auto next = frame(8, {moved ? L"Q" : L"P", moved ? L"X" : L"Q",
+                              L"X", L"X", L"X", L"X", L"X", L"X", L"X", L"X", L"X", L"B", L"C"}, 80);
+        auto brief = shortSample(next, old.top - old.height);
+        CHECK(brief.extendedStart(old) == next.first);
+        next.render(out, old, false);
+        const std::string start = moved ? "\r\n" : "\r\x1b[2K";
+        CHECK(bytes == start + "\x1b[0;37;40mB\x1b[0m\r\n\x1b[0;37;40mC\x1b[0m");
+    }
+}
+
 static void idleBeforeBottom(Terminal &out, bool sample) {
     auto old = frame(5, {L"p", L"q", L"ONE", L"FIXED42", L"C",
                          L"ONE", L"FIXED42", L"C", L"TWO", L"E"}, 20);
@@ -603,6 +666,8 @@ int main() {
     Terminal idle(pipe), widened(pipe);
     idleHistory(idle, false);
     idleHistory(idle, true);
+    repeatedHistory(pipe);
+    repeatedBeforeBottom(pipe);
     idleBeforeBottom(idle, false);
     idleBeforeBottom(idle, true);
     widenedLines(widened, true);
