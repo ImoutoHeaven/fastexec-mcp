@@ -52,6 +52,20 @@ static void blankRows(Terminal &out) {
     CHECK(bytes.empty());
 }
 
+static void widenedLines(Terminal &out, bool inView) {
+    auto old = frame(0, {L"FIRST", L"", L"", L"", L""}, 80);
+    if (inView) old.cursor = {5, 0};
+    old.visible = inView;
+    old.render(out, {}, false);
+    auto next = frame(0, {L"FIRST", L"", L"LAST", L"", L""}, 90);
+    next.cursor = {0, 3};
+    next.visible = inView;
+    bytes.clear();
+    next.render(out, old, true);
+    const std::string start = inView ? "\x1b[1;6H" : "\x1b[1;1H";
+    CHECK(bytes == start + "\r\n\r\n\x1b[0;37;40mLAST\x1b[0m\r\n");
+}
+
 static void indentation(Terminal &out) {
     auto first = frame(0, {L"FIRST", L"", L"", L""});
     first.cursor = {2, 2};
@@ -244,6 +258,55 @@ static void history(Terminal &out) {
     CHECK(bytes.find('a') == bytes.npos && bytes.find('d') == bytes.npos);
 }
 
+static void idleHistory(Terminal &out, bool sample) {
+    auto old = frame(17, {L"p", L"q", L"a", L"b", L"c", L"d", L"e",
+                          L"ONE", L"FIXED42", L"C", L"D", L"E", L"a", L"b", L"c", L"d",
+                          L"e", L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    old.render(out, {}, false);
+    auto idle = frame(5, {L"a", L"b", L"c", L"d", L"e", L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    idle.first = 12;
+    idle.top = 17;
+    idle.buffer.Y = 22;
+    bytes.clear();
+    if (sample) {
+        idle.render(out, old, false);
+        CHECK(bytes.empty());
+        idle.advance(old, false);
+    }
+    frame(17, {L"p", L"q", L"a", L"b", L"c", L"d", L"e", L"ONE", L"FIXED42", L"C", L"D", L"E",
+               L"a", L"b", L"c", L"d", L"X", L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20)
+        .render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+}
+
+static void idleBeforeBottom(Terminal &out, bool sample) {
+    auto old = frame(5, {L"p", L"q", L"ONE", L"FIXED42", L"C",
+                         L"ONE", L"FIXED42", L"C", L"TWO", L"E"}, 20);
+    old.buffer.Y = 11;
+    old.render(out, {}, false);
+    bytes.clear();
+    if (sample) {
+        auto idle = frame(0, {L"ONE", L"FIXED42", L"C", L"TWO", L"E"}, 20);
+        idle.first = idle.top = 5;
+        idle.buffer.Y = 11;
+        idle.render(out, old, false);
+        CHECK(bytes.empty());
+        idle.advance(old, false);
+    }
+    frame(6, {L"p", L"q", L"ONE", L"FIXED42", L"C", L"TWO",
+              L"FIXED42", L"C", L"TWO", L"E", L"F"}, 20).render(out, old, false);
+    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('F') != bytes.npos);
+
+    // A burst can push the viewport past the bottom on the very next sample.
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(6, {L"C", L"ONE", L"FIXED42", L"C", L"TWO", L"E",
+              L"F", L"G", L"H", L"I", L"J"}, 20).render(out, old, false);
+    CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 5);
+    CHECK(bytes.find('F') != bytes.npos && bytes.find('J') != bytes.npos);
+}
+
 static void firstBottom(Terminal &out) {
     auto old = frame(0, {L"A", L"B", L"C", L"D"});
     old.first = old.top = 3;
@@ -295,7 +358,6 @@ static void promptPadding(Terminal &out) {
     auto next = frame(0, {L"READY", L"", L"", L"", L""}, 20);
     next.cursor = home.cursor;
     next.visible = true;
-    out.resized();
     bytes.clear();
     next.render(out, home, true);
     CHECK(bytes == "\x1b[1;1H");
@@ -320,11 +382,9 @@ static void wideResize(Terminal &out) {
     bytes.clear();
     wide.render(out, {}, false);
     CHECK(bytes == line);
-    out.resized();
     bytes.clear();
     narrowed.render(out, wide, true);
     CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J" + line);
-    out.resized();
     bytes.clear();
     wide.render(out, narrowed, true);
     CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J" + line);
@@ -339,19 +399,16 @@ static void narrow(Terminal &out) {
     bytes.clear();
     old.render(out, {}, false);
     CHECK(bytes == "\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;41H");
-    out.resized();
     bytes.clear();
     next.render(out, old, true);
     CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H");
 
     old.cursor = {-1, -1};
-    out.resized();
     bytes.clear();
     next.render(out, old, true);
     CHECK(bytes.find("READY") != bytes.npos);
 
     old.cursor = next.cursor;
-    out.resized();
     bytes.clear();
     next.render(out, old, true);
     CHECK(bytes == "\x1b[5;20H");
@@ -372,7 +429,6 @@ static void shorten(Terminal &out) {
     auto next = frame(0, {L"READY", L"", L"", L"", L""}, 80);
     next.cursor = {19, 4};
     next.visible = true;
-    out.resized();
     bytes.clear();
     next.render(out, away, true);
     CHECK(bytes == "\x1b[0m\x1b[H\x1b[2J\x1b[0;37;40mREADY\x1b[0m\r\n\r\n\r\n\r\n\x1b[5;20H\x1b[?25h");
@@ -445,6 +501,14 @@ int main() {
     blankRows(gaps);
     Terminal indented(pipe);
     indentation(indented);
+    Terminal idle(pipe), widened(pipe);
+    idleHistory(idle, false);
+    idleHistory(idle, true);
+    idleBeforeBottom(idle, false);
+    idleBeforeBottom(idle, true);
+    widenedLines(widened, true);
+    Terminal hidden(pipe);
+    widenedLines(hidden, false);
     history(a);
     firstBottom(a);
     pairedCells(b);

@@ -53,6 +53,7 @@ public:
     struct Frame : Snapshot {
         void captureWithHistory(const Win32ConsoleBuffer &source, const Frame &previous,
                                 bool resized);
+        void advance(Frame &previous, bool resized);
         void render(Terminal &output, const Frame &previous, bool resized) const;
     private:
         bool compatible(const Frame &other) const;

@@ -28,7 +28,7 @@ class Terminal {
 public:
     explicit Terminal(NamedPipe &output) : m_output(output) {}
     void reset();
-    void resized() { m_cursor = {-1, -1}; m_atTextEnd = false; }
+    void resized(Coord previous);
     void scroll(int rows);
     void line(int row, const CHAR_INFO *cells, int width, int cursorColumn,
               const CHAR_INFO *oldCells, int oldWidth);

@@ -97,7 +97,6 @@ void Scraper::resizeWindow(Win32ConsoleBuffer &buffer, Coord size, ConsoleScreen
     }
     m_size = info.windowRect().size();
     m_resized = true;
-    if (m_previous.width) m_terminal->resized();
 }
 
 const CHAR_INFO *Scraper::Snapshot::row(int y) const {
@@ -241,6 +240,7 @@ void Scraper::Frame::render(Terminal &output, const Frame &old, bool resized) co
         compatible(old) && top >= old.top && old.top >= first &&
         (fullHeight || top == old.top);
     if (old.width && !compare) output.reset();
+    if (resized && compare) output.resized(old.cursor);
     const int scroll = !resized && (compare || !old.width) ? scrollFrom(old) : 0;
     for (int y = top - scroll; y < top + height; ++y) {
         const int index = y - (top - scroll);
@@ -262,6 +262,22 @@ void Scraper::Frame::render(Terminal &output, const Frame &old, bool resized) co
     output.cursor(cursor, visible);
 }
 
+void Scraper::Frame::advance(Frame &previous, bool resized) {
+    // A short sample must not erase evidence of an earlier copy, even
+    // just before reaching the bottom. Retain history for comparison
+    // while the shared rows above the viewport agree.
+    if (!resized && fullHeight && previous.fullHeight && compatible(previous) &&
+        top == previous.top && previous.first < first &&
+        sameRow(row(first), previous.row(first), (top - first) * width)) {
+        std::copy_n(row(top), height * width,
+                    previous.cells.data() + (top - previous.first) * width);
+        previous.cursor = cursor;
+        previous.visible = visible;
+        return;
+    }
+    std::swap(*this, previous);
+}
+
 void Scraper::scrapeBuffer(Win32ConsoleBuffer &buffer, ConsoleScreenBufferInfo &info) {
     {
         Win32Console::FreezeGuard guard(m_console);
@@ -269,6 +285,6 @@ void Scraper::scrapeBuffer(Win32ConsoleBuffer &buffer, ConsoleScreenBufferInfo &
         m_current.captureWithHistory(buffer, m_previous, m_resized);
     }
     m_current.render(*m_terminal, m_previous, m_resized);
-    std::swap(m_previous, m_current);
+    m_current.advance(m_previous, m_resized);
     m_resized = false;
 }
