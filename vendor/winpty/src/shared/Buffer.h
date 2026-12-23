@@ -36,6 +36,8 @@ private:
     std::vector<char> m_buf;
 
 public:
+    static constexpr size_t maxBytes = 16 * 1024 * 1024;
+
     template <typename T> void putRawValue(const T &t) {
         putRawData(&t, sizeof(t));
     }
@@ -48,7 +50,7 @@ public:
     void putInt32(int32_t i);
     void putInt64(int64_t i);
     void putWString(const wchar_t *str, size_t len);
-    void putWString(const wchar_t *str)         { putWString(str, wcslen(str)); }
+    void putWString(const wchar_t *str)         { putWString(str, str ? wcslen(str) : 0); }
     void putWString(const std::wstring &str)    { putWString(str.data(), str.size()); }
     std::vector<char> &buf()                    { return m_buf; }
 };

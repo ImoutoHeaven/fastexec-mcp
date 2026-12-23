@@ -41,11 +41,3 @@ struct winpty_s {
     bool held = false;
     bool finished = false;
 };
-
-struct winpty_spawn_config_s {
-    UINT64 flags;
-    std::wstring app;
-    std::wstring cmdline;
-    std::wstring cwd;
-    std::wstring env;
-};

@@ -19,6 +19,16 @@ const BREAKAWAY: u64 = 8;
 const AGENT_TIMEOUT: u32 = 7;
 
 #[repr(C)]
+struct SpawnArgs {
+    flags: u64,
+    app: *const u16,
+    command: *const u16,
+    cwd: *const u16,
+    env: *const u16,
+    env_len: usize,
+}
+
+#[repr(C)]
 #[derive(Default)]
 struct Resize {
     through: u64,
@@ -51,18 +61,9 @@ unsafe extern "C" {
     fn winpty_agent_process(pty: Ptr) -> HANDLE;
     fn winpty_conin_name(pty: Ptr) -> *const u16;
     fn winpty_conout_name(pty: Ptr) -> *const u16;
-    fn winpty_spawn_config_new(
-        flags: u64,
-        app: *const u16,
-        command: *const u16,
-        cwd: *const u16,
-        env: *const u16,
-        error: *mut Ptr,
-    ) -> Ptr;
-    fn winpty_spawn_config_free(config: Ptr);
     fn winpty_spawn(
         pty: Ptr,
-        config: Ptr,
+        args: *const SpawnArgs,
         process: *mut HANDLE,
         thread: *mut HANDLE,
         create_error: *mut u32,
@@ -283,35 +284,26 @@ impl Session {
         if !block.ends_with(&[0, 0]) {
             return Err(io::Error::other("unterminated Windows environment block"));
         }
-        let flags = SUSPENDED | if breakaway { BREAKAWAY } else { 0 };
-        let mut error = null_mut();
-        // SAFETY: the four terminated inputs live through the copy into the config.
-        let config = unsafe {
-            winpty_spawn_config_new(
-                flags,
-                app.as_ptr(),
-                command.as_ptr(),
-                cwd.as_ptr(),
-                block.as_ptr(),
-                &mut error,
-            )
+        let args = SpawnArgs {
+            flags: SUSPENDED | if breakaway { BREAKAWAY } else { 0 },
+            app: app.as_ptr(),
+            command: command.as_ptr(),
+            cwd: cwd.as_ptr(),
+            env: block.as_ptr(),
+            env_len: block.len(),
         };
-        if config.is_null() {
-            return Err(failure(error));
-        }
+        let mut error = null_mut();
         let (mut process, mut thread, mut code) = (null_mut(), null_mut(), 0);
-        // SAFETY: the client and config stay live, and the output slots are distinct.
+        // SAFETY: the client and terminated inputs outlive the call. Output slots are distinct.
         let spawned = unsafe {
-            let ok = winpty_spawn(
+            winpty_spawn(
                 self.terminal.raw.as_ptr(),
-                config,
+                &args,
                 &mut process,
                 &mut thread,
                 &mut code,
                 &mut error,
-            );
-            winpty_spawn_config_free(config);
-            ok
+            )
         };
         if spawned == 0 {
             let error = failure(error);

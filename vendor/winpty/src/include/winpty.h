@@ -23,6 +23,7 @@
 #pragma once
 
 #include <windows.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "winpty_constants.h"
 
@@ -31,7 +32,6 @@ extern "C" {
 #endif
 
 typedef struct winpty_s winpty_t;
-typedef struct winpty_spawn_config_s winpty_spawn_config_t;
 typedef struct winpty_error_s *winpty_error_ptr_t;
 
 DWORD winpty_error_code(winpty_error_ptr_t err);
@@ -44,14 +44,16 @@ HANDLE winpty_agent_process(winpty_t *wp);
 LPCWSTR winpty_conin_name(winpty_t *wp);
 LPCWSTR winpty_conout_name(winpty_t *wp);
 
-/* Strings are copied. A non-null environment must end with two NULs. */
-winpty_spawn_config_t *winpty_spawn_config_new(
-    UINT64 flags, LPCWSTR app, LPCWSTR cmdline, LPCWSTR cwd, LPCWSTR env,
-    winpty_error_ptr_t *err);
-void winpty_spawn_config_free(winpty_spawn_config_t *cfg);
+/* Borrowed until winpty_spawn returns. A null env with length zero inherits
+ * the agent environment. Otherwise env_len counts UTF-16 units including both NULs. */
+typedef struct {
+    UINT64 flags;
+    LPCWSTR app, cmdline, cwd, env;
+    size_t env_len;
+} winpty_spawn_args_t;
 
 /* The caller owns both returned handles and adopts the root before resume. */
-BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_config_t *cfg,
+BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_args_t *args,
                   HANDLE *process, HANDLE *thread, DWORD *createError,
                   winpty_error_ptr_t *err);
 

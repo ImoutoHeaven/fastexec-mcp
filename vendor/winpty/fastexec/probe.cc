@@ -163,16 +163,13 @@ static HANDLE timedOutTransfer(winpty_t *wp, LPCWSTR exe, const std::wstring &cm
     DWORD n;
     CHECK(ov.hEvent && !ReadFile(pipe, bytes.data(), DWORD(bytes.size()), &n, &ov));
     CHECK(GetLastError() == ERROR_IO_PENDING);
-    auto cfg = winpty_spawn_config_new(WINPTY_SPAWN_FLAG_SUSPENDED, exe, cmd.c_str(),
-                                        nullptr, nullptr, &error);
-    CHECK(cfg);
+    const winpty_spawn_args_t args{WINPTY_SPAWN_FLAG_SUSPENDED, exe, cmd.c_str()};
     HANDLE process, thread;
     DWORD code;
     const auto start = GetTickCount64();
-    CHECK(!winpty_spawn(wp, cfg, &process, &thread, &code, &error));
+    CHECK(!winpty_spawn(wp, &args, &process, &thread, &code, &error));
     CHECK(!process && !thread && !code && winpty_error_code(error) == WINPTY_ERROR_AGENT_TIMEOUT);
     CHECK(GetTickCount64() - start < 10000);
-    winpty_spawn_config_free(cfg);
     winpty_error_free(error);
     error = nullptr;
     CHECK(GetOverlappedResult(pipe, &ov, &n, FALSE));
@@ -201,11 +198,16 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
     HANDLE process = nullptr, thread = nullptr;
     DWORD code;
     if (mode == Disconnect) {
-        auto bad = winpty_spawn_config_new(WINPTY_SPAWN_FLAG_SUSPENDED,
-                    L"Z:\\missing\\bad.exe", L"bad", nullptr, nullptr, &error);
-        CHECK(bad);
-        CHECK(!winpty_spawn(wp, bad, &process, &thread, &code, &error) && code);
-        winpty_spawn_config_free(bad);
+        winpty_spawn_args_t bad{WINPTY_SPAWN_FLAG_SUSPENDED,
+                                L"Z:\\missing\\bad.exe", L"bad", nullptr, L"\0", 1};
+        CHECK(!winpty_spawn(wp, &bad, &process, &thread, &code, &error));
+        CHECK(!process && !thread && !code && winpty_error_code(error) == WINPTY_ERROR_UNSPECIFIED);
+        winpty_error_free(error);
+        error = nullptr;
+        bad.env_len = 2;
+        CHECK(!winpty_spawn(wp, &bad, &process, &thread, &code, &error) && code);
+        CHECK(!process && !thread &&
+              winpty_error_code(error) == WINPTY_ERROR_SPAWN_CREATE_PROCESS_FAILED);
         winpty_error_free(error);
         error = nullptr;
     }
@@ -218,11 +220,14 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
     } else if (mode == Interrupt) {
         process = interruptTransfer(wp, exe, cmd);
     } else {
-        auto cfg = winpty_spawn_config_new(WINPTY_SPAWN_FLAG_SUSPENDED, exe,
-                                             cmd.c_str(), nullptr, nullptr, &error);
-        CHECK(cfg);
-        CHECK(winpty_spawn(wp, cfg, &process, &thread, &code, &error));
-        winpty_spawn_config_free(cfg);
+        winpty_spawn_args_t args{WINPTY_SPAWN_FLAG_SUSPENDED, exe, cmd.c_str()};
+        constexpr wchar_t env[] = L"WP_FIRST=one\0WP_LAST=two\0";
+        if (mode == TruncatedAtFinish) {
+            args.env = env;
+            args.env_len = _countof(env);
+        }
+        CHECK(winpty_spawn(wp, &args, &process, &thread, &code, &error));
+        CHECK(process && thread && !code && !error);
     }
     CHECK(WaitForSingleObject(process, 30) == WAIT_TIMEOUT);
     if (mode == Stalled || mode == Slow || mode == TruncatedAtFinish) {
@@ -322,7 +327,14 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
 }
 
 int wmain(int argc, wchar_t **) {
-    if (argc > 3) return 37;
+    if (argc > 3) {
+        wchar_t value[4];
+        CHECK(GetEnvironmentVariableW(L"WP_FIRST", value, _countof(value)) == 3 &&
+              !wcscmp(value, L"one"));
+        CHECK(GetEnvironmentVariableW(L"WP_LAST", value, _countof(value)) == 3 &&
+              !wcscmp(value, L"two"));
+        return 37;
+    }
     if (argc > 1) return child(argc > 2);
     SetEnvironmentVariableW(L"WINPTY_DEBUG", L"trace,input");
     SetEnvironmentVariableW(L"WINPTY_SHOW_CONSOLE", L"1");

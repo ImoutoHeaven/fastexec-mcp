@@ -284,32 +284,6 @@ public:
     void success() { complete = true; }
 };
 
-winpty_spawn_config_t *winpty_spawn_config_new(UINT64 flags, LPCWSTR app, LPCWSTR cmdline,
-                                                LPCWSTR cwd, LPCWSTR env,
-                                                winpty_error_ptr_t *err) {
-    return api(err, [&] {
-        if ((flags & ~WINPTY_SPAWN_FLAG_BREAKAWAY) != WINPTY_SPAWN_FLAG_SUSPENDED ||
-            !app || !*app)
-            throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Expected a suspended launch"};
-        auto cfg = std::make_unique<winpty_spawn_config_t>();
-        cfg->flags = flags;
-        cfg->app = app;
-        if (cmdline) cfg->cmdline = cmdline;
-        if (cwd) cfg->cwd = cwd;
-        if (env) {
-            const wchar_t *end = env;
-            while (*end) end += wcslen(end) + 1;
-            cfg->env.assign(env, end - env + 1);
-            if (end == env) cfg->env.push_back(L'\0');
-        }
-        return cfg.release();
-    });
-}
-
-void winpty_spawn_config_free(winpty_spawn_config_t *cfg) {
-    delete cfg;
-}
-
 static OwnedHandle stealHandle(HANDLE agent, int64_t remote) {
     HANDLE local = nullptr;
     if (!DuplicateHandle(agent, reinterpret_cast<HANDLE>(remote), GetCurrentProcess(),
@@ -319,25 +293,33 @@ static OwnedHandle stealHandle(HANDLE agent, int64_t remote) {
     return OwnedHandle(local);
 }
 
-BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_config_t *cfg, HANDLE *process,
+BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_args_t *args, HANDLE *process,
                   HANDLE *thread, DWORD *createError, winpty_error_ptr_t *err) {
     return api(err, [&] {
         if (process) *process = nullptr;
         if (thread) *thread = nullptr;
         if (createError) *createError = 0;
-        if (!cfg || !process || !thread || process == thread)
+        if (!args || !process || !thread || process == thread)
             throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Invalid suspended launch arguments"};
+        if ((args->flags & ~WINPTY_SPAWN_FLAG_BREAKAWAY) != WINPTY_SPAWN_FLAG_SUSPENDED ||
+            !args->app || !*args->app)
+            throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Expected a suspended launch"};
+        const auto env = args->env;
+        const auto len = args->env_len;
+        if (env ? (len < 2 || len > WriteBuffer::maxBytes / sizeof(wchar_t) ||
+                   env[len - 2] || env[len - 1]) : len != 0)
+            throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Invalid Windows environment block"};
         Rpc rpc(wp);
         if (wp->launch != Launch::Idle) {
             rpc.success();
             throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Terminal already has a root process"};
         }
         auto packet = request(AgentMsg::StartProcess);
-        packet.putInt64(cfg->flags);
-        packet.putWString(cfg->app);
-        packet.putWString(cfg->cmdline);
-        packet.putWString(cfg->cwd);
-        packet.putWString(cfg->env);
+        packet.putInt64(args->flags);
+        packet.putWString(args->app);
+        packet.putWString(args->cmdline);
+        packet.putWString(args->cwd);
+        packet.putWString(env, len);
         wp->launch = Launch::Pending;
         sendPacket(*wp, std::move(packet));
 
