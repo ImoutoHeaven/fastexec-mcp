@@ -211,7 +211,7 @@ try {{
         }}
         $content = @()
         if (Test-Path -LiteralPath $logPath) {{
-            $content = @(Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue)
+            $content = @(Get-Content -LiteralPath $logPath -Encoding UTF8 -ErrorAction SilentlyContinue)
             foreach ($line in $content) {{
                 [System.IO.File]::AppendAllText($mainLog, $line + "`r`n", $utf8NoBom)
                 if ($line -cmatch '^test result:') {{
@@ -252,7 +252,7 @@ try {{
     }}
     $smokeLines = @()
     if (Test-Path -LiteralPath $smokeLog) {{
-        $smokeLines = @(Get-Content -LiteralPath $smokeLog -ErrorAction SilentlyContinue)
+        $smokeLines = @(Get-Content -LiteralPath $smokeLog -Encoding UTF8 -ErrorAction SilentlyContinue)
         foreach ($line in $smokeLines) {{
             Write-LogLine $line
         }}
@@ -274,7 +274,7 @@ try {{
         Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
     }}
     if (Test-Path -LiteralPath $unprivLog) {{
-        foreach ($line in @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)) {{
+        foreach ($line in @(Get-Content -LiteralPath $unprivLog -Encoding UTF8 -ErrorAction SilentlyContinue)) {{
             Write-LogLine $line
         }}
     }}
