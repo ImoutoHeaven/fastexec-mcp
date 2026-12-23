@@ -225,6 +225,8 @@ fn assert_permission_denied(text: &str, context: &str) {
     assert!(
         lower.contains("permission denied")
             || lower.contains("access is denied")
+            // Win32 localizes the system message, but ERROR_ACCESS_DENIED is stable.
+            || (cfg!(windows) && lower.contains("(os error 5)"))
             || lower.contains("operation not permitted")
             || lower.contains("eacces")
             || lower.contains("eperm"),

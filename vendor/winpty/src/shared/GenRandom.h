@@ -18,38 +18,10 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#ifndef WINPTY_GEN_RANDOM_H
-#define WINPTY_GEN_RANDOM_H
-
-// The original MinGW requires that we include wincrypt.h.  With MinGW-w64 and
-// MSVC, including windows.h is sufficient.
-#include <windows.h>
-#include <wincrypt.h>
+#pragma once
 
 #include <string>
 
-#include "OsModule.h"
-
-class GenRandom {
-    typedef BOOLEAN WINAPI RtlGenRandom_t(PVOID, ULONG);
-
-    OsModule m_advapi32;
-    RtlGenRandom_t *m_rtlGenRandom = nullptr;
-    bool m_cryptProvIsValid = false;
-    HCRYPTPROV m_cryptProv = 0;
-
-public:
-    GenRandom();
-    ~GenRandom();
-    bool fillBuffer(void *buffer, size_t size);
-    std::string randomBytes(size_t numBytes);
-    std::wstring randomHexString(size_t numBytes);
-    std::wstring uniqueName();
-
-    // Return true if the crypto context was successfully initialized.
-    bool valid() const {
-        return m_rtlGenRandom != nullptr || m_cryptProvIsValid;
-    }
+struct GenRandom {
+    static std::wstring uniqueName();
 };
-
-#endif // WINPTY_GEN_RANDOM_H

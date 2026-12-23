@@ -18,23 +18,10 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#ifndef WINPTY_SHARED_AGENT_MSG_H
-#define WINPTY_SHARED_AGENT_MSG_H
+#pragma once
 
-struct AgentMsg
-{
-    enum Type {
-        StartProcess,
-        SetSize,
-        GetConsoleProcessList,
-        Finish,
-        Adopted,
-    };
+struct AgentMsg {
+    enum Type { StartProcess, SetSize, ResumeOutput, Finish, Adopted };
 };
 
-enum class StartProcessResult {
-    CreateProcessFailed,
-    ProcessCreated,
-};
-
-#endif // WINPTY_SHARED_AGENT_MSG_H
+enum class StartProcessResult { CreateProcessFailed, ProcessCreated };

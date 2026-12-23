@@ -27,7 +27,6 @@
 #include <memory>
 #include <string>
 
-#include "DsrSender.h"
 #include "EventLoop.h"
 #include "Win32Console.h"
 
@@ -36,67 +35,37 @@ class NamedPipe;
 class ReadBuffer;
 class Scraper;
 class WriteBuffer;
-class Win32ConsoleBuffer;
 
-class Agent : public EventLoop, public DsrSender
-{
+class Agent final : public EventLoop {
 public:
-    Agent(LPCWSTR controlPipeName,
-          uint64_t agentFlags,
-          int mouseMode,
-          int initialCols,
-          int initialRows);
-    virtual ~Agent();
-    void sendDsr() override;
+    Agent(LPCWSTR controlPipeName, int cols, int rows);
+    ~Agent() override;
 
 private:
-    NamedPipe &connectToControlPipe(LPCWSTR pipeName);
+    NamedPipe &connectToControlPipe(LPCWSTR name);
     NamedPipe &createDataServerPipe(bool write, const wchar_t *kind);
-
-private:
     void pollControlPipe();
     void handlePacket(ReadBuffer &packet);
     void writePacket(WriteBuffer &packet);
     void handleStartProcessPacket(ReadBuffer &packet);
     void handleSetSizePacket(ReadBuffer &packet);
-    void handleGetConsoleProcessListPacket(ReadBuffer &packet);
     void pollConinPipe();
-
-protected:
-    virtual void onPollTimeout() override;
-    virtual void onPipeIo(NamedPipe &namedPipe) override;
-
-private:
+    void onPollTimeout() override;
+    void onPipeIo(NamedPipe &pipe) override;
     void finishOutput();
-    std::unique_ptr<Win32ConsoleBuffer> openPrimaryBuffer();
-    COORD resizeWindow(int cols, int rows);
-    void scrapeBuffers();
-    void syncConsoleTitle();
+    void sample();
 
-private:
-    const bool m_useConerr;
-    const bool m_plainMode;
-    const int m_mouseMode;
     Win32Console m_console;
-    std::unique_ptr<Scraper> m_primaryScraper;
-    std::unique_ptr<Scraper> m_errorScraper;
-    std::unique_ptr<Win32ConsoleBuffer> m_errorBuffer;
-    NamedPipe *m_controlPipe = nullptr;
-    NamedPipe *m_coninPipe = nullptr;
-    NamedPipe *m_conoutPipe = nullptr;
-    NamedPipe *m_conerrPipe = nullptr;
+    std::unique_ptr<Scraper> m_scraper;
+    std::unique_ptr<ConsoleInput> m_input;
+    NamedPipe *m_controlPipe;
+    NamedPipe *m_coninPipe;
+    NamedPipe *m_conoutPipe;
     bool m_adopted = false;
+    bool m_resizing = false;
     bool m_finishing = false;
-    std::unique_ptr<ConsoleInput> m_consoleInput;
+    unsigned m_idle = 0;
     HANDLE m_childProcess = nullptr;
-
-    // If the title is initialized to the empty string, then cmd.exe will
-    // sometimes print this error:
-    //     Not enough storage is available to process this command.
-    // It happens on Windows 7 when logged into a Cygwin SSH session, for
-    // example.  Using a title of a single space character avoids the problem.
-    // See https://github.com/rprichard/winpty/issues/74.
-    std::wstring m_currentTitle = L" ";
 };
 
-#endif // AGENT_H
+#endif

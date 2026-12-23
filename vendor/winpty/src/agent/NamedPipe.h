@@ -18,109 +18,71 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#ifndef NAMEDPIPE_H
-#define NAMEDPIPE_H
+#pragma once
 
 #include <windows.h>
-
-#include <memory>
+#include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
-
 #include "../shared/OwnedHandle.h"
 
-class EventLoop;
-
-class NamedPipe
-{
-private:
-    // The EventLoop uses these private members.
-    friend class EventLoop;
-    NamedPipe() {}
-    ~NamedPipe() { closePipe(); }
-    bool serviceIo(std::vector<HANDLE> *waitHandles);
-    void startPipeWorkers(bool server);
-
-    enum class ServiceResult { NoProgress, Error, Progress };
-
-private:
-    class IoWorker
-    {
-    public:
-        IoWorker(NamedPipe &namedPipe);
-        virtual ~IoWorker() {}
-        ServiceResult service();
-        void waitForCanceledIo();
-        HANDLE getWaitEvent();
-    protected:
-        NamedPipe &m_namedPipe;
-        bool m_pending = false;
-        DWORD m_currentIoSize = 0;
-        OwnedHandle m_event;
-        OVERLAPPED m_over = {};
-        enum { kIoSize = 64 * 1024 };
-        char m_buffer[kIoSize];
-        virtual void completeIo(DWORD size) = 0;
-        virtual bool shouldIssueIo(DWORD *size, bool *isRead) = 0;
-    };
-
-    class InputWorker : public IoWorker
-    {
-    public:
-        InputWorker(NamedPipe &namedPipe) : IoWorker(namedPipe) {}
-    protected:
-        virtual void completeIo(DWORD size) override;
-        virtual bool shouldIssueIo(DWORD *size, bool *isRead) override;
-    };
-
-    class OutputWorker : public IoWorker
-    {
-    public:
-        OutputWorker(NamedPipe &namedPipe) : IoWorker(namedPipe) {}
-        DWORD getPendingIoSize();
-    protected:
-        virtual void completeIo(DWORD size) override;
-        virtual bool shouldIssueIo(DWORD *size, bool *isRead) override;
-    };
-
+class NamedPipe {
 public:
+    NamedPipe() = default;
+    ~NamedPipe() { closePipe(); }
+
     struct OpenMode {
-        typedef int t;
-        enum { None = 0, Reading = 1, Writing = 2, Duplex = 3 };
+        enum t { Reading = 1, Writing = 2, Duplex = 3 };
     };
 
-    std::wstring name() const { return m_name; }
-    void openServerPipe(LPCWSTR pipeName, OpenMode::t openMode,
-                        int outBufferSize, int inBufferSize);
-    void connectToServer(LPCWSTR pipeName, OpenMode::t openMode);
-    size_t bytesToSend();
-    bool outputDrained();
-    void write(const void *data, size_t size);
-    void write(const char *text);
-    size_t readBufferSize();
-    void setReadBufferSize(size_t size);
-    size_t bytesAvailable();
-    size_t peek(void *data, size_t size);
-    size_t read(void *data, size_t size);
-    std::string readToString(size_t size);
-    std::string readAllToString();
+    const std::wstring &name() const { return m_name; }
+    void openServerPipe(LPCWSTR name, OpenMode::t mode, int outSize, int inSize);
+    void connectToServer(LPCWSTR name, OpenMode::t mode);
     void closePipe();
-    bool isClosed() { return m_handle == nullptr; }
-    bool isConnected() { return !isClosed() && !isConnecting(); }
-    bool isConnecting() { return m_connectEvent.get() != nullptr; }
+    bool serviceIo(std::vector<HANDLE> *waitHandles);
+    bool isClosed() const { return !m_handle.get() || m_handle.get() == INVALID_HANDLE_VALUE; }
+
+    size_t bytesToSend() const { return m_queued; }
+    uint64_t totalWritten() const { return m_total; }
+    bool outputDrained() const;
+    void write(const void *data, size_t size);
+
+    size_t readBufferSize() const { return m_readLimit; }
+    void setReadBufferSize(size_t size);
+    size_t bytesAvailable() const { return m_input.size(); }
+    size_t peek(void *data, size_t size) const;
+    size_t read(void *data, size_t size);
+    std::string readAllToString();
 
 private:
-    // Input/output buffers
-    std::wstring m_name;
-    OVERLAPPED m_connectOver = {};
-    OwnedHandle m_connectEvent;
-    OpenMode::t m_openMode = OpenMode::None;
-    size_t m_readBufferSize = 64 * 1024;
-    std::string m_inQueue;
-    std::string m_outQueue;
-    HANDLE m_handle = nullptr;
-    std::unique_ptr<InputWorker> m_inputWorker;
-    std::unique_ptr<OutputWorker> m_outputWorker;
-};
+    struct Operation {
+        OwnedHandle event;
+        OVERLAPPED over{};
+        bool pending = false;
+        void start();
+        void finish(HANDLE pipe);
+    };
+    enum class Result { Pending, Closed, Done };
+    Result result(Operation &op, BOOL ok, DWORD &actual, std::vector<HANDLE> &wait);
+    static constexpr size_t chunkSize = 64 * 1024;
+    static constexpr size_t capacity = 16 * 1024 * 1024;
+    struct Chunk {
+        char bytes[chunkSize];
+        size_t begin = 0;
+        size_t end = 0;
+    };
 
-#endif // NAMEDPIPE_H
+    std::wstring m_name;
+    OpenMode::t m_mode = OpenMode::Duplex;
+    OwnedHandle m_handle;
+    bool m_connecting = false;
+    Operation m_read;
+    Operation m_write;
+    char m_buffer[chunkSize];
+    size_t m_readLimit = chunkSize;
+    std::string m_input;
+    std::deque<Chunk> m_output;
+    size_t m_queued = 0;
+    uint64_t m_total = 0;
+};

@@ -37,6 +37,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
+const WINPTY: bool = cfg!(all(windows, feature = "legacy-windows"));
 const RENDER_WAIT: Duration = Duration::from_millis(100);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const DEFAULT_LIST_LIMIT: u64 = 20;
@@ -514,18 +515,22 @@ impl Service {
                 } else {
                     None
                 };
+                let console = WINPTY && task.pty;
                 let mut burst = poll_buffer(
                     input_bytes,
                     names.len(),
+                    console,
                     ctx.launch().memory(),
                     &ctx.input_owner,
                 )
                 .map_err(|error| task_error(error, &task))?;
+                let text_end = burst.value.len();
                 if !names.is_empty() {
                     encode_keys(
                         &mut burst.value,
                         names,
                         task.modes().map_err(ServiceError::Io)?,
+                        console,
                     )?;
                 }
                 let mark = wait::mark(&task, &task_reader, &state, when, ctx.launch().memory())
@@ -547,20 +552,19 @@ impl Service {
                 }
                 let delay =
                     Duration::from_millis(request.key_delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS));
-                let bytes = if delay.is_zero() {
-                    if axes.is_some() && !names.is_empty() {
-                        burst.value.truncate(input_bytes.len());
-                        encode_keys(
-                            &mut burst.value,
-                            names,
-                            task.modes().map_err(ServiceError::Io)?,
-                        )?;
-                    }
-                    (input.is_some() || !burst.value.is_empty()).then_some(burst.value.as_slice())
-                } else {
-                    drop(std::mem::take(&mut burst.value));
-                    input
-                };
+                if !delay.is_zero() {
+                    burst.value.truncate(text_end);
+                } else if axes.is_some() && !names.is_empty() {
+                    burst.value.truncate(text_end);
+                    encode_keys(
+                        &mut burst.value,
+                        names,
+                        task.modes().map_err(ServiceError::Io)?,
+                        console,
+                    )?;
+                }
+                let bytes =
+                    (input.is_some() || !burst.value.is_empty()).then_some(burst.value.as_slice());
                 let eof_sent = task
                     .send(bytes, flag(request.eof), &ctx.cancel, burst.owner.clone())
                     .await
@@ -1316,23 +1320,31 @@ async fn task_render_permit(
 fn poll_buffer(
     input: &[u8],
     key_count: usize,
+    console: bool,
     pool: &Arc<BytePool>,
     owner: &Owner,
 ) -> Result<Owned<Vec<u8>>, tasks::TaskError> {
-    if key_count == 0 {
+    // The request owns the text copies. Reserve both the burst and queued
+    // copy of any additional framing and keys through writer completion.
+    let frame = console && !input.is_empty();
+    let room = MAX_INPUT_BYTES - input.len();
+    let extra = if console {
+        usize::from(frame) * keys::CONSOLE_HEADER_LEN + key_count.min(room) * keys::CONSOLE_KEY_LEN
+    } else {
+        key_count.saturating_mul(keys::MAX_ENCODED_BYTES).min(room)
+    };
+    if extra == 0 {
         return Ok(Owned::new(input.to_vec(), owner.clone()));
     }
-    // Input already has a copy allowance. Reserve key bytes for both this
-    // buffer and the writer queue, which can outlive a cancelled poll.
-    let extra = key_count
-        .saturating_mul(keys::MAX_ENCODED_BYTES)
-        .min(MAX_INPUT_BYTES - input.len());
     let held = pool.try_acquire(2 * extra).ok_or_else(|| {
         tasks::TaskError::Overload(
             "Server active memory budget is full. No input, keys or resize were sent.".into(),
         )
     })?;
     let mut data = Vec::with_capacity(input.len() + extra);
+    if frame {
+        data.extend_from_slice(&keys::console_header(input.len(), false));
+    }
     data.extend_from_slice(input);
     Ok(Owned::new(data, Owner::new((owner.clone(), held))))
 }
@@ -1341,18 +1353,22 @@ fn encode_keys(
     data: &mut Vec<u8>,
     names: &[String],
     modes: keys::Modes,
+    console: bool,
 ) -> Result<(), ServiceError> {
-    let mut too_long = false;
+    let mut size = data.len();
+    if console && size != 0 {
+        size -= keys::CONSOLE_HEADER_LEN;
+    }
     for name in names {
         // Mode errors take priority even after the buffer fills.
-        let bytes = keys::encode(name, modes).map_err(ServiceError::Validation)?;
-        if data.len() + bytes.len() > MAX_INPUT_BYTES {
-            too_long = true;
-        } else if !too_long {
+        let (bytes, logical) =
+            keys::encode(name, modes, console).map_err(ServiceError::Validation)?;
+        size = size.saturating_add(logical);
+        if size <= MAX_INPUT_BYTES {
             data.extend_from_slice(&bytes);
         }
     }
-    if too_long {
+    if size > MAX_INPUT_BYTES {
         return Err(ServiceError::Validation(
             "input and keys together exceed 16 KiB; send them in smaller pieces.".into(),
         ));
@@ -1387,9 +1403,9 @@ async fn press(
         let modes = task
             .modes()
             .map_err(|error| ServiceError::Io(sent(error)))?;
-        let bytes =
-            keys::encode(name, modes).map_err(|error| ServiceError::Validation(sent(error)))?;
-        size += bytes.len();
+        let (bytes, logical) = keys::encode(name, modes, WINPTY)
+            .map_err(|error| ServiceError::Validation(sent(error)))?;
+        size += logical;
         if size > MAX_INPUT_BYTES {
             return Err(ServiceError::Validation(sent(format!(
                 "Key {name:?} in the program's current keyboard mode takes input and keys past 16 KiB; send fewer keys per poll."

@@ -18,57 +18,9 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#ifndef WINPTY_ASSERT_H
-#define WINPTY_ASSERT_H
+#pragma once
 
-#ifdef WINPTY_AGENT_ASSERT
+#include <exception>
 
-void agentShutdown();
-void agentAssertFail(const char *file, int line, const char *cond);
-
-// Calling the standard assert() function does not work in the agent because
-// the error message would be printed to the console, and the only way the
-// user can see the console is via a working agent!  Moreover, the console may
-// be frozen, so attempting to write to it would block forever.  This custom
-// assert function instead sends the message to the DebugServer, then attempts
-// to close the console, then quietly exits.
-#define ASSERT(cond) \
-    do {                                                    \
-        if (!(cond)) {                                      \
-            agentAssertFail(__FILE__, __LINE__, #cond);     \
-        }                                                   \
-    } while(0)
-
-#elif defined(WINPTY_STATIC)
-
-#include "WinptyException.h"
-
-// The static client shares its process with the daemon.
-#define ASSERT(cond) \
-    do { \
-        if (!(cond)) throwWinptyException(L"winpty client invariant failed"); \
-    } while (0)
-
-#else
-
-void assertTrace(const char *file, int line, const char *cond);
-
-// In the other targets, log the assert failure to the debugserver, then fail
-// using the ordinary assert mechanism.  In case assert is compiled out, fail
-// using abort.  The amount of code inlined is unfortunate, but asserts aren't
-// used much outside the agent.
-#include <assert.h>
-#include <stdlib.h>
-#define ASSERT_CONDITION(cond) (false && (cond))
-#define ASSERT(cond) \
-    do {                                            \
-        if (!(cond)) {                              \
-            assertTrace(__FILE__, __LINE__, #cond); \
-            assert(ASSERT_CONDITION(#cond));        \
-            abort();                                \
-        }                                           \
-    } while(0)
-
-#endif
-
-#endif // WINPTY_ASSERT_H
+// Both the client ABI and agent main unwind through their resource owners.
+#define ASSERT(cond) do { if (!(cond)) throw std::exception(); } while (false)

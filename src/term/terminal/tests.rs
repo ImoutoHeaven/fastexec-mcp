@@ -47,6 +47,32 @@ fn render_text(log: &[u8]) -> String {
 }
 
 #[test]
+fn sampled_rows_replay_color_wide_edits_hidden_cursor_and_repeated_scrolls() {
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    let mut live = Live::at(20, 5);
+    let log = "\x1b[0;91;44m\x1b[?7l中\u{301}�\x1b[?7h\x1b[0m\
+               \r\nFIXED42\x1b[5;12H\x1b[?25l";
+    for chunk in log.as_bytes().chunks(2) {
+        assert!(live.process(chunk, Instant::now(), None).is_empty());
+    }
+    let (rows, cursor) = live.screen().unwrap();
+    assert_eq!(rows, ["中\u{301}�", "FIXED42"]);
+    assert_eq!(cursor, (4, 11));
+    let cell = &live.recorder.term.grid()[Line(0)][Column(0)];
+    assert_eq!(cell.fg, Color::Named(NamedColor::BrightRed));
+    assert_eq!(cell.bg, Color::Named(NamedColor::Blue));
+    live.process(b"\x1b[1;1H\x1b[2KX\x1b[5;12H", Instant::now(), None);
+    assert_eq!(live.screen().unwrap().0, ["X", "FIXED42"]);
+    for _ in 0..12 {
+        live.process(b"\r\nSAME\x1b[0m", Instant::now(), None);
+    }
+    live.finish();
+    let text = live.take_written() + &live.pending();
+    assert_eq!(text.matches("FIXED42").count(), 1, "{text}");
+    assert_eq!(text.matches("SAME").count(), 12, "{text}");
+}
+
+#[test]
 fn an_internal_panic_stops_emulation_without_stopping_raw_progress() {
     let mut live = Live::at(PTY_COLS, PTY_ROWS);
     live.process(b"before\r\n", Instant::now(), None);

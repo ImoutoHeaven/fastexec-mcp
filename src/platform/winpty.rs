@@ -18,7 +18,15 @@ const SUSPENDED: u64 = 4;
 const BREAKAWAY: u64 = 8;
 const AGENT_TIMEOUT: u32 = 7;
 
-// vendor/winpty/src/include/winpty.h, built with WINPTY_STATIC.
+#[repr(C)]
+#[derive(Default)]
+struct Resize {
+    through: u64,
+    cols: i32,
+    rows: i32,
+}
+
+// vendor/winpty/src/include/winpty.h.
 unsafe extern "C" {
     fn winpty_open_at(agent: *const u16, cols: i32, rows: i32, error: *mut Ptr) -> Ptr;
     fn winpty_agent_process(pty: Ptr) -> HANDLE;
@@ -41,7 +49,9 @@ unsafe extern "C" {
         create_error: *mut u32,
         error: *mut Ptr,
     ) -> i32;
-    fn winpty_set_size(pty: Ptr, cols: i32, rows: i32, error: *mut Ptr) -> i32;
+    fn winpty_set_size(pty: Ptr, cols: i32, rows: i32, result: *mut Resize, error: *mut Ptr)
+    -> i32;
+    fn winpty_resume_output(pty: Ptr, error: *mut Ptr) -> i32;
     fn winpty_finish(pty: Ptr, error: *mut Ptr) -> i32;
     fn winpty_free(pty: Ptr);
     fn winpty_error_code(error: Ptr) -> u32;
@@ -85,11 +95,24 @@ impl Drop for Terminal {
 }
 
 impl Terminal {
-    pub(crate) fn resize(&self, columns: u16, rows: u16) -> io::Result<()> {
+    pub(crate) fn resize(
+        &self,
+        columns: u16,
+        rows: u16,
+        apply: impl FnOnce(io::Result<u64>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut result = Resize::default();
         let mut error = null_mut();
         // SAFETY: the client and its agent handle are live for this call.
         unsafe {
-            if winpty_set_size(self.raw.as_ptr(), columns.into(), rows.into(), &mut error) == 0 {
+            if winpty_set_size(
+                self.raw.as_ptr(),
+                columns.into(),
+                rows.into(),
+                &mut result,
+                &mut error,
+            ) == 0
+            {
                 if winpty_error_code(error) == AGENT_TIMEOUT {
                     // A blocked console call cannot observe the control pipe disconnect.
                     TerminateProcess(winpty_agent_process(self.raw.as_ptr()), 1);
@@ -97,7 +120,25 @@ impl Terminal {
                 return Err(failure(error));
             }
         }
-        Ok(())
+        let applied = apply(
+            if (result.cols, result.rows) == (columns.into(), rows.into()) {
+                Ok(result.through)
+            } else {
+                Err(io::Error::other(format!(
+                    "winpty: requested {columns}x{rows}, got {}x{}",
+                    result.cols, result.rows
+                )))
+            },
+        );
+        // Even if capture stopped, release the hold so raw output can drain.
+        // SAFETY: resize holds the task control through both RPCs.
+        unsafe {
+            if winpty_resume_output(self.raw.as_ptr(), &mut error) == 0 {
+                TerminateProcess(winpty_agent_process(self.raw.as_ptr()), 1);
+                return Err(failure(error));
+            }
+        }
+        applied
     }
 
     pub(crate) fn finish(&self) {

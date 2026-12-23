@@ -23,21 +23,15 @@
 #include <algorithm>
 
 #include "NamedPipe.h"
-#include "../shared/DebugClient.h"
 #include "../shared/WinptyAssert.h"
 
-EventLoop::~EventLoop() {
-    for (NamedPipe *pipe : m_pipes) {
-        delete pipe;
-    }
-    m_pipes.clear();
-}
+EventLoop::~EventLoop() = default;
 
 // Enter the event loop.  Runs until the I/O or timeout handler calls exit().
 void EventLoop::run()
 {
     std::vector<HANDLE> waitHandles;
-    DWORD lastTime = GetTickCount();
+    ULONGLONG lastTime = GetTickCount64();
     while (!m_exiting) {
         bool didSomething = false;
 
@@ -53,10 +47,9 @@ void EventLoop::run()
 
         // Call the timeout if enough time has elapsed.
         if (m_pollInterval > 0) {
-            int elapsed = GetTickCount() - lastTime;
-            if (elapsed >= m_pollInterval) {
+            if (GetTickCount64() >= lastTime + m_pollInterval) {
                 onPollTimeout();
-                lastTime = GetTickCount();
+                lastTime = GetTickCount64();
                 didSomething = true;
             }
         }
@@ -66,8 +59,11 @@ void EventLoop::run()
 
         // If there's nothing to do, wait.
         DWORD timeout = INFINITE;
-        if (m_pollInterval > 0)
-            timeout = std::max(0, (int)(lastTime + m_pollInterval - GetTickCount()));
+        if (m_pollInterval > 0) {
+            const auto due = lastTime + m_pollInterval;
+            const auto now = GetTickCount64();
+            timeout = now >= due ? 0 : static_cast<DWORD>(due - now);
+        }
         if (waitHandles.size() == 0) {
             ASSERT(timeout != INFINITE);
             if (timeout > 0)
@@ -84,9 +80,8 @@ void EventLoop::run()
 
 NamedPipe &EventLoop::createNamedPipe()
 {
-    NamedPipe *ret = new NamedPipe();
-    m_pipes.push_back(ret);
-    return *ret;
+    m_pipes.push_back(std::make_unique<NamedPipe>());
+    return *m_pipes.back();
 }
 
 void EventLoop::setPollInterval(int ms)

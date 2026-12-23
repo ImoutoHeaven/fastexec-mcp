@@ -18,28 +18,32 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#ifndef WINPTY_SHARED_OWNED_HANDLE_H
-#define WINPTY_SHARED_OWNED_HANDLE_H
+#pragma once
 
 #include <windows.h>
+#include <utility>
 
 class OwnedHandle {
-    HANDLE m_h;
+    HANDLE handle = nullptr;
+
 public:
-    OwnedHandle() : m_h(nullptr) {}
-    explicit OwnedHandle(HANDLE h) : m_h(h) {}
-    ~OwnedHandle() { dispose(true); }
-    void dispose(bool nothrow=false);
-    HANDLE get() const { return m_h; }
-    HANDLE release() { HANDLE ret = m_h; m_h = nullptr; return ret; }
-    OwnedHandle(const OwnedHandle &other) = delete;
-    OwnedHandle(OwnedHandle &&other) : m_h(other.release()) {}
-    OwnedHandle &operator=(const OwnedHandle &other) = delete;
-    OwnedHandle &operator=(OwnedHandle &&other) {
-        dispose();
-        m_h = other.release();
+    OwnedHandle() = default;
+    explicit OwnedHandle(HANDLE h) : handle(h) {}
+    ~OwnedHandle() { dispose(); }
+    OwnedHandle(const OwnedHandle &) = delete;
+    OwnedHandle &operator=(const OwnedHandle &) = delete;
+    OwnedHandle(OwnedHandle &&other) noexcept : handle(other.release()) {}
+    OwnedHandle &operator=(OwnedHandle &&other) noexcept {
+        if (this != &other) {
+            dispose();
+            handle = other.release();
+        }
         return *this;
     }
+    HANDLE get() const { return handle; }
+    HANDLE release() { return std::exchange(handle, nullptr); }
+    void dispose() {
+        if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        handle = nullptr;
+    }
 };
-
-#endif // WINPTY_SHARED_OWNED_HANDLE_H

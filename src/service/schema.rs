@@ -112,7 +112,7 @@ pub struct Request {
     /// start: run inside a pseudo-terminal (default false).
     #[cfg_attr(
         all(windows, feature = "legacy-windows"),
-        doc = "winpty samples console output and can miss redraws."
+        doc = "winpty samples console output and can miss redraws. Resync can repeat text. Prefer screenAppears for new rows."
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pty: Option<bool>,
@@ -131,7 +131,11 @@ pub struct Request {
     /// start, pipe only: text written to stdin, up to 1 MiB; stdin closes after it unless eof is false. poll: at most 16 KiB written to stdin before keys and waiting. Write failures are reported; terminal line discipline can transform or discard PTY input, which is warned separately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) input: Option<String>,
-    /// poll, PTY only: keys pressed after `input` is written, in array order, e.g. ["Enter"] or ["Escape", ":", "q", "Enter"]. One key per item, named as in tmux send-keys: Enter, Tab, BTab, Escape, Space, BSpace, Up, Down, Left, Right, Home, End, PageUp/PgUp/PPage, PageDown/PgDn/NPage, Insert/IC, Delete/DC, F1-F12, KP0-KP9, KP/, KP*, KP-, KP+, KP., KPEnter, [NUL]-[US] for C0 controls, 0xHH for a code point, or one character; prefixes C- (Ctrl), M- (Meta/Alt), S- (Shift) combine, as in C-c, M-x, C-M-a, S-Up, and ^c means C-c. Named keys ignore case; single characters retain their case. Arrow and keypad keys follow the program's cursor and keypad modes. An unknown name, or a modifier the key cannot carry (C-Enter, C-S-a) in the program's mode when the poll starts, is an error before anything is sent.
+    /// poll, PTY only: keys pressed after `input` is written, in array order, e.g. ["Enter"] or ["Escape", ":", "q", "Enter"]. One key per item, named as in tmux send-keys: Enter, Tab, BTab, Escape, Space, BSpace, Up, Down, Left, Right, Home, End, PageUp/PgUp/PPage, PageDown/PgDn/NPage, Insert/IC, Delete/DC, F1-F12, KP0-KP9, KP/, KP*, KP-, KP+, KP., KPEnter, [NUL]-[US] for C0 controls, 0xHH for a code point, or one character; prefixes C- (Ctrl), M- (Meta/Alt), S- (Shift) combine, as in C-c, M-x, C-M-a, S-Up, and ^c means C-c. Named keys ignore case; single characters retain their case. Arrow and keypad keys follow observed cursor and keypad modes. An unknown name, or a modifier the key cannot carry (C-Enter, C-S-a) in the program's mode when the poll starts, is an error before anything is sent.
+    #[cfg_attr(
+        all(windows, feature = "legacy-windows"),
+        doc = "winpty sends native key events. Programs can interpret them differently and mode changes may be invisible."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) keys: Option<Vec<String>>,
     /// poll: delay before each key, including the first after input, 0-2000 ms (default 150). Zero sends input and keys together. To separate Escape from the next key, exceed the program's escape timeout (often 500 ms).
@@ -169,6 +173,10 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) screen: Option<bool>,
     /// start, poll, PTY only: terminal columns, 20-500. start defaults 120; poll keeps the current value when omitted.
+    #[cfg_attr(
+        all(windows, feature = "legacy-windows"),
+        doc = "The console can reject a size. Wrapped rows may stay split after widening."
+    )]
     #[schemars(range(min = 20, max = 500))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cols: Option<u16>,

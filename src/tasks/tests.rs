@@ -23,6 +23,43 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn resize_waits_for_old_frames_even_past_the_log_quota() {
+    let output = Mutex::new(Output::default());
+    let mut live = Live::at(40, 10);
+    let before = b"old-width-012345678901234567890";
+    let (send, receive) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = resize::wait_for_capture(&output, before.len() as u64);
+            send.send(result).unwrap();
+        });
+        // Simulate a control reply arriving before the last old-width data.
+        assert!(receive.recv_timeout(Duration::from_millis(20)).is_err());
+        live.process(before, Instant::now(), None);
+        assert_eq!(
+            live.screen().unwrap().0,
+            ["old-width-012345678901234567890"]
+        );
+        {
+            let mut out = lock(&output);
+            out.written = 8;
+            out.dropped = before.len() as u64 - 8;
+            out.captured.notify_all();
+        }
+        receive
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        live.resize(20, 10);
+        live.process(b"\r\nnew", Instant::now(), None);
+        assert_eq!(live.screen().unwrap().0.last().unwrap(), "new");
+    });
+    assert!(resize::wait_for_capture(&output, 1).is_err());
+    lock(&output).closed = true;
+    assert!(resize::wait_for_capture(&output, 999).is_err());
+}
+
 #[cfg(unix)]
 mod private_directory_tests {
     use super::*;
@@ -3415,11 +3452,18 @@ mod script_tests {
                 let started = tokio::time::Instant::now();
                 let first = next_write(poll.as_mut(), &writes, &task).await;
                 assert_eq!(started.elapsed(), Duration::ZERO);
+                let (text, up, app_up): (&[u8], &[u8], &[u8]) =
+                    if cfg!(all(windows, feature = "legacy-windows")) {
+                        let up = &[2, 0x26, 8, 0, 0, 0, 0];
+                        (b"\x01\x02\0\0\0ab", up, up)
+                    } else {
+                        (b"ab", b"\x1b[A", b"\x1bOA")
+                    };
                 if delay == Some(0) {
-                    assert_eq!(first, b"ab\x1b[A\x1b[A");
+                    assert_eq!(first, [text, up, up].concat());
                 } else {
-                    assert_eq!(first, b"ab");
-                    for (change_mode, expected) in [(false, b"\x1b[A"), (true, b"\x1bOA")] {
+                    assert_eq!(first, text);
+                    for (change_mode, expected) in [(false, up), (true, app_up)] {
                         let before_key = tokio::time::Instant::now();
                         assert!(
                             poll.as_mut()
@@ -3484,6 +3528,31 @@ mod script_tests {
         assert_eq!(queued.bytes, b"x");
         task.queued.fetch_sub(queued.bytes.len(), Ordering::SeqCst);
         drop(queued);
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn failed_resize_invalidates_watchers_before_new_output_is_released() {
+        let (_runtime, tasks, _session) = fixture(Limits::OFF);
+        for boundary in [Err(std::io::Error::other("clipped")), Ok(1)] {
+            let task = finished_pty_task(&tasks, 80, 24);
+            let mut watcher = task.activity.subscribe();
+            let memory = BytePool::new(1 << 20);
+            let log = seed_capture_prefix(&tasks, &task);
+            // The second boundary is already behind capture, as in a failed fence.
+            assert!(
+                task.settle_resize(90, 25, boundary, || panic!("invalid resize applied"))
+                    .is_err()
+            );
+            assert!(watcher.has_changed().unwrap());
+            watcher.borrow_and_update();
+            assert!(task.screen(&memory).is_err());
+            assert!(task.modes().is_err());
+            capture_small_tail(&tasks, &task, log);
+            assert_eq!(std::fs::read(&task.log_path).unwrap(), b"ok\ntail\nlater\n");
+            assert!(task.screen(&memory).is_err());
+            assert!(task.modes().is_err());
+        }
         tasks.shutdown();
     }
 

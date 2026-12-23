@@ -480,6 +480,19 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_OBJ_PATH=$obj"
           Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_WIN7_CFG=$cfg"
 
+      - name: exercise the private console protocol
+        shell: pwsh
+        run: |
+          $env:FASTEXEC_YY_THUNKS_OBJ = $env:YY_THUNKS_OBJ_PATH
+          $out = Join-Path $env:RUNNER_TEMP "winpty-probe"
+          & .\vendor\winpty\fastexec\build.bat $out probe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($name in "probe", "queue", "replay") {
+            & "$out\winpty-$name.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python scripts/ci/check-win7-imports.py "$out\winpty-agent.exe" "$env:YY_THUNKS_WIN7_CFG"
+
       - name: cargo clippy -D warnings (legacy-windows)
         run: cargo clippy --locked --all-targets --features legacy-windows -- -D warnings
 

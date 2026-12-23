@@ -18,60 +18,32 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#ifndef LIBWINPTY_WINPTY_INTERNAL_H
-#define LIBWINPTY_WINPTY_INTERNAL_H
+#pragma once
 
-#include <memory>
+#include <mutex>
 #include <string>
-
 #include "../include/winpty.h"
-
-#include "../shared/Mutex.h"
 #include "../shared/OwnedHandle.h"
-
-// The structures in this header are not intended to be accessed directly by
-// client programs.
-
-struct winpty_error_s {
-    winpty_result_t code;
-    const wchar_t *msgStatic;
-    // Use a pointer to a std::shared_ptr so that the struct remains simple
-    // enough to statically initialize, for the benefit of static error
-    // objects like kOutOfMemory.
-    std::shared_ptr<std::wstring> *msgDynamic;
-};
-
-struct winpty_config_s {
-    uint64_t flags = 0;
-    int cols = 80;
-    int rows = 25;
-    int mouseMode = WINPTY_MOUSE_MODE_AUTO;
-    DWORD timeoutMs = 30000;
-    std::wstring agentPath;
-};
 
 struct winpty_s {
     ~winpty_s();
-    Mutex mutex;
+    std::mutex mutex;
     OwnedHandle agentProcess;
     OwnedHandle controlPipe;
-    DWORD agentTimeoutMs = 0;
-    DWORD startedAt = 0;
-    bool spawned = false;
-    bool finished = false;
     OwnedHandle ioEvent;
-    std::wstring spawnDesktopName;
     std::wstring coninPipeName;
     std::wstring conoutPipeName;
-    std::wstring conerrPipeName;
+    ULONGLONG deadline = 0;
+    uint64_t watermark = 0;
+    bool spawned = false;
+    bool held = false;
+    bool finished = false;
 };
 
 struct winpty_spawn_config_s {
-    uint64_t winptyFlags = 0;
-    std::wstring appname;
+    UINT64 flags;
+    std::wstring app;
     std::wstring cmdline;
     std::wstring cwd;
     std::wstring env;
 };
-
-#endif // LIBWINPTY_WINPTY_INTERNAL_H

@@ -28,7 +28,7 @@ fn main() {
     assert!(status.success(), "winpty build failed with {status}");
     println!("cargo:rustc-link-search=native={out}");
     println!("cargo:rustc-link-lib=static=winpty");
-    for lib in ["advapi32", "user32", "shell32"] {
+    for lib in ["advapi32", "user32"] {
         println!("cargo:rustc-link-lib={lib}");
     }
     println!("cargo:rustc-link-arg=/SUBSYSTEM:CONSOLE,6.01");

@@ -18,86 +18,47 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#ifndef AGENT_SCRAPER_H
-#define AGENT_SCRAPER_H
-
-#include <windows.h>
-
-#include <stdint.h>
-
+#pragma once
+#include "Terminal.h"
+#include "Win32ConsoleBuffer.h"
 #include <memory>
 #include <vector>
 
-#include "ConsoleLine.h"
-#include "Coord.h"
-#include "LargeConsoleRead.h"
-#include "SmallRect.h"
-#include "Terminal.h"
-
-class ConsoleScreenBufferInfo;
 class Win32Console;
-class Win32ConsoleBuffer;
 
-// We must be able to issue a single ReadConsoleOutputW call of
-// MAX_CONSOLE_WIDTH characters, and a single read of approximately several
-// hundred fewer characters than BUFFER_LINE_COUNT.
-const int BUFFER_LINE_COUNT = 3000;
-const int MAX_CONSOLE_WIDTH = 2500;
-const int MAX_CONSOLE_HEIGHT = 2000;
-const int SYNC_MARKER_LEN = 16;
-const int SYNC_MARKER_MARGIN = 200;
+constexpr int MAX_CONSOLE_WIDTH = 2500;
+constexpr int MAX_CONSOLE_HEIGHT = 2000;
 
 class Scraper {
 public:
-    Scraper(
-        Win32Console &console,
-        Win32ConsoleBuffer &buffer,
-        std::unique_ptr<Terminal> terminal,
-        Coord initialSize);
-    ~Scraper();
-    void resizeWindow(Win32ConsoleBuffer &buffer,
-                      Coord newSize,
-                      ConsoleScreenBufferInfo &finalInfoOut);
-    void scrapeBuffer(Win32ConsoleBuffer &buffer,
-                      ConsoleScreenBufferInfo &finalInfoOut);
-    Terminal &terminal() { return *m_terminal; }
+    Scraper(Win32Console &console, Win32ConsoleBuffer &buffer,
+            std::unique_ptr<Terminal> terminal, Coord initialSize);
+    void resizeWindow(Win32ConsoleBuffer &buffer, Coord size, ConsoleScreenBufferInfo &info);
+    void scrapeBuffer(Win32ConsoleBuffer &buffer, ConsoleScreenBufferInfo &info);
 
-private:
-    void resetConsoleTracking(
-        Terminal::SendClearFlag sendClear, int64_t scrapedLineCount);
-    void markEntireWindowDirty(const SmallRect &windowRect);
-    void scanForDirtyLines(const SmallRect &windowRect);
-    void clearBufferLines(int firstRow, int count);
-    void resizeImpl(const ConsoleScreenBufferInfo &origInfo);
-    void syncConsoleContentAndSize(bool forceResize,
-                                   ConsoleScreenBufferInfo &finalInfoOut);
-    WORD attributesMask();
-    void directScrapeOutput(const ConsoleScreenBufferInfo &info,
-                            bool consoleCursorVisible);
-    bool scrollingScrapeOutput(const ConsoleScreenBufferInfo &info,
-                               bool consoleCursorVisible,
-                               bool tentative);
-    void syncMarkerText(CHAR_INFO (&output)[SYNC_MARKER_LEN]);
-    int findSyncMarker();
-    void createSyncMarker(int row);
+    struct Frame {
+        Coord buffer{};
+        Coord cursor{-1, -1};
+        bool visible = false;
+        bool fullHeight = true;
+        int first = 0, left = 0, top = 0, width = 0, height = 0;
+        std::vector<CHAR_INFO> cells;
+
+        const CHAR_INFO *row(int y) const;
+        void read(Win32ConsoleBuffer &source, const ConsoleScreenBufferInfo &info,
+                  Coord size, const Frame &previous, bool resized);
+        void render(Terminal &output, const Frame &previous, bool resized) const;
+    private:
+        bool compatible(const Frame &other) const;
+        int changedHistory(const Frame &previous) const;
+        int scrollFrom(const Frame &previous) const;
+        bool stableResize(const Frame &previous) const;
+    };
 
 private:
     Win32Console &m_console;
-    Win32ConsoleBuffer *m_consoleBuffer = nullptr;
     std::unique_ptr<Terminal> m_terminal;
-
-    int m_syncRow = -1;
-    unsigned int m_syncCounter = 0;
-
-    bool m_directMode = false;
-    Coord m_ptySize;
-    int64_t m_scrapedLineCount = 0;
-    int64_t m_scrolledCount = 0;
-    int64_t m_maxBufferedLine = -1;
-    LargeConsoleReadBuffer m_readBuffer;
-    std::vector<ConsoleLine> m_bufferData;
-    int m_dirtyWindowTop = -1;
-    int m_dirtyLineCount = 0;
+    Coord m_size{};
+    Frame m_previous, m_current;
+    bool m_resized = false;
 };
-
-#endif // AGENT_SCRAPER_H

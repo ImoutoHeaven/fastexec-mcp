@@ -1,5 +1,7 @@
 //! Task runtime state, terminal snapshots, transcript spool, and attachment leases.
 
+pub(super) mod resize;
+
 use super::input::{PtyInputRisk, copy_pty_warning};
 pub(super) use super::quota::lock;
 use super::quota::{LogEvictor, LogQuota};
@@ -398,6 +400,8 @@ pub struct Screen {
 
 #[derive(Default)]
 pub(super) struct Output {
+    #[cfg(any(test, all(windows, feature = "legacy-windows")))]
+    pub(super) captured: Arc<Condvar>,
     pub(super) written: u64,
     /// Reserved bytes past the confirmed prefix when a failed write could not be truncated.
     pub(super) log_tail: u64,
@@ -1055,12 +1059,13 @@ impl Task {
 
     /// The keyboard modes of a PTY task's program.
     pub fn modes(&self) -> Result<crate::term::keys::Modes, String> {
-        self.check_size()?;
         let terminal = self
             .terminal
             .as_ref()
             .ok_or("keys applies to PTY tasks only.")?;
-        lock(terminal).live.modes()
+        let terminal = lock(terminal);
+        self.check_size()?;
+        terminal.live.modes()
     }
 
     /// A terminal whose size the program never took has no screen or keyboard state to read.
@@ -1087,10 +1092,8 @@ impl Task {
         }
     }
 
-    /// The terminal is `cols` by `rows` from now on. The emulator settles the transcript at the
-    /// old size and reflows at the new one, the output's own replies go to the program, and then
-    /// the program is told through the terminal's own handle, outside the lock capture needs. On
-    /// failure the terminal's state is reported unusable while capture continues.
+    /// Keep the control alive while changing the emulator and the native viewport.
+    /// Only winpty holds the new frames until capture confirms the old width.
     pub(super) fn resize_with_quota(
         &self,
         quota: &LogQuota,
@@ -1117,72 +1120,20 @@ impl Task {
             // The size a task already has changes nothing: no SIGWINCH, no repaint.
             return Ok(());
         }
-        let replies = {
-            let mut pty = lock(terminal);
-            // A synchronized update the resize ends shows its frame now, so quiet counts from
-            // now, exactly as capture's own end of one does. An ordinary resize shows nothing.
-            let ended_frame = pty.live.sync_deadline().is_some();
-            if pty.live.stopped() {
-                return Err(
-                    "The terminal emulator stopped after an internal failure, so the size did not change; raw output capture continues."
-                        .into(),
-                );
-            }
-            let replies = pty.live.resize(cols, rows);
-            let written = pty.live.take_written();
-            pty.spool.append(&written, self, quota, evictor);
-            if ended_frame {
-                lock(&self.out).last_output = Some(Instant::now());
-            }
-            // The resize runs the emulator, which stops on an internal failure rather than
-            // unwinding: a stopped one never took the new size.
-            if pty.live.stopped() {
-                *lock(&self.size_error) = Some(
-                    "The terminal emulator stopped after an internal failure during a resize, so its size is unknown. Raw output capture continues; start a new task for a terminal of a known size."
-                        .into(),
-                );
-                self.activity.send_replace(());
-                return Err(
-                    "The terminal emulator stopped after an internal failure, so the size did not change; raw output capture continues."
-                        .into(),
-                );
-            }
-            replies
-        };
-        // The replies answer the output applied at the old size: they go to the program whatever
-        // happens to the native call below.
-        self.answer(replies);
-        // The screen changed under every reader: a wait in another call, on screenAppears or
-        // screenGone, wakes now rather than at its deadline. A failure wakes it for the state it
-        // has to report.
-        self.activity.send_replace(());
-        self.risk_epoch.fetch_add(1, Ordering::SeqCst);
-        if let Err(error) = control.resize(cols, rows) {
-            // Reflow is irreversible. A failed resize can leave the native size unknown
-            // or mean the terminal has closed.
-            let advice = "Poll with just taskId to check the task's status.";
-            *lock(&self.size_error) = Some(format!(
-                "The terminal's size is unknown: a resize to {cols}x{rows} failed ({error}), so the screen may not match the program. {advice}"
-            ));
-            // A waiter may have taken the wake above before the failure landed; this one wakes
-            // the state it has to report.
-            self.activity.send_replace(());
-            return Err(format!(
-                "Cannot resize the terminal to {cols}x{rows}: {error}. The terminal's size is unknown. {advice}"
-            ));
+        if lock(terminal).live.stopped() {
+            return Err("The terminal emulator stopped after an internal failure, so the size did not change; raw output capture continues.".into());
         }
-        *lock(&self.size) = (cols, rows);
-        Ok(())
+        self.resize_terminal(control, terminal, quota, evictor, cols, rows)
     }
 
     /// The rendered terminal of a PTY task.
     pub fn screen(&self, memory: &Arc<BytePool>) -> Result<Screen, TaskError> {
-        self.check_size()?;
         let terminal = lock(
             self.terminal
                 .as_ref()
                 .ok_or("screen applies to PTY tasks only.")?,
         );
+        self.check_size()?;
         let lease = memory
             .try_acquire(terminal.live.screen_snapshot_bytes())
             .ok_or_else(|| terminal_memory_error(memory, self))?;

@@ -20,7 +20,7 @@ impl schemars::JsonSchema for CodemodeArguments {
     }
 }
 
-const WINPTY_NOTE: &str = "winpty samples the console and can miss redraws. Raw PTY output is reconstructed VT. Color, key and terminal query support is limited. Use pipes for exact logs.";
+const WINPTY_NOTE: &str = "winpty samples the console. Fast redraws can disappear and quietMs measures observed output only. Raw PTY output is reconstructed VT with 16 colors. Terminal queries and keyboard modes can be lost. Wrapped rows can stay split after widening. The console can reject a size. Resync can repeat text, so use screenAppears for new rows and pipes for exact logs. Every transcript warns of possible loss (transcriptIncomplete in nested calls).";
 
 pub(super) fn exec_description(launch: &LaunchContext, codemode: bool) -> String {
     let mut description = include_str!("../description.md").trim_end().to_owned();

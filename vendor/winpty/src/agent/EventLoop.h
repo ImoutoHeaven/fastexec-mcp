@@ -21,7 +21,9 @@
 #ifndef EVENTLOOP_H
 #define EVENTLOOP_H
 
+#include <windows.h>
 #include <vector>
+#include <memory>
 
 class NamedPipe;
 
@@ -40,7 +42,7 @@ protected:
 
 private:
     bool m_exiting = false;
-    std::vector<NamedPipe*> m_pipes;
+    std::vector<std::unique_ptr<NamedPipe>> m_pipes;
     int m_pollInterval = 0;
 };
 

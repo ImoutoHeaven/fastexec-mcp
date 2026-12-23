@@ -18,280 +18,30 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-#include <string.h>
-
-#include <algorithm>
-
-#include "EventLoop.h"
 #include "NamedPipe.h"
+
 #include <tlhelp32.h>
-#include "../shared/DebugClient.h"
-#include "../shared/StringUtil.h"
+#include <algorithm>
+#include <cstring>
+#include <utility>
 #include "../shared/WindowsSecurity.h"
 #include "../shared/WinptyAssert.h"
 
-// Returns true if anything happens (data received, data sent, pipe error).
-bool NamedPipe::serviceIo(std::vector<HANDLE> *waitHandles)
-{
-    bool justConnected = false;
-    const auto kError = ServiceResult::Error;
-    const auto kProgress = ServiceResult::Progress;
-    const auto kNoProgress = ServiceResult::NoProgress;
-    if (m_handle == NULL) {
-        return false;
-    }
-    if (m_connectEvent.get() != nullptr) {
-        // We're still connecting this server pipe.  Check whether the pipe is
-        // now connected.  If it isn't, add the pipe to the list of handles to
-        // wait on.
-        DWORD actual = 0;
-        BOOL success =
-            GetOverlappedResult(m_handle, &m_connectOver, &actual, FALSE);
-        if (!success && GetLastError() == ERROR_PIPE_CONNECTED) {
-            // I'm not sure this can happen, but it's easy to handle if it
-            // does.
-            success = TRUE;
-        }
-        if (!success) {
-            ASSERT(GetLastError() == ERROR_IO_INCOMPLETE &&
-                "Pended ConnectNamedPipe call failed");
-            waitHandles->push_back(m_connectEvent.get());
-        } else {
-            TRACE("Server pipe [%s] connected",
-                utf8FromWide(m_name).c_str());
-            m_connectEvent.dispose();
-            startPipeWorkers(true);
-            justConnected = true;
-        }
-    }
-    const auto readProgress = m_inputWorker ? m_inputWorker->service() : kNoProgress;
-    const auto writeProgress = m_outputWorker ? m_outputWorker->service() : kNoProgress;
-    if (readProgress == kError || writeProgress == kError) {
-        closePipe();
-        return true;
-    }
-    if (m_inputWorker && m_inputWorker->getWaitEvent() != nullptr) {
-        waitHandles->push_back(m_inputWorker->getWaitEvent());
-    }
-    if (m_outputWorker && m_outputWorker->getWaitEvent() != nullptr) {
-        waitHandles->push_back(m_outputWorker->getWaitEvent());
-    }
-    return justConnected
-        || readProgress == kProgress
-        || writeProgress == kProgress;
-}
-
-// manual reset, initially unset
-static OwnedHandle createEvent() {
-    HANDLE ret = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    ASSERT(ret != nullptr && "CreateEventW failed");
-    return OwnedHandle(ret);
-}
-
-NamedPipe::IoWorker::IoWorker(NamedPipe &namedPipe) :
-    m_namedPipe(namedPipe),
-    m_event(createEvent())
-{
-}
-
-NamedPipe::ServiceResult NamedPipe::IoWorker::service()
-{
-    ServiceResult progress = ServiceResult::NoProgress;
-    if (m_pending) {
-        DWORD actual = 0;
-        BOOL ret = GetOverlappedResult(m_namedPipe.m_handle, &m_over, &actual, FALSE);
-        if (!ret) {
-            if (GetLastError() == ERROR_IO_INCOMPLETE) {
-                // There is a pending I/O.
-                return progress;
-            } else {
-                // Pipe error.
-                return ServiceResult::Error;
-            }
-        }
-        ResetEvent(m_event.get());
-        m_pending = false;
-        completeIo(actual);
-        m_currentIoSize = 0;
-        progress = ServiceResult::Progress;
-    }
-    DWORD nextSize = 0;
-    bool isRead = false;
-    while (shouldIssueIo(&nextSize, &isRead)) {
-        m_currentIoSize = nextSize;
-        DWORD actual = 0;
-        memset(&m_over, 0, sizeof(m_over));
-        m_over.hEvent = m_event.get();
-        BOOL ret = isRead
-                ? ReadFile(m_namedPipe.m_handle, m_buffer, nextSize, &actual, &m_over)
-                : WriteFile(m_namedPipe.m_handle, m_buffer, nextSize, &actual, &m_over);
-        if (!ret) {
-            if (GetLastError() == ERROR_IO_PENDING) {
-                // There is a pending I/O.
-                m_pending = true;
-                return progress;
-            } else {
-                // Pipe error.
-                return ServiceResult::Error;
-            }
-        }
-        ResetEvent(m_event.get());
-        completeIo(actual);
-        m_currentIoSize = 0;
-        progress = ServiceResult::Progress;
-    }
-    return progress;
-}
-
-// This function is called after CancelIo has returned.  We need to block until
-// the I/O operations have completed, which should happen very quickly.
-// https://blogs.msdn.microsoft.com/oldnewthing/20110202-00/?p=11613
-void NamedPipe::IoWorker::waitForCanceledIo()
-{
-    if (m_pending) {
-        DWORD actual = 0;
-        GetOverlappedResult(m_namedPipe.m_handle, &m_over, &actual, TRUE);
-        m_pending = false;
-    }
-}
-
-HANDLE NamedPipe::IoWorker::getWaitEvent()
-{
-    return m_pending ? m_event.get() : NULL;
-}
-
-void NamedPipe::InputWorker::completeIo(DWORD size)
-{
-    m_namedPipe.m_inQueue.append(m_buffer, size);
-}
-
-bool NamedPipe::InputWorker::shouldIssueIo(DWORD *size, bool *isRead)
-{
-    *isRead = true;
-    ASSERT(!m_namedPipe.isConnecting());
-    if (m_namedPipe.isClosed()) {
-        return false;
-    } else if (m_namedPipe.m_inQueue.size() < m_namedPipe.readBufferSize()) {
-        *size = kIoSize;
-        return true;
-    } else {
-        return false;
-    }
-}
-
-void NamedPipe::OutputWorker::completeIo(DWORD size)
-{
-    ASSERT(size == m_currentIoSize);
-}
-
-bool NamedPipe::OutputWorker::shouldIssueIo(DWORD *size, bool *isRead)
-{
-    *isRead = false;
-    if (!m_namedPipe.m_outQueue.empty()) {
-        auto &out = m_namedPipe.m_outQueue;
-        const DWORD writeSize = std::min<size_t>(out.size(), kIoSize);
-        std::copy(&out[0], &out[writeSize], m_buffer);
-        out.erase(0, writeSize);
-        *size = writeSize;
-        return true;
-    } else {
-        return false;
-    }
-}
-
-DWORD NamedPipe::OutputWorker::getPendingIoSize()
-{
-    return m_pending ? m_currentIoSize : 0;
-}
-
-void NamedPipe::openServerPipe(LPCWSTR pipeName, OpenMode::t openMode,
-                               int outBufferSize, int inBufferSize) {
-    ASSERT(isClosed());
-    ASSERT((openMode & OpenMode::Duplex) != 0);
-    const DWORD winOpenMode =
-              ((openMode & OpenMode::Reading) ? PIPE_ACCESS_INBOUND : 0)
-            | ((openMode & OpenMode::Writing) ? PIPE_ACCESS_OUTBOUND : 0)
-            | FILE_FLAG_FIRST_PIPE_INSTANCE
-            | FILE_FLAG_OVERLAPPED;
-    const auto sd = createPipeSecurityDescriptorOwnerFullControl();
-    ASSERT(sd && "error creating data pipe SECURITY_DESCRIPTOR");
-    SECURITY_ATTRIBUTES sa = {};
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = sd.get();
-    HANDLE handle = CreateNamedPipeW(
-        pipeName,
-        /*dwOpenMode=*/winOpenMode,
-        /*dwPipeMode=*/rejectRemoteClientsPipeFlag(),
-        /*nMaxInstances=*/1,
-        /*nOutBufferSize=*/outBufferSize,
-        /*nInBufferSize=*/inBufferSize,
-        /*nDefaultTimeOut=*/30000,
-        &sa);
-    TRACE("opened server pipe [%s], handle == %p",
-        utf8FromWide(pipeName).c_str(), handle);
-    ASSERT(handle != INVALID_HANDLE_VALUE && "Could not open server pipe");
-    m_name = pipeName;
-    m_handle = handle;
-    m_openMode = openMode;
-
-    // Start an asynchronous connection attempt.
-    m_connectEvent = createEvent();
-    memset(&m_connectOver, 0, sizeof(m_connectOver));
-    m_connectOver.hEvent = m_connectEvent.get();
-    BOOL success = ConnectNamedPipe(m_handle, &m_connectOver);
-    const auto err = GetLastError();
-    if (!success && err == ERROR_PIPE_CONNECTED) {
-        success = TRUE;
-    }
-    if (success) {
-        TRACE("Server pipe [%s] connected", utf8FromWide(pipeName).c_str());
-        m_connectEvent.dispose();
-        startPipeWorkers(true);
-    } else if (err != ERROR_IO_PENDING) {
-        ASSERT(false && "ConnectNamedPipe call failed");
-    }
-}
-
-void NamedPipe::connectToServer(LPCWSTR pipeName, OpenMode::t openMode)
-{
-    ASSERT(isClosed());
-    ASSERT((openMode & OpenMode::Duplex) != 0);
-    HANDLE handle = CreateFileW(
-        pipeName,
-        GENERIC_READ | GENERIC_WRITE,
-        0,
-        NULL,
-        OPEN_EXISTING,
-        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED,
-        NULL);
-    TRACE("connected to [%s], handle == %p",
-        utf8FromWide(pipeName).c_str(), handle);
-    ASSERT(handle != INVALID_HANDLE_VALUE && "Could not connect to pipe");
-    m_name = pipeName;
-    m_handle = handle;
-    m_openMode = openMode;
-    startPipeWorkers(false);
-}
-
-static DWORD parentProcessId()
-{
+static DWORD parentProcessId() {
     OwnedHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     ASSERT(snapshot.get() != INVALID_HANDLE_VALUE);
-    PROCESSENTRY32W entry = {};
+    PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     const DWORD self = GetCurrentProcessId();
     for (BOOL ok = Process32FirstW(snapshot.get(), &entry); ok;
-            ok = Process32NextW(snapshot.get(), &entry)) {
-        if (entry.th32ProcessID == self) {
-            return entry.th32ParentProcessID;
-        }
+         ok = Process32NextW(snapshot.get(), &entry)) {
+        if (entry.th32ProcessID == self) return entry.th32ParentProcessID;
     }
     return 0;
 }
 
-static void verifyPeer(HANDLE pipe, bool server)
-{
-    // The parent serves the control pipe and connects to each data pipe.
+static void verifyPeer(HANDLE pipe, bool server) {
+    // The parent serves the control pipe and connects to both data pipes.
     static const DWORD parent = parentProcessId();
     ULONG peer = 0;
     const BOOL known = server ? GetNamedPipeClientProcessId(pipe, &peer)
@@ -299,120 +49,186 @@ static void verifyPeer(HANDLE pipe, bool server)
     ASSERT(known && parent && peer == parent);
 }
 
-void NamedPipe::startPipeWorkers(bool server)
-{
-    verifyPeer(m_handle, server);
-    if (m_openMode & OpenMode::Reading) {
-        m_inputWorker.reset(new InputWorker(*this));
+void NamedPipe::Operation::start() {
+    if (!event.get()) {
+        event = OwnedHandle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        ASSERT(event.get());
     }
-    if (m_openMode & OpenMode::Writing) {
-        m_outputWorker.reset(new OutputWorker(*this));
-    }
+    over = {};
+    over.hEvent = event.get();
 }
 
-size_t NamedPipe::bytesToSend()
-{
-    ASSERT(m_openMode & OpenMode::Writing);
-    auto ret = m_outQueue.size();
-    if (m_outputWorker != NULL) {
-        ret += m_outputWorker->getPendingIoSize();
-    }
-    return ret;
+void NamedPipe::Operation::finish(HANDLE pipe) {
+    if (!pending) return;
+    DWORD actual = 0;
+    GetOverlappedResult(pipe, &over, &actual, TRUE);
+    pending = false;
 }
 
-bool NamedPipe::outputDrained()
-{
-    if (!isConnected() || bytesToSend() != 0) {
-        return false;
+void NamedPipe::closePipe() {
+    if (isClosed()) return;
+    // Cancellation can race with completion. Keep both buffers alive until then.
+    CancelIo(m_handle.get());
+    m_read.finish(m_handle.get());
+    m_write.finish(m_handle.get());
+    m_handle.dispose();
+}
+
+void NamedPipe::openServerPipe(LPCWSTR name, OpenMode::t mode, int outSize, int inSize) {
+    ASSERT(isClosed() && (mode == OpenMode::Reading || mode == OpenMode::Writing));
+    m_name = name;
+    m_mode = mode;
+    // Keep a read pending on the output pipe to detect a silent reader disconnect.
+    const auto access = mode == OpenMode::Writing ? PIPE_ACCESS_DUPLEX : PIPE_ACCESS_INBOUND;
+    m_handle = OwnedHandle(createPrivatePipe(name, access, outSize, inSize));
+    ASSERT(m_handle.get() != INVALID_HANDLE_VALUE);
+    m_read.start();
+    if (!ConnectNamedPipe(m_handle.get(), &m_read.over)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_IO_PENDING) {
+            m_read.pending = m_connecting = true;
+            return;
+        }
+        ASSERT(error == ERROR_PIPE_CONNECTED);
     }
-    // An idle pipe has no outstanding write to signal a lost reader.
-    verifyPeer(m_handle, true);
+    verifyPeer(m_handle.get(), true);
+}
+
+void NamedPipe::connectToServer(LPCWSTR name, OpenMode::t mode) {
+    ASSERT(isClosed() && mode == OpenMode::Duplex);
+    m_name = name;
+    m_mode = mode;
+    m_handle = OwnedHandle(CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0,
+        nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION |
+        FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT(m_handle.get() != INVALID_HANDLE_VALUE);
+    verifyPeer(m_handle.get(), false);
+}
+
+NamedPipe::Result NamedPipe::result(Operation &op, BOOL ok, DWORD &actual,
+                                    std::vector<HANDLE> &wait) {
+    if (op.pending)
+        ok = GetOverlappedResult(m_handle.get(), &op.over, &actual, FALSE);
+    if (!ok) {
+        const DWORD error = GetLastError();
+        if (error == (op.pending ? ERROR_IO_INCOMPLETE : ERROR_IO_PENDING)) {
+            op.pending = true;
+            wait.push_back(op.event.get());
+            return Result::Pending;
+        }
+        op.pending = false;
+        // Only a peer shutdown can be treated as clean stdin EOF.
+        ASSERT(error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+               error == ERROR_PIPE_NOT_CONNECTED);
+        closePipe();
+        return Result::Closed;
+    }
+    op.pending = false;
+    return Result::Done;
+}
+
+bool NamedPipe::serviceIo(std::vector<HANDLE> *wait) {
+    if (isClosed()) return false;
+    if (m_connecting) {
+        DWORD actual = 0;
+        auto state = result(m_read, FALSE, actual, *wait);
+        if (state == Result::Pending) return false;
+        if (state == Result::Done) {
+            m_connecting = false;
+            verifyPeer(m_handle.get(), true);
+        }
+        return true;
+    }
+
+    // At most one chunk per direction before the loop services control and input.
+    bool progress = false;
+    if (m_input.size() < m_readLimit) {
+        const DWORD room = m_mode == OpenMode::Writing ? 1 :
+            static_cast<DWORD>(std::min(chunkSize, m_readLimit - m_input.size()));
+        DWORD actual = 0;
+        BOOL ok = FALSE;
+        if (!m_read.pending) {
+            m_read.start();
+            ok = ReadFile(m_handle.get(), m_buffer, room, &actual, &m_read.over);
+        }
+        switch (result(m_read, ok, actual, *wait)) {
+        case Result::Pending: break;
+        case Result::Closed: return true;
+        case Result::Done:
+            ASSERT(m_mode != OpenMode::Writing && actual && actual <= room);
+            m_input.append(m_buffer, actual);
+            progress = true;
+            break;
+        }
+    }
+    if (!m_output.empty()) {
+        auto &chunk = m_output.front();
+        const DWORD size = static_cast<DWORD>(chunk.end - chunk.begin);
+        DWORD actual = 0;
+        BOOL ok = FALSE;
+        if (!m_write.pending) {
+            m_write.start();
+            ok = WriteFile(m_handle.get(), chunk.bytes + chunk.begin, size, &actual, &m_write.over);
+        }
+        switch (result(m_write, ok, actual, *wait)) {
+        case Result::Pending: break;
+        case Result::Closed: return true;
+        case Result::Done:
+            ASSERT(actual && actual <= size);
+            chunk.begin += actual;
+            m_queued -= actual;
+            if (chunk.begin == chunk.end) m_output.pop_front();
+            progress = true;
+            break;
+        }
+    }
+    return progress;
+}
+
+bool NamedPipe::outputDrained() const {
+    if (isClosed() || m_connecting || m_queued) return false;
+    verifyPeer(m_handle.get(), true);
     return true;
 }
 
-void NamedPipe::write(const void *data, size_t size)
-{
-    ASSERT(m_openMode & OpenMode::Writing);
-    // A single scrape or repeated resizes can exceed the poll backlog limit.
-    ASSERT(size <= 16 * 1024 * 1024 - m_outQueue.size());
-    m_outQueue.append(reinterpret_cast<const char*>(data), size);
-}
-
-void NamedPipe::write(const char *text)
-{
-    write(text, strlen(text));
-}
-
-size_t NamedPipe::readBufferSize()
-{
-    ASSERT(m_openMode & OpenMode::Reading);
-    return m_readBufferSize;
-}
-
-void NamedPipe::setReadBufferSize(size_t size)
-{
-    ASSERT(m_openMode & OpenMode::Reading);
-    m_readBufferSize = size;
-}
-
-size_t NamedPipe::bytesAvailable()
-{
-    ASSERT(m_openMode & OpenMode::Reading);
-    return m_inQueue.size();
-}
-
-size_t NamedPipe::peek(void *data, size_t size)
-{
-    ASSERT(m_openMode & OpenMode::Reading);
-    const auto out = reinterpret_cast<char*>(data);
-    const size_t ret = std::min(size, m_inQueue.size());
-    std::copy(&m_inQueue[0], &m_inQueue[ret], out);
-    return ret;
-}
-
-size_t NamedPipe::read(void *data, size_t size)
-{
-    size_t ret = peek(data, size);
-    m_inQueue.erase(0, ret);
-    return ret;
-}
-
-std::string NamedPipe::readToString(size_t size)
-{
-    ASSERT(m_openMode & OpenMode::Reading);
-    size_t retSize = std::min(size, m_inQueue.size());
-    std::string ret = m_inQueue.substr(0, retSize);
-    m_inQueue.erase(0, retSize);
-    return ret;
-}
-
-std::string NamedPipe::readAllToString()
-{
-    ASSERT(m_openMode & OpenMode::Reading);
-    std::string ret = m_inQueue;
-    m_inQueue.clear();
-    return ret;
-}
-
-void NamedPipe::closePipe()
-{
-    if (m_handle == NULL) {
-        return;
+void NamedPipe::write(const void *data, size_t size) {
+    ASSERT((m_mode & OpenMode::Writing) && !isClosed());
+    // The front chunk stays charged and pinned until WriteFile completes.
+    ASSERT(size <= capacity - m_queued && size <= UINT64_MAX - m_total);
+    auto source = static_cast<const char *>(data);
+    while (size) {
+        if (m_output.empty() || m_output.back().end == chunkSize ||
+            (m_write.pending && m_output.size() == 1)) {
+            m_output.emplace_back();
+        }
+        auto &chunk = m_output.back();
+        const auto count = std::min(size, chunkSize - chunk.end);
+        std::memcpy(chunk.bytes + chunk.end, source, count);
+        chunk.end += count;
+        source += count;
+        size -= count;
+        m_queued += count;
+        m_total += count;
     }
-    CancelIo(m_handle);
-    if (m_connectEvent.get() != nullptr) {
-        DWORD actual = 0;
-        GetOverlappedResult(m_handle, &m_connectOver, &actual, TRUE);
-        m_connectEvent.dispose();
-    }
-    if (m_inputWorker) {
-        m_inputWorker->waitForCanceledIo();
-        m_inputWorker.reset();
-    }
-    if (m_outputWorker) {
-        m_outputWorker->waitForCanceledIo();
-        m_outputWorker.reset();
-    }
-    CloseHandle(m_handle);
-    m_handle = NULL;
+}
+
+void NamedPipe::setReadBufferSize(size_t size) {
+    ASSERT(size >= m_readLimit && size <= capacity);
+    m_readLimit = size;
+}
+
+size_t NamedPipe::peek(void *data, size_t size) const {
+    const auto count = std::min(size, m_input.size());
+    std::memcpy(data, m_input.data(), count);
+    return count;
+}
+
+size_t NamedPipe::read(void *data, size_t size) {
+    const auto count = peek(data, size);
+    m_input.erase(0, count);
+    return count;
+}
+
+std::string NamedPipe::readAllToString() {
+    return std::exchange(m_input, {});
 }

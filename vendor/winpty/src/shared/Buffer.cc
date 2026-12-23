@@ -22,22 +22,14 @@
 
 #include <stdint.h>
 
-#include "DebugClient.h"
 #include "WinptyAssert.h"
 
-// Define the READ_BUFFER_CHECK() macro.  It *must* evaluate its condition,
-// exactly once.
-#define READ_BUFFER_CHECK(cond)                                 \
-    do {                                                        \
-        if (!(cond)) {                                          \
-            trace("decode error: %s", #cond);                   \
-            throw DecodeError();                                \
-        }                                                       \
-    } while (false)
+#define READ_BUFFER_CHECK(cond) do { if (!(cond)) throw DecodeError(); } while (false)
 
 enum class Piece : uint8_t { Int32, Int64, WString };
 
 void WriteBuffer::putRawData(const void *data, size_t len) {
+    ASSERT(len <= 16 * 1024 * 1024 - m_buf.size());
     const auto p = reinterpret_cast<const char*>(data);
     m_buf.insert(m_buf.end(), p, p + len);
 }
@@ -60,6 +52,7 @@ void WriteBuffer::putInt64(int64_t i) {
 
 // len is in characters, excluding NUL, i.e. the number of wchar_t elements
 void WriteBuffer::putWString(const wchar_t *str, size_t len) {
+    ASSERT(len <= 16 * 1024 * 1024 / sizeof(wchar_t));
     putRawValue(Piece::WString);
     putRawValue(static_cast<uint64_t>(len));
     putRawData(str, sizeof(wchar_t) * len);

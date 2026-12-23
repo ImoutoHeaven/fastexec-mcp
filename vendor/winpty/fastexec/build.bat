@@ -13,20 +13,20 @@ call "%vs%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 2
 if not exist "%out%\agent" mkdir "%out%\agent" || exit /b 2
 if not exist "%out%\client" mkdir "%out%\client" || exit /b 2
 pushd "%out%" || exit /b 2
-> GenVersion.h echo #define GenVersion_Version "0.4.4-dev"
->>GenVersion.h echo #define GenVersion_Commit "7e59fe2-fastexec"
-set "flags=/nologo /MP /MT /O2 /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DNOMINMAX /DWINPTY_STATIC"
-set "libs=advapi32.lib user32.lib shell32.lib"
+set "flags=/nologo /MP /MT /O2 /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DNOMINMAX"
+set "libs=advapi32.lib user32.lib"
 if defined FASTEXEC_YY_THUNKS_OBJ set libs=%libs% "%FASTEXEC_YY_THUNKS_OBJ%"
-> common.rsp echo "%~dp0NoDebug.cc"
-for %%F in (BackgroundDesktop Buffer GenRandom OwnedHandle StringUtil WindowsSecurity WindowsVersion WinptyAssert WinptyException WinptyVersion) do >>common.rsp echo "%src%\shared\%%F.cc"
+type nul >common.rsp
+for %%F in (Buffer GenRandom WindowsSecurity) do >>common.rsp echo "%src%\shared\%%F.cc"
 type nul >agent.rsp
-for %%F in (Agent AgentCreateDesktop ConsoleFont ConsoleInput ConsoleInputReencoding ConsoleLine DebugShowInput DefaultInputMap EventLoop InputMap LargeConsoleRead NamedPipe Scraper Terminal Win32Console Win32ConsoleBuffer main) do >>agent.rsp echo "%src%\agent\%%F.cc"
-cl %flags% /DWINPTY_AGENT_ASSERT /I. /I"%src%\include" /Foagent\ @common.rsp @agent.rsp /Fewinpty-agent.exe /link /SUBSYSTEM:CONSOLE,6.01 %libs% || exit /b 1
-cl %flags% /I. /I"%src%\include" /Foclient\ /c @common.rsp "%src%\libwinpty\winpty.cc" "%src%\libwinpty\AgentLocation.cc" || exit /b 1
-lib /nologo /OUT:winpty.lib client\NoDebug.obj client\BackgroundDesktop.obj client\Buffer.obj client\GenRandom.obj client\OwnedHandle.obj client\StringUtil.obj client\WindowsSecurity.obj client\WindowsVersion.obj client\WinptyAssert.obj client\WinptyException.obj client\WinptyVersion.obj client\winpty.obj client\AgentLocation.obj || exit /b 1
+for %%F in (Agent ConsoleFont ConsoleInput EventLoop NamedPipe Scraper Terminal Win32Console Win32ConsoleBuffer main) do >>agent.rsp echo "%src%\agent\%%F.cc"
+cl %flags% /I"%src%\include" /Foagent\ @common.rsp @agent.rsp /Fewinpty-agent.exe /link /SUBSYSTEM:CONSOLE,6.01 %libs% || exit /b 1
+cl %flags% /I"%src%\include" /Foclient\ /c @common.rsp "%src%\libwinpty\winpty.cc" || exit /b 1
+lib /nologo /OUT:winpty.lib client\Buffer.obj client\GenRandom.obj client\WindowsSecurity.obj client\winpty.obj || exit /b 1
 if /i "%~2"=="probe" (
     cl %flags% /I"%src%\include" "%~dp0probe.cc" winpty.lib /Fewinpty-probe.exe /link /SUBSYSTEM:CONSOLE,6.01 %libs% || exit /b 1
+    cl %flags% /I"%src%\include" "%~dp0queue.cc" agent\NamedPipe.obj winpty.lib /Fewinpty-queue.exe /link /SUBSYSTEM:CONSOLE,6.01 %libs% || exit /b 1
+    cl %flags% /I"%src%\include" "%~dp0replay.cc" agent\Scraper.obj agent\Terminal.obj agent\ConsoleFont.obj agent\Win32Console.obj agent\Win32ConsoleBuffer.obj /Fewinpty-replay.exe /link /SUBSYSTEM:CONSOLE,6.01 %libs% || exit /b 1
 )
 popd
 exit /b 0

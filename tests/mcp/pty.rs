@@ -1323,3 +1323,56 @@ fn only_pty_tasks_install_one_pinned_agent_per_server() {
         logs.display()
     );
 }
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+#[test]
+fn winpty_editing_one_row_does_not_repeat_a_ready_marker() {
+    let mut server = Server::start();
+    let first = server.ok(json!({
+        "action": "start", "pty": true, "loginShell": false,
+        "command": "stty -echo; printf 'ONE\\nFIXED42\\n'; read -r a; printf '\\033[1;1HTWO'; read -r b; printf '\\r\\nDONE\\r\\n'",
+        "waitMs": 15000, "returnWhen": {"screenContains": ["FIXED42"]}
+    }));
+    assert!(first.contains("FIXED42"), "{first}");
+    let id = server.id(1);
+    let edit = server.ok(json!({
+        "action": "poll", "taskId": id, "keys": ["Enter"], "waitMs": 15000,
+        "returnWhen": {"screenAppears": ["TWO"], "outputContains": ["FIXED42"]}
+    }));
+    assert!(edit.contains("TWO") && !edit.contains("FIXED42"), "{edit}");
+    let screen = server.ok(json!({
+        "action": "poll", "taskId": id, "screen": true, "waitMs": 100
+    }));
+    assert!(screen.contains("TWO\nFIXED42"), "{screen}");
+    let end = server.ok(json!({
+        "action": "poll", "taskId": id, "keys": ["Enter"], "waitMs": 15000
+    }));
+    assert!(end.contains("[exited 0]") && end.contains("DONE"), "{end}");
+}
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+#[test]
+fn winpty_keeps_repeated_history_and_orders_combined_input() {
+    let mut server = Server::start();
+    let first = server.ok(json!({
+        "action": "start", "pty": true, "loginShell": false,
+        "command": "stty -echo; printf 'S\\n*\\nY\\n*\\nN\\n*\\nC\\n*\\n0\\n0\\n0\\n0\\n0\\n0\\n0\\n1\\n'; printf 'SAME\\n%.0s' {1..256}; printf 'READY'; read -r a; printf '\\nGOT_%s\\n' \"$a\"",
+        "waitMs": 15000, "returnWhen": {"screenContains": ["READY"]}
+    }));
+    assert!(first.contains("READY"), "{first}");
+    let id = server.id(1);
+    let end = server.ok(json!({
+        "action": "poll", "taskId": id, "input": "foo", "keys": ["x", "Enter"],
+        "keyDelayMs": 0, "waitMs": 15000
+    }));
+    assert!(
+        end.contains("[exited 0]") && end.contains("GOT_foox"),
+        "{end}"
+    );
+    let history = server.ok(json!({"action":"transcript", "taskId":id}));
+    assert!(
+        history.contains("S\n*\nY\n*\nN\n*\nC\n*\n0\n0\n0\n0\n0\n0\n0\n1"),
+        "{history}"
+    );
+    assert_eq!(history.matches("SAME").count(), 256, "{history}");
+}

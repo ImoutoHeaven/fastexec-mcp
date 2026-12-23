@@ -49,6 +49,7 @@ enum Base {
         app: Option<&'static str>,
         param: &'static str,
         last: char,
+        vk: u8,
     },
     /// A keypad key: its normal-mode bytes, the final byte of its `ESC O x` form, and its
     /// kitty key code.
@@ -56,6 +57,7 @@ enum Base {
         plain: &'static str,
         app: char,
         code: u32,
+        vk: u8,
     },
 }
 
@@ -67,55 +69,63 @@ pub struct Key {
     shift: bool,
 }
 
-const fn csi(plain: &'static str, param: &'static str, last: char) -> Base {
+const fn csi(plain: &'static str, param: &'static str, last: char, vk: u8) -> Base {
     Base::Csi {
         plain,
         app: None,
         param,
         last,
+        vk,
     }
 }
 
-const fn arrow(plain: &'static str, app: &'static str, last: char) -> Base {
+const fn arrow(plain: &'static str, app: &'static str, last: char, vk: u8) -> Base {
     Base::Csi {
         plain,
         app: Some(app),
         param: "1",
         last,
+        vk,
     }
 }
 
-const fn kp(plain: &'static str, app: char, code: u32) -> Base {
-    Base::Keypad { plain, app, code }
+const fn kp(plain: &'static str, app: char, code: u32, vk: u8) -> Base {
+    Base::Keypad {
+        plain,
+        app,
+        code,
+        vk,
+    }
 }
 
 /// tmux `key_string_table`, without its mouse and internal entries. BTab is S-Tab, and the C0
 /// names (`[ETX]`) are their characters, which parsing turns into keys.
+/// The last column on function, navigation and keypad rows is the Win32 virtual key.
 const TABLE: &[(&str, Base)] = &[
-    ("F1", csi("\x1bOP", "1", 'P')),
-    ("F2", csi("\x1bOQ", "1", 'Q')),
-    ("F3", csi("\x1bOR", "1", 'R')),
-    ("F4", csi("\x1bOS", "1", 'S')),
-    ("F5", csi("\x1b[15~", "15", '~')),
-    ("F6", csi("\x1b[17~", "17", '~')),
-    ("F7", csi("\x1b[18~", "18", '~')),
-    ("F8", csi("\x1b[19~", "19", '~')),
-    ("F9", csi("\x1b[20~", "20", '~')),
-    ("F10", csi("\x1b[21~", "21", '~')),
-    ("F11", csi("\x1b[23~", "23", '~')),
-    ("F12", csi("\x1b[24~", "24", '~')),
-    ("IC", csi("\x1b[2~", "2", '~')),
-    ("Insert", csi("\x1b[2~", "2", '~')),
-    ("DC", csi("\x1b[3~", "3", '~')),
-    ("Delete", csi("\x1b[3~", "3", '~')),
-    ("Home", csi("\x1b[1~", "1", 'H')),
-    ("End", csi("\x1b[4~", "1", 'F')),
-    ("NPage", csi("\x1b[6~", "6", '~')),
-    ("PageDown", csi("\x1b[6~", "6", '~')),
-    ("PgDn", csi("\x1b[6~", "6", '~')),
-    ("PPage", csi("\x1b[5~", "5", '~')),
-    ("PageUp", csi("\x1b[5~", "5", '~')),
-    ("PgUp", csi("\x1b[5~", "5", '~')),
+    ("F1", csi("\x1bOP", "1", 'P', 0x70)),
+    ("F2", csi("\x1bOQ", "1", 'Q', 0x71)),
+    ("F3", csi("\x1bOR", "1", 'R', 0x72)),
+    ("F4", csi("\x1bOS", "1", 'S', 0x73)),
+    ("F5", csi("\x1b[15~", "15", '~', 0x74)),
+    ("F6", csi("\x1b[17~", "17", '~', 0x75)),
+    ("F7", csi("\x1b[18~", "18", '~', 0x76)),
+    ("F8", csi("\x1b[19~", "19", '~', 0x77)),
+    ("F9", csi("\x1b[20~", "20", '~', 0x78)),
+    ("F10", csi("\x1b[21~", "21", '~', 0x79)),
+    ("F11", csi("\x1b[23~", "23", '~', 0x7a)),
+    ("F12", csi("\x1b[24~", "24", '~', 0x7b)),
+    ("IC", csi("\x1b[2~", "2", '~', 0x2d)),
+    ("Insert", csi("\x1b[2~", "2", '~', 0x2d)),
+    ("DC", csi("\x1b[3~", "3", '~', 0x2e)),
+    ("Delete", csi("\x1b[3~", "3", '~', 0x2e)),
+    ("Home", csi("\x1b[1~", "1", 'H', 0x24)),
+    ("End", csi("\x1b[4~", "1", 'F', 0x23)),
+    ("NPage", csi("\x1b[6~", "6", '~', 0x22)),
+    ("PageDown", csi("\x1b[6~", "6", '~', 0x22)),
+    ("PgDn", csi("\x1b[6~", "6", '~', 0x22)),
+    ("PPage", csi("\x1b[5~", "5", '~', 0x21)),
+    ("PageUp", csi("\x1b[5~", "5", '~', 0x21)),
+    ("PgUp", csi("\x1b[5~", "5", '~', 0x21)),
     ("Space", Base::Char(' ')),
     ("BSpace", Base::BSpace),
     ("[NUL]", Base::Char('\x00')),
@@ -150,26 +160,26 @@ const TABLE: &[(&str, Base)] = &[
     ("[GS]", Base::Char('\x1d')),
     ("[RS]", Base::Char('\x1e')),
     ("[US]", Base::Char('\x1f')),
-    ("Up", arrow("\x1b[A", "\x1bOA", 'A')),
-    ("Down", arrow("\x1b[B", "\x1bOB", 'B')),
-    ("Right", arrow("\x1b[C", "\x1bOC", 'C')),
-    ("Left", arrow("\x1b[D", "\x1bOD", 'D')),
-    ("KP/", kp("/", 'o', 57410)),
-    ("KP*", kp("*", 'j', 57411)),
-    ("KP-", kp("-", 'm', 57412)),
-    ("KP7", kp("7", 'w', 57406)),
-    ("KP8", kp("8", 'x', 57407)),
-    ("KP9", kp("9", 'y', 57408)),
-    ("KP+", kp("+", 'k', 57413)),
-    ("KP4", kp("4", 't', 57403)),
-    ("KP5", kp("5", 'u', 57404)),
-    ("KP6", kp("6", 'v', 57405)),
-    ("KP1", kp("1", 'q', 57400)),
-    ("KP2", kp("2", 'r', 57401)),
-    ("KP3", kp("3", 's', 57402)),
-    ("KPEnter", kp("\n", 'M', KP_ENTER)),
-    ("KP0", kp("0", 'p', KP_0)),
-    ("KP.", kp(".", 'n', 57409)),
+    ("Up", arrow("\x1b[A", "\x1bOA", 'A', 0x26)),
+    ("Down", arrow("\x1b[B", "\x1bOB", 'B', 0x28)),
+    ("Right", arrow("\x1b[C", "\x1bOC", 'C', 0x27)),
+    ("Left", arrow("\x1b[D", "\x1bOD", 'D', 0x25)),
+    ("KP/", kp("/", 'o', 57410, 0x6f)),
+    ("KP*", kp("*", 'j', 57411, 0x6a)),
+    ("KP-", kp("-", 'm', 57412, 0x6d)),
+    ("KP7", kp("7", 'w', 57406, 0x67)),
+    ("KP8", kp("8", 'x', 57407, 0x68)),
+    ("KP9", kp("9", 'y', 57408, 0x69)),
+    ("KP+", kp("+", 'k', 57413, 0x6b)),
+    ("KP4", kp("4", 't', 57403, 0x64)),
+    ("KP5", kp("5", 'u', 57404, 0x65)),
+    ("KP6", kp("6", 'v', 57405, 0x66)),
+    ("KP1", kp("1", 'q', 57400, 0x61)),
+    ("KP2", kp("2", 'r', 57401, 0x62)),
+    ("KP3", kp("3", 's', 57402, 0x63)),
+    ("KPEnter", kp("\n", 'M', KP_ENTER, 0x0d)),
+    ("KP0", kp("0", 'p', KP_0, 0x60)),
+    ("KP.", kp(".", 'n', 57409, 0x6e)),
 ];
 
 /// The US layout's shifted characters, after their base keys.
@@ -321,17 +331,72 @@ fn normalize(mut key: Key, explicit_shift: bool) -> Key {
 // modifiers and delimiters. Allow 32 bytes each for press and release.
 pub(crate) const MAX_ENCODED_BYTES: usize = 2 * 32;
 
-/// Encodes a key for a program in `modes`.
-pub fn encode(name: &str, modes: Modes) -> Result<Vec<u8>, String> {
+pub(crate) const CONSOLE_KEY_LEN: usize = 7;
+pub(crate) const CONSOLE_HEADER_LEN: usize = 5;
+
+pub(crate) fn console_header(len: usize, reply: bool) -> [u8; CONSOLE_HEADER_LEN] {
+    let [a, b, c, d] = (len as u32).to_le_bytes();
+    [if reply { 3 } else { 1 }, a, b, c, d]
+}
+
+/// Keep the public byte limit and modifier checks independent of private framing.
+pub fn encode(name: &str, modes: Modes, console: bool) -> Result<(Vec<u8>, usize), String> {
     let key = parse(name)?;
-    if modes.kitty & (DISAMBIGUATE | EVENT_TYPES | ALL_KEYS) == 0 {
-        return legacy(name, key, modes);
+    let mut bytes = if modes.kitty & (DISAMBIGUATE | EVENT_TYPES | ALL_KEYS) == 0 {
+        legacy(name, key, modes)?
+    } else {
+        let mut bytes = kitty(key, modes, false);
+        if modes.kitty & EVENT_TYPES != 0 {
+            bytes.extend(kitty(key, modes, true));
+        }
+        bytes
+    };
+    let logical = bytes.len();
+    if console {
+        bytes.clear();
+        bytes.extend_from_slice(&console_key(key));
     }
-    let mut bytes = kitty(key, modes, false);
-    if modes.kitty & EVENT_TYPES != 0 {
-        bytes.extend(kitty(key, modes, true));
-    }
-    Ok(bytes)
+    Ok((bytes, logical))
+}
+
+/// ConsoleInput.cc receives the physical key and its character separately.
+/// A layout-independent Unicode character can have no virtual key.
+fn console_key(key: Key) -> [u8; CONSOLE_KEY_LEN] {
+    let (vk, ch, enhanced) = match key.base {
+        Base::Csi { vk, .. } => (vk, '\0', vk < 0x70),
+        Base::Keypad { vk, plain, .. } => match vk {
+            0x0d => (vk, '\r', true),
+            _ => (vk, plain.as_bytes()[0] as char, vk == 0x6f),
+        },
+        Base::BSpace => (0x08, '\x08', false),
+        Base::Char(base) => {
+            let vk = match base {
+                'a'..='z' => base.to_ascii_uppercase() as u8,
+                '0'..='9' | ' ' | '\t' | '\r' | '\x1b' => base as u8,
+                ';' => 0xba,
+                '=' => 0xbb,
+                ',' => 0xbc,
+                '-' => 0xbd,
+                '.' => 0xbe,
+                '/' => 0xbf,
+                '`' => 0xc0,
+                '[' => 0xdb,
+                '\\' => 0xdc,
+                ']' => 0xdd,
+                '\'' => 0xde,
+                _ => 0,
+            };
+            let c = typed(base, key.shift);
+            let ch = if key.ctrl { ctrl(c).unwrap_or(c) } else { c };
+            (vk, ch, false)
+        }
+    };
+    let flags = u8::from(key.shift)
+        | u8::from(key.meta) << 1
+        | u8::from(key.ctrl) << 2
+        | u8::from(enhanced) << 3;
+    let [a, b, c, d] = u32::from(ch).to_le_bytes();
+    [2, vk, flags, a, b, c, d]
 }
 
 fn lost(name: &str, modifier: &str) -> String {
@@ -350,6 +415,7 @@ fn legacy(name: &str, key: Key, modes: Modes) -> Result<Vec<u8>, String> {
             app,
             param,
             last,
+            ..
         } => {
             let m = 1 + u8::from(key.shift) + 2 * u8::from(key.meta) + 4 * u8::from(key.ctrl);
             if m > 1 {
@@ -597,7 +663,46 @@ fn ctrl(c: char) -> Option<char> {
 mod tests {
     use super::*;
 
-    use super::encode as send;
+    fn send(name: &str, modes: Modes) -> Result<Vec<u8>, String> {
+        encode(name, modes, false).map(|(bytes, _)| bytes)
+    }
+
+    #[test]
+    fn console_records_preserve_ambiguous_keys() {
+        for (name, vk, flags, scalar) in [
+            ("F3", 0x72, 0, '\0'),
+            ("C-F3", 0x72, 4, '\0'),
+            ("S-F3", 0x72, 1, '\0'),
+            ("Escape", 0x1b, 0, '\x1b'),
+            ("M-x", b'X', 2, 'x'),
+            ("x", b'X', 0, 'x'),
+            ("C-c", b'C', 4, '\x03'),
+            ("C-2", b'2', 4, '\0'),
+            ("!", b'1', 1, '!'),
+            ("BTab", 9, 1, '\t'),
+            ("S-Up", 0x26, 9, '\0'),
+            ("S-M-C-Left", 0x25, 15, '\0'),
+            ("KPEnter", 13, 8, '\r'),
+            ("KP2", 0x62, 0, '2'),
+            ("BSpace", 8, 0, '\x08'),
+            ("M-中", 0, 2, '中'),
+            ("🦀", 0, 0, '🦀'),
+        ] {
+            let (bytes, logical) = encode(name, Modes::default(), true).unwrap();
+            assert_eq!(
+                logical,
+                send(name, Modes::default()).unwrap().len(),
+                "{name}"
+            );
+            assert_eq!(bytes[..3], [2, vk, flags], "{name}");
+            assert_eq!(bytes[3..], u32::from(scalar).to_le_bytes(), "{name}");
+        }
+        for (name, _) in TABLE {
+            let (bytes, _) = encode(name, Modes::default(), true).unwrap();
+            assert_ne!(bytes[1], 0, "{name}");
+        }
+        assert!(encode("C-Enter", Modes::default(), true).is_err());
+    }
 
     /// Expected bytes come from tmux `input-keys.c` (standard mode) and `key-string.c`.
     #[test]

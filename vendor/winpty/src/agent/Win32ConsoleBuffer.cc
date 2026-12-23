@@ -19,158 +19,53 @@
 // IN THE SOFTWARE.
 
 #include "Win32ConsoleBuffer.h"
-
-#include <windows.h>
-
-#include "../shared/DebugClient.h"
 #include "../shared/WinptyAssert.h"
-
-std::unique_ptr<Win32ConsoleBuffer> Win32ConsoleBuffer::openStdout() {
-    return std::unique_ptr<Win32ConsoleBuffer>(
-        new Win32ConsoleBuffer(GetStdHandle(STD_OUTPUT_HANDLE), false));
-}
+#include <algorithm>
+#include <VersionHelpers.h>
 
 std::unique_ptr<Win32ConsoleBuffer> Win32ConsoleBuffer::openConout() {
-    const HANDLE conout = CreateFileW(L"CONOUT$",
-                                      GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                      NULL, OPEN_EXISTING, 0, NULL);
-    ASSERT(conout != INVALID_HANDLE_VALUE);
-    return std::unique_ptr<Win32ConsoleBuffer>(
-        new Win32ConsoleBuffer(conout, true));
+    auto buffer = std::unique_ptr<Win32ConsoleBuffer>(new Win32ConsoleBuffer);
+    buffer->m_conout = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, 0, nullptr);
+    ASSERT(buffer->m_conout != INVALID_HANDLE_VALUE);
+    return buffer;
 }
 
-std::unique_ptr<Win32ConsoleBuffer> Win32ConsoleBuffer::createErrorBuffer() {
-    SECURITY_ATTRIBUTES sa = {};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    const HANDLE conout =
-        CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  &sa,
-                                  CONSOLE_TEXTMODE_BUFFER,
-                                  nullptr);
-    ASSERT(conout != INVALID_HANDLE_VALUE);
-    return std::unique_ptr<Win32ConsoleBuffer>(
-        new Win32ConsoleBuffer(conout, true));
-}
-
-HANDLE Win32ConsoleBuffer::conout() {
-    return m_conout;
-}
-
-void Win32ConsoleBuffer::clearLines(
-        int row,
-        int count,
-        const ConsoleScreenBufferInfo &info) {
-    // TODO: error handling
-    const int width = info.bufferSize().X;
-    DWORD actual = 0;
-    if (!FillConsoleOutputCharacterW(
-            m_conout, L' ', width * count, Coord(0, row),
-            &actual) || static_cast<int>(actual) != width * count) {
-        trace("FillConsoleOutputCharacterW failed");
-    }
-    if (!FillConsoleOutputAttribute(
-            m_conout, kDefaultAttributes, width * count, Coord(0, row),
-            &actual) || static_cast<int>(actual) != width * count) {
-        trace("FillConsoleOutputAttribute failed");
-    }
-}
-
-void Win32ConsoleBuffer::clearAllLines(const ConsoleScreenBufferInfo &info) {
-    clearLines(0, info.bufferSize().Y, info);
-}
-
-ConsoleScreenBufferInfo Win32ConsoleBuffer::bufferInfo() {
-    ConsoleScreenBufferInfo info;
+ConsoleScreenBufferInfo Win32ConsoleBuffer::bufferInfo() const {
+    ConsoleScreenBufferInfo info{};
     ASSERT(GetConsoleScreenBufferInfo(m_conout, &info));
+    const auto &w = info.srWindow;
+    ASSERT(w.Left >= 0 && w.Top >= 0 && w.Right >= w.Left && w.Bottom >= w.Top &&
+           w.Right < info.dwSize.X && w.Bottom < info.dwSize.Y);
     return info;
 }
 
-Coord Win32ConsoleBuffer::bufferSize() {
-    return bufferInfo().bufferSize();
+void Win32ConsoleBuffer::setCursorPosition(Coord position) {
+    ASSERT(SetConsoleCursorPosition(m_conout, position));
 }
 
-SmallRect Win32ConsoleBuffer::windowRect() {
-    return bufferInfo().windowRect();
+bool Win32ConsoleBuffer::resizeBuffer(Coord size) {
+    return SetConsoleScreenBufferSize(m_conout, size) != FALSE;
 }
 
-bool Win32ConsoleBuffer::resizeBufferRange(const Coord &initialSize,
-                                           Coord &finalSize) {
-    if (SetConsoleScreenBufferSize(m_conout, initialSize)) {
-        finalSize = initialSize;
-        return true;
-    }
-    // The font might be too small to accommodate a very narrow console window.
-    // In that case, rather than simply give up, it's better to try wider
-    // buffer sizes until the call succeeds.
-    Coord size = initialSize;
-    while (size.X < 20) {
-        size.X++;
-        if (SetConsoleScreenBufferSize(m_conout, size)) {
-            finalSize = size;
-            trace("SetConsoleScreenBufferSize: initial size (%d,%d) failed, "
-                  "but wider size (%d,%d) succeeded",
-                  initialSize.X, initialSize.Y,
-                  finalSize.X, finalSize.Y);
-            return true;
-        }
-    }
-    trace("SetConsoleScreenBufferSize failed: "
-          "tried (%d,%d) through (%d,%d)",
-          initialSize.X, initialSize.Y,
-          size.X, size.Y);
-    return false;
+bool Win32ConsoleBuffer::moveWindow(const SmallRect &window) {
+    return SetConsoleWindowInfo(m_conout, TRUE, &window) != FALSE;
 }
 
-void Win32ConsoleBuffer::resizeBuffer(const Coord &size) {
-    // TODO: error handling
-    if (!SetConsoleScreenBufferSize(m_conout, size)) {
-        trace("SetConsoleScreenBufferSize failed: size=(%d,%d)",
-              size.X, size.Y);
-    }
-}
-
-void Win32ConsoleBuffer::moveWindow(const SmallRect &rect) {
-    // TODO: error handling
-    if (!SetConsoleWindowInfo(m_conout, TRUE, &rect)) {
-        trace("SetConsoleWindowInfo failed");
-    }
-}
-
-Coord Win32ConsoleBuffer::cursorPosition() {
-    return bufferInfo().dwCursorPosition;
-}
-
-void Win32ConsoleBuffer::setCursorPosition(const Coord &coord) {
-    // TODO: error handling
-    if (!SetConsoleCursorPosition(m_conout, coord)) {
-        trace("SetConsoleCursorPosition failed");
-    }
-}
-
-void Win32ConsoleBuffer::read(const SmallRect &rect, CHAR_INFO *data) {
-    // An out-of-range read can crash the caller on Windows 7.
-    const auto size = bufferSize();
-    ASSERT(rect.Left >= 0 && rect.Top >= 0 &&
-           rect.Right < size.X && rect.Bottom < size.Y &&
-           rect.width() > 0 && rect.height() > 0);
-    SmallRect tmp(rect);
-    ASSERT(ReadConsoleOutputW(m_conout, data, rect.size(), Coord(), &tmp) &&
-           tmp == rect);
-}
-
-void Win32ConsoleBuffer::write(const SmallRect &rect, const CHAR_INFO *data) {
-    // TODO: error handling
-    SmallRect tmp(rect);
-    if (!WriteConsoleOutputW(m_conout, data, rect.size(), Coord(), &tmp)) {
-        trace("WriteConsoleOutput failed");
-    }
-}
-
-void Win32ConsoleBuffer::setTextAttribute(WORD attributes) {
-    if (!SetConsoleTextAttribute(m_conout, attributes)) {
-        trace("SetConsoleTextAttribute failed");
+void Win32ConsoleBuffer::read(const SmallRect &region, CHAR_INFO *cells) const {
+    static const bool largeReads = IsWindows8OrGreater();
+    const int width = region.width();
+    ASSERT(region.Left >= 0 && region.Top >= 0 && width > 0 && region.height() > 0);
+    // Win7's console RPC limits the payload. A clipped read can crash its caller.
+    const int step = largeReads ? region.height() : std::max(1, 2500 / width);
+    for (int row = region.Top; row <= region.Bottom; row += step) {
+        const SmallRect part(region.Left, SHORT(row), SHORT(width),
+                             SHORT(std::min(step, region.Bottom + 1 - row)));
+        const Coord size = bufferSize();
+        ASSERT(part.Right < size.X && part.Bottom < size.Y);
+        SmallRect actual = part;
+        ASSERT(ReadConsoleOutputW(m_conout, cells, part.size(), {}, &actual) && actual == part);
+        cells += part.height() * width;
     }
 }

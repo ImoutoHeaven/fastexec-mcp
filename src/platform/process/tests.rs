@@ -627,6 +627,7 @@ mod legacy_windows_tests {
         });
         assert_eq!(started.child.wait(&started.tree), (37, false));
         assert!(started.child.wait_tree(&started.tree));
+        drop(started.input);
         drop(started.pty);
         let Child::Pty { terminal, .. } = &started.child else {
             panic!("expected winpty");

@@ -1,6 +1,5 @@
 // Standalone Win7 contract check. No dependency on Rust, Git Bash or a DLL.
 #include <winpty.h>
-#include "../src/shared/DebugClient.h"
 #include "../src/libwinpty/WinptyInternal.h"
 #include "../src/shared/Buffer.h"
 #include "../src/shared/AgentMsg.h"
@@ -17,12 +16,35 @@ static void check(bool ok, int line) {
 }
 #define CHECK(expr) check(!!(expr), __LINE__)
 
-static int child() {
+static void expectKey(HANDLE input, WORD vk, DWORD state, wchar_t ch) {
+    for (;;) {
+        INPUT_RECORD r;
+        DWORD n;
+        CHECK(ReadConsoleInputW(input, &r, 1, &n) && n == 1);
+        if (r.EventType != KEY_EVENT) continue;
+        const auto &k = r.Event.KeyEvent;
+        if (!k.bKeyDown || k.wVirtualKeyCode == VK_CONTROL ||
+            k.wVirtualKeyCode == VK_SHIFT || k.wVirtualKeyCode == VK_MENU) continue;
+        CHECK(k.wVirtualKeyCode == vk && k.dwControlKeyState == state && k.uChar.UnicodeChar == ch);
+        return;
+    }
+}
+
+static int child(bool flood) {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD n;
     if (IsWindowVisible(GetConsoleWindow())) return 10;
     if (!SetConsoleMode(input, ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)) return 11;
+    if (flood) {
+        const std::wstring row = std::wstring(75, L'z') + L"\r\n";
+        std::wstring batch;
+        for (int i = 0; i < 64; ++i) batch += row;
+        for (int i = 0; i < 216; ++i)
+            CHECK(WriteConsoleW(output, batch.data(), DWORD(batch.size()), &n, nullptr) && n == batch.size());
+        CHECK(WriteConsoleA(output, "WP_DRAIN", 8, &n, nullptr));
+        return 37;
+    }
     if (!WriteConsoleA(output, "WP_READY", 8, &n, nullptr)) return 12;
     wchar_t line[2048] = {};
     if (!ReadConsoleW(input, line, 2047, &n, nullptr) ||
@@ -31,6 +53,13 @@ static int child() {
     if (!GetConsoleScreenBufferInfo(output, &info)) return 14;
     SMALL_RECT r = info.srWindow;
     if (r.Right - r.Left != 89 || r.Bottom - r.Top != 24) return 15;
+    CHECK(SetConsoleMode(input, 0));
+    CHECK(WriteConsoleA(output, "\r\nWP_KEYS", 9, &n, nullptr));
+    expectKey(input, VK_F3, LEFT_CTRL_PRESSED, 0);
+    expectKey(input, VK_F3, SHIFT_PRESSED, 0);
+    expectKey(input, VK_ESCAPE, 0, 27);
+    expectKey(input, 'X', 0, 'x');
+    expectKey(input, 'X', LEFT_ALT_PRESSED, 'x');
     if (!WriteConsoleA(output, "\r\nWP_FINAL", 10, &n, nullptr)) return 16;
     return 37;
 }
@@ -44,24 +73,23 @@ static HANDLE connectPipe(LPCWSTR name, DWORD access, DWORD pid) {
     return h;
 }
 
-// The child writes only two short markers, well within the pipe buffer.
 static void readUntil(HANDLE output, std::string &text, const char *marker) {
     ULONGLONG start = GetTickCount64();
     while (!marker || text.find(marker) == std::string::npos) {
-        CHECK(GetTickCount64() - start < 5000);
+        CHECK(GetTickCount64() - start < 15000);
         DWORD n;
         if (!PeekNamedPipe(output, nullptr, 0, nullptr, &n, nullptr)) {
             CHECK(!marker && GetLastError() == ERROR_BROKEN_PIPE);
             return;
         }
         if (!n) {
-            Sleep(10);
+            Sleep(1);
             continue;
         }
-        char buf[1024];
+        char buf[16384];
         CHECK(ReadFile(output, buf, sizeof(buf), &n, nullptr) && n);
         text.append(buf, n);
-        CHECK(text.size() < 65536);
+        CHECK(text.size() < 4 * 1024 * 1024);
     }
 }
 
@@ -72,11 +100,9 @@ static HANDLE interruptTransfer(winpty_t *wp, LPCWSTR exe, const std::wstring &c
     packet.putRawValue<uint64_t>(0);
     packet.putInt32(AgentMsg::StartProcess);
     packet.putInt64(WINPTY_SPAWN_FLAG_SUSPENDED);
-    packet.putInt32(1);
-    packet.putInt32(1);
     packet.putWString(exe);
     packet.putWString(cmd);
-    for (int i = 0; i < 3; ++i) packet.putWString(L"");
+    for (int i = 0; i < 2; ++i) packet.putWString(L"");
     auto &b = packet.buf();
     packet.replaceRawValue<uint64_t>(0, b.size());
     OVERLAPPED ov = {};
@@ -107,7 +133,12 @@ static HANDLE interruptTransfer(winpty_t *wp, LPCWSTR exe, const std::wstring &c
     return root;
 }
 
-enum Mode { Interrupt, Disconnect, Interactive };
+static void sendBytes(HANDLE input, const std::string &bytes) {
+    DWORD n;
+    CHECK(WriteFile(input, bytes.data(), DWORD(bytes.size()), &n, nullptr) && n == bytes.size());
+}
+
+enum Mode { Interrupt, Disconnect, Interactive, Truncated, Stalled, Slow, LostReader, TruncatedAtFinish };
 static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
     winpty_t *wp = winpty_open_at(agent, 80, 24, &error);
     CHECK(wp);
@@ -130,6 +161,8 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
         error = nullptr;
     }
     std::wstring cmd = std::wstring(L"\"") + exe + L"\" child";
+    if (mode == Stalled || mode == Slow) cmd += L" flood";
+    if (mode == TruncatedAtFinish) cmd += L" short task";
     if (mode == Interrupt) {
         process = interruptTransfer(wp, exe, cmd);
     } else {
@@ -140,14 +173,65 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
         winpty_spawn_config_free(cfg);
     }
     CHECK(WaitForSingleObject(process, 30) == WAIT_TIMEOUT);
-    if (mode == Interactive) {
+    if (mode == Stalled || mode == Slow || mode == TruncatedAtFinish) {
+        if (mode == TruncatedAtFinish) sendBytes(input, "\x02\x1b");
+        CHECK(ResumeThread(thread) == 1);
+        CHECK(WaitForSingleObject(process, 10000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(process, &code) && code == 37);
+        CloseHandle(input);
+        input = nullptr;
+        if (mode == Slow) {
+            std::string text;
+            readUntil(output, text, "WP_DRAIN");
+            CHECK(winpty_finish(wp, &error));
+            readUntil(output, text, nullptr);
+            CHECK(text.size() > 1024 * 1024);
+        } else {
+            const auto start = GetTickCount64();
+            CHECK(!winpty_finish(wp, &error));
+            CHECK(GetTickCount64() - start < 5000);
+            winpty_error_free(error);
+            error = nullptr;
+        }
+    } else if (mode == LostReader) {
         CHECK(ResumeThread(thread) == 1);
         std::string text;
         readUntil(output, text, "WP_READY");
-        CHECK(winpty_set_size(wp, 90, 25, &error));
-        const auto key = std::string(1400, 'x') + "hidden-check\r";
-        DWORD n;
-        CHECK(WriteFile(input, key.data(), DWORD(key.size()), &n, nullptr) && n == key.size());
+        CloseHandle(output);
+        output = nullptr;
+        CHECK(WaitForSingleObject(server, 5000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(server, &code) && code != 0);
+    } else if (mode == Truncated) {
+        CHECK(ResumeThread(thread) == 1);
+        std::string text;
+        readUntil(output, text, "WP_READY");
+        sendBytes(input, "\x02\x1b");
+        CloseHandle(input);
+        input = nullptr;
+        CHECK(WaitForSingleObject(server, 5000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(server, &code) && code != 0);
+    } else if (mode == Interactive) {
+        CHECK(ResumeThread(thread) == 1);
+        std::string text;
+        readUntil(output, text, "WP_READY");
+        winpty_resize_t result{};
+        CHECK(winpty_set_size(wp, 90, 25, &result, &error));
+        CHECK(result.cols == 90 && result.rows == 25 && result.through >= text.size());
+        CHECK(winpty_resume_output(wp, &error));
+        const auto line = std::string(1400, 'x') + "hidden-check\r";
+        const auto size = uint32_t(line.size());
+        const auto frame = '\x01' + std::string(reinterpret_cast<const char *>(&size), 4) + line;
+        sendBytes(input, frame.substr(0, 2));
+        sendBytes(input, frame.substr(2, 13));
+        sendBytes(input, frame.substr(15));
+        readUntil(output, text, "WP_KEYS");
+        std::string keys;
+        for (const auto &record : {std::string("\2\x72\4\0\0\0\0", 7),
+             std::string("\2\x72\1\0\0\0\0", 7), std::string("\2\x1b\0\x1b\0\0\0", 7),
+             std::string("\2X\0x\0\0\0", 7), std::string("\2X\2x\0\0\0", 7)}) keys += record;
+        sendBytes(input, keys);
+        CloseHandle(input);
+        input = nullptr;
         CHECK(WaitForSingleObject(process, 5000) == WAIT_OBJECT_0);
         CHECK(GetExitCodeProcess(process, &code));
         printf("child exit %lu\n", code);
@@ -166,14 +250,19 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
     for (HANDLE h : {input, output, process, thread, server}) if (h) CloseHandle(h);
     puts(mode == Interrupt ? "PASS interrupt before handle adoption" :
          mode == Disconnect ? "PASS launch error and suspended disconnect" :
-                      "PASS hidden input, resize, exit, final output and EOF");
+         mode == Slow ? "PASS output resumes after backpressure" :
+         mode == TruncatedAtFinish ? "PASS truncated input on final capture" :
+         mode == LostReader ? "PASS idle output disconnect" :
+         mode == Stalled ? "PASS stalled output cleanup" :
+         mode == Truncated ? "PASS truncated input rejected" :
+         "PASS hidden input, key identity, resize, exit, final output and EOF");
 }
 
 int wmain(int argc, wchar_t **) {
-    if (argc == 2) return child();
+    if (argc > 3) return 37;
+    if (argc > 1) return child(argc > 2);
     SetEnvironmentVariableW(L"WINPTY_DEBUG", L"trace,input");
     SetEnvironmentVariableW(L"WINPTY_SHOW_CONSOLE", L"1");
-    CHECK(!isTracingEnabled() && !hasDebugFlag("input"));
     wchar_t exe[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
     CHECK(n && n < MAX_PATH);
@@ -188,13 +277,22 @@ int wmain(int argc, wchar_t **) {
     run(path.c_str(), exe, Interrupt);
     run(path.c_str(), exe, Disconnect);
     run(path.c_str(), exe, Interactive);
+    run(path.c_str(), exe, Truncated);
+    run(path.c_str(), exe, TruncatedAtFinish);
+    run(path.c_str(), exe, LostReader);
+    run(path.c_str(), exe, Stalled);
+    run(path.c_str(), exe, Slow);
     auto wp = winpty_open_at(path.c_str(), 80, 24, &error);
     CHECK(wp);
-    CHECK(!winpty_set_size(wp, 30000, 24, &error));
+    winpty_resize_t result{};
+    CHECK(!winpty_set_size(wp, 30000, 24, &result, &error));
     CHECK(wcsstr(winpty_error_msg(error), L"Requested console size"));
     winpty_error_free(error);
     error = nullptr;
-    CHECK(winpty_set_size(wp, 120, 30, &error));
+    CHECK(winpty_set_size(wp, 120, 30, &result, &error) && !result.through);
+    CHECK(result.cols == 120 && result.rows == 30);
+    CHECK(winpty_resume_output(wp, &error));
     winpty_free(wp);
     puts("PASS bad path and impossible size");
+    return 0;
 }

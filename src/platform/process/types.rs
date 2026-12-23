@@ -218,6 +218,17 @@ impl PtyControl {
         }
     }
 
+    #[cfg(all(windows, feature = "legacy-windows"))]
+    pub fn resize_ordered(
+        &self,
+        columns: u16,
+        rows: u16,
+        apply: impl FnOnce(std::io::Result<u64>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.terminal.resize(columns, rows, apply)
+    }
+
+    #[cfg(not(all(windows, feature = "legacy-windows")))]
     /// The terminal is `cols` by `rows` from now on, and the program is told: Unix sends
     /// SIGWINCH to its process group, and ConPTY repaints the whole screen.
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {

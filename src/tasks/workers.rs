@@ -134,6 +134,16 @@ impl Workers {
                         match input.as_mut() {
                             None => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
                             Some(writer) => (|| {
+                                // The only PTY writes without receipts are Live's replies.
+                                if cfg!(all(windows, feature = "legacy-windows"))
+                                    && job.task.pty
+                                    && message.done.is_none()
+                                    && !message.initial
+                                {
+                                    writer.write_all(&crate::term::keys::console_header(
+                                        total, true,
+                                    ))?;
+                                }
                                 while written < total {
                                     match writer.write(&message.bytes[written..]) {
                                         Ok(0) => {
@@ -239,6 +249,23 @@ pub(super) fn root_leftovers(
     }
 }
 
+// Capture still holds a reply sender until output EOF. Close the legacy input
+// pipe in FIFO order so Finish can distinguish complete writes from truncation.
+fn close_input(task: &Task) {
+    if let Some(sender) = lock(&task.input).take()
+        && task.pty
+        && cfg!(all(windows, feature = "legacy-windows"))
+    {
+        let _ = sender.send(Input {
+            bytes: Vec::new(),
+            eof: true,
+            initial: false,
+            done: None,
+            _input_owner: Default::default(),
+        });
+    }
+}
+
 /// Waits for the root and publishes its result. The separately prepared ender owns the rest
 /// of the tree and closes the PTY in parallel: a slow OS wait or ConPTY close must not prevent
 /// the root result from being published after the bounded output drain.
@@ -274,7 +301,7 @@ fn wait_task(job: WaitWork) {
         *lock(&task.kill_error) = Some(error.to_string());
     }
     if !kept && !preserve {
-        *lock(&task.input) = None;
+        close_input(&task);
     }
     // A process listing can miss a fork while the parent disappears. Keep the input and
     // lifetime alive while the ender independently waits for the operating system's proof.
@@ -331,7 +358,7 @@ fn finish_tree(
     if !tree_ended {
         drop(child);
     } else {
-        *lock(&task.input) = None;
+        close_input(task);
         *lock(&task.pty_control) = None;
         #[cfg(all(windows, feature = "legacy-windows"))]
         if let process::Child::Pty { terminal, .. } = &child {
@@ -554,6 +581,8 @@ pub(super) fn capture(
         }
         out.dropped += (chunk.len() - stored.len()) as u64;
         out.last_output = Some(arrived);
+        #[cfg(all(windows, feature = "legacy-windows"))]
+        out.captured.notify_all();
         drop(out);
         drop(terminal);
         if reclaim_evicted {
@@ -577,6 +606,8 @@ pub(super) fn capture(
     let mut out = lock(&task.out);
     out.readable = out.written;
     out.closed = true;
+    #[cfg(all(windows, feature = "legacy-windows"))]
+    out.captured.notify_all();
     if held {
         out.last_output = Some(Instant::now());
     }

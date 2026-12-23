@@ -36,11 +36,8 @@
 
 #include "../shared/AgentMsg.h"
 #include "../shared/Buffer.h"
-#include "../shared/DebugClient.h"
 #include "../shared/GenRandom.h"
-#include "../shared/StringBuilder.h"
-#include "../shared/StringUtil.h"
-#include "../shared/WindowsVersion.h"
+#include <VersionHelpers.h>
 #include "../shared/WinptyAssert.h"
 
 #include "ConsoleFont.h"
@@ -72,7 +69,7 @@ static BOOL WINAPI consoleCtrlHandler(DWORD dwCtrlType)
 static void detectNewWindows10Console(
         Win32Console &console, Win32ConsoleBuffer &buffer)
 {
-    if (!isAtLeastWindows8()) {
+    if (!IsWindows8OrGreater()) {
         return;
     }
 
@@ -82,8 +79,6 @@ static void detectNewWindows10Console(
     // accidentally.  It is difficult to make it happen deliberately.
     if (info.srWindow.Left == info.srWindow.Right &&
             info.srWindow.Top == info.srWindow.Bottom) {
-        trace("detectNewWindows10Console: Initial console window was 1x1 -- "
-              "expanding for test");
         setSmallFont(buffer.conout(), 400, false);
         buffer.moveWindow(SmallRect(0, 0, 1, 1));
         buffer.resizeBuffer(Coord(400, 1));
@@ -110,8 +105,6 @@ static void detectNewWindows10Console(
     console.setFrozen(false);
     buffer.setCursorPosition(Coord(0, 0));
 
-    trace("Attempting to detect new Windows 10 console using MARK: %s",
-        isNewW10 ? "detected" : "not detected");
     console.setFreezeUsesMark(false);
     console.setNewW10(isNewW10);
 }
@@ -143,78 +136,28 @@ static int64_t int64FromHandle(HANDLE h) {
 
 } // anonymous namespace
 
-Agent::Agent(LPCWSTR controlPipeName,
-             uint64_t agentFlags,
-             int mouseMode,
-             int initialCols,
-             int initialRows) :
-    m_useConerr((agentFlags & WINPTY_FLAG_CONERR) != 0),
-    m_plainMode((agentFlags & WINPTY_FLAG_PLAIN_OUTPUT) != 0),
-    m_mouseMode(mouseMode)
+Agent::Agent(LPCWSTR name, int cols, int rows)
 {
-    trace("Agent::Agent entered");
-
-    ASSERT(initialCols >= 1 && initialRows >= 1);
-    initialCols = std::min(initialCols, MAX_CONSOLE_WIDTH);
-    initialRows = std::min(initialRows, MAX_CONSOLE_HEIGHT);
-
-    const bool outputColor =
-        !m_plainMode || (agentFlags & WINPTY_FLAG_COLOR_ESCAPES);
-    const Coord initialSize(initialCols, initialRows);
-
-    auto primaryBuffer = openPrimaryBuffer();
-    if (m_useConerr) {
-        m_errorBuffer = Win32ConsoleBuffer::createErrorBuffer();
-    }
-
-    detectNewWindows10Console(m_console, *primaryBuffer);
-
-    m_controlPipe = &connectToControlPipe(controlPipeName);
+    ASSERT(cols >= 20 && cols <= 500);
+    ASSERT(rows >= 5 && rows <= 200);
+    auto buffer = Win32ConsoleBuffer::openConout();
+    detectNewWindows10Console(m_console, *buffer);
+    m_controlPipe = &connectToControlPipe(name);
     m_coninPipe = &createDataServerPipe(false, L"conin");
     m_conoutPipe = &createDataServerPipe(true, L"conout");
-    if (m_useConerr) {
-        m_conerrPipe = &createDataServerPipe(true, L"conerr");
-    }
-
-    std::unique_ptr<Terminal> primaryTerminal;
-    primaryTerminal.reset(new Terminal(*m_conoutPipe,
-                                       m_plainMode,
-                                       outputColor));
-    m_primaryScraper.reset(new Scraper(m_console,
-                                       *primaryBuffer,
-                                       std::move(primaryTerminal),
-                                       initialSize));
-    if (m_useConerr) {
-        std::unique_ptr<Terminal> errorTerminal;
-        errorTerminal.reset(new Terminal(*m_conerrPipe,
-                                         m_plainMode,
-                                         outputColor));
-        m_errorScraper.reset(new Scraper(m_console,
-                                         *m_errorBuffer,
-                                         std::move(errorTerminal),
-                                         initialSize));
-    }
-
-    m_console.setTitle(m_currentTitle);
-
-    const HANDLE conin = GetStdHandle(STD_INPUT_HANDLE);
-    m_consoleInput.reset(
-        new ConsoleInput(conin, m_mouseMode, *this, m_console));
-
-    // Setup Ctrl-C handling.  First restore default handling of Ctrl-C.  This
-    // attribute is inherited by child processes.  Then register a custom
-    // Ctrl-C handler that does nothing.  The handler will be called when the
-    // agent calls GenerateConsoleCtrlEvent.
-    SetConsoleCtrlHandler(NULL, FALSE);
-    SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+    m_scraper = std::make_unique<Scraper>(
+        m_console, *buffer, std::make_unique<Terminal>(*m_conoutPipe),
+        Coord(cols, rows));
+    // A blank title avoids a legacy cmd.exe startup error.
+    m_console.setTitle(L" ");
+    m_input = std::make_unique<ConsoleInput>(GetStdHandle(STD_INPUT_HANDLE));
+    ASSERT(SetConsoleCtrlHandler(nullptr, FALSE));
+    ASSERT(SetConsoleCtrlHandler(consoleCtrlHandler, TRUE));
 
     auto setup = newPacket();
     setup.putWString(m_coninPipe->name());
     setup.putWString(m_conoutPipe->name());
-    if (m_useConerr) {
-        setup.putWString(m_conerrPipe->name());
-    }
-    const auto window = primaryBuffer->windowRect();
+    const auto window = buffer->windowRect();
     setup.putInt32(window.width());
     setup.putInt32(window.height());
     writePacket(setup);
@@ -222,24 +165,12 @@ Agent::Agent(LPCWSTR controlPipeName,
 
 Agent::~Agent()
 {
-    trace("Agent::~Agent entered");
     if (m_childProcess != nullptr) {
         // The client can disappear before it receives the suspended process.
         if (WaitForSingleObject(m_childProcess, 0) != WAIT_OBJECT_0) {
             TerminateProcess(m_childProcess, 1);
         }
         CloseHandle(m_childProcess);
-    }
-}
-
-// Write a "Device Status Report" command to the terminal.  The terminal will
-// reply with a row+col escape sequence.  Presumably, the DSR reply will not
-// split a keypress escape sequence, so it should be safe to assume that the
-// bytes before it are complete keypresses.
-void Agent::sendDsr()
-{
-    if (!m_plainMode && !m_conoutPipe->isClosed()) {
-        m_conoutPipe->write("\x1B[6n");
     }
 }
 
@@ -254,11 +185,8 @@ NamedPipe &Agent::connectToControlPipe(LPCWSTR pipeName)
 // Returns a new server named pipe.  It has not yet been connected.
 NamedPipe &Agent::createDataServerPipe(bool write, const wchar_t *kind)
 {
-    const auto name =
-        (WStringBuilder(128)
-            << L"\\\\.\\pipe\\winpty-"
-            << kind << L'-'
-            << GenRandom().uniqueName()).str_moved();
+    const auto name = L"\\\\.\\pipe\\winpty-" + std::wstring(kind)
+                      + L'-' + GenRandom::uniqueName();
     NamedPipe &pipe = createNamedPipe();
     pipe.openServerPipe(
         name.c_str(),
@@ -274,11 +202,12 @@ NamedPipe &Agent::createDataServerPipe(bool write, const wchar_t *kind)
 
 void Agent::onPipeIo(NamedPipe &namedPipe)
 {
-    if (&namedPipe == m_conoutPipe || &namedPipe == m_conerrPipe) {
+    if (&namedPipe == m_conoutPipe) {
         ASSERT(!namedPipe.isClosed() && "Output reader disconnected");
         finishOutput();
     } else if (&namedPipe == m_coninPipe && m_adopted) {
         pollConinPipe();
+        finishOutput();
     } else if (&namedPipe == m_controlPipe) {
         pollControlPipe();
     }
@@ -287,7 +216,6 @@ void Agent::onPipeIo(NamedPipe &namedPipe)
 void Agent::pollControlPipe()
 {
     if (m_controlPipe->isClosed()) {
-        trace("Agent exiting (control pipe is closed)");
         shutdown();
         return;
     }
@@ -325,10 +253,11 @@ void Agent::handlePacket(ReadBuffer &packet)
         ASSERT(type == AgentMsg::Adopted);
         packet.assertEof();
         m_adopted = true;
-        setPollInterval(25);
+        setPollInterval(5);
         pollConinPipe();
         return;
     }
+    ASSERT(!m_resizing || type == AgentMsg::ResumeOutput);
     switch (type) {
     case AgentMsg::StartProcess:
         handleStartProcessPacket(packet);
@@ -336,17 +265,21 @@ void Agent::handlePacket(ReadBuffer &packet)
     case AgentMsg::SetSize:
         handleSetSizePacket(packet);
         break;
-    case AgentMsg::GetConsoleProcessList:
-        handleGetConsoleProcessListPacket(packet);
+    case AgentMsg::ResumeOutput: {
+        packet.assertEof();
+        ASSERT(m_resizing);
+        m_resizing = false;
+        if (m_adopted) sample();
+        auto reply = newPacket();
+        writePacket(reply);
         break;
+    }
     case AgentMsg::Finish:
         packet.assertEof();
-        ASSERT(m_childProcess && WaitForSingleObject(m_childProcess, 0) == WAIT_OBJECT_0);
+        ASSERT(m_adopted && WaitForSingleObject(m_childProcess, 0) == WAIT_OBJECT_0);
         m_finishing = true;
-        m_coninPipe->closePipe();
-        syncConsoleTitle();
-        scrapeBuffers();
-        m_primaryScraper->terminal().enableMouseMode(false);
+        setPollInterval(0);
+        sample();
         finishOutput();
         break;
     default:
@@ -366,49 +299,33 @@ void Agent::handleStartProcessPacket(ReadBuffer &packet)
     ASSERT(m_childProcess == nullptr);
 
     const uint64_t spawnFlags = packet.getInt64();
-    const bool wantProcessHandle = packet.getInt32() != 0;
-    const bool wantThreadHandle = packet.getInt32() != 0;
-    ASSERT(wantProcessHandle && wantThreadHandle);
     ASSERT((spawnFlags & ~WINPTY_SPAWN_FLAG_BREAKAWAY) == WINPTY_SPAWN_FLAG_SUSPENDED);
     const auto program = packet.getWString();
-    const auto cmdline = packet.getWString();
+    auto cmdline = packet.getWString();
     const auto cwd = packet.getWString();
-    const auto env = packet.getWString();
-    const auto desktop = packet.getWString();
+    auto env = packet.getWString();
     packet.assertEof();
 
+    ASSERT(!program.empty() && program.find(L'\0') == std::wstring::npos);
+    ASSERT(cmdline.find(L'\0') == std::wstring::npos && cwd.find(L'\0') == std::wstring::npos);
     ASSERT(env.empty() || (env.size() >= 2 &&
         env.back() == L'\0' && env[env.size() - 2] == L'\0'));
-    auto cmdlineV = vectorWithNulFromString(cmdline);
-    auto desktopV = vectorWithNulFromString(desktop);
-    auto envV = vectorFromString(env);
 
-    LPCWSTR programArg = program.empty() ? nullptr : program.c_str();
-    LPWSTR cmdlineArg = cmdline.empty() ? nullptr : cmdlineV.data();
+    LPWSTR cmdlineArg = cmdline.empty() ? nullptr : cmdline.data();
     LPCWSTR cwdArg = cwd.empty() ? nullptr : cwd.c_str();
-    LPWSTR envArg = env.empty() ? nullptr : envV.data();
+    LPWSTR envArg = env.empty() ? nullptr : env.data();
 
     STARTUPINFOW sui = {};
     PROCESS_INFORMATION pi = {};
     sui.cb = sizeof(sui);
-    sui.lpDesktop = desktop.empty() ? nullptr : desktopV.data();
-    BOOL inheritHandles = FALSE;
-    if (m_useConerr) {
-        inheritHandles = TRUE;
-        sui.dwFlags |= STARTF_USESTDHANDLES;
-        sui.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        sui.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-        sui.hStdError = m_errorBuffer->conout();
-    }
-
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
     if (spawnFlags & WINPTY_SPAWN_FLAG_BREAKAWAY) {
         flags |= CREATE_BREAKAWAY_FROM_JOB;
     }
     auto reply = newPacket();
     const BOOL success =
-        CreateProcessW(programArg, cmdlineArg, nullptr, nullptr,
-                       /*bInheritHandles=*/inheritHandles,
+        CreateProcessW(program.c_str(), cmdlineArg, nullptr, nullptr,
+                       FALSE,
                        flags,
                        envArg, cwdArg, &sui, &pi);
     if (success) {
@@ -430,161 +347,68 @@ void Agent::handleSetSizePacket(ReadBuffer &packet)
     const int cols = packet.getInt32();
     const int rows = packet.getInt32();
     packet.assertEof();
-    const auto actual = resizeWindow(cols, rows);
+    ASSERT(cols >= 20 && cols <= 500);
+    ASSERT(rows >= 5 && rows <= 200);
+    // No bytes at the new width until the reader has consumed all old rows.
+    if (m_adopted) sample();
+    auto buffer = Win32ConsoleBuffer::openConout();
+    ConsoleScreenBufferInfo info;
+    m_scraper->resizeWindow(*buffer, Coord(cols, rows), info);
+    const auto actual = info.windowRect().size();
+    // Even a clipped resize can have changed the viewport. Wait until the
+    // client has invalidated its screen before emitting anything at that size.
+    m_resizing = true;
+    if (m_adopted && cols == actual.X && rows == actual.Y) {
+        INPUT_RECORD event{};
+        event.EventType = WINDOW_BUFFER_SIZE_EVENT;
+        event.Event.WindowBufferSizeEvent.dwSize = info.dwSize;
+        DWORD written = 0;
+        ASSERT(WriteConsoleInputW(GetStdHandle(STD_INPUT_HANDLE), &event, 1, &written)
+               && written == 1);
+    }
     auto reply = newPacket();
     reply.putInt32(actual.X);
     reply.putInt32(actual.Y);
-    writePacket(reply);
-}
-
-void Agent::handleGetConsoleProcessListPacket(ReadBuffer &packet)
-{
-    packet.assertEof();
-
-    auto processList = std::vector<DWORD>(64);
-    auto processCount = GetConsoleProcessList(&processList[0], processList.size());
-
-    // The process list can change while we're trying to read it
-    while (processList.size() < processCount) {
-        // Multiplying by two caps the number of iterations
-        const auto newSize = std::max<DWORD>(processList.size() * 2, processCount);
-        processList.resize(newSize);
-        processCount = GetConsoleProcessList(&processList[0], processList.size());
-    }
-
-    if (processCount == 0) {
-        trace("GetConsoleProcessList failed");
-    }
-
-    auto reply = newPacket();
-    reply.putInt32(processCount);
-    for (DWORD i = 0; i < processCount; i++) {
-        reply.putInt32(processList[i]);
-    }
+    reply.putRawValue<uint64_t>(m_conoutPipe->totalWritten());
     writePacket(reply);
 }
 
 void Agent::pollConinPipe()
 {
-    const std::string newData = m_coninPipe->readAllToString();
-    if (hasDebugFlag("input_separated_bytes")) {
-        // This debug flag is intended to help with testing incomplete escape
-        // sequences and multibyte UTF-8 encodings.  (I wonder if the normal
-        // code path ought to advance a state machine one byte at a time.)
-        for (size_t i = 0; i < newData.size(); ++i) {
-            m_consoleInput->writeInput(newData.substr(i, 1));
-        }
-    } else {
-        m_consoleInput->writeInput(newData);
+    const auto data = m_coninPipe->readAllToString();
+    if (!data.empty()) {
+        m_input->writeInput(data);
+        m_idle = 0;
+        setPollInterval(5);
     }
+    if (m_coninPipe->isClosed()) m_input->finish();
 }
 
 void Agent::onPollTimeout()
 {
-    if (m_finishing) {
+    if (m_finishing || m_resizing) return;
+    if (m_conoutPipe->bytesToSend() >= 1024 * 1024) {
+        setPollInterval(25);
         return;
     }
-    m_consoleInput->updateInputFlags();
-    m_consoleInput->flushIncompleteEscapeCode();
-
-    // Pause sampling while the reader catches up. Control RPCs must still run.
-    const size_t backlog = 1024 * 1024;
-    if (m_conoutPipe->bytesToSend() < backlog &&
-            (!m_conerrPipe || m_conerrPipe->bytesToSend() < backlog)) {
-        syncConsoleTitle();
-        scrapeBuffers();
-        m_primaryScraper->terminal().enableMouseMode(
-            m_consoleInput->shouldActivateTerminalMouse());
-    }
+    const auto start = m_conoutPipe->totalWritten();
+    sample();
+    const auto delta = m_conoutPipe->totalWritten() - start;
+    m_idle = delta ? 0 : std::min(m_idle + 1, 8u);
+    // Stay responsive after input, then leave an idle console alone longer.
+    setPollInterval(delta >= 4096 ? 2 : m_idle < 3 ? 8 : m_idle < 8 ? 25 : 60);
 }
 
 void Agent::finishOutput()
 {
-    if (!m_finishing || !m_conoutPipe->outputDrained() ||
-            (m_conerrPipe && !m_conerrPipe->outputDrained())) {
-        return;
-    }
+    if (!m_finishing || !m_coninPipe->isClosed() || !m_conoutPipe->outputDrained()) return;
     m_conoutPipe->closePipe();
-    if (m_conerrPipe) {
-        m_conerrPipe->closePipe();
-    }
     auto reply = newPacket();
     writePacket(reply);
 }
 
-std::unique_ptr<Win32ConsoleBuffer> Agent::openPrimaryBuffer()
+void Agent::sample()
 {
-    // If we're using a separate buffer for stderr, and a program were to
-    // activate the stderr buffer, then we could accidentally scrape the same
-    // buffer twice.  That probably shouldn't happen in ordinary use, but it
-    // can be avoided anyway by using the original console screen buffer in
-    // that mode.
-    if (!m_useConerr) {
-        return Win32ConsoleBuffer::openConout();
-    } else {
-        return Win32ConsoleBuffer::openStdout();
-    }
-}
-
-COORD Agent::resizeWindow(int cols, int rows)
-{
-    ASSERT(cols >= 1 && rows >= 1);
-    cols = std::min(cols, MAX_CONSOLE_WIDTH);
-    rows = std::min(rows, MAX_CONSOLE_HEIGHT);
-
-    Win32Console::FreezeGuard guard(m_console, m_console.frozen());
-    const Coord newSize(cols, rows);
     ConsoleScreenBufferInfo info;
-    auto primaryBuffer = openPrimaryBuffer();
-    m_primaryScraper->resizeWindow(*primaryBuffer, newSize, info);
-    const auto windowSize = info.windowRect().size();
-    m_consoleInput->setMouseWindowRect(info.windowRect());
-    if (m_errorScraper) {
-        m_errorScraper->resizeWindow(*m_errorBuffer, newSize, info);
-    }
-
-    // Synthesize a WINDOW_BUFFER_SIZE_EVENT event.  Normally, Windows
-    // generates this event only when the buffer size changes, not when the
-    // window size changes.  This behavior is undesirable in two ways:
-    //  - When winpty expands the window horizontally, it must expand the
-    //    buffer first, then the window.  At least some programs (e.g. the WSL
-    //    bash.exe wrapper) use the window width rather than the buffer width,
-    //    so there is a short timespan during which they can read the wrong
-    //    value.
-    //  - If the window's vertical size is changed, no event is generated,
-    //    even though a typical well-behaved console program cares about the
-    //    *window* height, not the *buffer* height.
-    // This synthesization works around a design flaw in the console.  It's probably
-    // harmless.  See https://github.com/rprichard/winpty/issues/110.
-    INPUT_RECORD sizeEvent {};
-    sizeEvent.EventType = WINDOW_BUFFER_SIZE_EVENT;
-    sizeEvent.Event.WindowBufferSizeEvent.dwSize = primaryBuffer->bufferSize();
-    DWORD actual {};
-    ASSERT(WriteConsoleInputW(GetStdHandle(STD_INPUT_HANDLE), &sizeEvent, 1, &actual)
-           && actual == 1);
-    return windowSize;
-}
-
-void Agent::scrapeBuffers()
-{
-    Win32Console::FreezeGuard guard(m_console, m_console.frozen());
-    ConsoleScreenBufferInfo info;
-    m_primaryScraper->scrapeBuffer(*openPrimaryBuffer(), info);
-    m_consoleInput->setMouseWindowRect(info.windowRect());
-    if (m_errorScraper) {
-        m_errorScraper->scrapeBuffer(*m_errorBuffer, info);
-    }
-}
-
-void Agent::syncConsoleTitle()
-{
-    std::wstring newTitle = m_console.title();
-    if (newTitle != m_currentTitle) {
-        if (!m_plainMode && !m_conoutPipe->isClosed()) {
-            std::string command = std::string("\x1b]0;") +
-                    utf8FromWide(newTitle) + "\x07";
-            m_conoutPipe->write(command.c_str());
-        }
-        m_currentTitle = newTitle;
-    }
+    m_scraper->scrapeBuffer(*Win32ConsoleBuffer::openConout(), info);
 }

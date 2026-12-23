@@ -29,15 +29,13 @@
 #include <vector>
 #include <string>
 
-#include "WinptyException.h"
+#include <exception>
 
 class WriteBuffer {
 private:
     std::vector<char> m_buf;
 
 public:
-    WriteBuffer() {}
-
     template <typename T> void putRawValue(const T &t) {
         putRawData(&t, sizeof(t));
     }
@@ -53,22 +51,11 @@ public:
     void putWString(const wchar_t *str)         { putWString(str, wcslen(str)); }
     void putWString(const std::wstring &str)    { putWString(str.data(), str.size()); }
     std::vector<char> &buf()                    { return m_buf; }
-
-    // MSVC 2013 does not generate these automatically, so help it out.
-    WriteBuffer(WriteBuffer &&other) : m_buf(std::move(other.m_buf)) {}
-    WriteBuffer &operator=(WriteBuffer &&other) {
-        m_buf = std::move(other.m_buf);
-        return *this;
-    }
 };
 
 class ReadBuffer {
 public:
-    class DecodeError : public WinptyException {
-        virtual const wchar_t *what() const WINPTY_NOEXCEPT override {
-            return L"DecodeError: RPC message decoding error";
-        }
-    };
+    struct DecodeError : std::exception {};
 
 private:
     std::vector<char> m_buf;
@@ -88,15 +75,6 @@ public:
     int64_t getInt64();
     std::wstring getWString();
     void assertEof();
-
-    // MSVC 2013 does not generate these automatically, so help it out.
-    ReadBuffer(ReadBuffer &&other) :
-        m_buf(std::move(other.m_buf)), m_off(other.m_off) {}
-    ReadBuffer &operator=(ReadBuffer &&other) {
-        m_buf = std::move(other.m_buf);
-        m_off = other.m_off;
-        return *this;
-    }
 };
 
 #endif // WINPTY_SHARED_BUFFER_H
