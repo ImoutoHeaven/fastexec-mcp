@@ -1,11 +1,13 @@
 //! Win7 process ownership when a parent Job forbids breaking away.
 
-use super::super::windows_ancestry::verified;
+use super::super::types::{FallbackPin as Pin, WindowsRoot, lock};
+use super::super::windows_ancestry::{track, verified};
 use super::{has_entry, snapshot};
 use crate::platform::members::{Member, MemberBudget};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, WAIT_OBJECT_0,
@@ -40,7 +42,7 @@ pub(crate) fn creation_time(process: &OwnedHandle) -> io::Result<u64> {
     Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-fn descendants(root: u32) -> io::Result<Vec<(u32, u32)>> {
+fn descendants(roots: &[(u32, u64)], missing: &mut HashSet<u32>) -> io::Result<Vec<(u32, u32)>> {
     let snap = snapshot(TH32CS_SNAPPROCESS)?;
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -51,6 +53,7 @@ fn descendants(root: u32) -> io::Result<Vec<(u32, u32)>> {
     let mut more = has_entry(unsafe { Process32FirstW(snap.as_raw_handle(), &mut entry) })?;
     while more {
         if entry.th32ProcessID != 0 {
+            missing.remove(&entry.th32ProcessID);
             children
                 .entry(entry.th32ParentProcessID)
                 .or_default()
@@ -59,8 +62,8 @@ fn descendants(root: u32) -> io::Result<Vec<(u32, u32)>> {
         // SAFETY: as for Process32FirstW.
         more = has_entry(unsafe { Process32NextW(snap.as_raw_handle(), &mut entry) })?;
     }
-    let mut visited = HashSet::from([root]);
-    let mut queue = VecDeque::from([root]);
+    let mut queue: VecDeque<_> = roots.iter().map(|&(pid, _)| pid).collect();
+    let mut visited: HashSet<_> = queue.iter().copied().collect();
     let mut edges = Vec::new();
     while let Some(parent) = queue.pop_front() {
         if let Some(ids) = children.remove(&parent) {
@@ -99,12 +102,6 @@ fn gone_or_exited(pid: u32) -> bool {
         Ok(process) => signaled(&process),
         Err(error) => gone(&error),
     }
-}
-
-struct Pin {
-    process: OwnedHandle,
-    can_wait: bool,
-    born: u64,
 }
 
 impl Pin {
@@ -156,17 +153,48 @@ impl Pin {
     }
 }
 
-fn candidates(root: u32, born: u64) -> io::Result<Vec<(u32, io::Result<Pin>)>> {
-    let pins = descendants(root)?
-        .into_iter()
-        .map(|(_, pid)| (pid, Pin::open(pid)))
-        .collect();
-    Ok(verified((root, born), descendants(root)?, pins, |p| p.born))
+fn candidates(
+    root: (u32, u64),
+    known: &mut HashMap<u32, Pin>,
+) -> io::Result<Vec<(u32, io::Result<&Pin>)>> {
+    // A parent can start a child after either snapshot. Keep its PID pinned through
+    // one full scan after exit so we can verify even that last child.
+    let mut roots = vec![root];
+    let mut exited = Vec::new();
+    let mut missing = HashSet::new();
+    for (&pid, pin) in known.iter() {
+        roots.push((pid, pin.born));
+        if pin.exited() {
+            exited.push(pid);
+        } else if !pin.can_wait {
+            // Exit code 259 looks live. Both snapshots must omit the PID to resolve it.
+            missing.insert(pid);
+        }
+    }
+    let first = descendants(&roots, &mut missing)?;
+    // After all tracked descendants exited, a first scan with no new edges
+    // leaves nothing to verify. Query-only pins still need both snapshots.
+    let rows = if first.is_empty() && exited.len() == known.len() {
+        Vec::new()
+    } else {
+        let pins = first
+            .into_iter()
+            .map(|(_, pid)| (pid, Pin::open(pid)))
+            .collect();
+        let edges = descendants(&roots, &mut missing)?;
+        verified(&roots, edges, pins, |p| p.born)
+    };
+    missing.extend(exited);
+    Ok(track(known, missing, rows, gone_or_exited))
 }
 
-pub(crate) fn members(root: u32, born: u64, budget: &mut MemberBudget<'_>) -> Option<Vec<Member>> {
+pub(crate) fn members(
+    root: (u32, u64),
+    known: &mut HashMap<u32, Pin>,
+    budget: &mut MemberBudget<'_>,
+) -> Option<Vec<Member>> {
     let mut members = Vec::new();
-    for (pid, pin) in candidates(root, born).ok()? {
+    for (pid, pin) in candidates(root, known).ok()? {
         let name = match pin {
             Ok(pin) if !pin.exited() => {
                 let name = pin.name(budget);
@@ -182,7 +210,7 @@ pub(crate) fn members(root: u32, born: u64, budget: &mut MemberBudget<'_>) -> Op
                 }
                 name
             }
-            Err(_) if !gone_or_exited(pid) => None,
+            Err(_) => None,
             _ => continue,
         };
         let name = match name {
@@ -192,6 +220,9 @@ pub(crate) fn members(root: u32, born: u64, budget: &mut MemberBudget<'_>) -> Op
         };
         budget.retain(name.capacity());
         members.push(Member { pid, name });
+    }
+    if members.is_empty() && known.values().any(Pin::exited) {
+        return None;
     }
     Some(members)
 }
@@ -205,19 +236,44 @@ fn terminate(handle: &OwnedHandle) -> io::Result<()> {
     }
 }
 
-pub(crate) fn kill(root: &OwnedHandle, pid: u32, born: u64) -> io::Result<()> {
-    if let Err(error) = terminate(root)
-        && !signaled(root)
+pub(crate) fn kill(held_root: &Mutex<Option<WindowsRoot>>, identity: (u32, u64)) -> io::Result<()> {
+    let mut held = lock(held_root);
+    let Some(root) = held.as_ref() else {
+        return Ok(());
+    };
+    if let Err(error) = terminate(&root.process)
+        && !signaled(&root.process)
     {
         return Err(error);
     }
     let deadline = Instant::now() + Duration::from_millis(500);
+    let mut first = true;
     loop {
-        let mut remaining = !signaled(root);
+        let Some(root) = held.as_mut() else {
+            return Ok(());
+        };
+        // Start terminating known live children before a slow system snapshot.
+        // Query-only pins need a snapshot to disambiguate exit code 259.
+        let early = first && root.descendants.values().any(|p| p.can_wait && !p.exited());
+        first = false;
+        let root_running = !signaled(&root.process);
         let mut failure = None;
-        for (child, candidate) in candidates(pid, born)? {
+        let targets = if early {
+            root.descendants
+                .iter()
+                .filter(|(_, pin)| pin.can_wait)
+                .map(|(&pid, pin)| (pid, Ok(pin)))
+                .collect()
+        } else {
+            candidates(identity, &mut root.descendants)?
+        };
+        let remaining = root_running || !targets.is_empty();
+        for (child, candidate) in targets {
             match candidate {
-                Ok(pin) if !pin.exited() => {
+                Ok(pin) => {
+                    if pin.exited() {
+                        continue;
+                    }
                     // pin keeps this PID reserved while we open a handle with termination rights.
                     let result = open(child, PROCESS_TERMINATE).and_then(|h| terminate(&h));
                     if let Err(error) = result
@@ -226,15 +282,11 @@ pub(crate) fn kill(root: &OwnedHandle, pid: u32, born: u64) -> io::Result<()> {
                     {
                         failure = Some(error);
                     }
-                    remaining = true;
                 }
-                Err(error) if !gone_or_exited(child) => {
-                    failure = Some(error);
-                    remaining = true;
-                }
-                _ => {}
+                Err(error) => failure = Some(error),
             }
         }
+        drop(held);
         if !remaining {
             return Ok(());
         }
@@ -248,5 +300,6 @@ pub(crate) fn kill(root: &OwnedHandle, pid: u32, born: u64) -> io::Result<()> {
             }));
         }
         std::thread::sleep(left.min(Duration::from_millis(10)));
+        held = lock(held_root);
     }
 }

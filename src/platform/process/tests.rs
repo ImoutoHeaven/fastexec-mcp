@@ -544,7 +544,7 @@ mod legacy_windows_tests {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     const FIXTURE_ROLE: &str = "FASTEXEC_TEST_PID_FALLBACK_ROLE";
@@ -564,7 +564,41 @@ mod legacy_windows_tests {
     #[test]
     fn pid_fallback_fixture() {
         match std::env::var(FIXTURE_ROLE).as_deref() {
-            Ok("root") => {
+            Ok("chain") => {
+                let mut parent = fixture("root").stderr(Stdio::inherit()).spawn().unwrap();
+                // Wait for the test to list the leaf before breaking the chain.
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+                parent.kill().unwrap();
+                parent.wait().unwrap();
+            }
+            Ok("late-chain") => {
+                let mut parent = fixture("late-parent")
+                    .stdin(Stdio::inherit())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                eprintln!("{}", parent.id());
+                fixture_pid(&mut parent);
+                parent.kill().unwrap();
+                parent.wait().unwrap();
+            }
+            Ok("query-only") => {
+                let mut leaf = fixture("exit259")
+                    .stdin(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                assert_eq!(leaf.wait().unwrap().code(), Some(259));
+            }
+            Ok("exit259") => {
+                eprintln!("{}", std::process::id());
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+                std::process::exit(259);
+            }
+            Ok(role @ ("root" | "late-parent")) => {
+                if role == "late-parent" {
+                    std::io::stdin().read_line(&mut String::new()).unwrap();
+                }
                 let mut leaf = fixture("leaf").stderr(Stdio::inherit()).spawn().unwrap();
                 assert!(leaf.wait().unwrap().success());
             }
@@ -592,6 +626,18 @@ mod legacy_windows_tests {
         line.trim()
             .parse()
             .unwrap_or_else(|_| panic!("expected fixture PID, got {line:?}"))
+    }
+
+    fn open_fixture(pid: u32, rights: u32) -> OwnedHandle {
+        // SAFETY: the fixture parent or the tree holds a handle to this process.
+        let raw = unsafe { OpenProcess(rights, 0, pid) };
+        assert!(
+            !raw.is_null(),
+            "open fixture leaf {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: OpenProcess gave us a fresh handle with the requested access.
+        unsafe { OwnedHandle::from_raw_handle(raw) }
     }
 
     fn wait_fixture(process: &impl AsRawHandle, timeout_ms: u32) -> u32 {
@@ -644,6 +690,96 @@ mod legacy_windows_tests {
     }
 
     #[test]
+    fn pid_fallback_rechecks_a_parent_that_forks_and_exits_after_both_snapshots() {
+        use crate::platform::members::MemberBudget;
+
+        let mut child = fixture("late-chain")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let tree = Tree::adopt_pid_fallback(child.as_raw_handle()).unwrap();
+        let parent = fixture_pid(&mut child);
+        assert!(tree.members().unwrap().iter().any(|m| m.pid == parent));
+
+        // Image lookup first asks for workspace after both snapshots are complete.
+        let mut reserve = |_| {
+            if let Some(input) = child.stdin.take() {
+                drop(input);
+                assert_eq!(wait_fixture(&child, 5000), WAIT_OBJECT_0);
+                assert!(child.wait().unwrap().success());
+            }
+            true
+        };
+        let during_exit = tree.members_with_budget(&mut MemberBudget::new(&mut reserve));
+        assert!(during_exit.is_none(), "an empty tree is not yet confirmed");
+        let members = tree.members().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_ne!(members[0].pid, parent);
+        let leaf = open_fixture(members[0].pid, PROCESS_SYNCHRONIZE);
+        assert_eq!(wait_fixture(&leaf, 0), WAIT_TIMEOUT);
+        tree.kill().unwrap();
+        assert_eq!(wait_fixture(&leaf, 5000), WAIT_OBJECT_0);
+        assert!(tree.members().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pid_fallback_releases_a_query_only_process_that_exits_with_259() {
+        let mut child = fixture("query-only")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let tree = Tree::adopt_pid_fallback(child.as_raw_handle()).unwrap();
+        let pid = fixture_pid(&mut child);
+        tree.members().unwrap();
+        {
+            let mut held = lock(&tree.root);
+            let pin = held.as_mut().unwrap().descendants.get_mut(&pid).unwrap();
+            pin.process = open_fixture(pid, PROCESS_QUERY_LIMITED_INFORMATION);
+            pin.can_wait = false;
+        }
+        assert!(tree.members().unwrap().iter().any(|m| m.pid == pid));
+        drop(child.stdin.take());
+        assert_eq!(wait_fixture(&child, 5000), WAIT_OBJECT_0);
+        assert!(child.wait().unwrap().success());
+        assert!(tree.members().unwrap().is_empty());
+        assert!(lock(&tree.root).as_ref().unwrap().descendants.is_empty());
+    }
+
+    #[test]
+    fn pid_fallback_keeps_a_verified_grandchild_after_its_parent_exits() {
+        let mut child = fixture("chain")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let tree = Tree::adopt_pid_fallback(child.as_raw_handle()).unwrap();
+        let pid = fixture_pid(&mut child);
+        let leaf = open_fixture(pid, PROCESS_SYNCHRONIZE);
+        let listed = || {
+            tree.members()
+                .unwrap()
+                .iter()
+                .any(|member| member.pid == pid)
+        };
+        assert!(listed(), "the first snapshot must see the grandchild");
+
+        drop(child.stdin.take());
+        assert_eq!(wait_fixture(&child, 5000), WAIT_OBJECT_0);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(wait_fixture(&leaf, 0), WAIT_TIMEOUT);
+        assert!(listed(), "the live grandchild lost its parent");
+        assert!(listed(), "tracking must survive repeated snapshots");
+
+        tree.kill().unwrap();
+        assert_eq!(wait_fixture(&leaf, 5000), WAIT_OBJECT_0);
+        assert!(tree.members().unwrap().is_empty());
+        assert!(Child::Pipe(child).wait_tree(&tree));
+        assert!(lock(&tree.root).is_none());
+    }
+
+    #[test]
     fn pid_fallback_adopts_lists_members_kills_and_drops() {
         let mut child = fixture("root")
             .stderr(Stdio::piped())
@@ -652,15 +788,7 @@ mod legacy_windows_tests {
         let tree = Tree::adopt_pid_fallback(child.as_raw_handle()).expect("adopt_pid_fallback");
 
         let pid = fixture_pid(&mut child);
-        // SAFETY: the fixture root keeps the leaf's original process handle open.
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        assert!(
-            !raw.is_null(),
-            "open fixture leaf {pid}: {}",
-            std::io::Error::last_os_error()
-        );
-        // SAFETY: OpenProcess gave us a fresh handle with wait access.
-        let leaf = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let leaf = open_fixture(pid, PROCESS_SYNCHRONIZE);
         let members = tree.members().expect("complete fallback snapshot");
         assert!(
             members.iter().any(|member| member.pid == pid),

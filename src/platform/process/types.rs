@@ -306,6 +306,20 @@ pub(super) enum TreeBackend {
     PidFallback { root_pid: u32, root_start_time: u64 },
 }
 
+#[cfg(all(windows, feature = "legacy-windows"))]
+pub(super) struct FallbackPin {
+    pub(super) process: std::os::windows::io::OwnedHandle,
+    pub(super) can_wait: bool,
+    pub(super) born: u64,
+}
+
+#[cfg(windows)]
+pub(super) struct WindowsRoot {
+    pub(super) process: std::os::windows::io::OwnedHandle,
+    #[cfg(feature = "legacy-windows")]
+    pub(super) descendants: std::collections::HashMap<u32, FallbackPin>,
+}
+
 /// The process tree of one task.
 pub struct Tree {
     #[cfg(all(windows, not(feature = "legacy-windows")))]
@@ -314,7 +328,7 @@ pub struct Tree {
     pub(super) backend: TreeBackend,
     /// The original root identity stays queryable by every observer until the tree ends.
     #[cfg(windows)]
-    pub(super) root: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>,
+    pub(super) root: std::sync::Mutex<Option<WindowsRoot>>,
     /// The task host: session leader, process group leader, and Linux/FreeBSD reaper that
     /// adopts every orphan of the tree. macOS never names it: the host answers instead.
     #[cfg(all(unix, not(target_os = "macos")))]

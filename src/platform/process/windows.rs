@@ -6,8 +6,8 @@ pub(super) use super::toolhelp::resume_threads;
 #[cfg(feature = "legacy-windows")]
 use super::types::TreeBackend;
 use super::types::{
-    Child, Launch, PtyControl, Spawned, Tree, bash_args, environment, lock, normalize_members,
-    pipe_output,
+    Child, Launch, PtyControl, Spawned, Tree, WindowsRoot, bash_args, environment, lock,
+    normalize_members, pipe_output,
 };
 use crate::env::var_in;
 #[cfg(not(feature = "legacy-windows"))]
@@ -82,13 +82,32 @@ impl Child {
     /// Blocks until no process of the tree runs.
     pub fn wait_tree(&mut self, tree: &Tree) -> bool {
         let mut pause = std::time::Duration::from_millis(10);
-        while tree.members().is_none_or(|members| !members.is_empty()) {
+        loop {
+            let mut held = lock(&tree.root);
+            let Some(root) = held.as_mut() else {
+                return true;
+            };
+            if tree
+                .members_locked(root, &mut MemberBudget::unlimited())
+                .is_some_and(|members| members.is_empty())
+            {
+                *held = None;
+                return true;
+            }
+            drop(held);
             std::thread::sleep(pause);
             pause = (pause * 2).min(std::time::Duration::from_millis(500));
         }
-        // No more member queries need the original root identity once the tree ends.
-        *lock(&tree.root) = None;
-        true
+    }
+}
+
+impl WindowsRoot {
+    fn new(process: OwnedHandle) -> Self {
+        Self {
+            process,
+            #[cfg(feature = "legacy-windows")]
+            descendants: Default::default(),
+        }
     }
 }
 
@@ -103,16 +122,7 @@ impl Tree {
             TreeBackend::PidFallback {
                 root_pid,
                 root_start_time,
-            } => {
-                let pin = lock(&self.root)
-                    .as_ref()
-                    .map(OwnedHandle::try_clone)
-                    .transpose()?;
-                return match pin {
-                    Some(root) => fallback::kill(&root, *root_pid, *root_start_time),
-                    None => Ok(()),
-                };
-            }
+            } => return fallback::kill(&self.root, (*root_pid, *root_start_time)),
         };
         // SAFETY: the job handle is owned by this tree and alive.
         let ended = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
@@ -129,35 +139,43 @@ impl Tree {
 
     pub(crate) fn members_with_budget(&self, budget: &mut MemberBudget<'_>) -> Option<Vec<Member>> {
         let mut result = {
-            let held = lock(&self.root);
-            let Some(process) = held.as_ref() else {
+            let mut held = lock(&self.root);
+            let Some(root) = held.as_mut() else {
                 return Some(Vec::new());
             };
-            #[cfg(not(feature = "legacy-windows"))]
-            {
-                let handle = process.as_raw_handle();
-                // SAFETY: the held handle keeps this root's PID reserved during the query.
-                let pid = unsafe { GetProcessId(handle) };
-                job_members_with_budget(self.job.as_raw_handle(), Some((pid, handle)), budget)
-            }
-            #[cfg(feature = "legacy-windows")]
-            match &self.backend {
-                TreeBackend::Job(job) => {
-                    let handle = process.as_raw_handle();
-                    // SAFETY: the held handle keeps this root's PID reserved during the query.
-                    let pid = unsafe { GetProcessId(handle) };
-                    job_members_with_budget(job.as_raw_handle(), Some((pid, handle)), budget)
-                }
-                TreeBackend::PidFallback {
-                    root_pid,
-                    root_start_time,
-                } => fallback::members(*root_pid, *root_start_time, budget),
-            }
+            self.members_locked(root, budget)
         };
         if let Some(list) = result.as_mut() {
             normalize_members(list);
         }
         result
+    }
+
+    fn members_locked(
+        &self,
+        root: &mut WindowsRoot,
+        budget: &mut MemberBudget<'_>,
+    ) -> Option<Vec<Member>> {
+        #[cfg(not(feature = "legacy-windows"))]
+        let job = &self.job;
+        #[cfg(feature = "legacy-windows")]
+        let job = match &self.backend {
+            TreeBackend::Job(job) => job,
+            TreeBackend::PidFallback {
+                root_pid,
+                root_start_time,
+            } => {
+                return fallback::members(
+                    (*root_pid, *root_start_time),
+                    &mut root.descendants,
+                    budget,
+                );
+            }
+        };
+        let handle = root.process.as_raw_handle();
+        // SAFETY: the held handle keeps this root's PID reserved during the query.
+        let pid = unsafe { GetProcessId(handle) };
+        job_members_with_budget(job.as_raw_handle(), Some((pid, handle)), budget)
     }
 
     pub(crate) fn adopt(process: RawHandle) -> std::io::Result<Tree> {
@@ -168,13 +186,12 @@ impl Tree {
             job: kill_on_close_job(process)?,
             #[cfg(feature = "legacy-windows")]
             backend: TreeBackend::Job(kill_on_close_job(process)?),
-            root: std::sync::Mutex::new(Some(root)),
+            root: std::sync::Mutex::new(Some(WindowsRoot::new(root))),
         })
     }
 
-    // shortcut: legacy-windows PidFallback when a Win7 parent Job forbids breakaway cannot track
-    // descendants that reparent after their intermediate parent exits; run fastexec outside a
-    // restrictive Job or on Windows 8+ for atomic kill-on-close.
+    // shortcut: PID fallback can miss a branch if its parent exits before we pin it.
+    // Run outside a restrictive Win7 Job for atomic kill-on-close.
     #[cfg(feature = "legacy-windows")]
     pub(crate) fn adopt_pid_fallback(process: RawHandle) -> std::io::Result<Tree> {
         // SAFETY: the caller owns the process handle for the duration of adoption.
@@ -190,7 +207,7 @@ impl Tree {
                 root_pid,
                 root_start_time,
             },
-            root: std::sync::Mutex::new(Some(root)),
+            root: std::sync::Mutex::new(Some(WindowsRoot::new(root))),
         })
     }
 
