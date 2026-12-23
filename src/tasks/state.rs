@@ -561,7 +561,6 @@ impl Spool {
         evictor: &dyn LogEvictor,
     ) -> bool {
         if lock(&task.out).evicted {
-            *lock(&task.transcript_file) = None;
             return false;
         }
         if lock(&task.transcript_file).is_none() {

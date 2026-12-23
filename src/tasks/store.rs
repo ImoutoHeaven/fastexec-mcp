@@ -424,21 +424,20 @@ impl Tasks {
     }
 
     pub(crate) fn evict_log(&self, task: &Task) {
-        let (written, transcript, has_transcript, attachments) = {
+        let (written, transcript, attachments) = {
             let mut out = lock(&task.out);
             if out.evicted {
                 return;
             }
             out.evicted = true;
             let written = out.written + out.log_tail;
-            let transcript = out.transcript;
-            let has_transcript = task.pty || transcript > 0;
             let attachments = std::mem::take(&mut out.attachments);
-            (written, transcript, has_transcript, attachments)
+            (written, out.transcript, attachments)
         };
         // Drop our open handle outside `task.terminal` so eviction from `capture` or `resize`
         // cannot self-deadlock on the non-reentrant terminal mutex.
         let closed_transcript = lock(&task.transcript_file).take();
+        let has_transcript = closed_transcript.is_some() || transcript > 0;
         drop(closed_transcript);
 
         self.quota.reclaim_file(task.log_path.clone(), written);
@@ -538,5 +537,79 @@ pub(super) fn remove_stale_dirs(temp: &Path) {
         {
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::LaunchContext;
+    use crate::tasks::session::Session;
+    use crate::tasks::state::Spool;
+
+    fn pty_task(tasks: &Arc<Tasks>) -> Task {
+        let session = Session::new(
+            "test".into(),
+            "test".into(),
+            Arc::new(LaunchContext::new(tasks.dir.clone(), Vec::new())),
+        );
+        let (task, ..) = tasks.test_auto_encoding_task(&session, b"");
+        lock(&tasks.registry).tasks.pop();
+        let mut task = Arc::into_inner(task).unwrap();
+        task.pty = true;
+        task
+    }
+
+    #[tokio::test]
+    async fn eviction_keeps_existing_files_when_transcript_creation_fails_or_is_skipped() {
+        let tasks = Tasks::new(Limits::OFF).unwrap();
+        for encoding in [None, Some(encoding_rs::GBK)] {
+            let mut task = pty_task(&tasks);
+            task.encoding = encoding;
+            let path = task.transcript_path();
+            std::fs::write(&path, b"keep").unwrap();
+            if encoding.is_none() {
+                assert_eq!(
+                    private_file(&path).unwrap_err().kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+            }
+            tasks.evict_log(&task);
+            assert!(!task.log_path.try_exists().unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        }
+        tasks.shutdown();
+    }
+
+    #[tokio::test]
+    async fn eviction_reclaims_empty_and_already_closed_transcripts() {
+        let tasks = Tasks::new(Limits::OFF).unwrap();
+        for empty in [true, false] {
+            let task = pty_task(&tasks);
+            let path = task.transcript_path();
+            *lock(&task.transcript_file) = Some(private_file(&path).unwrap());
+            let mut spool = Spool {
+                bytes: 0,
+                lines: 0,
+                pending: 0,
+                stopped: None,
+            };
+            if empty {
+                // A writer sees eviction before the evictor can take the empty file.
+                lock(&task.out).evicted = true;
+                assert!(!spool.write(b"x", false, &task, &tasks.quota, &*tasks));
+                assert!(lock(&task.transcript_file).is_some());
+                lock(&task.out).evicted = false;
+            } else {
+                assert!(spool.write(b"x", false, &task, &tasks.quota, &*tasks));
+                assert_eq!(tasks.quota.log_bytes.load(Ordering::SeqCst), 1);
+                drop(lock(&task.transcript_file).take().unwrap());
+            }
+            tasks.evict_log(&task);
+            assert!(lock(&task.transcript_file).is_none());
+            assert!(!path.try_exists().unwrap());
+            assert_eq!(tasks.quota.log_bytes.load(Ordering::SeqCst), 0);
+        }
+        tasks.shutdown();
     }
 }
