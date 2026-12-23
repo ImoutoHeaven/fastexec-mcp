@@ -107,6 +107,16 @@ static void readUntil(HANDLE output, std::string &text, const char *marker) {
     }
 }
 
+static HANDLE observeRoot(winpty_t *wp, std::vector<char> bytes) {
+    ReadBuffer reply(std::move(bytes));
+    reply.getRawValue<uint64_t>();
+    CHECK(reply.getInt32() == int(StartProcessResult::ProcessCreated));
+    HANDLE root;
+    CHECK(DuplicateHandle(wp->agentProcess.get(), HANDLE(reply.getInt64()),
+                          GetCurrentProcess(), &root, SYNCHRONIZE | PROCESS_TERMINATE, FALSE, 0));
+    return root;
+}
+
 // Observe the suspended root without claiming the handles or acknowledging
 // the reply. Dropping the client here exercises the handoff gap.
 static HANDLE interruptTransfer(winpty_t *wp, LPCWSTR exe, const std::wstring &cmd) {
@@ -138,13 +148,36 @@ static HANDLE interruptTransfer(winpty_t *wp, LPCWSTR exe, const std::wstring &c
         CHECK(PeekNamedPipe(pipe, bytes.data(), DWORD(bytes.size()), &n, nullptr, nullptr));
         if (n >= sizeof(size)) memcpy(&size, bytes.data(), sizeof(size));
     } while (!size || n < size);
-    ReadBuffer reply(std::move(bytes));
-    reply.getRawValue<uint64_t>();
-    CHECK(reply.getInt32() == int(StartProcessResult::ProcessCreated));
-    HANDLE root;
-    CHECK(DuplicateHandle(wp->agentProcess.get(), HANDLE(reply.getInt64()),
-                          GetCurrentProcess(), &root, SYNCHRONIZE, FALSE, 0));
-    return root;
+    return observeRoot(wp, std::move(bytes));
+}
+
+// Keep the agent connected past the client's deadline and collect its
+// reply independently. Only the agent can reap the root on disconnect.
+static HANDLE timedOutTransfer(winpty_t *wp, LPCWSTR exe, const std::wstring &cmd, HANDLE &pipe) {
+    HANDLE self = GetCurrentProcess();
+    CHECK(DuplicateHandle(self, wp->controlPipe.get(), self, &pipe, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    std::vector<char> bytes(128);
+    OVERLAPPED ov{};
+    OwnedHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    ov.hEvent = event.get();
+    DWORD n;
+    CHECK(ov.hEvent && !ReadFile(pipe, bytes.data(), DWORD(bytes.size()), &n, &ov));
+    CHECK(GetLastError() == ERROR_IO_PENDING);
+    auto cfg = winpty_spawn_config_new(WINPTY_SPAWN_FLAG_SUSPENDED, exe, cmd.c_str(),
+                                        nullptr, nullptr, &error);
+    CHECK(cfg);
+    HANDLE process, thread;
+    DWORD code;
+    const auto start = GetTickCount64();
+    CHECK(!winpty_spawn(wp, cfg, &process, &thread, &code, &error));
+    CHECK(!process && !thread && !code && winpty_error_code(error) == WINPTY_ERROR_AGENT_TIMEOUT);
+    CHECK(GetTickCount64() - start < 10000);
+    winpty_spawn_config_free(cfg);
+    winpty_error_free(error);
+    error = nullptr;
+    CHECK(GetOverlappedResult(pipe, &ov, &n, FALSE));
+    bytes.resize(n);
+    return observeRoot(wp, std::move(bytes));
 }
 
 static void sendBytes(HANDLE input, const std::string &bytes) {
@@ -152,7 +185,9 @@ static void sendBytes(HANDLE input, const std::string &bytes) {
     CHECK(WriteFile(input, bytes.data(), DWORD(bytes.size()), &n, nullptr) && n == bytes.size());
 }
 
-enum Mode { Interrupt, Disconnect, Interactive, Truncated, Stalled, Slow, LostReader, TruncatedAtFinish };
+enum Mode {
+    Interrupt, LaunchTimeout, Disconnect, Interactive, Truncated, Stalled, Slow, LostReader, TruncatedAtFinish
+};
 static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
     winpty_t *wp = winpty_open_at(agent, 80, 24, &error);
     CHECK(wp);
@@ -177,7 +212,10 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
     std::wstring cmd = std::wstring(L"\"") + exe + L"\" child";
     if (mode == Stalled || mode == Slow) cmd += L" flood";
     if (mode == TruncatedAtFinish) cmd += L" short task";
-    if (mode == Interrupt) {
+    HANDLE delayedClose = nullptr;
+    if (mode == LaunchTimeout) {
+        process = timedOutTransfer(wp, exe, cmd, delayedClose);
+    } else if (mode == Interrupt) {
         process = interruptTransfer(wp, exe, cmd);
     } else {
         auto cfg = winpty_spawn_config_new(WINPTY_SPAWN_FLAG_SUSPENDED, exe,
@@ -261,11 +299,18 @@ static void run(LPCWSTR agent, LPCWSTR exe, Mode mode) {
     }
     ULONGLONG start = GetTickCount64();
     winpty_free(wp);
+    if (delayedClose) CloseHandle(delayedClose);
     CHECK(WaitForSingleObject(server, 3000) == WAIT_OBJECT_0);
-    CHECK(WaitForSingleObject(process, 3000) == WAIT_OBJECT_0);
+    const bool reaped = WaitForSingleObject(process, 3000) == WAIT_OBJECT_0;
+    if (!reaped && mode == LaunchTimeout) {
+        CHECK(TerminateProcess(process, 1));
+        CHECK(WaitForSingleObject(process, 3000) == WAIT_OBJECT_0);
+    }
+    CHECK(reaped);
     CHECK(GetTickCount64() - start < 5000);
     for (HANDLE h : {input, output, process, thread, server}) if (h) CloseHandle(h);
     puts(mode == Interrupt ? "PASS interrupt before handle adoption" :
+         mode == LaunchTimeout ? "PASS timed out launch and delayed disconnect" :
          mode == Disconnect ? "PASS launch error and suspended disconnect" :
          mode == Slow ? "PASS output resumes after backpressure" :
          mode == TruncatedAtFinish ? "PASS truncated input on final capture" :
@@ -292,6 +337,7 @@ int wmain(int argc, wchar_t **) {
     winpty_error_free(error);
     error = nullptr;
     run(path.c_str(), exe, Interrupt);
+    run(path.c_str(), exe, LaunchTimeout);
     run(path.c_str(), exe, Disconnect);
     run(path.c_str(), exe, Interactive);
     run(path.c_str(), exe, Truncated);

@@ -25,6 +25,8 @@
 #include "../include/winpty.h"
 #include "../shared/OwnedHandle.h"
 
+enum class Launch { Idle, Pending, Adopted };
+
 struct winpty_s {
     ~winpty_s();
     std::mutex mutex;
@@ -35,7 +37,7 @@ struct winpty_s {
     std::wstring conoutPipeName;
     ULONGLONG deadline = 0;
     uint64_t watermark = 0;
-    bool spawned = false;
+    Launch launch = Launch::Idle;
     bool held = false;
     bool finished = false;
 };

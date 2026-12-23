@@ -78,7 +78,9 @@ static auto api(winpty_error_ptr_t *err, F call) noexcept -> decltype(call()) {
 
 winpty_s::~winpty_s() {
     controlPipe.dispose();
-    // Give the agent time to reap an unclaimed suspended root.
+    // Until handoff, only the agent can reap a late suspended root.
+    // Let it observe the disconnect when CreateProcessW returns.
+    if (launch == Launch::Pending) return;
     HANDLE agent = agentProcess.get();
     if (agent && WaitForSingleObject(agent, 1000) == WAIT_TIMEOUT) {
         TerminateProcess(agent, 1);
@@ -320,7 +322,7 @@ BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_config_t *cfg, HANDLE *proces
         if (!cfg || !process || !thread || process == thread)
             throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Invalid suspended launch arguments"};
         Rpc rpc(wp);
-        if (wp->spawned) {
+        if (wp->launch != Launch::Idle) {
             rpc.success();
             throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Terminal already has a root process"};
         }
@@ -330,6 +332,7 @@ BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_config_t *cfg, HANDLE *proces
         packet.putWString(cfg->cmdline);
         packet.putWString(cfg->cwd);
         packet.putWString(cfg->env);
+        wp->launch = Launch::Pending;
         sendPacket(*wp, std::move(packet));
 
         auto reply = receive(*wp);
@@ -338,6 +341,7 @@ BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_config_t *cfg, HANDLE *proces
             const DWORD last = reply.getInt32();
             reply.assertEof();
             if (!last) throw ReadBuffer::DecodeError();
+            wp->launch = Launch::Idle;
             if (createError) *createError = last;
             rpc.success();
             windowsError(L"CreateProcessW", last, WINPTY_ERROR_SPAWN_CREATE_PROCESS_FAILED);
@@ -363,9 +367,10 @@ BOOL winpty_spawn(winpty_t *wp, const winpty_spawn_config_t *cfg, HANDLE *proces
             TerminateProcess(root.get(), 1);
             if (WaitForSingleObject(root.get(), 1000) != WAIT_OBJECT_0)
                 throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Suspended root cleanup unconfirmed"};
+            wp->launch = Launch::Idle;
             throw;
         }
-        wp->spawned = true;
+        wp->launch = Launch::Adopted;
         *process = root.release();
         *thread = primary.release();
         rpc.success();
@@ -413,7 +418,7 @@ BOOL winpty_resume_output(winpty_t *wp, winpty_error_ptr_t *err) {
 BOOL winpty_finish(winpty_t *wp, winpty_error_ptr_t *err) {
     return api(err, [&] {
         Rpc rpc(wp);
-        if (!wp->spawned)
+        if (wp->launch != Launch::Adopted)
             throw winpty_error_s{WINPTY_ERROR_UNSPECIFIED, L"Terminal has no root process"};
         wp->deadline = GetTickCount64() + 1500;
         sendPacket(*wp, request(AgentMsg::Finish));
