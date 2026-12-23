@@ -3567,6 +3567,98 @@ mod script_tests {
     }
 
     #[test]
+    fn cancellation_at_key_deadline_keeps_only_the_confirmed_key_and_its_warning() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let reader = session.entry(&task).reader(Some("keys")).unwrap();
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let service = Service::new(Arc::clone(&tasks), false);
+        runtime.block_on(async {
+            tokio::time::pause();
+            let mut ctx = test_exec_context(&session);
+            let cancel = ctx.cancel.clone();
+            let request = serde_json::json!({
+                "action":"poll", "taskId":reader.handle(&task.id),
+                "keys":["Up","Enter"], "keyDelayMs":100, "waitMs":0
+            });
+            let mut poll = std::pin::pin!(service.exec_core(
+                serde_json::from_value(request).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            let first = writes.try_recv().unwrap();
+            task.queued.fetch_sub(first.bytes.len(), Ordering::SeqCst);
+            first.done.unwrap().send(Ok(())).unwrap();
+            assert!(poll.as_mut().poll(&mut cx).is_pending());
+            tokio::time::sleep(Duration::from_millis(101)).await;
+            cancel.cancel();
+            assert!(matches!(poll.await, Err(ServiceError::Cancelled(reason))
+                if reason.contains("The first 1 keys were sent.")));
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(lock(&task.input_error).is_none());
+            let risk = task.pty_input_risk().unwrap();
+            assert_eq!(
+                reader.read_gate().try_lock().unwrap().pending_pty_risk,
+                Some(risk)
+            );
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn cancelled_before_enqueue_preserves_pipe_stdin() {
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let (task, _) = make_synthetic_process_task(&tasks, &session, "cat", None, None, false);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let send =
+            |bytes, eof| runtime.block_on(task.send(bytes, eof, &cancel, Default::default()));
+        assert!(!send(None, true).unwrap());
+
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        assert!(!send(Some(b""), false).unwrap());
+        for (bytes, eof) in [(None, true), (Some(b"x".as_slice()), false)] {
+            let error = send(bytes, eof).unwrap_err();
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(matches!(error, TaskError::Cancelled(_)));
+            assert!(task.snapshot().stdin_open);
+            assert!(lock(&task.input_error).is_none());
+            assert_eq!(task.queued.load(Ordering::SeqCst), 0);
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
+    fn cancelled_before_enqueue_preserves_pty_input_risk() {
+        let (runtime, tasks, _session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let (sender, writes) = mpsc::channel();
+        *lock(&task.input) = Some(sender);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = runtime
+            .block_on(task.send(Some(b"x"), false, &cancel, Default::default()))
+            .unwrap_err();
+        assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(error, TaskError::Cancelled(_)));
+        assert!(lock(&task.input_error).is_none());
+        assert_eq!(task.queued.load(Ordering::SeqCst), 0);
+        assert_eq!(task.pty_input_risk(), None);
+        assert_eq!(task.risk_epoch.load(Ordering::SeqCst), 0);
+        tasks.shutdown();
+    }
+
+    #[test]
     fn input_capacity_is_overload_and_uncertain_delivery_is_io() {
         let (runtime, tasks, _session) = fixture(Limits::OFF);
         let task = finished_pty_task(&tasks, 12, 3);
@@ -3586,10 +3678,17 @@ mod script_tests {
         assert!(lock(&task.input_error).is_none());
 
         task.queued.store(0, Ordering::SeqCst);
-        cancel.cancel();
-        let uncertain = runtime
-            .block_on(task.send(Some(b"x"), false, &cancel, Default::default()))
-            .unwrap_err();
+        let uncertain = runtime.block_on(async {
+            let (result, ()) = tokio::join!(
+                biased;
+                task.send(Some(b"x"), false, &cancel, Default::default()),
+                async {
+                    assert_eq!(task.queued.load(Ordering::SeqCst), 1);
+                    cancel.cancel();
+                }
+            );
+            result.unwrap_err()
+        });
         assert!(matches!(&uncertain, TaskError::Io(_)), "{uncertain}");
         assert!(uncertain.message().contains("INPUT_DELIVERY_UNCONFIRMED"));
         assert_eq!(

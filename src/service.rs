@@ -1362,6 +1362,7 @@ async fn press(
         let sent = |error: String| format!("{error} The first {index} keys were sent.");
         if index > 0 || !input.is_empty() {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     return Err(ServiceError::Cancelled(sent(
                         "Cancelled; the task keeps running.".into(),

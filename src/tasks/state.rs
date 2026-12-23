@@ -1256,7 +1256,7 @@ impl Task {
         cancel: &CancellationToken,
         input_owner: crate::lease::Owner,
     ) -> Result<bool, TaskError> {
-        let Some((done, eof_sent)) = self.queue_input(input, eof, input_owner)? else {
+        let Some((done, eof_sent)) = self.queue_input(input, eof, cancel, input_owner)? else {
             return Ok(false);
         };
         let uncertain = tokio::select! {
@@ -1284,6 +1284,7 @@ impl Task {
         &self,
         input: Option<&[u8]>,
         eof: bool,
+        cancel: &CancellationToken,
         input_owner: crate::lease::Owner,
     ) -> Result<Option<(InputDone, bool)>, TaskError> {
         // A pipe write, including an explicit empty string, requires writable stdin.
@@ -1317,6 +1318,11 @@ impl Task {
         };
         if bytes.is_empty() && !eof {
             return Ok(None);
+        }
+        if cancel.is_cancelled() {
+            return Err(TaskError::Cancelled(
+                "Cancelled before this write was queued. The task keeps running.".into(),
+            ));
         }
         if !self.admit(bytes.len()) {
             return Err(TaskError::Overload("INPUT_BACKPRESSURE: 1 MiB of earlier input is still waiting for the program to read it. Poll for output, then retry.".into()));
