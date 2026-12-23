@@ -11,6 +11,7 @@ use crate::term::output::{
     Cleaner, MatchHit, Matcher, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, compile_regex,
 };
 use encoding_rs::Encoding;
+use regex_automata::meta::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -179,14 +180,14 @@ impl WaitEnd {
 fn screen_regex_bytes(patterns: &[String]) -> Option<usize> {
     let slots = patterns
         .len()
-        .checked_mul(std::mem::size_of::<(String, regex::Regex)>())?;
+        .checked_mul(std::mem::size_of::<(String, Regex)>())?;
     let per_engine = REGEX_SIZE_LIMIT.checked_add(REGEX_DFA_SIZE_LIMIT)?;
     patterns.iter().try_fold(slots, |sum, pat| {
         sum.checked_add(pat.len())?.checked_add(per_engine)
     })
 }
 
-fn compile_patterns(patterns: &[String]) -> Result<Vec<(String, regex::Regex)>, TaskError> {
+fn compile_patterns(patterns: &[String]) -> Result<Vec<(String, Regex)>, TaskError> {
     patterns
         .iter()
         .map(|pat| {
@@ -214,8 +215,8 @@ pub struct Mark {
     memory: Arc<BytePool>,
     _lease: Option<Lease>,
     matcher_lease: Option<Lease>,
-    output_regexes: Vec<(String, regex::Regex)>,
-    screen_appears_regexes: Vec<(String, regex::Regex)>,
+    output_regexes: Vec<(String, Regex)>,
+    screen_appears_regexes: Vec<(String, Regex)>,
     _screen_regex_lease: Option<Lease>,
 }
 
@@ -343,7 +344,7 @@ async fn finish(
 struct ScreenWatch<'a> {
     contains: &'a [String],
     appears: &'a [String],
-    appears_matches: Vec<(String, regex::Regex)>,
+    appears_matches: Vec<(String, Regex)>,
     gone: &'a [String],
     /// A new task can repaint between the first snapshot and the wait loop.
     first: Option<WaitEnd>,
@@ -360,7 +361,7 @@ impl<'a> ScreenWatch<'a> {
         when: &'a ReturnWhen,
         before: Vec<String>,
         baseline: ScreenBaseline,
-        appears_matches: Vec<(String, regex::Regex)>,
+        appears_matches: Vec<(String, Regex)>,
         lease: Option<Lease>,
         regex_lease: Option<Lease>,
     ) -> Option<Self> {

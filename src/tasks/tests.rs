@@ -1757,7 +1757,7 @@ mod auto_encoding_tests {
     ) -> crate::term::output::Matcher {
         let needle_strings: Vec<String> = needles.iter().map(|s| (*s).to_owned()).collect();
         let pat_strings: Vec<String> = patterns.iter().map(|s| (*s).to_owned()).collect();
-        let compiled: Vec<(String, regex::Regex)> = pat_strings
+        let compiled = pat_strings
             .iter()
             .map(|p| (p.clone(), crate::term::output::compile_regex(p).unwrap()))
             .collect();

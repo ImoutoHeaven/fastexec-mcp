@@ -5,6 +5,7 @@
 
 use crate::lease::{BytePool, Lease};
 use encoding_rs::Encoding;
+use regex_automata::{Input, meta::Regex};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -16,11 +17,22 @@ pub(crate) const DETECT_SAMPLE_BYTES: usize = 32 * 1024;
 pub(crate) const REGEX_SIZE_LIMIT: usize = 512 * 1024;
 pub(crate) const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
 
-pub(crate) fn compile_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
-    regex::RegexBuilder::new(pattern)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-        .build()
+pub(crate) fn compile_regex(pattern: &str) -> Result<Regex, String> {
+    let config = Regex::config()
+        .nfa_size_limit(Some(REGEX_SIZE_LIMIT))
+        .hybrid_cache_capacity(REGEX_DFA_SIZE_LIMIT);
+    Regex::builder()
+        .configure(config)
+        .build(pattern)
+        .map_err(|error| {
+            if let Some(limit) = error.size_limit() {
+                format!("Compiled regex exceeds size limit of {limit} bytes.")
+            } else if let Some(syntax) = error.syntax_error() {
+                syntax.to_string()
+            } else {
+                error.to_string()
+            }
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +159,7 @@ pub struct Matcher {
     /// The literal texts sought, any of which ends the search.
     needles: Vec<String>,
     /// Pre-compiled regex patterns sought, checked after literal needles in precedence.
-    regexes: Vec<(String, regex::Regex)>,
+    regexes: Vec<(String, Regex)>,
     /// The lowest index of a literal needle found so far.
     best_literal: Option<usize>,
     /// The lowest index of a regex pattern found so far.
@@ -191,7 +203,7 @@ impl Matcher {
             .try_fold(needle_slots, |sum, text| sum.checked_add(text.len()))?;
         let regex_slots = regex_patterns
             .len()
-            .checked_mul(std::mem::size_of::<(String, regex::Regex)>())?;
+            .checked_mul(std::mem::size_of::<(String, Regex)>())?;
         let per_regex_engine = REGEX_SIZE_LIMIT.checked_add(REGEX_DFA_SIZE_LIMIT)?;
         let regex_copies = regex_patterns.iter().try_fold(regex_slots, |sum, pat| {
             sum.checked_add(pat.len())?.checked_add(per_regex_engine)
@@ -223,7 +235,7 @@ impl Matcher {
     /// Continues the line state where output starts; `clean` also filters terminal controls.
     pub fn new(
         needles: &[String],
-        regexes: Vec<(String, regex::Regex)>,
+        regexes: Vec<(String, Regex)>,
         encoding: &'static Encoding,
         cleaner: Cleaner,
         clean: bool,
@@ -384,7 +396,8 @@ impl Matcher {
         for (index, (_, re)) in self.regexes[..before_re].iter().enumerate() {
             let stable = ['\0', 'a', 'é'].into_iter().all(|suffix| {
                 self.line.push(suffix);
-                let within_line = re.find(&self.line).is_some_and(|m| m.end() <= orig_len);
+                // Boundary assertions can see the suffix, but greedy matches cannot consume it.
+                let within_line = re.is_match(Input::new(&self.line).span(0..orig_len));
                 self.line.pop();
                 within_line
             });
@@ -1404,7 +1417,7 @@ mod tests {
         cleaner: Option<Cleaner>,
     ) -> Matcher {
         let pat_strings: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
-        let compiled: Vec<(String, regex::Regex)> = pat_strings
+        let compiled = pat_strings
             .iter()
             .map(|p| (p.clone(), compile_regex(p).unwrap()))
             .collect();
@@ -2203,6 +2216,31 @@ mod tests {
         );
         assert_eq!(m.push(b"user@host:~$ "), None);
         assert_eq!(m.flush_partial(), Some(MatchHit::Regex(0)));
+    }
+
+    #[test]
+    fn regex_matcher_partial_prompt_with_greedy_or_optional_suffix() {
+        for (pattern, matches) in [
+            (r"^READY.*", true),
+            (r"^READY>a?", true),
+            (r"^READY>a|^READY>", true),
+            (r"READY>a|READY>|POST", true),
+            (r"^READY>.", false),
+            (r"^READY>$", false),
+        ] {
+            let mut matcher = regex_matcher(
+                &[],
+                &[pattern],
+                encoding_rs::UTF_8,
+                Some(Cleaner::default()),
+            );
+            assert_eq!(matcher.push(b"READY>"), None);
+            assert_eq!(
+                matcher.flush_partial(),
+                matches.then_some(MatchHit::Regex(0)),
+                "{pattern}"
+            );
+        }
     }
 
     #[test]
