@@ -47,13 +47,18 @@ struct winpty_config_s {
     int rows = 25;
     int mouseMode = WINPTY_MOUSE_MODE_AUTO;
     DWORD timeoutMs = 30000;
+    std::wstring agentPath;
 };
 
 struct winpty_s {
+    ~winpty_s();
     Mutex mutex;
     OwnedHandle agentProcess;
     OwnedHandle controlPipe;
     DWORD agentTimeoutMs = 0;
+    DWORD startedAt = 0;
+    bool spawned = false;
+    bool finished = false;
     OwnedHandle ioEvent;
     std::wstring spawnDesktopName;
     std::wstring coninPipeName;

@@ -25,6 +25,7 @@
 
 #include "DebugClient.h"
 #include "StringBuilder.h"
+#include "WinptyException.h"
 
 static volatile LONG g_pipeCounter;
 
@@ -127,12 +128,10 @@ std::wstring GenRandom::uniqueName() {
     sb << GetCurrentProcessId()
        << L'-' << InterlockedIncrement(&g_pipeCounter)
        << L'-' << whexOfInt(systemTimeAsUInt64());
-    // It isn't clear to me how the crypto APIs would fail.  It *probably*
-    // doesn't matter that much anyway?  In principle, a predictable pipe name
-    // is subject to a local denial-of-service attack.
     auto random = randomHexString(16);
-    if (!random.empty()) {
-        sb << L'-' << random;
+    if (random.empty()) {
+        throwWinptyException(L"Cannot generate a private pipe name");
     }
+    sb << L'-' << random;
     return sb.str_moved();
 }

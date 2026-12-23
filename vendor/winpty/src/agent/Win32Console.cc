@@ -30,11 +30,7 @@
 
 Win32Console::Win32Console() : m_titleWorkBuf(16)
 {
-    // The console window must be non-NULL.  It is used for two purposes:
-    //  (1) "Freezing" the console to detect the exact number of lines that
-    //      have scrolled.
-    //  (2) Killing processes attached to the console, by posting a WM_CLOSE
-    //      message to the console window.
+    // Freeze the console window to track scrolling.
     m_hwnd = GetConsoleWindow();
     ASSERT(m_hwnd != nullptr);
 }

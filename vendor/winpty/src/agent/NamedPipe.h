@@ -39,7 +39,7 @@ private:
     NamedPipe() {}
     ~NamedPipe() { closePipe(); }
     bool serviceIo(std::vector<HANDLE> *waitHandles);
-    void startPipeWorkers();
+    void startPipeWorkers(bool server);
 
     enum class ServiceResult { NoProgress, Error, Progress };
 
@@ -94,6 +94,7 @@ public:
                         int outBufferSize, int inBufferSize);
     void connectToServer(LPCWSTR pipeName, OpenMode::t openMode);
     size_t bytesToSend();
+    bool outputDrained();
     void write(const void *data, size_t size);
     void write(const char *text);
     size_t readBufferSize();

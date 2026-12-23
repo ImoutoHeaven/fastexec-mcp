@@ -84,10 +84,7 @@ WINPTY_API LPCWSTR winpty_error_msg(winpty_error_ptr_t err) {
         if (err->msgStatic != nullptr) {
             return err->msgStatic;
         } else {
-            ASSERT(err->msgDynamic != nullptr);
-            std::wstring *msgPtr = err->msgDynamic->get();
-            ASSERT(msgPtr != nullptr);
-            return msgPtr->c_str();
+            return (*err->msgDynamic)->c_str();
         }
     } else {
         return L"Success";
@@ -103,7 +100,7 @@ WINPTY_API void winpty_error_free(winpty_error_ptr_t err) {
     }
 }
 
-static void translateException(winpty_error_ptr_t *&err) {
+static void translateException(winpty_error_ptr_t *err) WINPTY_NOEXCEPT {
     winpty_error_ptr_t ret = nullptr;
     try {
         try {
@@ -130,9 +127,6 @@ static void translateException(winpty_error_ptr_t *&err) {
     } catch (...) {
         ret = const_cast<winpty_error_ptr_t>(&kUncaughtException);
     }
-    trace("libwinpty error: code=%u msg='%s'",
-        static_cast<unsigned>(ret->code),
-        utf8FromWide(winpty_error_msg(ret)).c_str());
     if (err != nullptr) {
         *err = ret;
     } else {
@@ -152,6 +146,7 @@ static void translateException(winpty_error_ptr_t *&err) {
 /*****************************************************************************
  * Configuration of a new agent. */
 
+#ifndef WINPTY_STATIC
 WINPTY_API winpty_config_t *
 winpty_config_new(UINT64 flags, winpty_error_ptr_t *err /*OPTIONAL*/) {
     API_TRY {
@@ -186,6 +181,7 @@ winpty_config_set_agent_timeout(winpty_config_t *cfg, DWORD timeoutMs) {
     ASSERT(cfg != nullptr && timeoutMs > 0);
     cfg->timeoutMs = timeoutMs;
 }
+#endif
 
 
 
@@ -229,6 +225,15 @@ public:
 
 } // anonymous namespace
 
+// A fragmented reply shares the request's deadline.
+static DWORD timeLeft(const winpty_t &wp) {
+    DWORD elapsed = GetTickCount() - wp.startedAt;
+    if (elapsed >= wp.agentTimeoutMs) {
+        throw LibWinptyException(WINPTY_ERROR_AGENT_TIMEOUT, L"agent timed out");
+    }
+    return wp.agentTimeoutMs - elapsed;
+}
+
 static void handlePendingIo(winpty_t &wp, OVERLAPPED &over, BOOL &success,
                             DWORD &lastError, DWORD &actual) {
     if (!success && lastError == ERROR_IO_PENDING) {
@@ -236,7 +241,7 @@ static void handlePendingIo(winpty_t &wp, OVERLAPPED &over, BOOL &success,
         const HANDLE waitHandles[2] = { wp.ioEvent.get(),
                                         wp.agentProcess.get() };
         DWORD waitRet = WaitForMultipleObjects(
-            2, waitHandles, FALSE, wp.agentTimeoutMs);
+            2, waitHandles, FALSE, timeLeft(wp));
         if (waitRet != WAIT_OBJECT_0) {
             // The I/O is still pending.  Cancel it, close the I/O event, and
             // throw an exception.
@@ -248,8 +253,7 @@ static void handlePendingIo(winpty_t &wp, OVERLAPPED &over, BOOL &success,
             } else if (waitRet == WAIT_FAILED) {
                 throwWindowsError(L"WaitForMultipleObjects failed");
             } else {
-                ASSERT(false &&
-                    "unexpected WaitForMultipleObjects return value");
+                throwWinptyException(L"Unexpected wait result from control pipe");
             }
         }
         std::tie(success, lastError) = io.waitForCompletion(actual);
@@ -302,16 +306,19 @@ static void writeData(winpty_t &wp, const void *data, size_t amount) {
     DWORD actual = 0;
     OVERLAPPED over = {};
     over.hEvent = wp.ioEvent.get();
-    BOOL success = WriteFile(wp.controlPipe.get(), data, amount,
+    if (amount > 16 * 1024 * 1024) {
+        throwWinptyException(L"Agent RPC request exceeds 16 MiB");
+    }
+    BOOL success = WriteFile(wp.controlPipe.get(), data, static_cast<DWORD>(amount),
                              &actual, &over);
     DWORD lastError = GetLastError();
     if (!success) {
         handlePendingIo(wp, over, success, lastError, actual);
         handleReadWriteErrors(wp, success, lastError, L"WriteFile failed");
-        ASSERT(success);
     }
-    // TODO: Can a partial write actually happen somehow?
-    ASSERT(actual == amount && "WriteFile wrote fewer bytes than requested");
+    if (actual != amount) {
+        throwWinptyException(L"Short write to agent control pipe");
+    }
 }
 
 static inline WriteBuffer newPacket() {
@@ -330,7 +337,7 @@ static size_t readData(winpty_t &wp, void *data, size_t amount) {
     DWORD actual = 0;
     OVERLAPPED over = {};
     over.hEvent = wp.ioEvent.get();
-    BOOL success = ReadFile(wp.controlPipe.get(), data, amount,
+    BOOL success = ReadFile(wp.controlPipe.get(), data, static_cast<DWORD>(amount),
                             &actual, &over);
     DWORD lastError = GetLastError();
     if (!success) {
@@ -342,8 +349,11 @@ static size_t readData(winpty_t &wp, void *data, size_t amount) {
 
 static void readAll(winpty_t &wp, void *data, size_t amount) {
     while (amount > 0) {
+        timeLeft(wp);
         const size_t chunk = readData(wp, data, amount);
-        ASSERT(chunk <= amount && "readData result is larger than amount");
+        if (chunk == 0 || chunk > amount) {
+            throwWinptyException(L"Incomplete agent reply");
+        }
         data = reinterpret_cast<char*>(data) + chunk;
         amount -= chunk;
     }
@@ -358,7 +368,7 @@ static uint64_t readUInt64(winpty_t &wp) {
 // Returns a reply packet's payload.
 static ReadBuffer readPacket(winpty_t &wp) {
     const uint64_t packetSize = readUInt64(wp);
-    if (packetSize < sizeof(packetSize) || packetSize > SIZE_MAX) {
+    if (packetSize < sizeof(packetSize) || packetSize > 1024 * 1024) {
         throwWinptyException(L"Agent RPC error: invalid packet size");
     }
     const size_t payloadSize = packetSize - sizeof(packetSize);
@@ -407,6 +417,7 @@ static OwnedHandle createEvent() {
     return OwnedHandle(h);
 }
 
+#ifndef WINPTY_STATIC
 // For debugging purposes, provide a way to keep the console on the main window
 // station, visible.
 static bool shouldShowConsoleWindow() {
@@ -469,13 +480,15 @@ static bool shouldSpecifyHideFlag() {
     return ret;
 }
 
+#endif
+
 static OwnedHandle startAgentProcess(
+        const std::wstring &exePath,
         const std::wstring &desktop,
         const std::wstring &controlPipeName,
         const std::wstring &params,
         DWORD creationFlags,
         DWORD &agentPid) {
-    const std::wstring exePath = findAgentProgram();
     const std::wstring cmdline =
         (WStringBuilder(256)
             << L"\"" << exePath << L"\" "
@@ -490,10 +503,15 @@ static OwnedHandle startAgentProcess(
     sui.cb = sizeof(sui);
     sui.lpDesktop = desktop.empty() ? nullptr : desktopV.data();
 
-    if (shouldSpecifyHideFlag()) {
+#ifndef WINPTY_STATIC
+    if (shouldSpecifyHideFlag())
+#endif
+    {
         sui.dwFlags |= STARTF_USESHOWWINDOW;
         sui.wShowWindow = SW_HIDE;
     }
+    // Keep the agent out of the caller's working directory during DLL lookup.
+    const auto agentDir = exePath.substr(0, exePath.find_last_of(L"\\/") + 1);
     PROCESS_INFORMATION pi = {};
     const BOOL success =
         CreateProcessW(exePath.c_str(),
@@ -501,7 +519,7 @@ static OwnedHandle startAgentProcess(
                        nullptr, nullptr,
                        /*bInheritHandles=*/FALSE,
                        /*dwCreationFlags=*/creationFlags,
-                       nullptr, nullptr,
+                       nullptr, agentDir.c_str(),
                        &sui, &pi);
     if (!success) {
         const DWORD lastError = GetLastError();
@@ -513,9 +531,6 @@ static OwnedHandle startAgentProcess(
             WINPTY_ERROR_AGENT_CREATION_FAILED, errStr.c_str());
     }
     CloseHandle(pi.hThread);
-    TRACE("Created agent successfully, pid=%u, cmdline=%s",
-          static_cast<unsigned int>(pi.dwProcessId),
-          utf8FromWide(cmdline).c_str());
     agentPid = pi.dwProcessId;
     return OwnedHandle(pi.hProcess);
 }
@@ -533,8 +548,7 @@ static void verifyPipeClientPid(HANDLE serverPipe, DWORD agentPid) {
             throwWinptyException(errMsg.c_str());
         }
     } else if (success == GetNamedPipeClientProcessId_Result::UnsupportedOs) {
-        trace("Pipe client PID security check skipped: "
-            "GetNamedPipeClientProcessId unsupported on this OS version");
+        throwWinptyException(L"Cannot verify agent pipe client PID");
     } else {
         throwWindowsError(L"GetNamedPipeClientProcessId failed", lastError);
     }
@@ -547,6 +561,7 @@ createAgentSession(const winpty_config_t *cfg,
                    DWORD creationFlags) {
     std::unique_ptr<winpty_t> wp(new winpty_t);
     wp->agentTimeoutMs = cfg->timeoutMs;
+    wp->startedAt = GetTickCount();
     wp->ioEvent = createEvent();
 
     // Create control server pipe.
@@ -556,6 +571,11 @@ createAgentSession(const winpty_config_t *cfg,
 
     DWORD agentPid = 0;
     wp->agentProcess = startAgentProcess(
+#ifdef WINPTY_STATIC
+        cfg->agentPath,
+#else
+        findAgentProgram(),
+#endif
         desktop, pipeName, params, creationFlags, agentPid);
     connectControlPipe(*wp.get());
     verifyPipeClientPid(wp->controlPipe.get(), agentPid);
@@ -563,6 +583,7 @@ createAgentSession(const winpty_config_t *cfg,
     return std::move(wp);
 }
 
+#ifndef WINPTY_STATIC
 namespace {
 
 class AgentDesktop {
@@ -638,6 +659,69 @@ setupBackgroundDesktop(const winpty_config_t *cfg) {
     }
 }
 
+#endif
+
+static void requireSize(int cols, int rows) {
+    if (cols < 1 || cols > 32767 || rows < 1 || rows > 32767) {
+        throwWinptyException(L"Invalid console dimensions");
+    }
+}
+
+static void checkSize(int cols, int rows, int actualCols, int actualRows) {
+    if (cols != actualCols || rows != actualRows) {
+        WStringBuilder message;
+        message << L"Requested console size " << cols << L'x' << rows
+                << L" unavailable, got " << actualCols << L'x' << actualRows;
+        throwWinptyException(message.c_str());
+    }
+}
+
+#ifdef WINPTY_STATIC
+static bool absoluteExe(LPCWSTR path) {
+    if (path == nullptr) return false;
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0) path += 4;
+    const bool drive = (path[0] >= L'A' && path[0] <= L'Z') ||
+                       (path[0] >= L'a' && path[0] <= L'z');
+    return drive && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/') &&
+           wcschr(path, L'"') == nullptr && wcslen(path) > 7 &&
+           _wcsicmp(path + wcslen(path) - 4, L".exe") == 0;
+}
+
+static std::wstring pipeName(ReadBuffer &packet, LPCWSTR prefix) {
+    auto name = packet.getWString();
+    const auto start = wcslen(prefix);
+    if (name.size() <= start || name.size() > 256 ||
+            name.compare(0, start, prefix) != 0 ||
+            name.find_first_not_of(L"0123456789abcdef-", start) != std::wstring::npos) {
+        throwWinptyException(L"Invalid agent data pipe name");
+    }
+    return name;
+}
+
+WINPTY_API winpty_t *
+winpty_open_at(LPCWSTR agentPath, int cols, int rows, winpty_error_ptr_t *err) {
+    API_TRY {
+        if (!absoluteExe(agentPath)) {
+            throwWinptyException(L"Expected an absolute local agent .exe path");
+        }
+        requireSize(cols, rows);
+        winpty_config_t config;
+        config.agentPath = agentPath;
+        config.timeoutMs = 5000;
+        const auto params = (WStringBuilder(64)
+            << L"0 " << WINPTY_MOUSE_MODE_AUTO << L' ' << cols << L' ' << rows).str_moved();
+        auto wp = createAgentSession(&config, L"", params, CREATE_NEW_CONSOLE);
+        auto packet = readPacket(*wp);
+        wp->coninPipeName = pipeName(packet, L"\\\\.\\pipe\\winpty-conin-");
+        wp->conoutPipeName = pipeName(packet, L"\\\\.\\pipe\\winpty-conout-");
+        const int width = packet.getInt32();
+        const int height = packet.getInt32();
+        packet.assertEof();
+        checkSize(cols, rows, width, height);
+        return wp.release();
+    } API_CATCH(nullptr)
+}
+#else
 WINPTY_API winpty_t *
 winpty_open(const winpty_config_t *cfg,
             winpty_error_ptr_t *err /*OPTIONAL*/) {
@@ -684,15 +768,19 @@ winpty_open(const winpty_config_t *cfg,
         if (cfg->flags & WINPTY_FLAG_CONERR) {
             wp->conerrPipeName = packet.getWString();
         }
+        const int width = packet.getInt32();
+        const int height = packet.getInt32();
         packet.assertEof();
+        checkSize(cfg->cols, cfg->rows, width, height);
 
         return wp.release();
     } API_CATCH(nullptr)
 }
 
+#endif
+
 WINPTY_API HANDLE winpty_agent_process(winpty_t *wp) {
-    ASSERT(wp != nullptr);
-    return wp->agentProcess.get();
+    return wp != nullptr ? wp->agentProcess.get() : nullptr;
 }
 
 
@@ -709,18 +797,15 @@ static const wchar_t *cstrFromWStringOrNull(const std::wstring &str) {
 }
 
 WINPTY_API LPCWSTR winpty_conin_name(winpty_t *wp) {
-    ASSERT(wp != nullptr);
-    return cstrFromWStringOrNull(wp->coninPipeName);
+    return wp != nullptr ? cstrFromWStringOrNull(wp->coninPipeName) : nullptr;
 }
 
 WINPTY_API LPCWSTR winpty_conout_name(winpty_t *wp) {
-    ASSERT(wp != nullptr);
-    return cstrFromWStringOrNull(wp->conoutPipeName);
+    return wp != nullptr ? cstrFromWStringOrNull(wp->conoutPipeName) : nullptr;
 }
 
 WINPTY_API LPCWSTR winpty_conerr_name(winpty_t *wp) {
-    ASSERT(wp != nullptr);
-    if (wp->conerrPipeName.empty()) {
+    if (wp == nullptr || wp->conerrPipeName.empty()) {
         return nullptr;
     } else {
         return cstrFromWStringOrNull(wp->conerrPipeName);
@@ -739,6 +824,10 @@ namespace {
 class RpcOperation {
 public:
     RpcOperation(winpty_t &wp) : m_wp(wp) {
+        m_wp.startedAt = GetTickCount();
+        if (m_wp.finished) {
+            throwWinptyException(L"Agent already finished");
+        }
         if (m_wp.controlPipe.get() == nullptr) {
             throwWinptyException(L"Agent shutdown due to RPC failure");
         }
@@ -805,7 +894,14 @@ winpty_spawn_config_new(UINT64 winptyFlags,
                         LPCWSTR env /*OPTIONAL*/,
                         winpty_error_ptr_t *err /*OPTIONAL*/) {
     API_TRY {
+#ifdef WINPTY_STATIC
+        if ((winptyFlags & ~WINPTY_SPAWN_FLAG_BREAKAWAY) != WINPTY_SPAWN_FLAG_SUSPENDED ||
+                appname == nullptr || *appname == L'\0') {
+            throwWinptyException(L"Expected a suspended spawn with an executable path");
+        }
+#else
         ASSERT((winptyFlags & WINPTY_SPAWN_FLAG_MASK) == winptyFlags);
+#endif
         std::unique_ptr<winpty_spawn_config_t> cfg(new winpty_spawn_config_t);
         cfg->winptyFlags = winptyFlags;
         if (appname != nullptr) { cfg->appname = appname; }
@@ -849,13 +945,22 @@ winpty_spawn(winpty_t *wp,
              DWORD *create_process_error /*OPTIONAL*/,
              winpty_error_ptr_t *err /*OPTIONAL*/) {
     API_TRY {
-        ASSERT(wp != nullptr && cfg != nullptr);
-
         if (process_handle != nullptr) { *process_handle = nullptr; }
         if (thread_handle != nullptr) { *thread_handle = nullptr; }
         if (create_process_error != nullptr) { *create_process_error = 0; }
 
+        if (wp == nullptr || cfg == nullptr) {
+            throwWinptyException(L"Missing terminal or spawn configuration");
+        }
+#ifdef WINPTY_STATIC
+        if (!process_handle || !thread_handle || process_handle == thread_handle) {
+            throwWinptyException(L"Suspended spawn requires process and thread handles");
+        }
+#endif
         LockGuard<Mutex> lock(wp->mutex);
+        if (wp->spawned) {
+            throwWinptyException(L"Terminal already has a root process");
+        }
         RpcOperation rpc(*wp);
 
         // Send spawn request.
@@ -887,6 +992,13 @@ winpty_spawn(winpty_t *wp,
             const HANDLE remoteProcess = handleFromInt64(reply.getInt64());
             const HANDLE remoteThread = handleFromInt64(reply.getInt64());
             reply.assertEof();
+#ifdef WINPTY_STATIC
+            if (reinterpret_cast<intptr_t>(remoteProcess) <= 0 ||
+                    reinterpret_cast<intptr_t>(remoteThread) <= 0 ||
+                    remoteProcess == remoteThread) {
+                throwWinptyException(L"Invalid agent process or thread handle");
+            }
+#endif
             OwnedHandle localProcess;
             OwnedHandle localThread;
             if (remoteProcess != nullptr) {
@@ -897,6 +1009,27 @@ winpty_spawn(winpty_t *wp,
                 localThread =
                     stealHandle(wp->agentProcess.get(), remoteThread);
             }
+#ifdef WINPTY_STATIC
+            const DWORD pid = GetProcessId(localProcess.get());
+            const DWORD agentPid = GetProcessId(wp->agentProcess.get());
+            if (!pid || !agentPid || pid == GetCurrentProcessId() || pid == agentPid ||
+                    GetProcessIdOfThread(localThread.get()) != pid) {
+                throwWinptyException(L"Agent returned inconsistent process and thread handles");
+            }
+            // The agent can start sampling once we can terminate the suspended root.
+            try {
+                auto adopted = newPacket();
+                adopted.putInt32(AgentMsg::Adopted);
+                writePacket(*wp, adopted);
+            } catch (...) {
+                TerminateProcess(localProcess.get(), 1);
+                if (WaitForSingleObject(localProcess.get(), 1000) != WAIT_OBJECT_0) {
+                    throwWinptyException(L"Could not confirm suspended process termination");
+                }
+                throw;
+            }
+#endif
+            wp->spawned = true;
             if (process_handle != nullptr) {
                 *process_handle = localProcess.release();
             }
@@ -921,7 +1054,8 @@ WINPTY_API BOOL
 winpty_set_size(winpty_t *wp, int cols, int rows,
                 winpty_error_ptr_t *err /*OPTIONAL*/) {
     API_TRY {
-        ASSERT(wp != nullptr && cols > 0 && rows > 0);
+        if (wp == nullptr) throwWinptyException(L"Missing terminal");
+        requireSize(cols, rows);
         LockGuard<Mutex> lock(wp->mutex);
         RpcOperation rpc(*wp);
         auto packet = newPacket();
@@ -929,18 +1063,43 @@ winpty_set_size(winpty_t *wp, int cols, int rows,
         packet.putInt32(cols);
         packet.putInt32(rows);
         writePacket(*wp, packet);
+        auto reply = readPacket(*wp);
+        const int width = reply.getInt32();
+        const int height = reply.getInt32();
+        reply.assertEof();
+        // A rejected size leaves the connection usable.
+        rpc.success();
+        checkSize(cols, rows, width, height);
+        return TRUE;
+    } API_CATCH(FALSE)
+}
+
+#ifdef WINPTY_STATIC
+WINPTY_API BOOL winpty_finish(winpty_t *wp, winpty_error_ptr_t *err) {
+    API_TRY {
+        if (wp == nullptr) throwWinptyException(L"Missing terminal");
+        LockGuard<Mutex> lock(wp->mutex);
+        if (!wp->spawned) throwWinptyException(L"Terminal has no root process");
+        RpcOperation rpc(*wp);
+        wp->agentTimeoutMs = 1500;
+        auto packet = newPacket();
+        packet.putInt32(AgentMsg::Finish);
+        writePacket(*wp, packet);
         readPacket(*wp).assertEof();
+        wp->finished = true;
         rpc.success();
         return TRUE;
     } API_CATCH(FALSE)
 }
+#endif
 
 WINPTY_API int
 winpty_get_console_process_list(winpty_t *wp, int *processList, const int processCount,
                                 winpty_error_ptr_t *err /*OPTIONAL*/) {
     API_TRY {
-        ASSERT(wp != nullptr);
-        ASSERT(processList != nullptr);
+        if (wp == nullptr || processList == nullptr || processCount < 0) {
+            throwWinptyException(L"Invalid console process list arguments");
+        }
         LockGuard<Mutex> lock(wp->mutex);
         RpcOperation rpc(*wp);
         auto packet = newPacket();
@@ -950,10 +1109,10 @@ winpty_get_console_process_list(winpty_t *wp, int *processList, const int proces
 
         auto actualProcessCount = reply.getInt32();
 
-        if (actualProcessCount <= processCount) {
-            for (auto i = 0; i < actualProcessCount; i++) {
-                processList[i] = reply.getInt32();
-            }
+        if (actualProcessCount < 0) throwWinptyException(L"Invalid console process count");
+        for (auto i = 0; i < actualProcessCount; i++) {
+            const int pid = reply.getInt32();
+            if (actualProcessCount <= processCount) processList[i] = pid;
         }
 
         reply.assertEof();
@@ -962,9 +1121,16 @@ winpty_get_console_process_list(winpty_t *wp, int *processList, const int proces
     } API_CATCH(0)
 }
 
+winpty_s::~winpty_s() {
+    // Disconnect first so the agent can reap any unclaimed suspended root.
+    controlPipe.dispose(true);
+    HANDLE agent = agentProcess.get();
+    if (agent && WaitForSingleObject(agent, 1000) == WAIT_TIMEOUT) {
+        TerminateProcess(agent, 1);
+        WaitForSingleObject(agent, 500);
+    }
+}
+
 WINPTY_API void winpty_free(winpty_t *wp) {
-    // At least in principle, CloseHandle can fail, so this deletion can
-    // fail.  It won't throw an exception, but maybe there's an error that
-    // should be propagated?
     delete wp;
 }

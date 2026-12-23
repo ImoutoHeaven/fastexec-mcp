@@ -120,10 +120,16 @@
  * agent exits will fail with an I/O or dead-agent error. */
 #define WINPTY_SPAWN_FLAG_EXIT_AFTER_SHUTDOWN 2ull
 
+/* Let the caller adopt the root before running its primary thread. */
+#define WINPTY_SPAWN_FLAG_SUSPENDED 4ull
+#define WINPTY_SPAWN_FLAG_BREAKAWAY 8ull
+
 /* All the spawn flags. */
 #define WINPTY_SPAWN_FLAG_MASK (0ull \
     | WINPTY_SPAWN_FLAG_AUTO_SHUTDOWN \
     | WINPTY_SPAWN_FLAG_EXIT_AFTER_SHUTDOWN \
+    | WINPTY_SPAWN_FLAG_SUSPENDED \
+    | WINPTY_SPAWN_FLAG_BREAKAWAY \
 )
 
 

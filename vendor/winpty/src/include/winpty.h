@@ -32,7 +32,9 @@
  * When compiled with __declspec(dllexport), with either MinGW or MSVC, the
  * winpty functions are unadorned--no underscore prefix or '@nn' suffix--so
  * GetProcAddress can be used easily. */
-#ifdef COMPILING_WINPTY_DLL
+#if defined(WINPTY_STATIC)
+#define WINPTY_API
+#elif defined(COMPILING_WINPTY_DLL)
 #define WINPTY_API __declspec(dllexport)
 #else
 #define WINPTY_API __declspec(dllimport)
@@ -84,6 +86,7 @@ WINPTY_API void winpty_error_free(winpty_error_ptr_t err);
 /* The winpty_config_t object is not thread-safe. */
 typedef struct winpty_config_s winpty_config_t;
 
+#ifndef WINPTY_STATIC
 /* Allocate a winpty_config_t value.  Returns NULL on error.  There are no
  * required settings -- the object may immediately be used.  agentFlags is a
  * set of zero or more WINPTY_FLAG_xxx values.  An unrecognized flag results
@@ -105,6 +108,7 @@ winpty_config_set_mouse_mode(winpty_config_t *cfg, int mouseMode);
  * agent RPC request.  Must be greater than 0.  Can be INFINITE. */
 WINPTY_API void
 winpty_config_set_agent_timeout(winpty_config_t *cfg, DWORD timeoutMs);
+#endif
 
 
 
@@ -114,12 +118,21 @@ winpty_config_set_agent_timeout(winpty_config_t *cfg, DWORD timeoutMs);
 /* The winpty_t object is thread-safe. */
 typedef struct winpty_s winpty_t;
 
+#ifdef WINPTY_STATIC
+/* The caller pins the image at this absolute path until the agent exits. */
+WINPTY_API winpty_t *
+winpty_open_at(LPCWSTR agentPath, int cols, int rows, winpty_error_ptr_t *err);
+
+/* Call after the task tree exits, with an active reader on CONOUT. */
+WINPTY_API BOOL winpty_finish(winpty_t *wp, winpty_error_ptr_t *err);
+#else
 /* Starts the agent.  Returns NULL on error.  This process will connect to the
  * agent over a control pipe, and the agent will open data pipes (e.g. CONIN
  * and CONOUT). */
 WINPTY_API winpty_t *
 winpty_open(const winpty_config_t *cfg,
             winpty_error_ptr_t *err /*OPTIONAL*/);
+#endif
 
 /* A handle to the agent process.  This value is valid for the lifetime of the
  * winpty_t object.  Do not close it. */
@@ -153,16 +166,13 @@ WINPTY_API LPCWSTR winpty_conerr_name(winpty_t *wp);
 typedef struct winpty_spawn_config_s winpty_spawn_config_t;
 
 /* winpty_spawn_config strings do not need to live as long as the config
- * object.  They are copied.  Returns NULL on error.  spawnFlags is a set of
- * zero or more WINPTY_SPAWN_FLAG_xxx values.  An unrecognized flag results in
- * an assertion failure.
+ * object.  They are copied.  Returns NULL on error.  Static clients must set
+ * WINPTY_SPAWN_FLAG_SUSPENDED and may add WINPTY_SPAWN_FLAG_BREAKAWAY.
+ * Supply the executable path and request both handles from winpty_spawn.
  *
- * env is a a pointer to an environment block like that passed to
+ * env is a pointer to an environment block like that passed to
  * CreateProcess--a contiguous array of NUL-terminated "VAR=VAL" strings
  * followed by a final NUL terminator.
- *
- * N.B.: If you want to gather all of the child's output, you may want the
- * WINPTY_SPAWN_FLAG_AUTO_SHUTDOWN flag.
  */
 WINPTY_API winpty_spawn_config_t *
 winpty_spawn_config_new(UINT64 spawnFlags,

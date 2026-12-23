@@ -348,12 +348,15 @@ void ConsoleInput::doWrite(bool isEof)
 
 void ConsoleInput::flushInputRecords(std::vector<INPUT_RECORD> &records)
 {
-    if (records.size() == 0) {
-        return;
-    }
-    DWORD actual = 0;
-    if (!WriteConsoleInputW(m_conin, records.data(), records.size(), &actual)) {
-        trace("WriteConsoleInputW failed");
+    // Keep each console RPC below the Windows 7 message limit.
+    size_t offset = 0;
+    while (offset < records.size()) {
+        const DWORD batch = static_cast<DWORD>(
+            std::min<size_t>(1024, records.size() - offset));
+        DWORD actual = 0;
+        ASSERT(WriteConsoleInputW(m_conin, records.data() + offset, batch, &actual));
+        ASSERT(actual > 0 && actual <= batch);
+        offset += actual;
     }
     records.clear();
 }

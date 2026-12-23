@@ -176,17 +176,6 @@ Agent::Agent(LPCWSTR controlPipeName,
         m_conerrPipe = &createDataServerPipe(true, L"conerr");
     }
 
-    // Send an initial response packet to winpty.dll containing pipe names.
-    {
-        auto setupPacket = newPacket();
-        setupPacket.putWString(m_coninPipe->name());
-        setupPacket.putWString(m_conoutPipe->name());
-        if (m_useConerr) {
-            setupPacket.putWString(m_conerrPipe->name());
-        }
-        writePacket(setupPacket);
-    }
-
     std::unique_ptr<Terminal> primaryTerminal;
     primaryTerminal.reset(new Terminal(*m_conoutPipe,
                                        m_plainMode,
@@ -219,14 +208,26 @@ Agent::Agent(LPCWSTR controlPipeName,
     SetConsoleCtrlHandler(NULL, FALSE);
     SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
 
-    setPollInterval(25);
+    auto setup = newPacket();
+    setup.putWString(m_coninPipe->name());
+    setup.putWString(m_conoutPipe->name());
+    if (m_useConerr) {
+        setup.putWString(m_conerrPipe->name());
+    }
+    const auto window = primaryBuffer->windowRect();
+    setup.putInt32(window.width());
+    setup.putInt32(window.height());
+    writePacket(setup);
 }
 
 Agent::~Agent()
 {
     trace("Agent::~Agent entered");
-    agentShutdown();
-    if (m_childProcess != NULL) {
+    if (m_childProcess != nullptr) {
+        // The client can disappear before it receives the suspended process.
+        if (WaitForSingleObject(m_childProcess, 0) != WAIT_OBJECT_0) {
+            TerminateProcess(m_childProcess, 1);
+        }
         CloseHandle(m_childProcess);
     }
 }
@@ -274,8 +275,9 @@ NamedPipe &Agent::createDataServerPipe(bool write, const wchar_t *kind)
 void Agent::onPipeIo(NamedPipe &namedPipe)
 {
     if (&namedPipe == m_conoutPipe || &namedPipe == m_conerrPipe) {
-        autoClosePipesForShutdown();
-    } else if (&namedPipe == m_coninPipe) {
+        ASSERT(!namedPipe.isClosed() && "Output reader disconnected");
+        finishOutput();
+    } else if (&namedPipe == m_coninPipe && m_adopted) {
         pollConinPipe();
     } else if (&namedPipe == m_controlPipe) {
         pollControlPipe();
@@ -297,7 +299,7 @@ void Agent::pollControlPipe()
         if (amt1 < sizeof(packetSize)) {
             break;
         }
-        ASSERT(packetSize >= sizeof(packetSize) && packetSize <= SIZE_MAX);
+        ASSERT(packetSize >= sizeof(packetSize) && packetSize <= 16 * 1024 * 1024);
         if (m_controlPipe->bytesAvailable() < packetSize) {
             if (m_controlPipe->readBufferSize() < packetSize) {
                 m_controlPipe->setReadBufferSize(packetSize);
@@ -308,36 +310,47 @@ void Agent::pollControlPipe()
         packetData.resize(packetSize);
         const auto amt2 = m_controlPipe->read(packetData.data(), packetSize);
         ASSERT(amt2 == packetSize);
-        try {
-            ReadBuffer buffer(std::move(packetData));
-            buffer.getRawValue<uint64_t>(); // Discard the size.
-            handlePacket(buffer);
-        } catch (const ReadBuffer::DecodeError&) {
-            ASSERT(false && "Decode error");
-        }
+        ReadBuffer buffer(std::move(packetData));
+        buffer.getRawValue<uint64_t>(); // Discard the size.
+        handlePacket(buffer);
     }
 }
 
 void Agent::handlePacket(ReadBuffer &packet)
 {
+    ASSERT(!m_finishing);
     const int type = packet.getInt32();
+    // Keep synchronous console calls out of the suspended handle transfer.
+    if (m_childProcess && !m_adopted) {
+        ASSERT(type == AgentMsg::Adopted);
+        packet.assertEof();
+        m_adopted = true;
+        setPollInterval(25);
+        pollConinPipe();
+        return;
+    }
     switch (type) {
     case AgentMsg::StartProcess:
         handleStartProcessPacket(packet);
         break;
     case AgentMsg::SetSize:
-        // TODO: I think it might make sense to collapse consecutive SetSize
-        // messages.  i.e. The terminal process can probably generate SetSize
-        // messages faster than they can be processed, and some GUIs might
-        // generate a flood of them, so if we can read multiple SetSize packets
-        // at once, we can ignore the early ones.
         handleSetSizePacket(packet);
         break;
     case AgentMsg::GetConsoleProcessList:
         handleGetConsoleProcessListPacket(packet);
         break;
+    case AgentMsg::Finish:
+        packet.assertEof();
+        ASSERT(m_childProcess && WaitForSingleObject(m_childProcess, 0) == WAIT_OBJECT_0);
+        m_finishing = true;
+        m_coninPipe->closePipe();
+        syncConsoleTitle();
+        scrapeBuffers();
+        m_primaryScraper->terminal().enableMouseMode(false);
+        finishOutput();
+        break;
     default:
-        trace("Unrecognized message, id:%d", type);
+        ASSERT(false && "Unrecognized agent message");
     }
 }
 
@@ -351,11 +364,12 @@ void Agent::writePacket(WriteBuffer &packet)
 void Agent::handleStartProcessPacket(ReadBuffer &packet)
 {
     ASSERT(m_childProcess == nullptr);
-    ASSERT(!m_closingOutputPipes);
 
     const uint64_t spawnFlags = packet.getInt64();
     const bool wantProcessHandle = packet.getInt32() != 0;
     const bool wantThreadHandle = packet.getInt32() != 0;
+    ASSERT(wantProcessHandle && wantThreadHandle);
+    ASSERT((spawnFlags & ~WINPTY_SPAWN_FLAG_BREAKAWAY) == WINPTY_SPAWN_FLAG_SUSPENDED);
     const auto program = packet.getWString();
     const auto cmdline = packet.getWString();
     const auto cwd = packet.getWString();
@@ -363,6 +377,8 @@ void Agent::handleStartProcessPacket(ReadBuffer &packet)
     const auto desktop = packet.getWString();
     packet.assertEof();
 
+    ASSERT(env.empty() || (env.size() >= 2 &&
+        env.back() == L'\0' && env[env.size() - 2] == L'\0'));
     auto cmdlineV = vectorWithNulFromString(cmdline);
     auto desktopV = vectorWithNulFromString(desktop);
     auto envV = vectorFromString(env);
@@ -385,35 +401,24 @@ void Agent::handleStartProcessPacket(ReadBuffer &packet)
         sui.hStdError = m_errorBuffer->conout();
     }
 
+    DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    if (spawnFlags & WINPTY_SPAWN_FLAG_BREAKAWAY) {
+        flags |= CREATE_BREAKAWAY_FROM_JOB;
+    }
+    auto reply = newPacket();
     const BOOL success =
         CreateProcessW(programArg, cmdlineArg, nullptr, nullptr,
                        /*bInheritHandles=*/inheritHandles,
-                       /*dwCreationFlags=*/CREATE_UNICODE_ENVIRONMENT,
+                       flags,
                        envArg, cwdArg, &sui, &pi);
-    const int lastError = success ? 0 : GetLastError();
-
-    trace("CreateProcess: %s %u",
-          (success ? "success" : "fail"),
-          static_cast<unsigned int>(pi.dwProcessId));
-
-    auto reply = newPacket();
     if (success) {
-        int64_t replyProcess = 0;
-        int64_t replyThread = 0;
-        if (wantProcessHandle) {
-            replyProcess = int64FromHandle(duplicateHandle(pi.hProcess));
-        }
-        if (wantThreadHandle) {
-            replyThread = int64FromHandle(duplicateHandle(pi.hThread));
-        }
-        CloseHandle(pi.hThread);
         m_childProcess = pi.hProcess;
-        m_autoShutdown = (spawnFlags & WINPTY_SPAWN_FLAG_AUTO_SHUTDOWN) != 0;
-        m_exitAfterShutdown = (spawnFlags & WINPTY_SPAWN_FLAG_EXIT_AFTER_SHUTDOWN) != 0;
+        // The client steals both handles with DUPLICATE_CLOSE_SOURCE.
         reply.putInt32(static_cast<int32_t>(StartProcessResult::ProcessCreated));
-        reply.putInt64(replyProcess);
-        reply.putInt64(replyThread);
+        reply.putInt64(int64FromHandle(duplicateHandle(pi.hProcess)));
+        reply.putInt64(int64FromHandle(pi.hThread));
     } else {
+        const DWORD lastError = GetLastError();
         reply.putInt32(static_cast<int32_t>(StartProcessResult::CreateProcessFailed));
         reply.putInt32(lastError);
     }
@@ -425,8 +430,10 @@ void Agent::handleSetSizePacket(ReadBuffer &packet)
     const int cols = packet.getInt32();
     const int rows = packet.getInt32();
     packet.assertEof();
-    resizeWindow(cols, rows);
+    const auto actual = resizeWindow(cols, rows);
     auto reply = newPacket();
+    reply.putInt32(actual.X);
+    reply.putInt32(actual.Y);
     writePacket(reply);
 }
 
@@ -474,67 +481,35 @@ void Agent::pollConinPipe()
 
 void Agent::onPollTimeout()
 {
+    if (m_finishing) {
+        return;
+    }
     m_consoleInput->updateInputFlags();
-    const bool enableMouseMode = m_consoleInput->shouldActivateTerminalMouse();
-
-    // Give the ConsoleInput object a chance to flush input from an incomplete
-    // escape sequence (e.g. pressing ESC).
     m_consoleInput->flushIncompleteEscapeCode();
 
-    const bool shouldScrapeContent = !m_closingOutputPipes;
-
-    // Check if the child process has exited.
-    if (m_autoShutdown &&
-            m_childProcess != nullptr &&
-            WaitForSingleObject(m_childProcess, 0) == WAIT_OBJECT_0) {
-        CloseHandle(m_childProcess);
-        m_childProcess = nullptr;
-
-        // Close the data socket to signal to the client that the child
-        // process has exited.  If there's any data left to send, send it
-        // before closing the socket.
-        m_closingOutputPipes = true;
-    }
-
-    // Scrape for output *after* the above exit-check to ensure that we collect
-    // the child process's final output.
-    if (shouldScrapeContent) {
+    // Pause sampling while the reader catches up. Control RPCs must still run.
+    const size_t backlog = 1024 * 1024;
+    if (m_conoutPipe->bytesToSend() < backlog &&
+            (!m_conerrPipe || m_conerrPipe->bytesToSend() < backlog)) {
         syncConsoleTitle();
         scrapeBuffers();
+        m_primaryScraper->terminal().enableMouseMode(
+            m_consoleInput->shouldActivateTerminalMouse());
     }
-
-    // We must ensure that we disable mouse mode before closing the CONOUT
-    // pipe, so update the mouse mode here.
-    m_primaryScraper->terminal().enableMouseMode(
-        enableMouseMode && !m_closingOutputPipes);
-
-    autoClosePipesForShutdown();
 }
 
-void Agent::autoClosePipesForShutdown()
+void Agent::finishOutput()
 {
-    if (m_closingOutputPipes) {
-        // We don't want to close a pipe before it's connected!  If we do, the
-        // libwinpty client may try to connect to a non-existent pipe.  This
-        // case is important for short-lived programs.
-        if (m_conoutPipe->isConnected() &&
-                m_conoutPipe->bytesToSend() == 0) {
-            trace("Closing CONOUT pipe (auto-shutdown)");
-            m_conoutPipe->closePipe();
-        }
-        if (m_conerrPipe != nullptr &&
-                m_conerrPipe->isConnected() &&
-                m_conerrPipe->bytesToSend() == 0) {
-            trace("Closing CONERR pipe (auto-shutdown)");
-            m_conerrPipe->closePipe();
-        }
-        if (m_exitAfterShutdown &&
-                m_conoutPipe->isClosed() &&
-                (m_conerrPipe == nullptr || m_conerrPipe->isClosed())) {
-            trace("Agent exiting (exit-after-shutdown)");
-            shutdown();
-        }
+    if (!m_finishing || !m_conoutPipe->outputDrained() ||
+            (m_conerrPipe && !m_conerrPipe->outputDrained())) {
+        return;
     }
+    m_conoutPipe->closePipe();
+    if (m_conerrPipe) {
+        m_conerrPipe->closePipe();
+    }
+    auto reply = newPacket();
+    writePacket(reply);
 }
 
 std::unique_ptr<Win32ConsoleBuffer> Agent::openPrimaryBuffer()
@@ -551,7 +526,7 @@ std::unique_ptr<Win32ConsoleBuffer> Agent::openPrimaryBuffer()
     }
 }
 
-void Agent::resizeWindow(int cols, int rows)
+COORD Agent::resizeWindow(int cols, int rows)
 {
     ASSERT(cols >= 1 && rows >= 1);
     cols = std::min(cols, MAX_CONSOLE_WIDTH);
@@ -562,6 +537,7 @@ void Agent::resizeWindow(int cols, int rows)
     ConsoleScreenBufferInfo info;
     auto primaryBuffer = openPrimaryBuffer();
     m_primaryScraper->resizeWindow(*primaryBuffer, newSize, info);
+    const auto windowSize = info.windowRect().size();
     m_consoleInput->setMouseWindowRect(info.windowRect());
     if (m_errorScraper) {
         m_errorScraper->resizeWindow(*m_errorBuffer, newSize, info);
@@ -584,7 +560,9 @@ void Agent::resizeWindow(int cols, int rows)
     sizeEvent.EventType = WINDOW_BUFFER_SIZE_EVENT;
     sizeEvent.Event.WindowBufferSizeEvent.dwSize = primaryBuffer->bufferSize();
     DWORD actual {};
-    WriteConsoleInputW(GetStdHandle(STD_INPUT_HANDLE), &sizeEvent, 1, &actual);
+    ASSERT(WriteConsoleInputW(GetStdHandle(STD_INPUT_HANDLE), &sizeEvent, 1, &actual)
+           && actual == 1);
+    return windowSize;
 }
 
 void Agent::scrapeBuffers()

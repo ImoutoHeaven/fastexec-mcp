@@ -24,6 +24,7 @@
 
 #include "EventLoop.h"
 #include "NamedPipe.h"
+#include <tlhelp32.h>
 #include "../shared/DebugClient.h"
 #include "../shared/StringUtil.h"
 #include "../shared/WindowsSecurity.h"
@@ -59,7 +60,7 @@ bool NamedPipe::serviceIo(std::vector<HANDLE> *waitHandles)
             TRACE("Server pipe [%s] connected",
                 utf8FromWide(m_name).c_str());
             m_connectEvent.dispose();
-            startPipeWorkers();
+            startPipeWorkers(true);
             justConnected = true;
         }
     }
@@ -245,7 +246,7 @@ void NamedPipe::openServerPipe(LPCWSTR pipeName, OpenMode::t openMode,
     if (success) {
         TRACE("Server pipe [%s] connected", utf8FromWide(pipeName).c_str());
         m_connectEvent.dispose();
-        startPipeWorkers();
+        startPipeWorkers(true);
     } else if (err != ERROR_IO_PENDING) {
         ASSERT(false && "ConnectNamedPipe call failed");
     }
@@ -269,11 +270,38 @@ void NamedPipe::connectToServer(LPCWSTR pipeName, OpenMode::t openMode)
     m_name = pipeName;
     m_handle = handle;
     m_openMode = openMode;
-    startPipeWorkers();
+    startPipeWorkers(false);
 }
 
-void NamedPipe::startPipeWorkers()
+static DWORD parentProcessId()
 {
+    OwnedHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    ASSERT(snapshot.get() != INVALID_HANDLE_VALUE);
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    const DWORD self = GetCurrentProcessId();
+    for (BOOL ok = Process32FirstW(snapshot.get(), &entry); ok;
+            ok = Process32NextW(snapshot.get(), &entry)) {
+        if (entry.th32ProcessID == self) {
+            return entry.th32ParentProcessID;
+        }
+    }
+    return 0;
+}
+
+static void verifyPeer(HANDLE pipe, bool server)
+{
+    // The parent serves the control pipe and connects to each data pipe.
+    static const DWORD parent = parentProcessId();
+    ULONG peer = 0;
+    const BOOL known = server ? GetNamedPipeClientProcessId(pipe, &peer)
+                              : GetNamedPipeServerProcessId(pipe, &peer);
+    ASSERT(known && parent && peer == parent);
+}
+
+void NamedPipe::startPipeWorkers(bool server)
+{
+    verifyPeer(m_handle, server);
     if (m_openMode & OpenMode::Reading) {
         m_inputWorker.reset(new InputWorker(*this));
     }
@@ -292,9 +320,21 @@ size_t NamedPipe::bytesToSend()
     return ret;
 }
 
+bool NamedPipe::outputDrained()
+{
+    if (!isConnected() || bytesToSend() != 0) {
+        return false;
+    }
+    // An idle pipe has no outstanding write to signal a lost reader.
+    verifyPeer(m_handle, true);
+    return true;
+}
+
 void NamedPipe::write(const void *data, size_t size)
 {
     ASSERT(m_openMode & OpenMode::Writing);
+    // A single scrape or repeated resizes can exceed the poll backlog limit.
+    ASSERT(size <= 16 * 1024 * 1024 - m_outQueue.size());
     m_outQueue.append(reinterpret_cast<const char*>(data), size);
 }
 

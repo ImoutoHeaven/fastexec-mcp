@@ -365,7 +365,8 @@ void Scraper::syncConsoleContentAndSize(
         if (forceResize) {
             resizeImpl(info);
         }
-        directScrapeOutput(info, cursorVisible);
+        directScrapeOutput(forceResize ? m_consoleBuffer->bufferInfo() : info,
+                           cursorVisible);
     } else {
         if (!m_console.frozen()) {
             if (!scrollingScrapeOutput(info, cursorVisible, true)) {

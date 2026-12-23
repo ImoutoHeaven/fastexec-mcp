@@ -55,7 +55,7 @@ static uint64_t winpty_atoi64(const char *str) {
     return strtoll(str, NULL, 10);
 }
 
-int main() {
+int main() try {
     dumpWindowsVersion();
     dumpVersionToTrace();
 
@@ -107,8 +107,7 @@ int main() {
                 atoi(utf8FromWide(argv[4]).c_str()),
                 atoi(utf8FromWide(argv[5]).c_str()));
     agent.run();
-
-    // The Agent destructor shouldn't return, but if it does, exit
-    // unsuccessfully.
+    return 0;
+} catch (...) {
     return 1;
 }

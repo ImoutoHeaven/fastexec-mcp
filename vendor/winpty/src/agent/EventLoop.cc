@@ -46,6 +46,7 @@ void EventLoop::run()
         for (size_t i = 0; i < m_pipes.size(); ++i) {
             if (m_pipes[i]->serviceIo(&waitHandles)) {
                 onPipeIo(*m_pipes[i]);
+                if (m_exiting) return;
                 didSomething = true;
             }
         }

@@ -67,9 +67,9 @@ protected:
     virtual void onPipeIo(NamedPipe &namedPipe) override;
 
 private:
-    void autoClosePipesForShutdown();
+    void finishOutput();
     std::unique_ptr<Win32ConsoleBuffer> openPrimaryBuffer();
-    void resizeWindow(int cols, int rows);
+    COORD resizeWindow(int cols, int rows);
     void scrapeBuffers();
     void syncConsoleTitle();
 
@@ -85,9 +85,8 @@ private:
     NamedPipe *m_coninPipe = nullptr;
     NamedPipe *m_conoutPipe = nullptr;
     NamedPipe *m_conerrPipe = nullptr;
-    bool m_autoShutdown = false;
-    bool m_exitAfterShutdown = false;
-    bool m_closingOutputPipes = false;
+    bool m_adopted = false;
+    bool m_finishing = false;
     std::unique_ptr<ConsoleInput> m_consoleInput;
     HANDLE m_childProcess = nullptr;
 

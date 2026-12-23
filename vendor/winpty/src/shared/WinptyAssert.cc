@@ -20,8 +20,7 @@
 
 #include "WinptyAssert.h"
 
-#include <windows.h>
-#include <stdlib.h>
+#include <exception>
 
 #include "DebugClient.h"
 
@@ -33,18 +32,8 @@ void assertTrace(const char *file, int line, const char *cond) {
 #ifdef WINPTY_AGENT_ASSERT
 
 void agentShutdown() {
-    HWND hwnd = GetConsoleWindow();
-    if (hwnd != NULL) {
-        PostMessage(hwnd, WM_CLOSE, 0, 0);
-        Sleep(30000);
-        trace("Agent shutdown: WM_CLOSE did not end agent process");
-    } else {
-        trace("Agent shutdown: GetConsoleWindow() is NULL");
-    }
-    // abort() prints a message to the console, and if it is frozen, then the
-    // process would hang, so instead use exit().  (We shouldn't ever get here,
-    // though, because the WM_CLOSE message should have ended this process.)
-    exit(1);
+    // Unwind through Agent so it can terminate an unclaimed suspended child.
+    throw std::exception();
 }
 
 void agentAssertFail(const char *file, int line, const char *cond) {

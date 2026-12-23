@@ -39,6 +39,16 @@ void agentAssertFail(const char *file, int line, const char *cond);
         }                                                   \
     } while(0)
 
+#elif defined(WINPTY_STATIC)
+
+#include "WinptyException.h"
+
+// The static client shares its process with the daemon.
+#define ASSERT(cond) \
+    do { \
+        if (!(cond)) throwWinptyException(L"winpty client invariant failed"); \
+    } while (0)
+
 #else
 
 void assertTrace(const char *file, int line, const char *cond);

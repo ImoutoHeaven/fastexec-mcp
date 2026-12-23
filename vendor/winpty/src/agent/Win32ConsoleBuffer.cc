@@ -23,7 +23,6 @@
 #include <windows.h>
 
 #include "../shared/DebugClient.h"
-#include "../shared/StringBuilder.h"
 #include "../shared/WinptyAssert.h"
 
 std::unique_ptr<Win32ConsoleBuffer> Win32ConsoleBuffer::openStdout() {
@@ -84,11 +83,8 @@ void Win32ConsoleBuffer::clearAllLines(const ConsoleScreenBufferInfo &info) {
 }
 
 ConsoleScreenBufferInfo Win32ConsoleBuffer::bufferInfo() {
-    // TODO: error handling
     ConsoleScreenBufferInfo info;
-    if (!GetConsoleScreenBufferInfo(m_conout, &info)) {
-        trace("GetConsoleScreenBufferInfo failed");
-    }
+    ASSERT(GetConsoleScreenBufferInfo(m_conout, &info));
     return info;
 }
 
@@ -155,27 +151,14 @@ void Win32ConsoleBuffer::setCursorPosition(const Coord &coord) {
 }
 
 void Win32ConsoleBuffer::read(const SmallRect &rect, CHAR_INFO *data) {
-    // TODO: error handling
+    // An out-of-range read can crash the caller on Windows 7.
+    const auto size = bufferSize();
+    ASSERT(rect.Left >= 0 && rect.Top >= 0 &&
+           rect.Right < size.X && rect.Bottom < size.Y &&
+           rect.width() > 0 && rect.height() > 0);
     SmallRect tmp(rect);
-    if (!ReadConsoleOutputW(m_conout, data, rect.size(), Coord(), &tmp) &&
-            isTracingEnabled()) {
-        StringBuilder sb(256);
-        auto outStruct = [&](const SMALL_RECT &sr) {
-            sb << "{L=" << sr.Left << ",T=" << sr.Top
-               << ",R=" << sr.Right << ",B=" << sr.Bottom << '}';
-        };
-        sb << "Win32ConsoleBuffer::read: ReadConsoleOutput failed: readRegion=";
-        outStruct(rect);
-        CONSOLE_SCREEN_BUFFER_INFO info = {};
-        if (GetConsoleScreenBufferInfo(m_conout, &info)) {
-            sb << ", dwSize=(" << info.dwSize.X << ',' << info.dwSize.Y
-               << "), srWindow=";
-            outStruct(info.srWindow);
-        } else {
-            sb << ", GetConsoleScreenBufferInfo also failed";
-        }
-        trace("%s", sb.c_str());
-    }
+    ASSERT(ReadConsoleOutputW(m_conout, data, rect.size(), Coord(), &tmp) &&
+           tmp == rect);
 }
 
 void Win32ConsoleBuffer::write(const SmallRect &rect, const CHAR_INFO *data) {
