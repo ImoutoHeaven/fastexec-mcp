@@ -493,53 +493,69 @@ impl Service {
                 for name in names {
                     keys::parse(name).map_err(ServiceError::Validation)?;
                 }
-                let entry = session.entry(&task);
-                let task_reader = entry
-                    .reader(key)
-                    .map_err(|error| task_error(error, &task))?;
-                let mut state = read_gate(&task_reader, &ctx.cancel).await?;
                 let sends = request.input.is_some()
                     || request.keys.is_some()
                     || flag(request.eof)
                     || axes.is_some();
-                let mut gate = if sends {
-                    Some(tokio::select! {
-                        biased;
-                        _ = ctx.cancel.cancelled() => {
-                            return Err(ServiceError::Cancelled(
-                                "Cancelled before the input was sent; the task keeps running.".into()
-                            ));
-                        }
-                        gate = Arc::clone(&task.input_gate).lock_owned() => gate,
-                    })
-                } else {
-                    None
-                };
-                // A known failed resize must reject a screen-dependent poll
-                // before it writes text, even when no keys need encoding.
-                if !input_bytes.is_empty() && (view.screen || watches_screen.is_some()) {
-                    task.check_screen().map_err(ServiceError::Io)?;
-                }
                 let console = WINPTY && task.pty;
-                let mut burst = poll_buffer(
-                    input_bytes,
-                    names.len(),
-                    console,
-                    ctx.launch().memory(),
-                    &ctx.input_owner,
-                )
-                .map_err(|error| task_error(error, &task))?;
-                let text_end = burst.value.len();
-                if !names.is_empty() {
-                    encode_keys(
-                        &mut burst.value,
-                        names,
-                        task.modes().map_err(ServiceError::Io)?,
+                let (entry, task_reader, mut state, mut gate, mut burst, text_end, mark) = loop {
+                    let reader = session
+                        .existing(&task)
+                        .unwrap_or_default()
+                        .poll_reader(key)
+                        .map_err(|error| task_error(error, &task))?;
+                    let state = read_gate(&reader, &ctx.cancel).await?;
+                    let gate = if sends {
+                        Some(tokio::select! {
+                            biased;
+                            _ = ctx.cancel.cancelled() => {
+                                return Err(ServiceError::Cancelled(
+                                    "Cancelled before the input was sent; the task keeps running.".into()
+                                ));
+                            }
+                            gate = Arc::clone(&task.input_gate).lock_owned() => gate,
+                        })
+                    } else {
+                        None
+                    };
+                    // A known failed resize must reject a screen-dependent poll
+                    // before it writes text, even when no keys need encoding.
+                    if !input_bytes.is_empty() && (view.screen || watches_screen.is_some()) {
+                        task.check_screen().map_err(ServiceError::Io)?;
+                    }
+                    let mut burst = poll_buffer(
+                        input_bytes,
+                        names.len(),
                         console,
-                    )?;
-                }
-                let mark = wait::mark(&task, &task_reader, &state, when, ctx.launch().memory())
+                        ctx.launch().memory(),
+                        &ctx.input_owner,
+                    )
                     .map_err(|error| task_error(error, &task))?;
+                    let text_end = burst.value.len();
+                    if !names.is_empty() {
+                        encode_keys(
+                            &mut burst.value,
+                            names,
+                            task.modes().map_err(ServiceError::Io)?,
+                            console,
+                        )?;
+                    }
+                    let mark = wait::mark(&task, &reader, &state, when, ctx.launch().memory())
+                        .map_err(|error| task_error(error, &task))?;
+                    if ctx.cancel.is_cancelled() {
+                        return Err(ServiceError::Cancelled(
+                            "Poll cancelled. No input, keys or resize were sent.".into(),
+                        ));
+                    }
+                    let entry = session.entry(&task);
+                    if entry
+                        .try_attach(&reader)
+                        .map_err(|error| task_error(error, &task))?
+                    {
+                        break (entry, reader, state, gate, burst, text_end, mark);
+                    }
+                    // Release input before waiting for the reader that won the race.
+                };
                 if let Some((cols_axis, rows_axis)) = axes {
                     let (current_cols, current_rows) = task.size();
                     let cols = cols_axis.unwrap_or(current_cols);

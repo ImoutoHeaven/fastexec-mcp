@@ -1062,8 +1062,11 @@ fn sessionless_exit_reporting_is_local_to_each_reader() {
 
 #[test]
 fn invalid_http_requests_create_no_reader_and_change_no_task_state() {
-    let fixture = Fixture::new("invalid-reader");
+    let mut fixture = Fixture::bare("invalid-reader");
+    fixture.tokens.push(random_token());
+    fixture.start();
     let mut client = Client::new(fixture.addr, fixture.tokens[0].clone());
+    let mut other = Client::new(fixture.addr, fixture.tokens[1].clone());
     for pty in [false, true] {
         let mut arguments = json!({
             "action": "start", "pty": pty, "loginShell": false,
@@ -1095,6 +1098,8 @@ fn invalid_http_requests_create_no_reader_and_change_no_task_state() {
         ];
         if pty {
             invalid.extend([
+                json!({"action": "poll", "taskId": id, "keys": ["x"],
+                    "cols": 100, "rows": 40, "input": "a".repeat(16 * 1024)}),
                 json!({"action": "poll", "taskId": id, "keys": ["NotAKey"],
                     "cols": 100, "rows": 40, "input": "POISON\n"}),
                 json!({"action": "poll", "taskId": id, "eof": true,
@@ -1111,13 +1116,17 @@ fn invalid_http_requests_create_no_reader_and_change_no_task_state() {
             ]);
         }
         for arguments in invalid {
-            let result = client.modern(
-                "tools/call",
-                json!({"name": "exec", "arguments": arguments}),
-            );
-            assert_eq!(result["isError"], true, "pty={pty}: {result}");
-            assert!(result.get("structuredContent").is_none(), "{result}");
+            for caller in [&mut client, &mut other] {
+                let result = caller.modern(
+                    "tools/call",
+                    json!({"name": "exec", "arguments": arguments}),
+                );
+                assert_eq!(result["isError"], true, "pty={pty}: {result}");
+                assert!(result.get("structuredContent").is_none(), "{result}");
+            }
         }
+        let listed = other.modern_result(json!({"action": "list"}));
+        assert!(!listed.contains(&id), "pty={pty}: {listed}");
 
         let listed = client.modern_result(json!({"action": "list"}));
         let task_line = listed

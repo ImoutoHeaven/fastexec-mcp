@@ -3615,6 +3615,56 @@ mod script_tests {
     }
 
     #[test]
+    fn cancellation_during_screen_baseline_does_not_attach_a_reader() {
+        use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+
+        let (runtime, tasks, session) = fixture(Limits::OFF);
+        let task = simulated_pty_task(&tasks, 80, 24, false);
+        let service = Service::new(Arc::clone(&tasks), false);
+        let memory = BytePool::new(4 << 20);
+        let launch = Arc::new(
+            session
+                .launch
+                .for_session()
+                .with_memory(Arc::clone(&memory)),
+        );
+        let mut ctx = test_exec_context(&session);
+        ctx.launch = Some(&launch);
+        let cancel = ctx.cancel.clone();
+        let request = serde_json::from_value(serde_json::json!({
+            "action":"poll", "taskId":task.id, "cols":90, "waitMs":0,
+            "returnWhen":{"outputContains":["done"], "screenAppears":["ready"]}
+        }))
+        .unwrap();
+        let poll = service.exec_core(request, ExecPolicy::AGENT, Consumer::Agent, &mut ctx, None);
+        std::thread::scope(|scope| {
+            let terminal = lock(task.terminal.as_ref().unwrap());
+            let poll = scope.spawn(|| runtime.block_on(poll).err());
+            // wait::mark reserves the output matcher before it locks the terminal.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while memory.used() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "poll never reached the screen baseline"
+                );
+                std::thread::yield_now();
+            }
+            assert!(task.input_gate.try_lock().is_err());
+            cancel.cancel();
+            drop(terminal);
+            let error = poll.join().unwrap();
+            assert!(session.existing(&task).is_none(), "{error:?}");
+            assert!(
+                matches!(error, Some(ServiceError::Cancelled(_))),
+                "{error:?}"
+            );
+            assert!(task.input_gate.try_lock().is_ok());
+            assert_eq!(memory.used(), 0);
+        });
+        tasks.shutdown();
+    }
+
+    #[test]
     fn cancelled_before_enqueue_preserves_pipe_stdin() {
         let (runtime, tasks, session) = fixture(Limits::OFF);
         let (task, _) = make_synthetic_process_task(&tasks, &session, "cat", None, None, false);
