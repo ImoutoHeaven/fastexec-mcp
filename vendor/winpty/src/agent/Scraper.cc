@@ -159,40 +159,43 @@ void Scraper::Frame::captureWithHistory(const Win32ConsoleBuffer &source,
     // history as evidence even across otherwise unchanged samples.
     if (fullHeight && top + height == buffer.Y) start -= height;
     const bool canExtend = readRows(source, start);
-    if (continuous && canExtend && shiftHistory(previous)) {
+    if (continuous && canExtend && mayHaveShifted(previous)) {
         readRows(source, first - 2048);
     }
 }
 
 // The first move to the bottom can also shift the buffer, even with
 // zero history. Once stationary, only changed history warrants a search.
-std::optional<int> Scraper::Frame::shiftHistory(const Frame &previous) const {
+bool Scraper::Frame::mayHaveShifted(const Frame &previous) const {
     if (top + height != buffer.Y || height < 3 ||
-        top < previous.top || previous.top < first) return std::nullopt;
+        top < previous.top || previous.top < first) return false;
     const int history = std::min(height, previous.top - std::max(first, previous.first));
     const int start = previous.top - history;
     const int count = history + (top > previous.top ? height - 1 : 0);
-    if (!count || sameRow(row(start), previous.row(start), count * width)) return std::nullopt;
-    return history;
+    return count && !sameRow(row(start), previous.row(start), count * width);
 }
 
 int Scraper::Frame::scrollFrom(const Frame &previous) const {
     if (!fullHeight) return 0;
     if (!previous.width) return top - first;
     const int distance = top - previous.top;
-    const auto history = shiftHistory(previous);
-    if (!history) return distance;
+    if (!mayHaveShifted(previous)) return distance;
 
     // Match the old viewport (except its unfinished last line) and the
     // available rows above it. Multiple offsets leave only window motion.
     int match = -1;
     for (int y = previous.top - 1; y >= first; --y) {
-        const int overlap = std::min(*history, y - first);
-        const int length = width * (height - 1 + overlap);
-        if (!sameRow(row(y - overlap), previous.row(previous.top - overlap), length)) continue;
-        // Compare the entire intersection at the original coordinates.
-        // Even a suffix of an earlier copy can disprove a unique shift.
-        const int start = std::max(y - overlap, previous.first);
+        if (!sameRow(row(y), previous.row(previous.top), width * (height - 1))) continue;
+        // A single viewport is enough to trigger the extended read. Check
+        // every available history row before accepting a displacement.
+        const int overlap = std::min(previous.top - previous.first, y - first);
+        if (overlap && !sameRow(row(y - overlap), previous.row(previous.top - overlap),
+                                width * overlap)) continue;
+        // An existing copy of the viewport is ambiguous. History can
+        // confirm movement only where source and destination histories
+        // overlap. A change above that region might be an isolated edit.
+        const int historyStart = previous.top - overlap;
+        const int start = std::max(previous.first, std::min(y, historyStart));
         const int end = y + height - 1;
         if (start < end && sameRow(row(start), previous.row(start), width * (end - start)))
             return distance;

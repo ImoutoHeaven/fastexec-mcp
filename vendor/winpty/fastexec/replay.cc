@@ -135,6 +135,41 @@ static void history(Terminal &out) {
     CHECK(bytes.find("FIXED42") == bytes.npos);
     CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
 
+    // The last five history rows fit a four-row shift. The first
+    // row of the extended read rules it out.
+    old = frame(10, {L"p", L"a", L"ONE", L"FIXED42", L"C",
+                     L"a", L"ONE", L"FIXED42", L"C", L"a",
+                     L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(10, {L"p", L"a", L"ONE", L"FIXED42", L"C",
+               L"a", L"ONE", L"FIXED42", L"C", L"D",
+               L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+
+    // Editing just above an existing copy cannot prove it moved.
+    old = frame(5, {L"Q", L"ONE", L"FIXED42", L"C", L"D",
+                    L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(5, {L"D", L"ONE", L"FIXED42", L"C", L"D",
+              L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
+    CHECK(bytes.empty());
+    bytes.clear();
+    frame(5, {L"D", L"ONE", L"FIXED42", L"C", L"D",
+              L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+
+    // The whole viewport repeats, but the history above it moved.
+    old = frame(4, {L"a", L"b", L"c", L"X", L"X", L"X", L"X", L"X"});
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(4, {L"b", L"c", L"X", L"X", L"X", L"X", L"X", L"X"}).render(out, old, false);
+    CHECK(bytes.find("\r\n") != bytes.npos);
+    CHECK(bytes.find('X') != bytes.npos && bytes.find('X') == bytes.rfind('X'));
+
     old = frame(4, {L"a", L"b", L"c", L"d", L"A", L"B", L"X", L"X"});
     old.render(out, {}, false);
     bytes.clear();

@@ -22,7 +22,6 @@
 #include "Terminal.h"
 #include "Win32ConsoleBuffer.h"
 #include <memory>
-#include <optional>
 #include <vector>
 
 class Win32Console;
@@ -57,7 +56,7 @@ public:
         void render(Terminal &output, const Frame &previous, bool resized) const;
     private:
         bool compatible(const Frame &other) const;
-        std::optional<int> shiftHistory(const Frame &previous) const;
+        bool mayHaveShifted(const Frame &previous) const;
         int scrollFrom(const Frame &previous) const;
         bool stableResize(const Frame &previous) const;
     };
