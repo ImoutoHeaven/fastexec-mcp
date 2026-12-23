@@ -623,6 +623,38 @@ mod tests {
     }
 
     #[test]
+    fn pty_start_rejects_an_existing_exit_status_file() {
+        let _one_at_a_time = lock(&ONE_TASKS);
+        let (_runtime, tasks) = tasks();
+        for contents in ["", "37\n"] {
+            let id = task_id(&tasks.epoch, tasks.next.load(Ordering::Relaxed));
+            let status = tasks.dir.join(format!("{id}.exit"));
+            std::fs::write(&status, contents).unwrap();
+            let args = StartArgs {
+                pty: true,
+                command: format!("{}printf abc", " ".repeat(process::SCRIPT_THRESHOLD_BYTES)),
+                ..start_args()
+            };
+            let Err(error) = start(&tasks, args) else {
+                panic!("a PTY started with an existing exit status file");
+            };
+            assert!(error.message().contains("exit status"), "{error}");
+            assert!(tasks.idle());
+            assert_eq!(std::fs::read_to_string(&status).unwrap(), contents);
+            for suffix in ["log", "sh", "transcript.txt"] {
+                assert!(
+                    !tasks
+                        .dir
+                        .join(format!("{id}.{suffix}"))
+                        .try_exists()
+                        .unwrap()
+                );
+            }
+        }
+        tasks.shutdown();
+    }
+
+    #[test]
     fn tree_exit_removes_only_its_own_command_script() {
         let _one_at_a_time = lock(&ONE_TASKS);
         let (_runtime, tasks) = tasks();

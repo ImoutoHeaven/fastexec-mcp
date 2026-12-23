@@ -229,6 +229,16 @@ impl Tasks {
         };
         let need_input_worker = args.pty || keep_stdin_open || initial_input.is_some();
         let (id, mut pending) = self.admit(false)?;
+        let exit_status = (args.pty && cfg!(windows)).then(|| self.dir.join(format!("{id}.exit")));
+        if let Some(path) = &exit_status {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!("Cannot check the PTY exit status file: {error}.").into());
+                }
+                Ok(_) => return Err("The PTY exit status file already exists.".into()),
+            }
+        }
         let bash = crate::platform::bash::resolve(&args.launch)?;
         let (base_env, _used_snapshot, probe_warning) =
             process::task_env(&args.launch, &bash, args.login);
@@ -247,7 +257,6 @@ impl Tasks {
         // A Windows PTY root can deadlock inside its own exit and never terminate. Its script
         // records its status as it ends, so the task can end anyway; a command that replaces the
         // trap or execs keeps the plain wait.
-        let exit_status = (args.pty && cfg!(windows)).then(|| self.dir.join(format!("{id}.exit")));
         let command = match exit_status {
             Some(_) => format!("{EXIT_TRAP}{}", args.command),
             None => args.command.clone(),
