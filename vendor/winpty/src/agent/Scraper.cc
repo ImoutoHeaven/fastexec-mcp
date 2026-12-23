@@ -197,8 +197,13 @@ int Scraper::Frame::scrollFrom(const Frame &previous) const {
         const int historyStart = previous.top - overlap;
         const int start = std::max(previous.first, std::min(y, historyStart));
         const int end = y + height - 1;
-        if (start < end && sameRow(row(start), previous.row(start), width * (end - start)))
+        if (start < end) {
+            if (sameRow(row(start), previous.row(start), width * (end - start))) return distance;
+        } else if (!overlap || overlap < std::min(height, previous.top - previous.first)) {
+            // Outside the old snapshot there is no original position to
+            // check. Require the history kept above the old viewport.
             return distance;
+        }
         if (match != -1) return distance;
         match = y;
     }

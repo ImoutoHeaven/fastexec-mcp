@@ -2,6 +2,7 @@
 #include "../src/agent/NamedPipe.h"
 #include "../src/agent/Scraper.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -134,6 +135,58 @@ static void history(Terminal &out) {
     CHECK(bytes.find("TWO") != bytes.npos);
     CHECK(bytes.find("FIXED42") == bytes.npos);
     CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
+
+    // An extended read finds an older copy outside the entire previous
+    // sample, with no earlier rows to corroborate a shift.
+    old = frame(5, {L"a", L"b", L"c", L"d", L"e",
+                    L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    old.first = 4;
+    old.top = 9;
+    old.buffer.Y = 14;
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(9, {L"ONE", L"FIXED42", L"C", L"D", L"a", L"b", L"c", L"d", L"X",
+              L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+
+    // Moving the window one row to the bottom does not establish that
+    // the buffer scrolled as well.
+    auto brief = frame(0, {L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    brief.first = brief.top = 9;
+    for (auto prior : {old, brief}) {
+        prior.buffer.Y = 15;
+        prior.render(out, {}, false);
+        bytes.clear();
+        frame(10, {L"ONE", L"FIXED42", L"C", L"D", L"a", L"b", L"c", L"d", L"e",
+                   L"TWO", L"FIXED42", L"C", L"D", L"E", L"F"}, 20).render(out, prior, false);
+        CHECK(bytes.find("TWO") != bytes.npos && bytes.find('F') != bytes.npos);
+        CHECK(bytes.find("FIXED42") == bytes.npos);
+        CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 5);
+    }
+
+    // A truncated prefix outside the old sample still cannot establish
+    // motion. With a complete viewport of matching history a fast scroll
+    // can move all of the old visible rows beyond the old sample.
+    old.first = 10;
+    old.top = 15;
+    old.buffer.Y = 20;
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(15, {L"e", L"ONE", L"FIXED42", L"C", L"D", L"E", L"f", L"g", L"h", L"i",
+               L"a", L"b", L"c", L"d", L"X", L"TWO", L"FIXED42", L"C", L"D", L"E"},
+          20).render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos && bytes.find('\n') == bytes.npos);
+
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(15, {L"a", L"b", L"c", L"d", L"e", L"ONE", L"FIXED42", L"C", L"D", L"E",
+               L"F", L"G", L"H", L"I", L"J", L"K", L"L", L"M", L"N", L"O"},
+          20).render(out, old, false);
+    CHECK(bytes.find("FIXED42") == bytes.npos);
+    CHECK(bytes.find('F') != bytes.npos && bytes.find('O') != bytes.npos);
+    CHECK(std::count(bytes.begin(), bytes.end(), '\n') == 10);
 
     // The last five history rows fit a four-row shift. The first
     // row of the extended read rules it out.
