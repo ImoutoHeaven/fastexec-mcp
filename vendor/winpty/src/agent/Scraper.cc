@@ -190,13 +190,12 @@ int Scraper::Frame::scrollFrom(const Frame &previous) const {
         const int overlap = std::min(*history, y - first);
         const int length = width * (height - 1 + overlap);
         if (!sameRow(row(y - overlap), previous.row(previous.top - overlap), length)) continue;
-        // A block already here before the edit is no evidence of motion.
-        // The new snapshot can extend beyond the old one.
-        if (y >= previous.first) {
-            const int start = std::max(y - overlap, previous.first);
-            const int cells = width * (y - start + height - 1);
-            if (sameRow(row(start), previous.row(start), cells)) return distance;
-        }
+        // Compare the entire intersection at the original coordinates.
+        // Even a suffix of an earlier copy can disprove a unique shift.
+        const int start = std::max(y - overlap, previous.first);
+        const int end = y + height - 1;
+        if (start < end && sameRow(row(start), previous.row(start), width * (end - start)))
+            return distance;
         if (match != -1) return distance;
         match = y;
     }

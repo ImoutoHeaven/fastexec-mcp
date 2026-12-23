@@ -120,6 +120,21 @@ static void history(Terminal &out) {
     CHECK(bytes.find("FIXED42") == bytes.npos);
     CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
 
+    // The earlier copy starts outside the old snapshot. Its visible
+    // suffix still shows that this block did not move.
+    old = frame(5, {L"FIXED42", L"C", L"D", L"E", L"f",
+                    L"ONE", L"FIXED42", L"C", L"D", L"E"}, 20);
+    old.first = 1;
+    old.top = 6;
+    old.buffer.Y = 11;
+    old.render(out, {}, false);
+    bytes.clear();
+    frame(6, {L"ONE", L"FIXED42", L"C", L"D", L"E", L"X",
+              L"TWO", L"FIXED42", L"C", L"D", L"E"}, 20).render(out, old, false);
+    CHECK(bytes.find("TWO") != bytes.npos);
+    CHECK(bytes.find("FIXED42") == bytes.npos);
+    CHECK(bytes.find('X') == bytes.npos && bytes.find('\n') == bytes.npos);
+
     old = frame(4, {L"a", L"b", L"c", L"d", L"A", L"B", L"X", L"X"});
     old.render(out, {}, false);
     bytes.clear();
