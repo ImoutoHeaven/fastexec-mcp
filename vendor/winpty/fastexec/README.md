@@ -42,5 +42,5 @@ new rows and pipes for exact logs. Every legacy transcript warns of loss.
 
 For an update, compare against the pristine import in Git, review the client,
 agent and shared protocol changes together, then rebuild and run the probe
-on Win7 before testing the bundled executable. See the
-[acceptance criteria](../../../docs/specs/fastexec-console.md).
+on Win7 before testing the bundled executable. Run the queue and replay
+checks above and the [Win7 guest smoke test](../../../docs/fastexec-deployment.md#tier-3-legacy-platforms).

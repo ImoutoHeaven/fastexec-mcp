@@ -482,7 +482,6 @@ fn p0_1_and_p1_6_windows_and_nul_preservation_hold_direct_and_nested() {
     assert!(body_200k.contains("line cut at"), "{body_200k}");
     assert!(status_200k.contains(" · log "), "{status_200k}");
 
-    // Codemode script 1 & 2 from Spec P0-1.
     let cm1 = server.codemode(json!({
         "code": "text('x'.repeat(20000)); text('MIDDLE'); text('END-LINE-IMPORTANT'); return 'RET';"
     }));

@@ -7,4 +7,4 @@ Only Fastexec uses the static client and hidden console agent. The pair must
 come from the same build. The original tree remains in the Git history.
 
 See the [build and protocol notes](fastexec/README.md) and the
-[console design](../../docs/specs/fastexec-console.md).
+[console design](../../docs/fastexec-design.md#process-trees-and-platform-constraints).
