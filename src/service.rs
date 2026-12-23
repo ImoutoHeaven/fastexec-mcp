@@ -39,7 +39,6 @@ use tokio_util::sync::CancellationToken;
 
 const WINPTY: bool = cfg!(all(windows, feature = "legacy-windows"));
 const RENDER_WAIT: Duration = Duration::from_millis(100);
-const KILL_WAIT: Duration = Duration::from_secs(5);
 const DEFAULT_LIST_LIMIT: u64 = 20;
 /// Screen reads only need stream decoding diagnostics and the updated cursor.
 const MIN_BODY_BUDGET: usize = 256;
@@ -654,46 +653,10 @@ impl Service {
             Action::Kill => {
                 let (task, key) = self.task(request.task_id.as_deref())?;
                 let entry = session.entry(&task);
-                let task_reader = entry
-                    .reader(key)
-                    .map_err(|error| task_error(error, &task))?;
-                let cleanup = task.start_kill(false);
-                let (mut done, mut tree_done) = (task.done(), task.tree_done());
-                let mut activity = task.activity();
-                let finished = async {
-                    if let Some(cleanup) = cleanup {
-                        let result = cleanup
-                            .await
-                            .map_err(|error| format!("Task cleanup stopped: {error}."))?;
-                        result.map_err(|error| format!(
-                            "Cannot terminate the process tree of {}: {error}. Poll to see its state, or retry kill.",
-                            task.id
-                        ))?;
-                    }
-                    let _ = done.wait_for(|done| *done).await;
-                    let _ = tree_done.wait_for(|done| *done).await;
-                    while !task.output_closed() {
-                        let _ = activity.changed().await;
-                    }
-                    Ok::<(), String>(())
-                };
-                tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => {
-                        return Err(ServiceError::Cancelled(
-                            "Cancelled while ending the task; use poll to see its state.".into()
-                        ));
-                    }
-                    result = tokio::time::timeout(KILL_WAIT, finished) => {
-                        if let Ok(result) = result {
-                            result?;
-                        }
-                    }
-                }
-                let state = {
-                    let _pending = task_reader.register_kill();
-                    read_gate(&task_reader, &ctx.cancel).await?
-                };
+                let (task_reader, state) =
+                    core::kill_and_lock_reader(&task, &entry, key, &ctx.cancel)
+                        .await
+                        .map_err(|error| task_error(error, &task))?;
                 read_result(
                     &ctx.cancel,
                     self.prepare_window_or_screen(

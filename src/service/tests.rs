@@ -741,6 +741,128 @@ async fn window_line_refusal_is_overload_and_kill_retries_the_control_pool() {
     tasks.shutdown();
 }
 
+// Keep the script's output and completion under test control after it receives kill.
+fn pending_script(tasks: &Arc<Tasks>, session: &Session) -> (tasks::Started, tasks::ScriptIo) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let started = tasks
+        .publish_script(
+            tasks.reserve_script_slot().unwrap(),
+            tasks::ScriptPublishArgs {
+                command: "[codemode] pending".into(),
+                kill_after_ms: None,
+                call_id: None,
+                script: Arc::new(ScriptControl::new(std::thread::current())),
+                key: "abcd".into(),
+            },
+            session,
+            sender,
+            (),
+        )
+        .unwrap();
+    (started, receiver.recv().unwrap().0)
+}
+
+#[tokio::test(start_paused = true)]
+async fn kill_requests_cleanup_even_when_all_readers_are_busy() {
+    let (service, tasks, session) = script_fixture();
+    let ((task, entry, first), io) = pending_script(&tasks, &session);
+    let busy: Vec<_> = (0..15)
+        .map(|index| entry.reader(Some(&format!("{index:04}"))).unwrap())
+        .collect();
+    let request = serde_json::from_value(json!({"action":"kill", "taskId":task.id})).unwrap();
+    let error = service
+        .exec_core(
+            request,
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut script_ctx(&session),
+            None,
+        )
+        .await
+        .err()
+        .expect("a bare task ID needs a free reader");
+    assert!(task.is_kill_requested() && task.script().unwrap().is_stopped());
+    assert!(matches!(&error, ServiceError::Overload(_, Some(meta))
+        if meta.bare_task_id == task.id && meta.log_path == files::path::display_path(&task.log_path)));
+    for part in [
+        "Cleanup was requested",
+        "output was not read",
+        "poll",
+        &task.id,
+    ] {
+        assert!(error.message().contains(part), "{error:?}");
+    }
+    assert!(entry.reader(None).is_err());
+    assert!(Arc::ptr_eq(&first, &entry.reader(Some("abcd")).unwrap()));
+    assert!(busy.iter().all(|reader| reader.is_fresh()));
+    assert!(!entry.is_reported());
+    drop(io.writer);
+    tasks.finish_script(&task, None, io.captured);
+    tasks.shutdown();
+}
+
+#[tokio::test(start_paused = true)]
+async fn kill_shares_its_deadline_with_an_unbounded_poll_on_the_same_reader() {
+    use std::io::Write;
+    let (service, tasks, session) = script_fixture();
+    let ((task, entry, reader), mut io) = pending_script(&tasks, &session);
+    let handle = reader.handle(&task.id);
+    let request =
+        |action| serde_json::from_value(json!({"action":action, "taskId":handle})).unwrap();
+    let mut ctx = script_ctx(&session);
+    let mut poll = Box::pin(service.exec_core(
+        request("poll"),
+        ExecPolicy::PROGRAM,
+        Consumer::Program,
+        &mut ctx,
+        None,
+    ));
+    assert!(
+        poll.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(reader.read.try_lock().is_err());
+
+    let start = tokio::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(6),
+        service.exec_core(
+            request("kill"),
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut script_ctx(&session),
+            None,
+        ),
+    )
+    .await
+    .expect("kill waited past the cleanup deadline for the reader")
+    .err()
+    .unwrap();
+    assert!((Duration::from_secs(5)..=Duration::from_millis(5001)).contains(&start.elapsed()));
+    assert!(
+        matches!(&error, ServiceError::Overload(_, Some(meta)) if meta.bare_task_id == task.id)
+    );
+    assert!(error.message().contains(&handle), "{error:?}");
+    assert_eq!(*reader.pending_kills().borrow(), 0);
+    assert!(!reader.is_reported() && !entry.is_reported());
+
+    writeln!(io.writer, "last output").unwrap();
+    drop(io.writer);
+    tasks.finish_script(&task, None, io.captured);
+    let PreparedExec::Window(result) = poll.await.unwrap() else {
+        panic!("expected a window")
+    };
+    assert_eq!(result.window.text, "last output");
+    assert_eq!(result.window.newlines, 1);
+    drop(result.read.commit());
+    assert_eq!(
+        reader.read.try_lock().unwrap().cursor,
+        b"last output\n".len() as u64
+    );
+    tasks.shutdown();
+}
+
 #[tokio::test]
 async fn render_wait_is_reader_local_and_counts_each_pending_kill() {
     let (_service, tasks, _session, entry) = list_fixture().await;

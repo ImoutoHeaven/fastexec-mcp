@@ -8,12 +8,17 @@ use crate::lease::Lease;
 use crate::platform::members::{Member, MemberBudget};
 use crate::platform::process::Tree;
 use crate::tasks::script::{CallInfo, ReplSessionReport, ReportSnapshot};
-use crate::tasks::state::{Snapshot, Task};
-use crate::tasks::{self, Tasks};
+use crate::tasks::session::{Reader, TaskEntry};
+use crate::tasks::state::{ReadState, Snapshot, Task};
+use crate::tasks::{self, TaskError, Tasks};
 use crate::term::output::Window;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{OnceCell, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
+
+const KILL_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PollInputReceipt {
@@ -307,6 +312,67 @@ impl PreparedSnapshot {
             resize_metadata_workspace(workspace, target, launch, action)
         })
         .map_err(|_| Self::overload(launch, task))
+    }
+}
+
+pub(super) async fn kill_and_lock_reader(
+    task: &Arc<Task>,
+    entry: &TaskEntry,
+    key: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(Arc<Reader>, OwnedMutexGuard<ReadState>), TaskError> {
+    let deadline = Instant::now() + KILL_WAIT;
+    let cleanup = task.start_kill(false);
+    // Pin the cursor across cleanup, but report cleanup failures before reader errors.
+    let reader = entry.reader(key);
+    let finished = async {
+        if let Some(cleanup) = cleanup {
+            let result = cleanup
+                .await
+                .map_err(|error| format!("Task cleanup stopped: {error}."))?;
+            result.map_err(|error| format!(
+                "Cannot terminate the process tree of {}: {error}. Poll to see its state, or retry kill.",
+                task.id
+            ))?;
+        }
+        let _ = task.done().wait_for(|done| *done).await;
+        let _ = task.tree_done().wait_for(|done| *done).await;
+        let mut activity = task.activity();
+        while !task.output_closed() {
+            let _ = activity.changed().await;
+        }
+        Ok::<(), String>(())
+    };
+    let read = async {
+        if let Ok(result) = timeout_at(deadline, finished).await {
+            result?;
+        }
+        let unread = |reason: &str| {
+            let handle = key.map_or_else(|| task.id.clone(), |key| format!("{}.{key}", task.id));
+            format!(
+                "Cleanup was requested but output was not read. {reason}\ntaskId: {handle}\nlogPath: {}\nUse poll with this taskId and no input to check the result.",
+                files::path::display_path(&task.log_path)
+            )
+        };
+        let reader = reader.map_err(|error| match error {
+            TaskError::Overload(_) => TaskError::Overload(unread("All 16 readers were busy.")),
+            TaskError::Io(reason) => TaskError::Io(unread(&reason)),
+            error => error,
+        })?;
+        let state = {
+            let _pending = reader.register_kill();
+            timeout_at(deadline, reader.read_gate().lock_owned())
+                .await
+                .map_err(|_| TaskError::Overload(unread("This reader is busy.")))?
+        };
+        Ok((reader, state))
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(TaskError::Cancelled(
+            "Cancelled while ending the task; use poll to see its state.".into()
+        )),
+        result = read => result,
     }
 }
 
