@@ -17,16 +17,17 @@ out\winpty-replay.exe
 ```
 
 The client launches a caller-pinned absolute executable on a hidden console.
-The two ends authenticate pipe peers by PID. The fork has no input tracing or debug flag parser. Spawn returns the suspended root
+The two ends check pipe peers by PID. The fork has no input tracing or debug
+flag parser. Spawn returns the suspended root
 and primary thread. The caller handles process tracking before resume and
 keeps reading until EOF. The agent retains a handle to terminate the root on
-disconnect. Close the input pipe after the last whole record. Finish requests one final scrape and an output drain after the
-task exits. The initial response and resize report actual viewport sizes.
+disconnect. Close the input pipe after the last whole record. Finish requests
+one final scrape and an output drain after the task exits.
+The initial response and resize report actual viewport sizes.
 On a successful resize, apply all output through the returned byte count at
 the old size. If dimensions match, resize the Rust terminal. Otherwise
 invalidate the screen and keyboard state. Call winpty_resume_output in
-both cases.
-A failed resize can leave the dimensions unknown.
+both cases. A failed resize can leave the dimensions unknown.
 
 Records on the input pipe use little-endian integers. Tag 1 carries text
 and tag 3 carries an emulator reply. Each has a u32 byte count followed by

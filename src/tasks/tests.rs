@@ -3537,7 +3537,19 @@ mod script_tests {
         for boundary in [Err(std::io::Error::other("clipped")), Ok(1)] {
             let task = finished_pty_task(&tasks, 80, 24);
             let mut watcher = task.activity.subscribe();
-            let memory = BytePool::new(1 << 20);
+            let memory = BytePool::new(4 << 20);
+            assert!(task.screen(&memory).is_ok());
+            assert!(task.modes().is_ok());
+            let assert_unavailable = || {
+                assert!(matches!(
+                    task.screen(&memory),
+                    Err(TaskError::Io(error)) if error.contains("size is unknown")
+                ));
+                assert!(matches!(
+                    task.modes(),
+                    Err(error) if error.contains("size is unknown")
+                ));
+            };
             let log = seed_capture_prefix(&tasks, &task);
             // The second boundary is already behind capture, as in a failed fence.
             assert!(
@@ -3546,12 +3558,10 @@ mod script_tests {
             );
             assert!(watcher.has_changed().unwrap());
             watcher.borrow_and_update();
-            assert!(task.screen(&memory).is_err());
-            assert!(task.modes().is_err());
+            assert_unavailable();
             capture_small_tail(&tasks, &task, log);
             assert_eq!(std::fs::read(&task.log_path).unwrap(), b"ok\ntail\nlater\n");
-            assert!(task.screen(&memory).is_err());
-            assert!(task.modes().is_err());
+            assert_unavailable();
         }
         tasks.shutdown();
     }
