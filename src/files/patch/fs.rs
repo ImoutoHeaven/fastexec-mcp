@@ -532,7 +532,7 @@ fn execute_add(
     let hint = reserve_section_workspace(resolved, pos, state)?;
     let map_err = |err: io::Error| map_commit_io_error(err, state.applied, pos, &hint, false);
 
-    let (parent, leaf) = split_parent_and_leaf(resolved).map_err(&map_err)?;
+    let (parent, leaf) = split_parent_and_leaf(resolved).map_err(map_err)?;
 
     match std::fs::symlink_metadata(resolved) {
         Ok(_) => {
@@ -552,14 +552,14 @@ fn execute_add(
     let verified_parent = match canonical_target(parent, state.pool) {
         Ok(verified) => verified,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_target_directories(resolved, state.pool).map_err(&map_err)?;
-            canonical_target(parent, state.pool).map_err(&map_err)?
+            create_target_directories(resolved, state.pool).map_err(map_err)?;
+            canonical_target(parent, state.pool).map_err(map_err)?
         }
         Err(err) => return Err(map_err(err)),
     };
-    let parent_id = dir_identity(&verified_parent.value).map_err(&map_err)?;
+    let parent_id = dir_identity(&verified_parent.value).map_err(map_err)?;
     let verified_target = verified_parent.value.join(leaf);
-    reserve_target_workspace(&verified_target, state.lease, state.pool).map_err(&map_err)?;
+    reserve_target_workspace(&verified_target, state.lease, state.pool).map_err(map_err)?;
 
     match std::fs::symlink_metadata(&verified_target) {
         Ok(_) => {
@@ -572,20 +572,20 @@ fn execute_add(
         Err(err) => return Err(map_err(err)),
     }
 
-    let mut staged = Staged::new(&verified_parent.value, true).map_err(&map_err)?;
+    let mut staged = Staged::new(&verified_parent.value, true).map_err(map_err)?;
     {
         let file = staged.file.as_mut().expect("a new staging file is open");
         let mut writer = BufWriter::with_capacity(ADD_STAGE_BUFFER, file);
         for item in lines {
-            writer.write_all(item.as_bytes()).map_err(&map_err)?;
-            writer.write_all(b"\n").map_err(&map_err)?;
+            writer.write_all(item.as_bytes()).map_err(map_err)?;
+            writer.write_all(b"\n").map_err(map_err)?;
         }
-        writer.flush().map_err(&map_err)?;
+        writer.flush().map_err(map_err)?;
     }
     {
         let file = staged.file.as_ref().expect("a new staging file is open");
-        preserve_new_defaults(&verified_parent.value, file, state.pool).map_err(&map_err)?;
-        file.sync_all().map_err(&map_err)?;
+        preserve_new_defaults(&verified_parent.value, file, state.pool).map_err(map_err)?;
+        file.sync_all().map_err(map_err)?;
     }
 
     #[cfg(test)]
@@ -594,7 +594,7 @@ fn execute_add(
     }
 
     revalidate_named_parent(parent, &verified_parent.value, parent_id, state.pool)
-        .map_err(&map_err)?;
+        .map_err(map_err)?;
     match std::fs::symlink_metadata(&verified_target) {
         Ok(_) => {
             return Err(map_err(io::Error::new(
@@ -607,7 +607,7 @@ fn execute_add(
     }
 
     drop(staged.file.take());
-    publish(&staged.path, &verified_target, false).map_err(&map_err)?;
+    publish(&staged.path, &verified_target, false).map_err(map_err)?;
     Ok(())
 }
 
@@ -651,11 +651,11 @@ fn execute_delete(
     let map_source = |err: io::Error| map_source_io_error(err, state.applied, pos, &hint);
     let map_commit = |err: io::Error| map_commit_io_error(err, state.applied, pos, &hint, false);
 
-    let (parent, _) = split_parent_and_leaf(resolved).map_err(&map_source)?;
+    let (parent, _) = split_parent_and_leaf(resolved).map_err(map_source)?;
     let (source, parent_id) =
         open_patch_source(pos.section, resolved, state.pool, state.lease, state.hooks)
-            .map_err(&map_source)?;
-    let original_id = file_identity(&source.file).map_err(&map_source)?;
+            .map_err(map_source)?;
+    let original_id = file_identity(&source.file).map_err(map_source)?;
 
     #[cfg(test)]
     if let Some(hook) = state.hooks.and_then(|h| h.before_commit.as_ref()) {
@@ -667,17 +667,17 @@ fn execute_delete(
         .value
         .parent()
         .unwrap_or_else(|| Path::new("."));
-    revalidate_named_parent(parent, verified_parent, parent_id, state.pool).map_err(&map_commit)?;
-    let mut current = open_no_follow(&source.target.value).map_err(&map_commit)?;
-    if file_identity(&current).map_err(&map_commit)? != original_id {
+    revalidate_named_parent(parent, verified_parent, parent_id, state.pool).map_err(map_commit)?;
+    let mut current = open_no_follow(&source.target.value).map_err(map_commit)?;
+    if file_identity(&current).map_err(map_commit)? != original_id {
         return Err(map_commit(EditSource::changed()));
     }
-    source.verify_content(&mut current).map_err(&map_commit)?;
+    source.verify_content(&mut current).map_err(map_commit)?;
     let target = source.target.value.clone();
     drop(current);
     drop(source);
 
-    std::fs::remove_file(&target).map_err(&map_commit)?;
+    std::fs::remove_file(&target).map_err(map_commit)?;
     Ok(())
 }
 
@@ -691,7 +691,7 @@ fn execute_move<'a>(
     let hint_src = reserve_section_workspace(src_resolved, pos, state)?;
     let map_src = |err: io::Error| map_source_io_error(err, state.applied, pos, &hint_src);
 
-    let (src_parent, _) = split_parent_and_leaf(src_resolved).map_err(&map_src)?;
+    let (src_parent, _) = split_parent_and_leaf(src_resolved).map_err(map_src)?;
     let (source, src_parent_id) = open_patch_source(
         pos.section,
         src_resolved,
@@ -699,7 +699,7 @@ fn execute_move<'a>(
         state.lease,
         state.hooks,
     )
-    .map_err(&map_src)?;
+    .map_err(map_src)?;
 
     let updated = if blocks.is_empty() {
         None
@@ -724,8 +724,8 @@ fn execute_move<'a>(
     };
 
     let map_dest = |err: io::Error| map_commit_io_error(err, state.applied, pos, &hint_src, false);
-    let (dest_parent, dest_leaf) = split_parent_and_leaf(dest_resolved).map_err(&map_dest)?;
-    reserve_target_workspace(dest_resolved, state.lease, state.pool).map_err(&map_dest)?;
+    let (dest_parent, dest_leaf) = split_parent_and_leaf(dest_resolved).map_err(map_dest)?;
+    reserve_target_workspace(dest_resolved, state.lease, state.pool).map_err(map_dest)?;
 
     match std::fs::symlink_metadata(dest_resolved) {
         Ok(_) => {
@@ -741,12 +741,12 @@ fn execute_move<'a>(
     let verified_dest_parent = match canonical_target(dest_parent, state.pool) {
         Ok(parent) => parent,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_target_directories(dest_resolved, state.pool).map_err(&map_dest)?;
-            canonical_target(dest_parent, state.pool).map_err(&map_dest)?
+            create_target_directories(dest_resolved, state.pool).map_err(map_dest)?;
+            canonical_target(dest_parent, state.pool).map_err(map_dest)?
         }
         Err(err) => return Err(map_dest(err)),
     };
-    let dest_parent_id = dir_identity(&verified_dest_parent.value).map_err(&map_dest)?;
+    let dest_parent_id = dir_identity(&verified_dest_parent.value).map_err(map_dest)?;
     let dest_target = verified_dest_parent.value.join(dest_leaf);
 
     if dest_target == source.target.value {
@@ -765,7 +765,7 @@ fn execute_move<'a>(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(map_dest(err)),
     }
-    reserve_target_workspace(&dest_target, state.lease, state.pool).map_err(&map_dest)?;
+    reserve_target_workspace(&dest_target, state.lease, state.pool).map_err(map_dest)?;
 
     let needs_save = updated
         .as_deref()
@@ -779,7 +779,7 @@ fn execute_move<'a>(
         source_updated = true;
         saved_id
     } else {
-        file_identity(&source.file).map_err(&map_dest)?
+        file_identity(&source.file).map_err(map_dest)?
     };
 
     let map_post =
@@ -796,13 +796,13 @@ fn execute_move<'a>(
         .parent()
         .unwrap_or_else(|| Path::new("."));
     revalidate_named_parent(src_parent, verified_src_parent, src_parent_id, state.pool)
-        .map_err(&map_post)?;
-    let mut current_src = open_no_follow(&source.target.value).map_err(&map_post)?;
-    if file_identity(&current_src).map_err(&map_post)? != expected_id {
+        .map_err(map_post)?;
+    let mut current_src = open_no_follow(&source.target.value).map_err(map_post)?;
+    if file_identity(&current_src).map_err(map_post)? != expected_id {
         return Err(map_post(EditSource::changed()));
     }
     let expected_str = updated.as_deref().unwrap_or(&source.content);
-    verify_edit_content(&mut current_src, expected_str).map_err(&map_post)?;
+    verify_edit_content(&mut current_src, expected_str).map_err(map_post)?;
     let src_target = source.target.value.clone();
     drop(current_src);
     drop(source);
@@ -813,7 +813,7 @@ fn execute_move<'a>(
         dest_parent_id,
         state.pool,
     )
-    .map_err(&map_post)?;
+    .map_err(map_post)?;
     match std::fs::symlink_metadata(&dest_target) {
         Ok(_) => {
             return Err(map_post(io::Error::new(
@@ -825,7 +825,7 @@ fn execute_move<'a>(
         Err(err) => return Err(map_post(err)),
     }
 
-    rename_exclusive(pos.section, &src_target, &dest_target, state.hooks).map_err(&map_post)?;
+    rename_exclusive(pos.section, &src_target, &dest_target, state.hooks).map_err(map_post)?;
     Ok(())
 }
 

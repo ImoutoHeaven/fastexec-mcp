@@ -1453,6 +1453,7 @@ fn save_target_id(
     let file = staged.file.as_mut().expect("a new staging file is open");
     file.write_all(bytes)?;
     if let (Some(original), Some(metadata)) = (&original, &metadata) {
+        let _ = metadata;
         #[cfg(windows)]
         preserve_windows_access(original, file, true, pool)?;
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))]
