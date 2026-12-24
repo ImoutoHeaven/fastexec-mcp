@@ -61,7 +61,7 @@ jobs:
           FASTEXEC_REQUIRE_ROOT_TEST: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: |
           python3 scripts/ci/run-tests.py --timeout 1200 --save-artifacts ci-artifacts.json \
-            --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows" \
+            --note "src/tasks/tests/host.rs runs only on Windows" \
             --note "non-UTF-8 filesystem-name round trip is Linux/FreeBSD-only; native argument byte preservation runs on every Unix host"
 
       - name: unprivileged smoke (linux, macOS)
@@ -101,7 +101,7 @@ jobs:
           sudo install -d -m 1777 /var/tmp/fx-root
           set -o pipefail
           python3 scripts/ci/run-tests.py --timeout 600 --only mcp --sudo \
-            --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows" \
+            --note "src/tasks/tests/host.rs runs only on Windows" \
             --env FASTEXEC_REQUIRE_ROOT_TEST=1 \
             --env TMPDIR=/var/tmp/fx-root \
             --env HOME=/var/tmp/fx-root \
@@ -140,7 +140,7 @@ jobs:
             rust:1.98.0-alpine3.23 sh -ec '
               apk add --no-cache bash python3 build-base util-linux perl su-exec
               python3 scripts/ci/run-tests.py --timeout 1200 --save-artifacts ci-artifacts.json \
-                --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows"
+                --note "src/tasks/tests/host.rs runs only on Windows"
               scripts/ci/run-unix-unprivileged.sh \
                 --bin target/debug/fastexec \
                 --mcp-test "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test mcp)" \
@@ -215,7 +215,7 @@ jobs:
             freebsd-version
             rustc --version
             python3 scripts/ci/run-tests.py --timeout 1200 --save-artifacts ci-artifacts.json \
-              --note "src/tasks/tests.rs includes portable tests; its task-host cases require Windows"
+              --note "src/tasks/tests/host.rs runs only on Windows"
             bash scripts/ci/run-unix-unprivileged.sh \
               --bin "$CARGO_TARGET_DIR/debug/fastexec" \
               --mcp-test "$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test mcp)" \

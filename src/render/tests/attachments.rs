@@ -1,0 +1,517 @@
+use super::*;
+
+#[tokio::test]
+async fn cancellation_after_preparation_preserves_unread_output_and_attachments() {
+    let (service, tasks, session, entry) =
+        finished_script(&format!("text('retry'); attach({});", json!(pixel_url()))).await;
+    let reader = entry.reader(Some("9999")).unwrap();
+    let request = json!({"action":"poll", "taskId":reader.handle(&tasks.all()[0].id), "waitMs":0});
+    for cancel_token in [true, false] {
+        let mut ctx = script_ctx(&session);
+        let prepared = service
+            .exec_core(
+                serde_json::from_value(request.clone()).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut delivery = AgentDelivery::default();
+        if cancel_token {
+            ctx.cancel.cancel();
+        } else {
+            delivery.claim_response = Some(&|| false);
+        }
+        let refused = finish_exec_agent(&service, Ok(prepared), &ctx, &delivery).await;
+        assert_eq!(refused.result.is_error, Some(true));
+        assert!(text_of(&refused.result).contains("Cancelled"));
+        let state = reader.read_gate().lock_owned().await;
+        assert_eq!((state.cursor, state.attachments_seen), (0, 0));
+        assert!(reader.is_fresh());
+        assert!(!entry.is_reported());
+    }
+    let delivered = exec_agent_json(
+        &service,
+        request,
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await;
+    assert_eq!(delivered.result.is_error, Some(false));
+    assert!(text_of(&delivered.result).starts_with("retry"));
+    assert_eq!(image_count(&delivered.result), 1);
+    assert!(!reader.is_fresh());
+    assert!(entry.is_reported());
+    tasks.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_keeps_attachment_worker_memory_and_reader_pinned() {
+    use crate::service::core::PreparedSnapshot;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let tasks = Tasks::new(tasks::Limits::OFF).unwrap();
+    let service = Arc::new(Service::new(Arc::clone(&tasks), false));
+    let pool = crate::lease::BytePool::new(1 << 20);
+    let launch = Arc::new(
+        crate::env::LaunchContext::new(std::env::temp_dir(), Vec::new())
+            .with_memory(Arc::clone(&pool)),
+    );
+    let session = Session::new("pack-cancel".into(), "pack-cancel".into(), launch);
+    let result = run_codemode_agent(
+        &service,
+        serde_json::from_value(
+            json!({"code": format!("attach({})", json!(pixel_url())), "maxBytes": 100}),
+        )
+        .unwrap(),
+        script_ctx(&session),
+        AgentDelivery::default(),
+        false,
+    )
+    .await
+    .result;
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let handle = task_handle_of(&result);
+    let (id, _) = parse_handle(&handle).unwrap();
+    let id = id.to_owned();
+    drop(result);
+    let task = tasks.find(&id).unwrap();
+    // Caller report and metadata may release on cancellation; the blocked worker
+    // must keep its own buffers charged.
+    let report_charge = {
+        let before = pool.used();
+        let report = task.script().unwrap().report(&pool, None).unwrap();
+        let charge = pool.used() - before;
+        drop(report);
+        assert_eq!(pool.used(), before);
+        charge
+    };
+    let metadata_charge = {
+        let before = pool.used();
+        let mut metadata = PreparedSnapshot::new(&task, &session.launch, Action::Poll)
+            .await
+            .unwrap();
+        metadata
+            .refresh(&task, &session.launch, Action::Poll, 0)
+            .unwrap();
+        let charge = pool.used() - before;
+        assert!(charge > 0);
+        drop(metadata);
+        assert_eq!(pool.used(), before);
+        charge
+    };
+    let path = task.attachment_path(1, "image/png");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let entry = session.entry(&task);
+    let reader = entry.reader(Some("9999")).unwrap();
+    let request =
+        json!({"action": "poll", "taskId": format!("{id}.9999"), "waitMs": 0, "maxBytes": 100});
+    let cancel = CancellationToken::new();
+    let cancelled = cancel.clone();
+    let running_service = Arc::clone(&service);
+    let running_session = Arc::clone(&session);
+    let response = tokio::spawn(async move {
+        let mut ctx = script_ctx(&running_session);
+        ctx.cancel = cancelled;
+        exec_agent_json(&running_service, request, ctx, AgentDelivery::default())
+            .await
+            .result
+    });
+    // Opening the writer succeeds only once the packing worker has opened the FIFO.
+    // Keep it empty so the real worker remains blocked in its attachment read.
+    let writer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => break file,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let held = pool.used();
+    assert!(held > report_charge + metadata_charge);
+    cancel.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.is_error, Some(true));
+    assert_eq!(
+        pool.used(),
+        held - report_charge - metadata_charge,
+        "only the caller's report and metadata may release before the blocking worker exits"
+    );
+    assert!(reader.read_gate().try_lock_owned().is_err());
+    drop(writer);
+    let state = tokio::time::timeout(Duration::from_secs(5), reader.read_gate().lock_owned())
+        .await
+        .unwrap();
+    assert_eq!(state.cursor, 0);
+    assert_eq!(state.attachments_seen, 0);
+    assert!(reader.is_fresh());
+    assert_eq!(pool.used(), 0);
+    drop(state);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, original).unwrap();
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn codemode_attachments_deliver_all_without_count_cap_and_reattach_on_bare_id() {
+    let (service, tasks, session) = script_fixture();
+    let code = format!("for(let i=0;i<6;i++) attach({});", json!(pixel_url()));
+    let result = run_codemode_agent(
+        &service,
+        serde_json::from_value(json!({
+            "code": code, "maxBytes": 100, "truncate": "tail",
+        }))
+        .unwrap(),
+        script_ctx(&session),
+        AgentDelivery::default(),
+        false,
+    )
+    .await
+    .result;
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    assert!(result.structured_content.is_none());
+    assert_eq!(image_count(&result), 6, "{result:?}");
+    let text = text_of(&result);
+    assert!(text.contains("Attached: "), "{text}");
+    for idx in 1..=6 {
+        assert!(text.contains(&format!("#{idx} (image/png,")), "{text}");
+    }
+    let handle = task_handle_of(&result);
+    let empty = exec_agent_json(
+        &service,
+        json!({"action":"poll","taskId":handle,"waitMs":0}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert!(empty.structured_content.is_none());
+    assert_eq!(image_count(&empty), 0);
+    let bare = parse_handle(&handle).unwrap().0;
+    let reread = exec_agent_json(
+        &service,
+        json!({"action":"poll","taskId":bare,"waitMs":0}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert!(reread.structured_content.is_none());
+    assert_eq!(image_count(&reread), 6);
+    let reread_text = text_of(&reread);
+    assert!(reread_text.contains("Attached: "), "{reread_text}");
+    for idx in 1..=6 {
+        assert!(
+            reread_text.contains(&format!("#{idx} (image/png,")),
+            "{reread_text}"
+        );
+    }
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn codemode_greedy_packing_eof_continuation_identical_dedup_and_single_oversize_skip() {
+    let tasks = Tasks::new(tasks::Limits::OFF).unwrap();
+    let service = Arc::new(Service::new(Arc::clone(&tasks), false));
+    // Tight 4600-byte outbound frame limit: fits ONE ~1600-byte PNG (~2136 B b64) per response,
+    // refuses two together, and skips a single ~3600-byte PNG (~4800 B b64 > 4600 B solo cap).
+    let launch = Arc::new(
+        crate::env::LaunchContext::new(std::env::temp_dir(), Vec::new()).with_outbound_limit(4600),
+    );
+    let session = Session::new("pack-test".into(), "pack-test".into(), launch);
+
+    let base_png = base64::engine::general_purpose::STANDARD
+        .decode(pixel_url().split_once(',').unwrap().1)
+        .unwrap();
+    let mut medium_png = base64::engine::general_purpose::STANDARD
+        .decode(pixel_url().split_once(',').unwrap().1)
+        .unwrap();
+    medium_png.resize(1600, 0);
+    let mut huge_png = base_png.clone();
+    huge_png.resize(3600, 0);
+
+    let med_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&medium_png)
+    );
+    let huge_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&huge_png)
+    );
+    let small_url = pixel_url();
+
+    // Attach TWO byte-identical medium PNGs (#1 and #2), ONE oversized PNG (#3), and ONE small PNG (#4).
+    let code = format!(
+        "text('done-line'); attach({med_url:?}); attach({med_url:?}); attach({huge_url:?}); attach({small_url:?});"
+    );
+    let first = run_codemode_agent(
+        &service,
+        serde_json::from_value(json!({"code": code})).unwrap(),
+        script_ctx(&session),
+        AgentDelivery::default(),
+        false,
+    )
+    .await
+    .result;
+    assert_eq!(first.is_error, Some(false), "{first:?}");
+    assert!(first.structured_content.is_none());
+    assert_eq!(image_count(&first), 1);
+    let t1 = text_of(&first);
+    assert!(t1.contains("done-line"), "{t1}");
+    assert!(t1.contains("[exited 0]"), "{t1}");
+    assert!(t1.contains("Attached: #1 (image/png, 1600 B)"), "{t1}");
+    let handle = task_handle_of(&first);
+
+    // Text is ALREADY at EOF: inputless poll #1 delivers identical attachment #2!
+    let second = exec_agent_json(
+        &service,
+        json!({"action": "poll", "taskId": handle, "waitMs": 0}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert_eq!(second.is_error, Some(false), "{second:?}");
+    assert!(second.structured_content.is_none());
+    assert_eq!(image_count(&second), 1);
+    let t2 = text_of(&second);
+    assert!(t2.contains("Attached: #2 (image/png, 1600 B)"), "{t2}");
+
+    // Inputless poll #2: attachment #3 exceeds the 4600-byte outbound frame limit on its own,
+    // so it emits a visible degradation receipt naming #3 and advances straight through to #4!
+    let third = exec_agent_json(
+        &service,
+        json!({"action": "poll", "taskId": handle, "waitMs": 0}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert_eq!(third.is_error, Some(false), "{third:?}");
+    assert!(third.structured_content.is_none());
+    assert_eq!(image_count(&third), 1);
+    let t3 = text_of(&third);
+    assert!(t3.contains("Attached: #4 (image/png,"), "{t3}");
+    let combined = format!("{t1}\n{t2}\n{t3}");
+    assert_eq!(
+        combined
+            .lines()
+            .filter(|line| line.contains("attachment #3") && line.contains("exceeds"))
+            .count(),
+        1,
+        "{combined}"
+    );
+
+    // Inputless poll #3: nothing left.
+    let fourth = exec_agent_json(
+        &service,
+        json!({"action": "poll", "taskId": handle, "waitMs": 0}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert!(fourth.structured_content.is_none());
+    assert_eq!(image_count(&fourth), 0);
+
+    // Re-attach via bare taskId: visible `Attached: #<index>` summary!
+    let bare = parse_handle(&handle).unwrap().0;
+    let p1 = exec_agent_json(
+        &service,
+        json!({"action": "poll", "taskId": bare, "waitMs": 0}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert!(p1.structured_content.is_none());
+    let p1_text = p1.content[0].as_text().unwrap().text.clone();
+    assert!(
+        p1_text.contains("Attached: #1 (image/png, 1600 B)"),
+        "{p1_text}"
+    );
+
+    // Corrupted attachment size leaves fresh reader uncommitted until restored.
+    let att1_path = tasks.find(bare).unwrap().attachment_path(1, "image/png");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&att1_path)
+        .unwrap()
+        .set_len(1599)
+        .unwrap();
+    let fresh_req = json!({"action": "poll", "taskId": format!("{bare}.9999"), "waitMs": 0});
+    let changed = exec_agent_json(
+        &service,
+        fresh_req.clone(),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert_eq!(changed.is_error, Some(true));
+    assert!(changed.structured_content.is_none());
+    assert!(
+        serde_json::to_string(&changed.content)
+            .unwrap()
+            .contains("attachment size changed")
+    );
+    std::fs::write(&att1_path, &medium_png).unwrap();
+    let recovered = exec_agent_json(
+        &service,
+        fresh_req,
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert!(recovered.structured_content.is_none());
+    assert_eq!(image_count(&recovered), 1);
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn kill_defers_queue_head_oversize_attachment_until_subsequent_poll_skips_it() {
+    let tasks = Tasks::new(tasks::Limits::OFF).unwrap();
+    let service = Arc::new(Service::new(Arc::clone(&tasks), false));
+    let launch = Arc::new(
+        crate::env::LaunchContext::new(std::env::temp_dir(), Vec::new()).with_outbound_limit(4600),
+    );
+    let session = Session::new("kill-oversize".into(), "kill-oversize".into(), launch);
+
+    let mut huge_png = base64::engine::general_purpose::STANDARD
+        .decode(pixel_url().split_once(',').unwrap().1)
+        .unwrap();
+    huge_png.resize(3600, 0);
+    let huge_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&huge_png)
+    );
+    let small_url = pixel_url();
+
+    let ((task, entry, reader), _) = crate::codemode::spawn_script(
+        &tasks,
+        crate::codemode::ScriptSpawnArgs {
+            code: format!("attach({huge_url:?}); attach({small_url:?}); await sleep(60000);"),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::clone(&session.launch),
+            kill_after_ms: None,
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&service),
+            input_owner: Default::default(),
+        },
+        &session,
+        "k001".into(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while task.unseen_attachments(0).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let handle = reader.handle(&task.id);
+    let killed = exec_agent_json(
+        &service,
+        json!({"action": "kill", "taskId": handle}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert_eq!(killed.is_error, Some(false), "{killed:?}");
+    assert_eq!(image_count(&killed), 0);
+    {
+        let state = reader.read_gate().lock_owned().await;
+        assert_eq!(
+            state.attachments_seen, 0,
+            "kill must never advance attachments_seen past a queue-head oversize attachment"
+        );
+    }
+    assert!(entry.is_reported());
+
+    // Subsequent inputless poll skips queue-head #1 with a degradation warning and delivers #2.
+    let polled = exec_agent_json(
+        &service,
+        json!({"action": "poll", "taskId": handle, "waitMs": 0}),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await
+    .result;
+    assert_eq!(polled.is_error, Some(false), "{polled:?}");
+    assert_eq!(image_count(&polled), 1);
+    let text = text_of(&polled);
+    assert!(
+        text.contains("attachment #1") && text.contains("exceeds"),
+        "{text}"
+    );
+    assert!(text.contains("Attached: #2 (image/png,"), "{text}");
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn publish_transfer_formats_agent_result_and_retains_input_owner() {
+    let pool = crate::lease::BytePool::new(64);
+    let launch = || {
+        Arc::new(crate::env::LaunchContext::new(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            Vec::new(),
+        ))
+    };
+    let table = Arc::new(crate::transfer::Transfers::new());
+
+    for (path, expect_err, snippet) in [
+        ("Cargo.toml", false, "bytes"),
+        (
+            "missing-transfer-target.bin",
+            false,
+            "does not exist yet; a PUT creates it",
+        ),
+        (".", true, "it is a directory"),
+    ] {
+        let result = super::files::publish_transfer(
+            crate::transfer::Request { path: path.into() },
+            launch(),
+            &table,
+            "http://localhost/",
+            crate::lease::Owner::new(pool.try_acquire(64).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            result.result.is_error,
+            Some(expect_err),
+            "{:?}",
+            result.result
+        );
+        assert!(result.result.structured_content.is_none());
+        assert!(
+            text_of(&result.result).contains(snippet),
+            "{}",
+            text_of(&result.result)
+        );
+        assert_eq!(pool.used(), 64);
+        drop(result);
+        assert_eq!(pool.used(), 0);
+    }
+}

@@ -2082,7 +2082,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn mod_path_from_rel(rel: &Path) -> Option<Vec<String>> {
-    if rel == Path::new("main.rs") || rel.file_name().and_then(|s| s.to_str()) == Some("tests.rs") {
+    if rel == Path::new("main.rs") || is_test_only_src_path(rel) {
         return None;
     }
     let without_ext = rel.with_extension("");
@@ -4113,6 +4113,8 @@ fn production_line_budget_gate_handles_cfg_test_spans_raw_strings_and_test_files
     assert_eq!(count_production_lines(struct_src), 4);
 
     // (e) tests.rs and files under tests/ > 1,500 lines pass; top-level #![cfg(test)] counts as 0.
+    assert!(mod_path_from_rel(Path::new("foo/tests/helpers.rs")).is_none());
+    assert!(mod_path_from_rel(Path::new("foo/helpers.rs")).is_some());
     let huge_test = (0..1600)
         .map(|i| format!("fn t_{i}() {{}}"))
         .collect::<Vec<_>>()

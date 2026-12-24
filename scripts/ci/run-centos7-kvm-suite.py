@@ -32,7 +32,7 @@ SSH_OPTS = [
     "-o", "BatchMode=yes",
 ]
 SKIP_NAMES = {".git", ".centos7-kvm", "target", "ci-centos7-logs"}
-TEST_NOTE = "src/tasks/tests.rs includes portable tests; its task-host cases require Windows"
+TEST_NOTE = "src/tasks/tests/host.rs runs only on Windows"
 PROVISION_POWEROFF_SENTINEL = "PROVISION_POWEROFF_READY"
 
 
