@@ -1740,7 +1740,7 @@ fn patch_refuses_symlinks_dangling_links_hard_links_and_special_files() {
 
     // 5. Hook swaps a final symlink in BEFORE final recheck/commit -> refused without redirecting.
     let victim2 = scratch.file("victim2.txt", b"intact\n");
-    for (label, patch, precreate) in [
+    for (idx, (label, patch, precreate)) in [
         (
             "add",
             "*** Begin Patch\n*** Add File: race_commit.txt\n+bad\n*** End Patch",
@@ -1756,7 +1756,10 @@ fn patch_refuses_symlinks_dangling_links_hard_links_and_special_files() {
             "*** Begin Patch\n*** Delete File: race_commit.txt\n*** End Patch",
             true,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let target_path = scratch.0.join("race_commit.txt");
         let _ = std::fs::remove_file(&target_path);
         if precreate {
@@ -1765,7 +1768,10 @@ fn patch_refuses_symlinks_dangling_links_hard_links_and_special_files() {
         let victim2_clone = victim2.clone();
         let hook = TestHooks {
             before_commit: Some(Box::new(move |_sec, path| {
-                let _ = std::fs::remove_file(path);
+                if precreate {
+                    std::fs::rename(path, path.with_file_name(format!("retired-race-{idx}.txt")))
+                        .unwrap();
+                }
                 assert!(make_file_symlink(&victim2_clone, path));
             })),
             ..Default::default()
