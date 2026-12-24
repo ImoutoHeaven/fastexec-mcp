@@ -4770,3 +4770,614 @@ async fn codemode_read_explicit_encoding_and_no_auto_decode() {
     assert_eq!(snapshot.exit_code, Some(0), "{output}");
     assert_eq!(output, format!("{gbk_text}\n"));
 }
+
+#[test]
+fn encode_patch_program_formats_success_error_and_cancellation() {
+    use super::encode::encode_patch_program;
+    use crate::files::FileError;
+    use crate::files::patch::{PatchData, PatchError, PatchOutcome, PatchReceipt};
+    use crate::lease::Lease;
+    use tokio_util::sync::CancellationToken;
+
+    let launch = LaunchContext::new(std::env::temp_dir(), Vec::new());
+    let (_control, script, _worker) = prepare_worker().unwrap();
+    script.test_pending_result(1, 0, 4096);
+    let delivery = ProgramDelivery {
+        script: &script,
+        pending_id: 1,
+        is_control: false,
+    };
+    let cancel = CancellationToken::new();
+
+    let ok_outcome = encode_patch_program(
+        PatchOutcome {
+            result: Ok(PatchData {
+                applied: 4,
+                added: 1,
+                updated: 1,
+                deleted: 1,
+                moved: 1,
+            }),
+            reserve: Lease::empty(launch.memory()),
+        },
+        &launch,
+        &delivery,
+        &cancel,
+    );
+    let Outcome::Value(ok_val) = ok_outcome.outcome else {
+        panic!("expected Outcome::Value");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ok_val.value).unwrap(),
+        json!({"ok": true, "value": {"applied": 4, "added": 1, "updated": 1, "deleted": 1, "moved": 1}})
+    );
+
+    let cases = [
+        (
+            PatchError::edit_failed(
+                "Patch context not found in src/a.rs.",
+                PatchReceipt {
+                    applied: 1,
+                    section: Some(2),
+                    line: Some(6),
+                    source_updated: false,
+                },
+            ),
+            "EDIT_FAILED",
+            "Patch context not found in src/a.rs (1 section applied).",
+            json!({"applied": 1, "section": 2, "line": 6, "sourceUpdated": false}),
+        ),
+        (
+            PatchError::new(
+                FileError::Io("Rename failed for src/a.rs".into()),
+                PatchReceipt {
+                    applied: 0,
+                    section: Some(1),
+                    line: Some(2),
+                    source_updated: true,
+                },
+            ),
+            "IO",
+            "Rename failed for src/a.rs (0 sections applied; source file was updated before move failed).",
+            json!({"applied": 0, "section": 1, "line": 2, "sourceUpdated": true}),
+        ),
+        (
+            PatchError::new(
+                FileError::Validation("Missing header".into()),
+                PatchReceipt {
+                    applied: 0,
+                    section: None,
+                    line: Some(1),
+                    source_updated: false,
+                },
+            ),
+            "VALIDATION",
+            "Missing header (0 sections applied).",
+            json!({"applied": 0, "line": 1, "sourceUpdated": false}),
+        ),
+        (
+            PatchError::new(
+                FileError::NotFound("Missing file".into()),
+                PatchReceipt {
+                    applied: 2,
+                    section: Some(3),
+                    line: None,
+                    source_updated: false,
+                },
+            ),
+            "NOT_FOUND",
+            "Missing file (2 sections applied).",
+            json!({"applied": 2, "section": 3, "sourceUpdated": false}),
+        ),
+        (
+            PatchError::new(
+                FileError::Limit("Too many sections".into()),
+                PatchReceipt {
+                    applied: 0,
+                    section: None,
+                    line: None,
+                    source_updated: false,
+                },
+            ),
+            "LIMIT",
+            "Too many sections (0 sections applied).",
+            json!({"applied": 0, "sourceUpdated": false}),
+        ),
+        (
+            PatchError::new(
+                FileError::Overload("Memory full".into()),
+                PatchReceipt {
+                    applied: 1,
+                    section: None,
+                    line: None,
+                    source_updated: false,
+                },
+            ),
+            "OVERLOAD",
+            "Memory full (1 section applied).",
+            json!({"applied": 1, "sourceUpdated": false}),
+        ),
+    ];
+
+    for (err, expected_code, expected_msg, expected_receipt) in cases {
+        script.test_pending_result(2, 0, 4096);
+        let delivery = ProgramDelivery {
+            script: &script,
+            pending_id: 2,
+            is_control: false,
+        };
+        let outcome = encode_patch_program(
+            PatchOutcome {
+                result: Err(err),
+                reserve: Lease::empty(launch.memory()),
+            },
+            &launch,
+            &delivery,
+            &cancel,
+        );
+        let Outcome::Value(val) = outcome.outcome else {
+            panic!("expected Outcome::Value for {expected_code}");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&val.value).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["code"], expected_code);
+        assert_eq!(parsed["error"], expected_msg);
+        assert_eq!(parsed["result"], expected_receipt);
+    }
+
+    let cancelled_clean = encode_patch_program(
+        PatchOutcome {
+            result: Err(PatchError::new(
+                FileError::Cancelled("Cancelled".into()),
+                PatchReceipt {
+                    applied: 0,
+                    section: None,
+                    line: None,
+                    source_updated: false,
+                },
+            )),
+            reserve: Lease::empty(launch.memory()),
+        },
+        &launch,
+        &delivery,
+        &cancel,
+    );
+    assert!(matches!(cancelled_clean.outcome, Outcome::Cancelled(_)));
+
+    script.test_pending_result(3, 0, 4096);
+    let delivery = ProgramDelivery {
+        script: &script,
+        pending_id: 3,
+        is_control: false,
+    };
+    let cancelled_after_prefix = encode_patch_program(
+        PatchOutcome {
+            result: Err(PatchError::new(
+                FileError::Cancelled("Cancelled".into()),
+                PatchReceipt {
+                    applied: 1,
+                    section: None,
+                    line: None,
+                    source_updated: false,
+                },
+            )),
+            reserve: Lease::empty(launch.memory()),
+        },
+        &launch,
+        &delivery,
+        &cancel,
+    );
+    let Outcome::Value(val) = cancelled_after_prefix.outcome else {
+        panic!("expected receipt on cancelled after prefix");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&val.value).unwrap();
+    assert_eq!(parsed["code"], "CANCELLED");
+    assert_eq!(
+        parsed["result"],
+        json!({"applied": 1, "sourceUpdated": false})
+    );
+}
+
+#[tokio::test]
+async fn nested_edit_enforces_patch_policy_and_strict_decoding_in_js_and_host() {
+    let fixture = Fixture::new();
+    let launch_off = Arc::new(LaunchContext::new(fixture.dir.clone(), Vec::new()));
+    let launch_on = Arc::new(LaunchContext::new(
+        fixture.dir.clone(),
+        vec![(crate::env::PATCH.into(), "on".into())],
+    ));
+
+    // Shared Host::call (used by both JS and Python) rejects `{patch}` when off and bad inputs when on.
+    for (launch, args, label) in [
+        (
+            &launch_off,
+            r#"{"patch":"*** Begin Patch\n*** End Patch"}"#,
+            "off",
+        ),
+        (&launch_on, r#"{"patch":""}"#, "empty patch"),
+        (&launch_on, r#"{"patch":null}"#, "null patch"),
+        (&launch_on, r#"{"path":null,"edits":[]}"#, "null path"),
+        (&launch_on, r#"{"patch":"x","path":"a.txt"}"#, "mixed keys"),
+    ] {
+        let (_control, script, _worker) = prepare_worker().unwrap();
+        let mut host = Host {
+            service: Arc::clone(&fixture.service),
+            session: Arc::clone(&fixture.session),
+            launch: Arc::clone(launch),
+            transfer: false,
+            call_id: None,
+            parent_task_id: "p1".into(),
+            runtime: Handle::current(),
+            script,
+            start_permits: Arc::new(Semaphore::new(1)),
+            io_permits: Arc::new(Semaphore::new(1)),
+            next: 1,
+            starts: 0,
+        };
+        let err = unwrap_sync_err(host.call("edit", args));
+        assert!(
+            matches!(err.value, SyncCallError::Type(_)),
+            "{label}: expected SyncCallError::Type, got {}",
+            sync_error_message(&err.value)
+        );
+    }
+
+    // JS end-to-end with patch off: `{patch}` throws TypeError (not ToolError).
+    let ((task_off, _, _), _) = spawn_script(
+        &fixture.tasks,
+        ScriptSpawnArgs {
+            code: "try { await tools.edit({patch: '*** Begin Patch\\n*** End Patch'}); return 'ok'; } catch (e) { return e.name + ':' + ('result' in e); }".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::clone(&launch_off),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&fixture.service),
+            input_owner: Default::default(),
+        },
+        &fixture.session,
+        "poff".into(),
+    )
+    .unwrap();
+    complete(&task_off).await;
+    assert_eq!(
+        std::fs::read_to_string(&task_off.log_path).unwrap(),
+        "TypeError:false\n"
+    );
+
+    // JS end-to-end with patch on: empty patch throws TypeError; whitespace-only patch routes to patch_core and returns ToolError with receipt.
+    let ((task_on, _, _), _) = spawn_script(
+        &fixture.tasks,
+        ScriptSpawnArgs {
+            code: r#"
+                let emptyErr = null;
+                try { await tools.edit({patch: ''}); } catch (e) { emptyErr = e.name + ':' + ('result' in e); }
+                if (emptyErr !== 'TypeError:false') throw new Error('expected TypeError for empty patch: ' + emptyErr);
+                let wsErr = null;
+                try { await tools.edit({patch: ' '}); } catch (e) { wsErr = e; }
+                if (!(wsErr instanceof ToolError) || wsErr.code !== 'VALIDATION') throw new Error('expected ToolError VALIDATION: ' + wsErr);
+                return wsErr.result;
+            "#.into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::clone(&launch_on),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&fixture.service),
+            input_owner: Default::default(),
+        },
+        &fixture.session,
+        "p_on".into(),
+    )
+    .unwrap();
+    complete(&task_on).await;
+    let out = std::fs::read_to_string(&task_on.log_path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        json!({"applied": 0, "line": 1, "sourceUpdated": false})
+    );
+}
+
+#[tokio::test]
+async fn nested_edit_patch_python_e2e_errors_and_tight_pool_receipts() {
+    use super::encode::encode_patch_program;
+    use crate::files::PatchRequest;
+    use crate::files::patch::patch_core;
+    use crate::lease::{BytePool, Owner};
+
+    let fixture = Fixture::new();
+    let launch_off = Arc::new(LaunchContext::new(fixture.dir.clone(), Vec::new()));
+    let launch_on = Arc::new(LaunchContext::new(
+        fixture.dir.clone(),
+        vec![(crate::env::PATCH.into(), "on".into())],
+    ));
+
+    // 1. Python off & empty patch -> RuntimeError with ToolError[VALIDATION] edit: and NO receipt JSON.
+    for (launch, code, label) in [
+        (
+            &launch_off,
+            "try:\n    await tools.edit(patch='*** Begin Patch\\n*** End Patch')\nexcept RuntimeError as e:\n    print(str(e))\n",
+            "py off",
+        ),
+        (
+            &launch_on,
+            "try:\n    await tools.edit(patch='')\nexcept RuntimeError as e:\n    print(str(e))\n",
+            "py empty",
+        ),
+    ] {
+        let ((task, _, _), _) = spawn_script(
+            &fixture.tasks,
+            ScriptSpawnArgs {
+                code: code.into(),
+                language: crate::codemode::control::Language::Python,
+                session_id: None,
+                launch: Arc::clone(launch),
+                kill_after_ms: Some(5000),
+                transfer: false,
+                call_id: None,
+                service: Arc::clone(&fixture.service),
+                input_owner: Default::default(),
+            },
+            &fixture.session,
+            "pyv".into(),
+        )
+        .unwrap();
+        complete(&task).await;
+        let out = std::fs::read_to_string(&task.log_path).unwrap();
+        assert!(
+            out.contains("ToolError[VALIDATION] edit:"),
+            "{label}: {out}"
+        );
+        assert!(!out.contains("sourceUpdated"), "{label}: {out}");
+    }
+
+    // 2. Python keyword `tools.edit(patch=...)` and positional dict `tools.edit({"patch": ...})`.
+    let ((task_py_ok, _, _), _) = spawn_script(
+        &fixture.tasks,
+        ScriptSpawnArgs {
+            code: r#"
+r1 = await tools.edit(patch="*** Begin Patch\n*** Add File: py_kw.txt\n+hi\n*** End Patch")
+r2 = await tools.edit({"patch": "*** Begin Patch\n*** Update File: py_kw.txt\n*** Move to: py_moved.txt\n@@\n-hi\n+hello\n*** Add File: py_del.txt\n+x\n*** Delete File: py_del.txt\n*** End Patch"})
+text({"r1": r1, "r2": r2})
+"#
+            .into(),
+            language: crate::codemode::control::Language::Python,
+            session_id: None,
+            launch: Arc::clone(&launch_on),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&fixture.service),
+            input_owner: Default::default(),
+        },
+        &fixture.session,
+        "pyok".into(),
+    )
+    .unwrap();
+    complete(&task_py_ok).await;
+    let py_ok_out = std::fs::read_to_string(&task_py_ok.log_path).unwrap();
+    let py_ok_json: serde_json::Value = serde_json::from_str(py_ok_out.trim())
+        .unwrap_or_else(|e| panic!("invalid json ({e}): {py_ok_out}"));
+    assert_eq!(
+        py_ok_json,
+        json!({
+            "r1": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
+            "r2": {"applied": 3, "added": 1, "updated": 0, "deleted": 1, "moved": 1}
+        })
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.dir.join("py_moved.txt")).unwrap(),
+        "hello\n"
+    );
+
+    // 3. Real failing multi-section patch in Python & JS: section 1 succeeds, section 2 context miss.
+    std::fs::write(fixture.dir.join("b.txt"), "actual\n").unwrap();
+    let shown_b = crate::files::path::display_path(&fixture.dir.join("b.txt"));
+    let hint_b = crate::files::path::bounded_path_hint(&shown_b);
+    let expected_fail_msg = format!("Patch context not found in {hint_b} (1 section applied).");
+    let fail_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: ok1.txt\n",
+        "+yes\n",
+        "*** Update File: b.txt\n",
+        "@@\n",
+        "-missing\n",
+        "+no\n",
+        "*** End Patch"
+    );
+    let ((task_py_fail, _, _), _) = spawn_script(
+        &fixture.tasks,
+        ScriptSpawnArgs {
+            code: format!(
+                "try:\n    await tools.edit(patch={:?})\nexcept RuntimeError as e:\n    print(str(e))\n",
+                fail_patch
+            ),
+            language: crate::codemode::control::Language::Python,
+            session_id: None,
+            launch: Arc::clone(&launch_on),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&fixture.service),
+            input_owner: Default::default(),
+        },
+        &fixture.session,
+        "pyf".into(),
+    )
+    .unwrap();
+    complete(&task_py_fail).await;
+    let py_fail_out = std::fs::read_to_string(&task_py_fail.log_path).unwrap();
+    let lines: Vec<&str> = py_fail_out.trim().lines().collect();
+    assert_eq!(lines.len(), 2, "{py_fail_out}");
+    assert_eq!(
+        lines[0],
+        format!("ToolError[EDIT_FAILED] edit: {expected_fail_msg}")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(lines[1]).unwrap(),
+        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+    );
+
+    let _ = std::fs::remove_file(fixture.dir.join("ok1.txt"));
+    let ((task_js_fail, _, _), _) = spawn_script(
+        &fixture.tasks,
+        ScriptSpawnArgs {
+            code: format!(
+                "try {{ await tools.edit({{patch: {}}}); }} catch (e) {{ return JSON.stringify({{code: e.code, msg: e.message, result: e.result}}); }}",
+                serde_json::to_string(fail_patch).unwrap()
+            ),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::clone(&launch_on),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&fixture.service),
+            input_owner: Default::default(),
+        },
+        &fixture.session,
+        "jsf".into(),
+    )
+    .unwrap();
+    complete(&task_js_fail).await;
+    let js_fail_out = std::fs::read_to_string(&task_js_fail.log_path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(js_fail_out.trim()).unwrap(),
+        json!({
+            "code": "EDIT_FAILED",
+            "msg": expected_fail_msg,
+            "result": {"applied": 1, "section": 2, "line": 5, "sourceUpdated": false}
+        })
+    );
+
+    // 4. Tight BytePool: section 1 commits, section 2 hits OVERLOAD; receipt survives with 0 free pool bytes.
+    let tight_pool = BytePool::new(48 * 1024);
+    let tight_launch = Arc::new(
+        LaunchContext::new(
+            fixture.dir.clone(),
+            vec![(crate::env::PATCH.into(), "on".into())],
+        )
+        .with_memory(Arc::clone(&tight_pool)),
+    );
+    std::fs::write(
+        fixture.dir.join("big.txt"),
+        format!("head\n{}\n", "x".repeat(42 * 1024)),
+    )
+    .unwrap();
+    let mid_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: tight_ok.txt\n",
+        "+ok\n",
+        "*** Update File: big.txt\n",
+        "@@\n",
+        "-head\n",
+        "+new\n",
+        "*** End Patch"
+    );
+    let outcome = patch_core(
+        PatchRequest {
+            patch: mid_patch.into(),
+        },
+        Arc::clone(&tight_launch),
+        None,
+        None,
+        Owner::default(),
+    )
+    .await;
+    // Saturate every remaining free byte in tight_pool before encoding!
+    let _saturated = tight_pool.try_acquire(tight_pool.available()).unwrap();
+    assert_eq!(tight_pool.available(), 0);
+    let (_control, script, _worker) = prepare_worker().unwrap();
+    script.test_pending_result(9, 0, 4096);
+    let delivery = ProgramDelivery {
+        script: &script,
+        pending_id: 9,
+        is_control: false,
+    };
+    let encoded = outcome.run(|res| {
+        encode_patch_program(
+            res,
+            &tight_launch,
+            &delivery,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    });
+    let Outcome::Value(val) = encoded.outcome else {
+        panic!("expected tight-pool receipt to survive with 0 free pool bytes");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&val.value).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["code"], "OVERLOAD");
+    assert_eq!(
+        parsed["result"],
+        json!({"applied": 1, "section": 2, "line": 4, "sourceUpdated": false})
+    );
+    drop(val);
+    drop(_saturated);
+    assert_eq!(tight_pool.used(), 0);
+
+    // Also verify end-to-end JS and Python under tight_pool deliver the receipt JSON cleanly.
+    let _ = std::fs::remove_file(fixture.dir.join("tight_ok.txt"));
+    let ((task_js_tight, _, _), _) = spawn_script(
+        &fixture.tasks,
+        ScriptSpawnArgs {
+            code: format!(
+                "try {{ await tools.edit({{patch: {}}}); }} catch (e) {{ return JSON.stringify({{code: e.code, result: e.result}}); }}",
+                serde_json::to_string(mid_patch).unwrap()
+            ),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::clone(&tight_launch),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&fixture.service),
+            input_owner: Default::default(),
+        },
+        &fixture.session,
+        "jst".into(),
+    )
+    .unwrap();
+    complete(&task_js_tight).await;
+    let js_tight_out = std::fs::read_to_string(&task_js_tight.log_path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(js_tight_out.trim()).unwrap(),
+        json!({"code": "OVERLOAD", "result": {"applied": 1, "section": 2, "line": 4, "sourceUpdated": false}})
+    );
+
+    let _ = std::fs::remove_file(fixture.dir.join("tight_ok.txt"));
+    let ((task_py_tight, _, _), _) = spawn_script(
+        &fixture.tasks,
+        ScriptSpawnArgs {
+            code: format!(
+                "try:\n    await tools.edit(patch={:?})\nexcept RuntimeError as e:\n    print(str(e))\n",
+                mid_patch
+            ),
+            language: crate::codemode::control::Language::Python,
+            session_id: None,
+            launch: Arc::clone(&tight_launch),
+            kill_after_ms: Some(5000),
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&fixture.service),
+            input_owner: Default::default(),
+        },
+        &fixture.session,
+        "pyt".into(),
+    )
+    .unwrap();
+    complete(&task_py_tight).await;
+    let py_tight_out = std::fs::read_to_string(&task_py_tight.log_path).unwrap();
+    let py_tight_lines: Vec<&str> = py_tight_out.trim().lines().collect();
+    assert_eq!(py_tight_lines.len(), 2, "{py_tight_out}");
+    assert!(
+        py_tight_lines[0].starts_with("ToolError[OVERLOAD] edit:"),
+        "{py_tight_out}"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(py_tight_lines[1]).unwrap(),
+        json!({"applied": 1, "section": 2, "line": 4, "sourceUpdated": false})
+    );
+}

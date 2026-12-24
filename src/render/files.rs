@@ -3,11 +3,12 @@
 use super::types::{TrackedResult, media_content_block};
 use crate::env::LaunchContext;
 use crate::files::edit::{EditError, FileEditData, edit_core};
+use crate::files::patch::{PatchData, PatchError, PatchOutcome, patch_core};
 use crate::files::read::{
     FileReadData, MediaPayload, ReadPolicy, TextSlice, format_size, read_core,
 };
 use crate::files::write::{FileWriteData, write_core};
-use crate::files::{EditRequest, FileError, ReadRequest, WriteRequest};
+use crate::files::{EditInput, EditRequest, FileError, PatchRequest, ReadRequest, WriteRequest};
 use crate::transfer::{self, Transfers, inspect_transfer_request};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
@@ -37,12 +38,28 @@ pub async fn call_tracked(
                 TrackedResult::plain(failed(format!("failed to deserialize parameters: {error}")))
             }
         },
-        "edit" => match serde_json::from_value::<EditRequest>(arguments) {
-            Ok(request) => edit_tracked(request, launch, input_owner).await,
-            Err(error) => {
-                TrackedResult::plain(failed(format!("failed to deserialize parameters: {error}")))
+        "edit" => {
+            if launch.patch_enabled() {
+                match crate::files::decode_edit_input(arguments) {
+                    Ok(EditInput::Legacy(request)) => {
+                        edit_tracked(request, launch, input_owner).await
+                    }
+                    Ok(EditInput::Patch(request)) => {
+                        patch_tracked(request, launch, cancel, input_owner).await
+                    }
+                    Err(error) => TrackedResult::plain(failed(format!(
+                        "failed to deserialize parameters: {error}"
+                    ))),
+                }
+            } else {
+                match serde_json::from_value::<EditRequest>(arguments) {
+                    Ok(request) => edit_tracked(request, launch, input_owner).await,
+                    Err(error) => TrackedResult::plain(failed(format!(
+                        "failed to deserialize parameters: {error}"
+                    ))),
+                }
             }
-        },
+        }
         other => TrackedResult::plain(failed(format!("unknown tool {other}"))),
     }
 }
@@ -291,6 +308,70 @@ pub async fn edit_tracked(
     });
     TrackedResult {
         overload,
+        ..TrackedResult::owned(result, owner)
+    }
+}
+
+pub(crate) fn format_patch_data(data: &PatchData) -> String {
+    let section_noun = if data.applied == 1 {
+        "section"
+    } else {
+        "sections"
+    };
+    format!(
+        "Applied {} patch {section_noun} ({} added, {} updated, {} deleted, {} moved).",
+        data.applied, data.added, data.updated, data.deleted, data.moved
+    )
+}
+
+pub(crate) fn format_patch_error(err: &PatchError) -> String {
+    let cause = err.message().trim_end_matches('.');
+    let applied = err.receipt.applied;
+    let section_noun = if applied == 1 { "section" } else { "sections" };
+    let mut out = format!("{cause} ({applied} {section_noun} applied");
+    match (err.receipt.section, err.receipt.line) {
+        (Some(section), Some(line)) => {
+            let _ = write!(out, "; failed at section {section}, line {line}");
+        }
+        (Some(section), None) => {
+            let _ = write!(out, "; failed at section {section}");
+        }
+        (None, Some(line)) => {
+            let _ = write!(out, "; failed at line {line}");
+        }
+        (None, None) => {}
+    }
+    if err.receipt.source_updated {
+        out.push_str("; source file was updated before move failed");
+    }
+    out.push_str(").");
+    out
+}
+
+/// Applies a Codex multi-file patch.
+pub async fn patch_tracked(
+    request: PatchRequest,
+    launch: Arc<LaunchContext>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    input_owner: crate::lease::Owner,
+) -> TrackedResult {
+    let outcome = patch_core(request, launch, None, cancel, input_owner).await;
+    let owner = outcome.owner.clone();
+    let (result, overload, reserve) =
+        outcome.run(|PatchOutcome { result, reserve }| match result {
+            Ok(data) => (
+                CallToolResult::success(vec![ContentBlock::text(format_patch_data(&data))]),
+                false,
+                reserve,
+            ),
+            Err(err) => {
+                let overload = matches!(err.error, FileError::Overload(_));
+                (failed(format_patch_error(&err)), overload, reserve)
+            }
+        });
+    TrackedResult {
+        overload,
+        lease: (reserve.bytes() > 0).then_some(reserve),
         ..TrackedResult::owned(result, owner)
     }
 }

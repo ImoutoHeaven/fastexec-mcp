@@ -1,14 +1,18 @@
 use super::super::path::{bounded_path_hint, is_windows_ads_path, is_windows_root_or_share_only};
-use super::super::{EditInput, PatchRequest, decode_edit_input};
+use super::super::write::write_core;
+use super::super::{EditInput, PatchRequest, WriteRequest, decode_edit_input};
 use super::apply::{ApplyBudget, ApplyErrorKind, apply_update_blocks};
+use super::fs::{TestHooks, execute_patch_for_test};
 use super::parse::{ParseErrorKind, PatchOp, parse_patch};
-use super::{DEFAULT_WORK_LIMIT, MAX_SECTIONS, PatchError, PatchReceipt, patch_core};
+use super::{DEFAULT_WORK_LIMIT, MAX_SECTIONS, PatchData, PatchError, PatchReceipt, patch_core};
 use crate::env::{LaunchContext, PATCH};
 use crate::files::FileError;
 use crate::lease::{BytePool, Lease, Owner};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 fn apply_test(
@@ -39,7 +43,6 @@ fn apply_test(
         original,
         blocks,
         has_move,
-        1,
         parsed.sections[0].line,
         "test.txt",
         &mut budget,
@@ -947,7 +950,6 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
         "alpha\nmissing\n",
         shared_blocks,
         false,
-        1,
         parsed_shared.sections[0].line,
         "test.txt",
         &mut shared_budget,
@@ -960,7 +962,6 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
         "alpha\nbeta\ngamma\n",
         shared_blocks,
         false,
-        1,
         parsed_shared.sections[0].line,
         "test.txt",
         &mut shared_budget,
@@ -992,7 +993,7 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
         Owner::default(),
     )
     .await;
-    let err = cancelled.run(|r| r).expect_err("cancelled");
+    let err = cancelled.run(|o| o.result).expect_err("cancelled");
     assert!(matches!(err.error, FileError::Cancelled(_)));
     assert_eq!(err.code(), "CANCELLED");
     assert_eq!(err.receipt.applied, 0);
@@ -1015,7 +1016,9 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
             Owner::default(),
         )
         .await;
-        let err = rejected.run(|r| r).expect_err("disabled must reject");
+        let err = rejected
+            .run(|o| o.result)
+            .expect_err("disabled must reject");
         assert!(matches!(err.error, FileError::Validation(_)));
         assert_eq!(err.code(), "VALIDATION");
         assert_eq!(
@@ -1041,7 +1044,7 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
     )
     .await;
     let err = invalid
-        .run(|r| r)
+        .run(|o| o.result)
         .expect_err("whitespace-only fails grammar");
     assert!(matches!(err.error, FileError::Validation(_)));
     assert_eq!(err.code(), "VALIDATION");
@@ -1049,7 +1052,7 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
     assert_eq!(err.receipt.line, Some(1));
     assert!(!err.receipt.source_updated);
 
-    let stub = patch_core(
+    let missing = patch_core(
         PatchRequest {
             patch: "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch".into(),
         },
@@ -1059,9 +1062,20 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
         Owner::default(),
     )
     .await;
-    let err = stub.run(|r| r).expect_err("CP1 stub returns Io");
-    assert!(matches!(err.error, FileError::Io(_)));
-    assert_eq!(err.code(), "IO");
+    let err = missing
+        .run(|o| o.result)
+        .expect_err("missing target returns NotFound");
+    assert!(matches!(err.error, FileError::NotFound(_)));
+    assert_eq!(err.code(), "NOT_FOUND");
+    assert_eq!(
+        err.receipt,
+        PatchReceipt {
+            applied: 0,
+            section: Some(1),
+            line: Some(2),
+            source_updated: false,
+        }
+    );
 
     let receipt_json = serde_json::to_value(&PatchReceipt {
         applied: 1,
@@ -1089,4 +1103,1184 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
         },
     );
     assert_eq!(edit_failed.code(), "EDIT_FAILED");
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("fastexec-patch-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("a patch scratch directory");
+        Self(path)
+    }
+
+    fn file(&self, name: &str, content: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("a parent directory");
+        }
+        std::fs::write(&path, content).expect("a file");
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn patch_launch(cwd: &Path, home: Option<&Path>) -> Arc<LaunchContext> {
+    let mut env = vec![(PATCH.into(), "on".into())];
+    if let Some(home) = home {
+        env.push(("HOME".into(), home.as_os_str().to_owned()));
+        env.push(("USERPROFILE".into(), home.as_os_str().to_owned()));
+    }
+    Arc::new(
+        LaunchContext::new(cwd.to_path_buf(), env).with_memory(BytePool::new(DEFAULT_WORK_LIMIT)),
+    )
+}
+
+fn patch_launch_with_pool(cwd: &Path, pool_limit: usize) -> Arc<LaunchContext> {
+    Arc::new(
+        LaunchContext::new(cwd.to_path_buf(), vec![(PATCH.into(), "on".into())])
+            .with_memory(BytePool::new(pool_limit)),
+    )
+}
+
+fn run_fs_patch(
+    patch: &str,
+    launch: &LaunchContext,
+    work_limit: usize,
+    hooks: Option<&TestHooks>,
+) -> Result<PatchData, PatchError> {
+    let pool = launch.memory();
+    let owned = execute_patch_for_test(patch, launch, None, work_limit, hooks);
+    let result = owned.run(|o| o.result.map(PatchData::from).map_err(PatchError::from));
+    assert_eq!(pool.used(), 0, "pool leases must return on drop");
+    result
+}
+
+fn make_file_symlink(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_file(target, link);
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) && std::env::var_os("CI").is_none() {
+                return false;
+            }
+            panic!("cannot create file symlink {}: {error}", link.display());
+        }
+    }
+}
+
+fn make_dir_symlink(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_dir(target, link);
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) && std::env::var_os("CI").is_none() {
+                return false;
+            }
+            panic!("cannot create dir symlink {}: {error}", link.display());
+        }
+    }
+}
+
+#[tokio::test]
+async fn patch_executes_spec_grammar_example_single_ops_and_repeated_paths() {
+    let scratch = Scratch::new("patch-ops");
+    let launch = patch_launch(&scratch.0, Some(&scratch.0));
+
+    // Spec §3 grammar example: Add + Update+Move + Delete in one patch.
+    scratch.file("src/old.rs", b"fn value() {\n    1\n}\n");
+    scratch.file("docs/obsolete.txt", b"bye\n");
+    let grammar_example = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: docs/tip.txt\n",
+        "+Use the short name.\n",
+        "*** Update File: src/old.rs\n",
+        "*** Move to: src/new.rs\n",
+        "@@ fn value() {\n",
+        "-    1\n",
+        "+    2\n",
+        " }\n",
+        "*** End of File\n",
+        "*** Delete File: docs/obsolete.txt\n",
+        "*** End Patch\n"
+    );
+    let ok = patch_core(
+        PatchRequest {
+            patch: grammar_example.into(),
+        },
+        Arc::clone(&launch),
+        None,
+        None,
+        Owner::default(),
+    )
+    .await
+    .run(|o| o.result)
+    .expect("grammar example");
+    assert_eq!(
+        ok,
+        PatchData {
+            applied: 3,
+            added: 1,
+            updated: 0,
+            deleted: 1,
+            moved: 1,
+        }
+    );
+    assert_eq!(
+        std::fs::read(scratch.0.join("docs/tip.txt")).unwrap(),
+        b"Use the short name.\n"
+    );
+    assert!(!scratch.0.join("src/old.rs").exists());
+    assert_eq!(
+        std::fs::read(scratch.0.join("src/new.rs")).unwrap(),
+        b"fn value() {\n    2\n}\n"
+    );
+    assert!(!scratch.0.join("docs/obsolete.txt").exists());
+
+    // Standalone move-only (no change blocks), standalone update, and repeated path chain:
+    // Add -> Update -> Update+Move -> Delete on the same logical flow.
+    scratch.file("move_only.txt", b"stay same\n");
+    let chain = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: move_only.txt\n",
+        "*** Move to: moved_only.txt\n",
+        "*** Add File: chain.txt\n",
+        "+one\n",
+        "+two\n",
+        "*** Update File: chain.txt\n",
+        "@@\n",
+        "-two\n",
+        "+TWO\n",
+        "*** Update File: chain.txt\n",
+        "*** Move to: nested/chain2.txt\n",
+        "@@\n",
+        "-one\n",
+        "+ONE\n",
+        "*** Update File: nested/chain2.txt\n",
+        "@@\n",
+        " ONE\n",
+        "+middle\n",
+        " TWO\n",
+        "*** Delete File: nested/chain2.txt\n",
+        "*** End Patch"
+    );
+    let chain_ok = run_fs_patch(chain, &launch, DEFAULT_WORK_LIMIT, None).expect("chain");
+    assert_eq!(
+        chain_ok,
+        PatchData {
+            applied: 6,
+            added: 1,
+            updated: 2,
+            deleted: 1,
+            moved: 2,
+        }
+    );
+    assert!(!scratch.0.join("move_only.txt").exists());
+    assert_eq!(
+        std::fs::read(scratch.0.join("moved_only.txt")).unwrap(),
+        b"stay same\n"
+    );
+    assert!(!scratch.0.join("chain.txt").exists());
+    assert!(!scratch.0.join("nested/chain2.txt").exists());
+}
+
+#[test]
+fn patch_fs_preserves_spec_byte_table_and_handles_early_vs_late_failures() {
+    let scratch = Scratch::new("patch-bytes");
+    let launch = patch_launch(&scratch.0, None);
+
+    // Spec §3 byte table + BOM + empty file + deleting last/all + adding empty last line + markers.
+    scratch.file("t1.txt", b"\xef\xbb\xbfa\r\nb");
+    scratch.file("t2.txt", b"a\nb");
+    scratch.file("t3.txt", b"a\r\nb\nc\n");
+    scratch.file("t4.txt", b"a\n");
+    scratch.file("t5.txt", b"a");
+    scratch.file("t6.txt", b"x\ny\rz");
+    scratch.file("empty.txt", b"");
+    scratch.file("markers.txt", b"*** End Patch\n@@\n");
+
+    let byte_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: t1.txt\n",
+        "@@\n",
+        " b\n",
+        "+c\n",
+        "*** Update File: t2.txt\n",
+        "@@\n",
+        " a\n",
+        "-b\n",
+        "*** Update File: t3.txt\n",
+        "@@\n",
+        "-c\n",
+        "+d\n",
+        "*** Update File: t4.txt\n",
+        "@@\n",
+        "-a\n",
+        "*** Update File: t5.txt\n",
+        "@@\n",
+        "-a\n",
+        "+\n",
+        "*** Update File: t6.txt\n",
+        "@@\n",
+        " y\n",
+        "+\n",
+        "*** Update File: empty.txt\n",
+        "@@\n",
+        "+first\n",
+        "+\n",
+        "*** Update File: markers.txt\n",
+        "@@\n",
+        "-*** End Patch\n",
+        "+--- a\n",
+        " @@\n",
+        "+*** Begin Patch\n",
+        "*** End Patch"
+    );
+    let data = run_fs_patch(byte_patch, &launch, DEFAULT_WORK_LIMIT, None).expect("byte table");
+    assert_eq!(data.applied, 8);
+    assert_eq!(
+        std::fs::read(scratch.0.join("t1.txt")).unwrap(),
+        b"\xef\xbb\xbfa\r\nb\r\nc"
+    );
+    assert_eq!(std::fs::read(scratch.0.join("t2.txt")).unwrap(), b"a");
+    assert_eq!(
+        std::fs::read(scratch.0.join("t3.txt")).unwrap(),
+        b"a\r\nb\nd\r\n"
+    );
+    assert_eq!(std::fs::read(scratch.0.join("t4.txt")).unwrap(), b"");
+    assert_eq!(std::fs::read(scratch.0.join("t5.txt")).unwrap(), b"\n");
+    assert_eq!(
+        std::fs::read(scratch.0.join("t6.txt")).unwrap(),
+        b"x\ny\r\r\nz"
+    );
+    assert_eq!(
+        std::fs::read(scratch.0.join("empty.txt")).unwrap(),
+        b"first\n\n"
+    );
+    assert_eq!(
+        std::fs::read(scratch.0.join("markers.txt")).unwrap(),
+        b"--- a\n@@\n*** Begin Patch\n"
+    );
+
+    // Invalid late syntax leaves ZERO mutations.
+    let late_bad = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: should_not_exist.txt\n",
+        "+hello\n",
+        "*** Update File: t1.txt\n",
+        "@@\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(late_bad, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err.code(), "VALIDATION");
+    assert_eq!(err.receipt.applied, 0);
+    assert!(!scratch.0.join("should_not_exist.txt").exists());
+
+    // Upfront resolve failure in section 2 (HOME unset) leaves ZERO mutations.
+    let bad_resolve = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: also_absent.txt\n",
+        "+hello\n",
+        "*** Delete File: ~/missing_home.txt\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(bad_resolve, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err.code(), "VALIDATION");
+    assert_eq!(err.receipt.applied, 0);
+    assert_eq!(err.receipt.section, Some(2));
+    assert_eq!(err.receipt.line, Some(4));
+    assert!(!err.receipt.source_updated);
+    assert!(!scratch.0.join("also_absent.txt").exists());
+
+    // Earlier insertion cannot satisfy later match; section 1 commits, section 2 fails EDIT_FAILED.
+    scratch.file("existing.txt", b"alpha\nbeta\n");
+    let partial = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: committed_first.txt\n",
+        "+ok\n",
+        "*** Update File: existing.txt\n",
+        "@@ alpha\n",
+        "+inserted\n",
+        "@@ inserted\n",
+        "+after\n",
+        "*** Add File: untouched_suffix.txt\n",
+        "+nope\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(partial, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err.code(), "EDIT_FAILED");
+    assert_eq!(err.receipt.applied, 1);
+    assert_eq!(err.receipt.section, Some(2));
+    assert!(!err.receipt.source_updated);
+    assert!(!err.message().contains("nothing was changed"));
+    assert!(!err.message().contains("original file was not replaced"));
+    assert_eq!(
+        std::fs::read(scratch.0.join("committed_first.txt")).unwrap(),
+        b"ok\n"
+    );
+    assert_eq!(
+        std::fs::read(scratch.0.join("existing.txt")).unwrap(),
+        b"alpha\nbeta\n"
+    );
+    assert!(!scratch.0.join("untouched_suffix.txt").exists());
+}
+
+#[test]
+fn patch_rejects_nul_and_invalid_utf8_for_update_delete_and_move() {
+    let scratch = Scratch::new("patch-nul-utf8");
+    let launch = patch_launch(&scratch.0, None);
+
+    for (name, bytes) in [
+        ("bad_utf8.txt", b"\xff\xfehello\n".as_slice()),
+        ("has_nul.txt", b"hello\0world\n".as_slice()),
+    ] {
+        scratch.file(name, bytes);
+
+        let upd =
+            format!("*** Begin Patch\n*** Update File: {name}\n@@\n-hello\n+hi\n*** End Patch");
+        let err = run_fs_patch(&upd, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert_eq!(std::fs::read(scratch.0.join(name)).unwrap(), bytes);
+
+        let del = format!("*** Begin Patch\n*** Delete File: {name}\n*** End Patch");
+        let err = run_fs_patch(&del, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert_eq!(std::fs::read(scratch.0.join(name)).unwrap(), bytes);
+
+        let mov = format!(
+            "*** Begin Patch\n*** Update File: {name}\n*** Move to: moved_{name}\n*** End Patch"
+        );
+        let err = run_fs_patch(&mov, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert!(!err.receipt.source_updated);
+        assert_eq!(std::fs::read(scratch.0.join(name)).unwrap(), bytes);
+        assert!(!scratch.0.join(format!("moved_{name}")).exists());
+    }
+}
+
+#[test]
+fn patch_refuses_symlinks_dangling_links_hard_links_and_special_files() {
+    let scratch = Scratch::new("patch-links");
+    let launch = patch_launch(&scratch.0, None);
+
+    // 1. Live and dangling final symlinks refused for Add, Update, Delete, Move src/dest.
+    let target = scratch.file("real.txt", b"one\n");
+    let live_link = scratch.0.join("live_link.txt");
+    if !make_file_symlink(&target, &live_link) {
+        return;
+    }
+    let dangling_target = scratch.0.join("missing_dir/nested.txt");
+    let dangling_link = scratch.0.join("dangling_link.txt");
+    assert!(make_file_symlink(&dangling_target, &dangling_link));
+
+    for link_name in ["live_link.txt", "dangling_link.txt"] {
+        let add = format!("*** Begin Patch\n*** Add File: {link_name}\n+new\n*** End Patch");
+        assert_eq!(
+            run_fs_patch(&add, &launch, DEFAULT_WORK_LIMIT, None)
+                .unwrap_err()
+                .code(),
+            "IO"
+        );
+        let upd =
+            format!("*** Begin Patch\n*** Update File: {link_name}\n@@\n-one\n+two\n*** End Patch");
+        assert_eq!(
+            run_fs_patch(&upd, &launch, DEFAULT_WORK_LIMIT, None)
+                .unwrap_err()
+                .code(),
+            "IO"
+        );
+        let del = format!("*** Begin Patch\n*** Delete File: {link_name}\n*** End Patch");
+        assert_eq!(
+            run_fs_patch(&del, &launch, DEFAULT_WORK_LIMIT, None)
+                .unwrap_err()
+                .code(),
+            "IO"
+        );
+        let mov_src = format!(
+            "*** Begin Patch\n*** Update File: {link_name}\n*** Move to: dst.txt\n*** End Patch"
+        );
+        assert_eq!(
+            run_fs_patch(&mov_src, &launch, DEFAULT_WORK_LIMIT, None)
+                .unwrap_err()
+                .code(),
+            "IO"
+        );
+        let mov_dst = format!(
+            "*** Begin Patch\n*** Update File: real.txt\n*** Move to: {link_name}\n*** End Patch"
+        );
+        assert_eq!(
+            run_fs_patch(&mov_dst, &launch, DEFAULT_WORK_LIMIT, None)
+                .unwrap_err()
+                .code(),
+            "IO"
+        );
+    }
+    assert!(!scratch.0.join("missing_dir").exists());
+    assert_eq!(std::fs::read(&target).unwrap(), b"one\n");
+    assert!(
+        std::fs::symlink_metadata(&live_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::symlink_metadata(&dangling_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // 2. Ancestor directory symlink IS honored for Add, Update, Move, Delete.
+    let real_dir = scratch.0.join("real_dir");
+    std::fs::create_dir(&real_dir).unwrap();
+    let dir_link = scratch.0.join("dir_link");
+    assert!(make_dir_symlink(&real_dir, &dir_link));
+    let anc_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: dir_link/sub/item.txt\n",
+        "+hello\n",
+        "*** Update File: dir_link/sub/item.txt\n",
+        "@@\n",
+        "-hello\n",
+        "+world\n",
+        "*** Update File: dir_link/sub/item.txt\n",
+        "*** Move to: dir_link/sub/item2.txt\n",
+        "*** Delete File: dir_link/sub/item2.txt\n",
+        "*** End Patch"
+    );
+    assert_eq!(
+        run_fs_patch(anc_patch, &launch, DEFAULT_WORK_LIMIT, None)
+            .unwrap()
+            .applied,
+        4
+    );
+
+    // 3. Hard links (nlink > 1) refused for Update, Delete, Move.
+    let hl1 = scratch.file("hl1.txt", b"shared\n");
+    let hl2 = scratch.0.join("hl2.txt");
+    std::fs::hard_link(&hl1, &hl2).unwrap();
+    for patch in [
+        "*** Begin Patch\n*** Update File: hl1.txt\n@@\n-shared\n+new\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: hl1.txt\n*** End Patch",
+        "*** Begin Patch\n*** Update File: hl1.txt\n*** Move to: hl3.txt\n*** End Patch",
+    ] {
+        assert_eq!(
+            run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, None)
+                .unwrap_err()
+                .code(),
+            "IO"
+        );
+    }
+    assert_eq!(std::fs::read(&hl1).unwrap(), b"shared\n");
+    assert_eq!(std::fs::read(&hl2).unwrap(), b"shared\n");
+
+    // 4. Hook swaps a final symlink in BEFORE first open -> refused without redirecting.
+    let swap_victim = scratch.file("victim.txt", b"must stay\n");
+    let swap_path = scratch.file("swap_open.txt", b"orig\n");
+    let victim_clone = swap_victim.clone();
+    let hook_before_open = TestHooks {
+        before_open: Some(Box::new(move |_sec, path| {
+            std::fs::remove_file(path).unwrap();
+            assert!(make_file_symlink(&victim_clone, path));
+        })),
+        ..Default::default()
+    };
+    for patch in [
+        "*** Begin Patch\n*** Update File: swap_open.txt\n@@\n-orig\n+pwn\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: swap_open.txt\n*** End Patch",
+        "*** Begin Patch\n*** Update File: swap_open.txt\n*** Move to: out.txt\n*** End Patch",
+    ] {
+        let _ = std::fs::remove_file(&swap_path);
+        std::fs::write(&swap_path, b"orig\n").unwrap();
+        assert_eq!(
+            run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, Some(&hook_before_open))
+                .unwrap_err()
+                .code(),
+            "IO"
+        );
+        assert_eq!(std::fs::read(&swap_victim).unwrap(), b"must stay\n");
+    }
+
+    // 5. Hook swaps a final symlink in BEFORE final recheck/commit -> refused without redirecting.
+    let victim2 = scratch.file("victim2.txt", b"intact\n");
+    for (label, patch, precreate) in [
+        (
+            "add",
+            "*** Begin Patch\n*** Add File: race_commit.txt\n+bad\n*** End Patch",
+            false,
+        ),
+        (
+            "update",
+            "*** Begin Patch\n*** Update File: race_commit.txt\n@@\n-orig\n+bad\n*** End Patch",
+            true,
+        ),
+        (
+            "delete",
+            "*** Begin Patch\n*** Delete File: race_commit.txt\n*** End Patch",
+            true,
+        ),
+    ] {
+        let target_path = scratch.0.join("race_commit.txt");
+        let _ = std::fs::remove_file(&target_path);
+        if precreate {
+            std::fs::write(&target_path, b"orig\n").unwrap();
+        }
+        let victim2_clone = victim2.clone();
+        let hook = TestHooks {
+            before_commit: Some(Box::new(move |_sec, path| {
+                let _ = std::fs::remove_file(path);
+                assert!(make_file_symlink(&victim2_clone, path));
+            })),
+            ..Default::default()
+        };
+        let err = run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, Some(&hook))
+            .expect_err(&format!("expected race refusal for {label}"));
+        assert_eq!(err.code(), "IO", "{label}: {err}");
+        assert_eq!(std::fs::read(&victim2).unwrap(), b"intact\n");
+        assert!(
+            std::fs::symlink_metadata(&target_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    // 6. Unix FIFO refused without blocking.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let fifo = scratch.0.join("pipe.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated and inside our scratch directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        for patch in [
+            "*** Begin Patch\n*** Add File: pipe.fifo\n+x\n*** End Patch",
+            "*** Begin Patch\n*** Update File: pipe.fifo\n@@\n-x\n+y\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: pipe.fifo\n*** End Patch",
+            "*** Begin Patch\n*** Update File: pipe.fifo\n*** Move to: fifo2\n*** End Patch",
+        ] {
+            assert_eq!(
+                run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, None)
+                    .unwrap_err()
+                    .code(),
+                "IO"
+            );
+        }
+        assert!(
+            std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+    }
+}
+
+#[test]
+fn patch_rejects_stale_identity_stale_content_and_denied_permissions() {
+    let scratch = Scratch::new("patch-stale");
+    let launch = patch_launch(&scratch.0, None);
+
+    // Stale inode with identical content before commit (Update and Delete).
+    for (label, patch) in [
+        (
+            "update",
+            "*** Begin Patch\n*** Update File: stale_ino.txt\n@@\n-same\n+new\n*** End Patch",
+        ),
+        (
+            "delete",
+            "*** Begin Patch\n*** Delete File: stale_ino.txt\n*** End Patch",
+        ),
+    ] {
+        let p = scratch.file("stale_ino.txt", b"same\n");
+        let retired = scratch.0.join("retired.txt");
+        let _ = std::fs::remove_file(&retired);
+        let hook = TestHooks {
+            before_commit: Some(Box::new(move |_sec, path| {
+                std::fs::rename(path, path.with_file_name("retired.txt")).unwrap();
+                std::fs::write(path, b"same\n").unwrap();
+            })),
+            ..Default::default()
+        };
+        let err = run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, Some(&hook))
+            .expect_err(&format!("stale inode {label}"));
+        assert_eq!(err.code(), "IO");
+        assert_eq!(std::fs::read(&p).unwrap(), b"same\n");
+    }
+
+    // Stale content in-place before commit (Update and Delete).
+    for (label, patch) in [
+        (
+            "update",
+            "*** Begin Patch\n*** Update File: stale_bytes.txt\n@@\n-orig\n+new\n*** End Patch",
+        ),
+        (
+            "delete",
+            "*** Begin Patch\n*** Delete File: stale_bytes.txt\n*** End Patch",
+        ),
+    ] {
+        let p = scratch.file("stale_bytes.txt", b"orig\n");
+        let hook = TestHooks {
+            before_commit: Some(Box::new(|_sec, path| {
+                std::fs::write(path, b"tampered\n").unwrap();
+            })),
+            ..Default::default()
+        };
+        let err = run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, Some(&hook))
+            .expect_err(&format!("stale content {label}"));
+        assert_eq!(err.code(), "IO");
+        assert_eq!(std::fs::read(&p).unwrap(), b"tampered\n");
+    }
+
+    // Denied permissions when running unprivileged.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no side effects.
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = scratch.file("locked.txt", b"secret\n");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = run_fs_patch(
+                "*** Begin Patch\n*** Update File: locked.txt\n@@\n-secret\n+open\n*** End Patch",
+                &launch,
+                DEFAULT_WORK_LIMIT,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "IO");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn patch_move_handles_collisions_aliases_post_save_recheck_and_rename_errors() {
+    let scratch = Scratch::new("patch-move-errors");
+    let launch = patch_launch(&scratch.0, None);
+
+    // Destination collision (existing file), self-move, and ancestor-symlink alias.
+    scratch.file("dir/src.txt", b"hello\n");
+    scratch.file("dir/existing.txt", b"occupied\n");
+    let dir_alias = scratch.0.join("dir_alias");
+    if make_dir_symlink(&scratch.0.join("dir"), &dir_alias) {
+        let alias_move = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: dir/src.txt\n",
+            "*** Move to: dir_alias/src.txt\n",
+            "@@\n",
+            "-hello\n",
+            "+changed\n",
+            "*** End Patch"
+        );
+        let err = run_fs_patch(alias_move, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert!(!err.receipt.source_updated);
+        assert_eq!(
+            std::fs::read(scratch.0.join("dir/src.txt")).unwrap(),
+            b"hello\n"
+        );
+    }
+
+    for dest in ["dir/existing.txt", "dir/src.txt"] {
+        let bad_move = format!(
+            "*** Begin Patch\n*** Update File: dir/src.txt\n*** Move to: {dest}\n@@\n-hello\n+changed\n*** End Patch"
+        );
+        let err = run_fs_patch(&bad_move, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert!(!err.receipt.source_updated);
+        assert_eq!(
+            std::fs::read(scratch.0.join("dir/src.txt")).unwrap(),
+            b"hello\n"
+        );
+    }
+
+    // Cross-device (EXDEV) / unsupported rename on move-only -> sourceUpdated: false.
+    let exdev_hook = TestHooks {
+        rename_override: Some(Box::new(|_sec, _from, _to| {
+            #[cfg(unix)]
+            return Some(Err(io::Error::from_raw_os_error(libc::EXDEV)));
+            #[cfg(not(unix))]
+            return Some(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "injected cross-device",
+            )));
+        })),
+        ..Default::default()
+    };
+    let err = run_fs_patch(
+        "*** Begin Patch\n*** Update File: dir/src.txt\n*** Move to: dir/new_dest.txt\n*** End Patch",
+        &launch,
+        DEFAULT_WORK_LIMIT,
+        Some(&exdev_hook),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "IO");
+    assert!(!err.receipt.source_updated);
+    assert!(!scratch.0.join("dir/new_dest.txt").exists());
+
+    // Actual rename error AFTER source save -> sourceUpdated: true, applied prefix, untouched suffix.
+    scratch.file("a.txt", b"before\n");
+    let rename_after_save = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: prefix_ok.txt\n",
+        "+ok\n",
+        "*** Update File: a.txt\n",
+        "*** Move to: b.txt\n",
+        "@@\n",
+        "-before\n",
+        "+after\n",
+        "*** Add File: suffix_untouched.txt\n",
+        "+no\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(
+        rename_after_save,
+        &launch,
+        DEFAULT_WORK_LIMIT,
+        Some(&exdev_hook),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "IO");
+    assert_eq!(err.receipt.applied, 1);
+    assert_eq!(err.receipt.section, Some(2));
+    assert!(err.receipt.source_updated);
+    assert!(!err.message().contains("Applied"));
+    assert!(!err.message().contains("source file was updated"));
+    assert_eq!(
+        std::fs::read(scratch.0.join("prefix_ok.txt")).unwrap(),
+        b"ok\n"
+    );
+    assert_eq!(std::fs::read(scratch.0.join("a.txt")).unwrap(), b"after\n");
+    assert!(!scratch.0.join("b.txt").exists());
+    assert!(!scratch.0.join("suffix_untouched.txt").exists());
+
+    // Failed recheck BETWEEN successful source save and rename -> sourceUpdated: true, no temp left!
+    scratch.file("recheck_src.txt", b"v1\n");
+    let _ = std::fs::remove_file(scratch.0.join("prefix_ok.txt"));
+    let recheck_hook = TestHooks {
+        before_move_recheck: Some(Box::new(|sec, src, _dst| {
+            assert_eq!(sec, 2);
+            // Source was already saved with v2; now externally alter it to trigger recheck failure.
+            assert_eq!(std::fs::read(src).unwrap(), b"v2\n");
+            std::fs::write(src, b"v2_raced\n").unwrap();
+        })),
+        ..Default::default()
+    };
+    let recheck_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: prefix_ok.txt\n",
+        "+ok\n",
+        "*** Update File: recheck_src.txt\n",
+        "*** Move to: recheck_dst.txt\n",
+        "@@\n",
+        "-v1\n",
+        "+v2\n",
+        "*** Add File: suffix_untouched.txt\n",
+        "+no\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(
+        recheck_patch,
+        &launch,
+        DEFAULT_WORK_LIMIT,
+        Some(&recheck_hook),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "IO");
+    assert_eq!(err.receipt.applied, 1);
+    assert_eq!(err.receipt.section, Some(2));
+    assert!(err.receipt.source_updated);
+    assert!(!err.message().contains("Applied"));
+    assert!(!err.message().contains("source file was updated"));
+    assert_eq!(
+        std::fs::read(scratch.0.join("recheck_src.txt")).unwrap(),
+        b"v2_raced\n"
+    );
+    assert!(!scratch.0.join("recheck_dst.txt").exists());
+    assert!(!scratch.0.join("suffix_untouched.txt").exists());
+    // Ensure no `.fastexec-save-*` temp files remain anywhere in scratch root.
+    for entry in std::fs::read_dir(&scratch.0).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".fastexec-save-"),
+            "lingering staging temp: {name}"
+        );
+    }
+}
+
+#[test]
+fn patch_enforces_section_limits_work_limits_and_byte_pool_budgets() {
+    let scratch = Scratch::new("patch-limits");
+    let launch = patch_launch(&scratch.0, None);
+
+    // 64 sections succeed.
+    let mut p64 = String::from("*** Begin Patch\n");
+    for i in 1..=64 {
+        p64.push_str(&format!("*** Add File: f{i}.txt\n+line {i}\n"));
+    }
+    p64.push_str("*** End Patch");
+    let ok64 = run_fs_patch(&p64, &launch, DEFAULT_WORK_LIMIT, None).expect("64 sections");
+    assert_eq!(ok64.applied, 64);
+    assert_eq!(ok64.added, 64);
+
+    // 65 sections fail with LIMIT and ZERO mutations.
+    let mut p65 = String::from("*** Begin Patch\n");
+    for i in 1..=65 {
+        p65.push_str(&format!("*** Add File: g{i}.txt\n+line {i}\n"));
+    }
+    p65.push_str("*** End Patch");
+    let err65 = run_fs_patch(&p65, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err65.code(), "LIMIT");
+    assert_eq!(err65.receipt.applied, 0);
+    assert_eq!(err65.receipt.section, Some(65));
+    assert!(!scratch.0.join("g1.txt").exists());
+
+    // Search work counter exact boundary passes and 1 byte over fails with LIMIT.
+    scratch.file("work.txt", b"1234\n5678\n");
+    let work_patch =
+        "*** Begin Patch\n*** Update File: work.txt\n@@ 1234\n-5678\n+9999\n*** End Patch";
+    let work_over = run_fs_patch(work_patch, &launch, 14, None).unwrap_err();
+    assert_eq!(work_over.code(), "LIMIT");
+    assert_eq!(work_over.receipt.applied, 0);
+    assert_eq!(work_over.receipt.section, Some(1));
+    assert_eq!(
+        std::fs::read(scratch.0.join("work.txt")).unwrap(),
+        b"1234\n5678\n"
+    );
+
+    let work_ok = run_fs_patch(work_patch, &launch, 15, None).expect("exact work budget");
+    assert_eq!(work_ok.applied, 1);
+    assert_eq!(
+        std::fs::read(scratch.0.join("work.txt")).unwrap(),
+        b"1234\n9999\n"
+    );
+
+    // Tight BytePool before work -> OVERLOAD, applied: 0, zero mutations.
+    let tiny_launch = patch_launch_with_pool(&scratch.0, 256);
+    let err_tiny = run_fs_patch(
+        "*** Begin Patch\n*** Add File: never.txt\n+x\n*** End Patch",
+        &tiny_launch,
+        DEFAULT_WORK_LIMIT,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err_tiny.code(), "OVERLOAD");
+    assert_eq!(err_tiny.receipt.applied, 0);
+    assert!(!scratch.0.join("never.txt").exists());
+
+    // Tight BytePool after section 1 -> section 1 commits, section 2 fails OVERLOAD (applied: 1).
+    let big_body = "x".repeat(48 * 1024);
+    scratch.file("big.txt", format!("{big_body}\n").as_bytes());
+    let mid_launch = patch_launch_with_pool(&scratch.0, 48 * 1024);
+    let mid_patch = format!(
+        "*** Begin Patch\n*** Add File: mid_ok.txt\n+ok\n*** Update File: big.txt\n@@\n-{big_body}\n+y\n*** End Patch"
+    );
+    let err_mid = run_fs_patch(&mid_patch, &mid_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err_mid.code(), "OVERLOAD");
+    assert_eq!(err_mid.receipt.applied, 1);
+    assert_eq!(err_mid.receipt.section, Some(2));
+    assert!(!err_mid.message().contains("nothing was changed"));
+    assert_eq!(
+        std::fs::read(scratch.0.join("mid_ok.txt")).unwrap(),
+        b"ok\n"
+    );
+}
+
+#[tokio::test]
+async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
+    let scratch = Scratch::new("patch-concurrency");
+    let launch = patch_launch(&scratch.0, None);
+    scratch.file("shared.txt", b"base\n");
+
+    // 1. Concurrent write_core + patch_core serialize cleanly under files::lock().
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let l = Arc::clone(&launch);
+        let p = "*** Begin Patch\n*** Add File: w_ok.txt\n+from_patch\n*** End Patch".to_owned();
+        if i == 0 {
+            handles.push(tokio::spawn(async move {
+                let _ = patch_core(PatchRequest { patch: p }, l, None, None, Owner::default())
+                    .await
+                    .run(|r| r);
+            }));
+        } else {
+            handles.push(tokio::spawn(async move {
+                let _ = write_core(
+                    WriteRequest {
+                        path: format!("c_{i}.txt"),
+                        content: "from_write\n".into(),
+                    },
+                    l,
+                    None,
+                    Owner::default(),
+                )
+                .await
+                .run(|r| r);
+            }));
+        }
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(
+        std::fs::read(scratch.0.join("w_ok.txt")).unwrap(),
+        b"from_patch\n"
+    );
+    assert_eq!(
+        std::fs::read(scratch.0.join("c_1.txt")).unwrap(),
+        b"from_write\n"
+    );
+
+    // 2. Queued cancellation returns CANCELLED and releases semaphore permit + leases.
+    let sem = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancelled = patch_core(
+        PatchRequest {
+            patch: "*** Begin Patch\n*** Add File: cancelled.txt\n+no\n*** End Patch".into(),
+        },
+        Arc::clone(&launch),
+        Some(permit),
+        Some(cancel),
+        Owner::default(),
+    )
+    .await
+    .run(|o| o.result)
+    .unwrap_err();
+    assert_eq!(cancelled.code(), "CANCELLED");
+    assert_eq!(sem.available_permits(), 1);
+    assert!(!scratch.0.join("cancelled.txt").exists());
+    assert_eq!(launch.memory().used(), 0);
+
+    // 3. Dropped waiter after start still lets the blocking patch finish and return permit/lease.
+    let permit2 = Arc::clone(&sem).acquire_owned().await.unwrap();
+    let fut = patch_core(
+        PatchRequest {
+            patch: "*** Begin Patch\n*** Add File: detached.txt\n+done\n*** End Patch".into(),
+        },
+        Arc::clone(&launch),
+        Some(permit2),
+        None,
+        Owner::default(),
+    );
+    let task = tokio::spawn(fut);
+    tokio::task::yield_now().await;
+    drop(task);
+
+    // Wait briefly for the detached blocking job to complete and release the semaphore permit.
+    let _reacquired = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Arc::clone(&sem).acquire_owned(),
+    )
+    .await
+    .expect("detached patch must release semaphore permit")
+    .unwrap();
+    assert_eq!(
+        std::fs::read(scratch.0.join("detached.txt")).unwrap(),
+        b"done\n"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while launch.memory().used() != 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(launch.memory().used(), 0);
+
+    // 4. Cancellation while waiting on files::lock() performs zero mutations.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = super::super::lock();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+
+    let lock_cancel = CancellationToken::new();
+    let patch_handle = tokio::spawn(patch_core(
+        PatchRequest {
+            patch: "*** Begin Patch\n*** Add File: blocked_cancel.txt\n+no\n*** End Patch".into(),
+        },
+        Arc::clone(&launch),
+        None,
+        Some(lock_cancel.clone()),
+        Owner::default(),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    lock_cancel.cancel();
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+
+    let lock_err = patch_handle.await.unwrap().run(|o| o.result).unwrap_err();
+    assert_eq!(lock_err.code(), "CANCELLED");
+    assert_eq!(lock_err.receipt.applied, 0);
+    assert!(!scratch.0.join("blocked_cancel.txt").exists());
+    assert_eq!(launch.memory().used(), 0);
+}
+
+#[test]
+fn patch_revalidates_ancestor_symlinks_at_commit_and_bounds_resolve_errors() {
+    let scratch = Scratch::new("patch-ancestor-retarget");
+    let dir1 = scratch.0.join("dir1");
+    let dir2 = scratch.0.join("dir2");
+    let out = scratch.0.join("out");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let link_dir = scratch.0.join("link_dir");
+    if !make_dir_symlink(&dir1, &link_dir) {
+        return;
+    }
+    let launch = patch_launch(&scratch.0, None);
+
+    let repoint = |link: &Path, target: &Path| {
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        assert!(make_dir_symlink(target, link));
+    };
+
+    // 1. Add: repointing link_dir -> dir2 before commit must fail without mutating dir1 or dir2.
+    {
+        let link = link_dir.clone();
+        let d2 = dir2.clone();
+        let hook = TestHooks {
+            before_commit: Some(Box::new(move |_sec, _target| repoint(&link, &d2))),
+            ..Default::default()
+        };
+        let err = run_fs_patch(
+            "*** Begin Patch\n*** Add File: link_dir/a.txt\n+added\n*** End Patch",
+            &launch,
+            DEFAULT_WORK_LIMIT,
+            Some(&hook),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert!(!dir1.join("a.txt").exists());
+        assert!(!dir2.join("a.txt").exists());
+    }
+
+    // 2. Update: repointing link_dir -> dir2 before commit must fail without mutating dir1 or dir2.
+    repoint(&link_dir, &dir1);
+    std::fs::write(dir1.join("a.txt"), b"old\n").unwrap();
+    std::fs::write(dir2.join("a.txt"), b"other\n").unwrap();
+    {
+        let link = link_dir.clone();
+        let d2 = dir2.clone();
+        let hook = TestHooks {
+            before_commit: Some(Box::new(move |_sec, _target| repoint(&link, &d2))),
+            ..Default::default()
+        };
+        let err = run_fs_patch(
+            "*** Begin Patch\n*** Update File: link_dir/a.txt\n@@\n-old\n+new\n*** End Patch",
+            &launch,
+            DEFAULT_WORK_LIMIT,
+            Some(&hook),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert_eq!(std::fs::read(dir1.join("a.txt")).unwrap(), b"old\n");
+        assert_eq!(std::fs::read(dir2.join("a.txt")).unwrap(), b"other\n");
+    }
+
+    // 3. Delete: repointing link_dir -> dir2 before commit must fail without mutating dir1 or dir2.
+    repoint(&link_dir, &dir1);
+    {
+        let link = link_dir.clone();
+        let d2 = dir2.clone();
+        let hook = TestHooks {
+            before_commit: Some(Box::new(move |_sec, _target| repoint(&link, &d2))),
+            ..Default::default()
+        };
+        let err = run_fs_patch(
+            "*** Begin Patch\n*** Delete File: link_dir/a.txt\n*** End Patch",
+            &launch,
+            DEFAULT_WORK_LIMIT,
+            Some(&hook),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert_eq!(std::fs::read(dir1.join("a.txt")).unwrap(), b"old\n");
+        assert_eq!(std::fs::read(dir2.join("a.txt")).unwrap(), b"other\n");
+    }
+
+    // 4a. Move source ancestor symlink flip: link_dir/a.txt -> out/moved.txt.
+    repoint(&link_dir, &dir1);
+    {
+        let link = link_dir.clone();
+        let d2 = dir2.clone();
+        let hook = TestHooks {
+            before_move_recheck: Some(Box::new(move |_sec, _src, _dst| repoint(&link, &d2))),
+            ..Default::default()
+        };
+        let err = run_fs_patch(
+            "*** Begin Patch\n*** Update File: link_dir/a.txt\n*** Move to: out/moved.txt\n*** End Patch",
+            &launch,
+            DEFAULT_WORK_LIMIT,
+            Some(&hook),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert!(!err.receipt.source_updated);
+        assert_eq!(std::fs::read(dir1.join("a.txt")).unwrap(), b"old\n");
+        assert_eq!(std::fs::read(dir2.join("a.txt")).unwrap(), b"other\n");
+        assert!(!out.join("moved.txt").exists());
+    }
+
+    // 4b. Move dest ancestor symlink flip: out/src.txt -> link_dir/moved.txt.
+    repoint(&link_dir, &dir1);
+    std::fs::write(out.join("src.txt"), b"stay\n").unwrap();
+    {
+        let link = link_dir.clone();
+        let d2 = dir2.clone();
+        let hook = TestHooks {
+            before_move_recheck: Some(Box::new(move |_sec, _src, _dst| repoint(&link, &d2))),
+            ..Default::default()
+        };
+        let err = run_fs_patch(
+            "*** Begin Patch\n*** Update File: out/src.txt\n*** Move to: link_dir/moved.txt\n*** End Patch",
+            &launch,
+            DEFAULT_WORK_LIMIT,
+            Some(&hook),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert!(!err.receipt.source_updated);
+        assert_eq!(std::fs::read(out.join("src.txt")).unwrap(), b"stay\n");
+        assert!(!dir1.join("moved.txt").exists());
+        assert!(!dir2.join("moved.txt").exists());
+    }
+
+    // 5. Huge unresolvable `~/` path with HOME unset under a tight BytePool returns bounded VALIDATION.
+    let tight_resolve_launch = patch_launch_with_pool(&scratch.0, 40 * 1024 * 1024);
+    let huge_patch = format!(
+        "*** Begin Patch\n*** Delete File: ~/{}\n*** End Patch",
+        "a".repeat(1_000_000)
+    );
+    let err =
+        run_fs_patch(&huge_patch, &tight_resolve_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err.code(), "VALIDATION");
+    assert_eq!(err.receipt.applied, 0);
+    assert!(
+        err.message().len() <= 512,
+        "resolve error must be bounded, got {} bytes",
+        err.message().len()
+    );
 }

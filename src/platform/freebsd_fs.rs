@@ -227,10 +227,31 @@ pub fn create_private_all(dir: &Path) -> io::Result<()> {
     publish_private_directory(dir)
 }
 
+/// Atomically renames `from` to `to` without replacing an existing destination.
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    let source = CString::new(from.as_os_str().as_bytes())?;
+    let destination = CString::new(to.as_os_str().as_bytes())?;
+    const RENAME_NOREPLACE: c_uint = 0x0001;
+    // SAFETY: both paths are NUL-terminated; RENAME_NOREPLACE refuses an existing destination.
+    let renamed = unsafe {
+        renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Other starters must not see the directory until its ACL and empty-state checks finish.
 /// NOREPLACE is atomic on FreeBSD 15.1 UFS and ZFS; an unsupported filesystem fails closed.
 fn publish_private_directory(dir: &Path) -> io::Result<()> {
-    let destination = CString::new(dir.as_os_str().as_bytes())?;
     let parent = dir
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -245,31 +266,18 @@ fn publish_private_directory(dir: &Path) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
-        // Both paths have the same parent, already checked for interior NULs above.
-        let source = CString::new(temporary.as_os_str().as_bytes()).unwrap();
-        const RENAME_NOREPLACE: c_uint = 0x0001;
-        // SAFETY: the live C strings name the fully prepared sibling and final directory.
-        let renamed = unsafe {
-            renameat2(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                destination.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        };
-        if renamed == 0 {
-            // The temporary name no longer exists. Never clean up the published directory.
-            return check_private_directory(dir);
+        match rename_no_replace(&temporary, dir) {
+            Ok(()) => return check_private_directory(dir),
+            Err(error) => {
+                // Only our random, empty sibling is removed, never the winner or its contents.
+                fs::remove_dir(&temporary)?;
+                return if error.kind() == io::ErrorKind::AlreadyExists {
+                    check_private_directory(dir)
+                } else {
+                    Err(error)
+                };
+            }
         }
-        let error = io::Error::last_os_error();
-        // Only our random, empty sibling is removed, never the winner or its contents.
-        fs::remove_dir(&temporary)?;
-        return if error.kind() == io::ErrorKind::AlreadyExists {
-            check_private_directory(dir)
-        } else {
-            Err(error)
-        };
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,

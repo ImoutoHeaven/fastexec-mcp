@@ -61,20 +61,17 @@ impl ParseError {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedPatch<'a> {
     pub(crate) sections: Vec<PatchSection<'a>>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PatchSection<'a> {
     pub(crate) line: usize,
     pub(crate) op: PatchOp<'a>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PatchOp<'a> {
     Add {
@@ -91,7 +88,6 @@ pub(crate) enum PatchOp<'a> {
     },
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UpdateBlock<'a> {
     pub(crate) line: usize,
@@ -100,14 +96,12 @@ pub(crate) struct UpdateBlock<'a> {
     pub(crate) is_eof: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Anchor<'a> {
     pub(crate) line: usize,
     pub(crate) text: &'a str,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PatchLine<'a> {
     Context(&'a str),

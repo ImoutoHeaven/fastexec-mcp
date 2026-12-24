@@ -172,3 +172,264 @@ fn image_count(result: &CallToolResult) -> usize {
         .filter(|block| block["type"] == "image")
         .count()
 }
+
+#[test]
+fn patch_formatting_covers_singular_plural_and_source_updated() {
+    use crate::files::FileError;
+    use crate::files::patch::{PatchData, PatchError, PatchReceipt};
+
+    assert_eq!(
+        super::files::format_patch_data(&PatchData {
+            applied: 1,
+            added: 1,
+            updated: 0,
+            deleted: 0,
+            moved: 0,
+        }),
+        "Applied 1 patch section (1 added, 0 updated, 0 deleted, 0 moved)."
+    );
+    assert_eq!(
+        super::files::format_patch_data(&PatchData {
+            applied: 4,
+            added: 1,
+            updated: 1,
+            deleted: 1,
+            moved: 1,
+        }),
+        "Applied 4 patch sections (1 added, 1 updated, 1 deleted, 1 moved)."
+    );
+
+    assert_eq!(
+        super::files::format_patch_error(&PatchError::new(
+            FileError::Validation("Patch context not found in src/a.rs.".into()),
+            PatchReceipt {
+                applied: 1,
+                section: Some(2),
+                line: Some(6),
+                source_updated: false,
+            },
+        )),
+        "Patch context not found in src/a.rs (1 section applied; failed at section 2, line 6)."
+    );
+    assert_eq!(
+        super::files::format_patch_error(&PatchError::new(
+            FileError::Io("Rename failed for src/a.rs".into()),
+            PatchReceipt {
+                applied: 0,
+                section: Some(1),
+                line: Some(2),
+                source_updated: true,
+            },
+        )),
+        "Rename failed for src/a.rs (0 sections applied; failed at section 1, line 2; source file was updated before move failed)."
+    );
+    assert_eq!(
+        super::files::format_patch_error(&PatchError::new(
+            FileError::Io("Write failed".into()),
+            PatchReceipt {
+                applied: 2,
+                section: Some(3),
+                line: None,
+                source_updated: false,
+            },
+        )),
+        "Write failed (2 sections applied; failed at section 3)."
+    );
+    assert_eq!(
+        super::files::format_patch_error(&PatchError::new(
+            FileError::Validation("Missing header".into()),
+            PatchReceipt {
+                applied: 0,
+                section: None,
+                line: Some(1),
+                source_updated: false,
+            },
+        )),
+        "Missing header (0 sections applied; failed at line 1)."
+    );
+    let prefix_err = super::files::format_patch_error(&PatchError::new(
+        FileError::Io("Disk full".into()),
+        PatchReceipt {
+            applied: 1,
+            section: None,
+            line: None,
+            source_updated: false,
+        },
+    ));
+    assert_eq!(prefix_err, "Disk full (1 section applied).");
+    assert!(!prefix_err.contains("nothing was changed"));
+}
+
+#[tokio::test]
+async fn call_tracked_edit_enforces_patch_policy_and_strict_decoding() {
+    let dir = std::env::temp_dir().join(format!(
+        "fastexec-render-patch-{}",
+        crate::id::random_chars(8).unwrap()
+    ));
+    let off = Arc::new(LaunchContext::new(dir.clone(), Vec::new()));
+    let on = Arc::new(LaunchContext::new(
+        dir,
+        vec![(crate::env::PATCH.into(), "on".into())],
+    ));
+
+    let off_res = super::files::call_tracked(
+        "edit",
+        json!({"patch": "*** Begin Patch\n*** End Patch"}),
+        Arc::clone(&off),
+        false,
+        None,
+        Default::default(),
+    )
+    .await;
+    assert_eq!(off_res.result.is_error, Some(true));
+    let off_msg = text_of(&off_res.result);
+    assert!(
+        off_msg.starts_with("failed to deserialize parameters:")
+            && off_msg.contains("unknown field `patch`")
+            && !off_msg.contains("sections applied"),
+        "{off_msg}"
+    );
+
+    for bad in [
+        json!({"patch": ""}),
+        json!({"patch": null}),
+        json!({"path": null, "edits": []}),
+        json!({"patch": "x", "path": "a.txt"}),
+        json!({"path": "a.txt"}),
+        json!({"mode": "patch", "patch": "x"}),
+        json!({}),
+    ] {
+        let res = super::files::call_tracked(
+            "edit",
+            bad.clone(),
+            Arc::clone(&on),
+            false,
+            None,
+            Default::default(),
+        )
+        .await;
+        assert_eq!(res.result.is_error, Some(true), "{bad}");
+        let msg = text_of(&res.result);
+        assert!(
+            msg.starts_with("failed to deserialize parameters:") && !msg.contains("applied"),
+            "{bad}: {msg}"
+        );
+    }
+
+    let ws_res = super::files::call_tracked(
+        "edit",
+        json!({"patch": "  "}),
+        Arc::clone(&on),
+        false,
+        None,
+        Default::default(),
+    )
+    .await;
+    assert_eq!(ws_res.result.is_error, Some(true));
+    let ws_msg = text_of(&ws_res.result);
+    assert!(
+        ws_msg.contains("*** Begin Patch")
+            && ws_msg.contains("(0 sections applied; failed at line 1)."),
+        "{ws_msg}"
+    );
+}
+
+#[tokio::test]
+async fn patch_tracked_real_failure_formats_without_duplication() {
+    use crate::files::patch::fs::TestHooks;
+    use crate::files::patch::patch_for_test;
+
+    let dir = std::env::temp_dir().join(format!(
+        "fastexec-render-real-patch-{}",
+        crate::id::random_chars(8).unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("b.txt"), b"actual\n").unwrap();
+    let launch = Arc::new(LaunchContext::new(
+        dir.clone(),
+        vec![(crate::env::PATCH.into(), "on".into())],
+    ));
+
+    // 1. Real failing patch_core through call_tracked: section 1 commits, section 2 context miss.
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: a.txt\n",
+        "+one\n",
+        "*** Update File: b.txt\n",
+        "@@\n",
+        "-missing\n",
+        "+two\n",
+        "*** End Patch"
+    );
+    let res = super::files::call_tracked(
+        "edit",
+        json!({ "patch": patch }),
+        Arc::clone(&launch),
+        false,
+        None,
+        Default::default(),
+    )
+    .await;
+    assert_eq!(res.result.is_error, Some(true));
+    assert!(!res.overload);
+    let shown_b = crate::files::path::display_path(&dir.join("b.txt"));
+    let hint_b = crate::files::path::bounded_path_hint(&shown_b);
+    assert_eq!(
+        text_of(&res.result),
+        format!(
+            "Patch context not found in {hint_b} (1 section applied; failed at section 2, line 5)."
+        )
+    );
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"one\n");
+
+    // 2. Real failing move after source save -> single source-updated note in format_patch_error.
+    std::fs::write(dir.join("mv_src.txt"), b"before\n").unwrap();
+    let hooks = TestHooks {
+        rename_override: Some(Box::new(|_, _, _| {
+            Some(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "injected cross-device",
+            )))
+        })),
+        ..Default::default()
+    };
+    let move_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: mv_ok.txt\n",
+        "+ok\n",
+        "*** Update File: mv_src.txt\n",
+        "*** Move to: mv_dst.txt\n",
+        "@@\n",
+        "-before\n",
+        "+after\n",
+        "*** End Patch"
+    );
+    let err = patch_for_test(move_patch, &launch, Some(&hooks))
+        .run(|o| o.result)
+        .unwrap_err();
+    assert_eq!(err.receipt.applied, 1);
+    assert_eq!(err.receipt.section, Some(2));
+    assert_eq!(err.receipt.line, Some(4));
+    assert!(err.receipt.source_updated);
+    let shown_mv = crate::files::path::display_path(&dir.join("mv_src.txt"));
+    let hint_mv = crate::files::path::bounded_path_hint(&shown_mv);
+    let formatted = super::files::format_patch_error(&err);
+    assert!(
+        formatted.ends_with(&format!(
+            "({hint_mv}) (1 section applied; failed at section 2, line 4; source file was updated before move failed)."
+        )),
+        "{formatted}"
+    );
+    assert_eq!(
+        formatted.matches("source file was updated").count(),
+        1,
+        "{formatted}"
+    );
+    assert_eq!(
+        formatted.matches("1 section applied").count(),
+        1,
+        "{formatted}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

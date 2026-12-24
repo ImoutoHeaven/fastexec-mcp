@@ -64,7 +64,6 @@ pub(crate) struct ApplyBudget<'a> {
 
 #[derive(Clone, Copy)]
 struct TargetInfo<'a> {
-    section: usize,
     header_line: usize,
     shown_path: &'a str,
 }
@@ -156,7 +155,6 @@ fn reserve_exact_vec<T>(
 fn charge_work(
     budget: &mut ApplyBudget<'_>,
     amount: usize,
-    section: usize,
     line: usize,
     shown_path: &str,
 ) -> Result<(), ApplyError> {
@@ -168,7 +166,7 @@ fn charge_work(
             ApplyError::limit(
                 line,
                 format!(
-                    "Patch search work limit ({} bytes) exceeded in {shown_path} at section {section}, line {line}.",
+                    "Patch search work limit ({} bytes) exceeded in {shown_path}.",
                     budget.work_limit
                 ),
             )
@@ -181,7 +179,6 @@ pub(crate) fn apply_update_blocks<'a>(
     original: &'a str,
     blocks: &[UpdateBlock<'a>],
     has_move: bool,
-    section: usize,
     header_line: usize,
     shown_path: &str,
     budget: &mut ApplyBudget<'_>,
@@ -189,7 +186,6 @@ pub(crate) fn apply_update_blocks<'a>(
     let baseline = budget.lease.bytes();
     let shown_hint = bounded_path_hint(shown_path);
     let target = TargetInfo {
-        section,
         header_line,
         shown_path: &shown_hint,
     };
@@ -302,7 +298,6 @@ fn find_unique_pattern<'a>(
     budget: &mut ApplyBudget<'_>,
     retained: usize,
 ) -> Result<usize, ApplyError> {
-    let section = target.section;
     let shown_path = target.shown_path;
     let block_line = block.line;
     if block.is_eof {
@@ -313,9 +308,7 @@ fn find_unique_pattern<'a>(
         else {
             return Err(ApplyError::edit_failed(
                 block_line,
-                format!(
-                    "Patch context not found before end of file in {shown_path} at section {section}, line {block_line}."
-                ),
+                format!("Patch context not found before end of file in {shown_path}."),
             ));
         };
         if lines[start..]
@@ -327,18 +320,14 @@ fn find_unique_pattern<'a>(
         }
         return Err(ApplyError::edit_failed(
             block_line,
-            format!(
-                "Patch context did not match at end of file in {shown_path} at section {section}, line {block_line}."
-            ),
+            format!("Patch context did not match at end of file in {shown_path}."),
         ));
     }
 
     if old_lines.len() > lines.len().saturating_sub(cursor) {
         return Err(ApplyError::edit_failed(
             block_line,
-            format!(
-                "Patch context not found in {shown_path} at section {section}, line {block_line}."
-            ),
+            format!("Patch context not found in {shown_path}."),
         ));
     }
 
@@ -388,16 +377,12 @@ fn find_unique_pattern<'a>(
     match match_count {
         0 => Err(ApplyError::edit_failed(
             block_line,
-            format!(
-                "Patch context not found in {shown_path} at section {section}, line {block_line}."
-            ),
+            format!("Patch context not found in {shown_path}."),
         )),
         1 => Ok(first_match.expect("single match")),
         _ => Err(ApplyError::edit_failed(
             block_line,
-            format!(
-                "Patch context matched multiple locations in {shown_path} at section {section}, line {block_line}; add more context."
-            ),
+            format!("Patch context matched multiple locations in {shown_path}; add more context."),
         )),
     }
 }
@@ -410,7 +395,6 @@ fn match_all_blocks<'a, 'b>(
     budget: &mut ApplyBudget<'_>,
     retained: &mut usize,
 ) -> Result<Vec<ApplyOp<'a, 'b>>, ApplyError> {
-    let section = target.section;
     let shown_path = target.shown_path;
     let (mut ops, new_retained) = reserve_exact_vec::<ApplyOp<'a, 'b>>(
         blocks.len(),
@@ -429,7 +413,7 @@ fn match_all_blocks<'a, 'b>(
             } else {
                 body_len - lines[cursor].start_byte
             };
-            charge_work(budget, remaining, section, anchor.line, shown_path)?;
+            charge_work(budget, remaining, anchor.line, shown_path)?;
             let mut found = None;
             let mut count = 0usize;
             for (offset, orig) in lines[cursor..].iter().enumerate() {
@@ -447,10 +431,7 @@ fn match_all_blocks<'a, 'b>(
                 0 => {
                     return Err(ApplyError::edit_failed(
                         anchor.line,
-                        format!(
-                            "Anchor not found in {shown_path} at section {section}, line {}.",
-                            anchor.line
-                        ),
+                        format!("Anchor not found in {shown_path}."),
                     ));
                 }
                 1 => {
@@ -459,10 +440,7 @@ fn match_all_blocks<'a, 'b>(
                 _ => {
                     return Err(ApplyError::edit_failed(
                         anchor.line,
-                        format!(
-                            "Anchor matched multiple lines in {shown_path} at section {section}, line {}.",
-                            anchor.line
-                        ),
+                        format!("Anchor matched multiple lines in {shown_path}."),
                     ));
                 }
             }
@@ -479,10 +457,7 @@ fn match_all_blocks<'a, 'b>(
                 if block.is_eof && cursor != lines.len() {
                     return Err(ApplyError::edit_failed(
                         block.line,
-                        format!(
-                            "EOF insertion anchor is not at end of file in {shown_path} at section {section}, line {}.",
-                            block.line
-                        ),
+                        format!("EOF insertion anchor is not at end of file in {shown_path}."),
                     ));
                 }
                 cursor
@@ -499,7 +474,7 @@ fn match_all_blocks<'a, 'b>(
         } else {
             body_len - lines[cursor].start_byte
         };
-        charge_work(budget, remaining, section, block.line, shown_path)?;
+        charge_work(budget, remaining, block.line, shown_path)?;
 
         let (mut old_lines, scratch_base) = reserve_exact_vec::<&'a str>(
             old_count,
@@ -670,7 +645,6 @@ fn apply_update_blocks_inner<'a>(
     budget: &mut ApplyBudget<'_>,
     baseline: usize,
 ) -> Result<String, ApplyError> {
-    let section = target.section;
     let header_line = target.header_line;
     let shown_path = target.shown_path;
     if original.as_bytes().contains(&0) {
@@ -775,7 +749,7 @@ fn apply_update_blocks_inner<'a>(
     if result == original && !has_move {
         return Err(ApplyError::edit_failed(
             header_line,
-            format!("Patch produced no changes in {shown_path} at section {section}."),
+            format!("Patch produced no changes in {shown_path}."),
         ));
     }
 

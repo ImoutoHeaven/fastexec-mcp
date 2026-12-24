@@ -128,13 +128,11 @@ pub struct Edit {
     pub replace_all: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PatchRequest {
     pub patch: String,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 #[derive(Debug)]
 pub enum EditInput {
     Legacy(EditRequest),
@@ -150,7 +148,6 @@ impl Serialize for EditInput {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 struct EditInputVisitor;
 
 impl<'de> serde::de::Visitor<'de> for EditInputVisitor {
@@ -233,7 +230,6 @@ impl<'de> Deserialize<'de> for EditInput {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by CP2"))]
 pub fn decode_edit_input(value: serde_json::Value) -> Result<EditInput, String> {
     if !value.is_object() {
         return Err("edit arguments must be a JSON object".into());

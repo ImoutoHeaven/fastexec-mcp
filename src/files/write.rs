@@ -119,7 +119,7 @@ pub(crate) fn create_target_parents_in(
     Ok(target)
 }
 
-fn create_target_directories(path: &Path, pool: &Arc<BytePool>) -> io::Result<()> {
+pub(super) fn create_target_directories(path: &Path, pool: &Arc<BytePool>) -> io::Result<()> {
     let native_bytes = native_path_bytes(path).ok_or_else(|| target_memory_error(pool))?;
     let _native_lease = pool
         .try_acquire(native_bytes)
@@ -301,12 +301,15 @@ pub(super) fn read_edit_content(
     Ok((content, lease))
 }
 
+pub(super) type DirIdFn = fn(&Path) -> io::Result<FileId>;
+
 pub(super) struct EditSource {
     path: PathBuf,
     pub(super) target: crate::lease::Owned<PathBuf>,
-    file: File,
+    pub(super) file: File,
     pub(super) content: String,
     _content_lease: Lease,
+    parent_check: Option<(FileId, DirIdFn)>,
 }
 
 impl EditSource {
@@ -323,6 +326,27 @@ impl EditSource {
             file,
             content,
             _content_lease: lease,
+            parent_check: None,
+        })
+    }
+
+    pub(super) fn from_opened(
+        named_path: PathBuf,
+        target: crate::lease::Owned<PathBuf>,
+        parent_id: FileId,
+        dir_id_fn: DirIdFn,
+        mut file: File,
+        pool: &Arc<BytePool>,
+    ) -> io::Result<Self> {
+        let (content, mut lease) = read_edit_content(&mut file, pool)?;
+        lease.shrink_to(content.capacity());
+        Ok(Self {
+            path: named_path,
+            target,
+            file,
+            content,
+            _content_lease: lease,
+            parent_check: Some((parent_id, dir_id_fn)),
         })
     }
 
@@ -336,20 +360,38 @@ impl EditSource {
         pool: &Arc<BytePool>,
     ) -> io::Result<()> {
         let current = current.ok_or_else(Self::changed)?;
-        let (named, _) = open_regular(&self.path)?;
-        if canonical_target(&self.path, pool)?.value != self.target.value {
+        let original = file_identity(&self.file)?;
+        if original != file_identity(current)? {
             return Err(Self::changed());
         }
-        #[cfg(unix)]
-        let identity = |file: &File| {
-            use std::os::unix::fs::MetadataExt;
-            file.metadata()
-                .map(|metadata| (metadata.dev(), metadata.ino()))
-        };
-        #[cfg(windows)]
-        let identity = windows_file_identity;
-        let original = identity(&self.file)?;
-        if original != identity(current)? || original != identity(&named)? {
+        if let Some((expected_parent, dir_id_fn)) = self.parent_check {
+            let named_parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let verified_parent = self.target.value.parent().unwrap_or_else(|| Path::new("."));
+            if canonical_target(named_parent, pool)?.value != verified_parent
+                || dir_id_fn(verified_parent)? != expected_parent
+            {
+                return Err(Self::changed());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let now = std::fs::symlink_metadata(&self.target.value)?;
+                if !now.is_file() || (now.dev(), now.ino(), 0) != original {
+                    return Err(Self::changed());
+                }
+            }
+            #[cfg(windows)]
+            unchanged_windows_target(&self.file, &self.target.value)?;
+            return Ok(());
+        }
+        let (named, _) = open_regular(&self.path)?;
+        if canonical_target(&self.path, pool)?.value != self.target.value
+            || original != file_identity(&named)?
+        {
             return Err(Self::changed());
         }
         Ok(())
@@ -363,12 +405,16 @@ impl EditSource {
     pub(super) fn save(&self, bytes: &[u8], pool: &Arc<BytePool>) -> io::Result<()> {
         save_target(&self.target.value, bytes, Some(self), pool)
     }
+
+    pub(super) fn save_with_id(&self, bytes: &[u8], pool: &Arc<BytePool>) -> io::Result<FileId> {
+        save_target_id(&self.target.value, bytes, Some(self), pool)
+    }
 }
 
 /// A fully staged replacement, removed on every failure. Closing before removal also makes
 /// cleanup work on Windows.
 pub(super) struct Staged {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     pub(super) file: Option<File>,
     remove_on_drop: bool,
     #[cfg(target_os = "freebsd")]
@@ -732,7 +778,7 @@ pub(super) fn create_staging_file(path: &Path, private: bool) -> io::Result<File
 
 /// Replacing one hard-linked name would silently detach it from its peers. There is no atomic
 /// way to rewrite the shared inode, so require an explicit in-place update through exec instead.
-fn single_link(file: &File) -> io::Result<()> {
+pub(super) fn single_link(file: &File) -> io::Result<()> {
     #[cfg(unix)]
     let links = {
         use std::os::unix::fs::MetadataExt;
@@ -1151,10 +1197,12 @@ pub(super) fn replace_with_backup(
     }
 }
 
+pub(super) type FileId = (u64, u64, u64);
+
 /// A no-replace move works on filesystems without hard links and cannot overwrite a file that
 /// another writer created during a failed replacement's rollback.
 #[cfg(windows)]
-fn move_new_windows(source: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn move_new_windows(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1186,6 +1234,20 @@ pub(super) fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> 
         info.nFileIndexHigh,
         info.nFileIndexLow,
     ))
+}
+
+pub(super) fn file_identity(file: &File) -> io::Result<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino(), 0))
+    }
+    #[cfg(windows)]
+    {
+        let (vol, hi, lo) = windows_file_identity(file)?;
+        Ok((u64::from(vol), u64::from(hi), u64::from(lo)))
+    }
 }
 
 #[cfg(windows)]
@@ -1303,6 +1365,25 @@ pub(crate) fn replace_file_atomic(temp: &Path, target: &Path) -> io::Result<()> 
     }
 }
 
+pub(super) fn preserve_new_defaults(
+    parent: &Path,
+    file: &File,
+    pool: &Arc<BytePool>,
+) -> io::Result<()> {
+    let defaults = Staged::new(parent, false)?;
+    let probe = defaults.file.as_ref().expect("a new probe file is open");
+    #[cfg(windows)]
+    preserve_windows_access(probe, file, false, pool)?;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    file.set_permissions(probe.metadata()?.permissions())?;
+    #[cfg(target_os = "freebsd")]
+    crate::platform::freebsd_fs::preserve(probe, file, false, pool)?;
+    #[cfg(target_os = "macos")]
+    macos_access::preserve(probe, file)?;
+    let _ = pool;
+    Ok(())
+}
+
 /// Stage the complete replacement before publishing, and reject an edit of a changed file.
 pub(super) fn save_target(
     target: &Path,
@@ -1310,6 +1391,15 @@ pub(super) fn save_target(
     source: Option<&EditSource>,
     pool: &Arc<BytePool>,
 ) -> io::Result<()> {
+    save_target_id(target, bytes, source, pool).map(|_| ())
+}
+
+fn save_target_id(
+    target: &Path,
+    bytes: &[u8],
+    source: Option<&EditSource>,
+    pool: &Arc<BytePool>,
+) -> io::Result<FileId> {
     let mut original = match std::fs::symlink_metadata(target) {
         Ok(metadata) => {
             if !metadata.is_file() {
@@ -1350,60 +1440,23 @@ pub(super) fn save_target(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut staged = Staged::new(parent, true)?;
-    // An empty probe obtains the ordinary create mode/DACL under this directory without ever
-    // exposing staged content, and without changing the process-global Unix umask.
-    let defaults = if metadata.is_none() {
-        Some(Staged::new(parent, false)?)
-    } else {
-        None
-    };
     let file = staged.file.as_mut().expect("a new staging file is open");
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-    let permissions = match &metadata {
-        Some(metadata) => metadata.permissions(),
-        None => defaults
-            .as_ref()
-            .unwrap()
-            .file
-            .as_ref()
-            .unwrap()
-            .metadata()?
-            .permissions(),
-    };
     file.write_all(bytes)?;
-    #[cfg(windows)]
-    {
-        let source = original
-            .as_ref()
-            .or_else(|| defaults.as_ref().and_then(|probe| probe.file.as_ref()))
-            .unwrap();
-        preserve_windows_access(source, file, original.is_some(), pool)?;
-    }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))]
-    if let Some(metadata) = &metadata {
+    if let (Some(original), Some(metadata)) = (&original, &metadata) {
+        #[cfg(windows)]
+        preserve_windows_access(original, file, true, pool)?;
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))]
         preserve_owner(file, metadata)?;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    if let Some(original) = &original {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         preserve_xattrs(original, file, pool)?;
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-    file.set_permissions(permissions)?;
-    #[cfg(target_os = "freebsd")]
-    {
-        let source = original
-            .as_ref()
-            .or_else(|| defaults.as_ref().and_then(|probe| probe.file.as_ref()))
-            .unwrap();
-        crate::platform::freebsd_fs::preserve(source, file, original.is_some(), pool)?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let source = original
-            .as_ref()
-            .or_else(|| defaults.as_ref().and_then(|probe| probe.file.as_ref()))
-            .unwrap();
-        macos_access::preserve(source, file)?;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        file.set_permissions(metadata.permissions())?;
+        #[cfg(target_os = "freebsd")]
+        crate::platform::freebsd_fs::preserve(original, file, true, pool)?;
+        #[cfg(target_os = "macos")]
+        macos_access::preserve(original, file)?;
+    } else {
+        preserve_new_defaults(parent, file, pool)?;
     }
     file.sync_all()?;
     if let Some(source) = source {
@@ -1426,8 +1479,10 @@ pub(super) fn save_target(
         #[cfg(windows)]
         unchanged_windows_target(original, target)?;
     }
+    let id = file_identity(staged.file.as_ref().expect("a new staging file is open"))?;
     drop(staged.file.take());
-    publish(&staged.path, target, original.is_some())
+    publish(&staged.path, target, original.is_some())?;
+    Ok(id)
 }
 
 #[cfg(all(

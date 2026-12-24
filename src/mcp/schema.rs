@@ -42,13 +42,49 @@ pub(super) fn exec_description(launch: &LaunchContext, codemode: bool) -> String
     description
 }
 
-pub(super) fn codemode_description() -> String {
+const CODEMODE_PATCH_NOTE: &str = "\n\nPrefer patch for code changes: await tools.edit({patch}) (JS) or tools.edit(patch=...) (Python). Returns {applied, added, updated, deleted, moved}; errors carry {applied, section, line, sourceUpdated}.";
+
+pub(super) fn codemode_description(patch: bool) -> String {
     let mut description = include_str!("../description-codemode.md").to_owned();
+    if patch {
+        description.push_str(CODEMODE_PATCH_NOTE);
+    }
     if cfg!(all(windows, feature = "legacy-windows")) {
         description.push('\n');
         description.push_str(WINPTY_NOTE);
     }
     description
+}
+
+pub(super) fn enabled_edit_description(legacy: &str) -> String {
+    format!(
+        "Prefer patch for code changes. Use path and edits for targeted replacements, line ranges or replaceAll.\n\n\
+Provide either `patch` alone or both `path` and `edits`.\n\n\
+Patch mode (`patch`): enclose 1-64 sections in `*** Begin Patch` and `*** End Patch`:\n\
+- `*** Add File: <path>` with `+` lines\n\
+- `*** Update File: <path>` with optional `*** Move to: <path>` and blocks starting with `@@` or `@@ <anchor>` (first block may omit `@@`), using ` ` context, `-` remove, `+` add lines, and optional `*** End of File`\n\
+- `*** Delete File: <path>`\n\
+Sections apply in order; failure stops without undoing earlier sections.\n\n\
+Legacy mode (`path` and `edits`): {legacy}"
+    )
+}
+
+pub(super) fn enabled_edit_schema(
+    base: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut schema = base.clone();
+    schema.remove("required");
+    if let Some(serde_json::Value::Object(props)) = schema.get_mut("properties") {
+        props.insert(
+            "patch".into(),
+            serde_json::json!({
+                "type": "string",
+                "minLength": 1,
+                "description": "Codex patch text enclosed in *** Begin Patch and *** End Patch. Exclusive with path and edits."
+            }),
+        );
+    }
+    schema
 }
 
 /// `os arch · hostname · user <user> · home <home> · default cwd <cwd>`, with `unknown` for a

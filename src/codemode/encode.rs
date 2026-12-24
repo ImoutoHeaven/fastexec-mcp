@@ -4,6 +4,7 @@
 use super::control::{BRIDGE_LIMIT, Outcome, ProgramDelivery};
 use crate::env::{LaunchContext, ProbeWarning};
 use crate::files::edit::{EditError, EditFailure, EditMatch, FileEditData};
+use crate::files::patch::PatchOutcome;
 use crate::files::read::{FileReadData, MediaPayload};
 use crate::files::write::FileWriteData;
 use crate::files::{self, FileError};
@@ -446,6 +447,15 @@ struct EditDto<'a> {
 struct EditFailedDto<'a> {
     path: &'a str,
     failures: &'a [EditFailure],
+}
+
+#[derive(Serialize)]
+struct PatchDto {
+    applied: usize,
+    added: usize,
+    updated: usize,
+    deleted: usize,
+    moved: usize,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1396,6 +1406,81 @@ pub(crate) fn encode_edit_program(
                 }
             }
         }
+    }
+}
+
+pub(crate) fn encode_patch_program(
+    PatchOutcome {
+        result,
+        mut reserve,
+    }: PatchOutcome,
+    launch: &LaunchContext,
+    delivery: &ProgramDelivery<'_>,
+    _cancel: &CancellationToken,
+) -> ProgramOutcome {
+    let held = (reserve.bytes() > 0).then_some(&mut reserve);
+    let encoded = match result {
+        Ok(d) => admit_bridge_result(
+            &OkEnvelope {
+                ok: true,
+                value: &PatchDto {
+                    applied: d.applied,
+                    added: d.added,
+                    updated: d.updated,
+                    deleted: d.deleted,
+                    moved: d.moved,
+                },
+            },
+            held,
+            0,
+            launch,
+            delivery,
+            None,
+            None,
+        ),
+        Err(err) => {
+            let r = &err.receipt;
+            if matches!(err.error, FileError::Cancelled(_)) && r.applied == 0 && !r.source_updated {
+                return ProgramOutcome::cancelled(err.error.into_message());
+            }
+            let noun = if r.applied == 1 {
+                "section"
+            } else {
+                "sections"
+            };
+            let extra = if r.source_updated {
+                "; source file was updated before move failed"
+            } else {
+                ""
+            };
+            let msg = format!(
+                "{} ({} {noun} applied{extra}).",
+                err.message().trim_end_matches('.'),
+                r.applied
+            );
+            admit_bridge_result(
+                &ErrEnvelope {
+                    ok: false,
+                    code: err.code(),
+                    error: &msg,
+                    result: Some(r),
+                },
+                held,
+                0,
+                launch,
+                delivery,
+                None,
+                None,
+            )
+        }
+    };
+    drop(reserve);
+    match encoded {
+        Ok((text, mut lease)) => {
+            lease.shrink_to(text.capacity());
+            ProgramOutcome::value(text, lease)
+        }
+        Err(outcome) => outcome,
     }
 }
 
