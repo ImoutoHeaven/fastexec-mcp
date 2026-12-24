@@ -1365,3 +1365,472 @@ fn edit_replace_all_renders_counts_and_respects_line_range() {
         "it\u{2019}s one\nit is two\nit is three\n"
     );
 }
+
+fn assert_mcp_edit_param_rejected(server: &mut Server, args: Value, label: &str) {
+    let reply = server.request("tools/call", json!({"name": "edit", "arguments": args}));
+    let text = if let Some(err) = reply.get("error") {
+        assert_eq!(err["code"], json!(-32602), "{label}: {reply}");
+        err["message"].as_str().unwrap_or_default().to_owned()
+    } else {
+        let result = &reply["result"];
+        assert!(result.is_object(), "{label}: {reply}");
+        assert!(
+            result.get("structuredContent").is_none(),
+            "{label}: unexpected structuredContent: {reply}"
+        );
+        assert_eq!(result["isError"], json!(true), "{label}: {reply}");
+        let msg = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            msg.starts_with("failed to deserialize parameters:")
+                || msg.contains("edit arguments must be a JSON object"),
+            "{label}: unexpected parameter error shape: {reply}"
+        );
+        msg
+    };
+    assert!(
+        !text.contains("applied") && !text.contains("sourceUpdated"),
+        "{label}: unexpected patch receipt in param error: {reply}"
+    );
+}
+
+#[test]
+fn edit_patch_argument_table_off_and_on() {
+    let dir = Scratch::new("patch-arg-table");
+    std::fs::create_dir_all(&*dir).unwrap();
+
+    // Off (unset and explicit `off`): legacy works, `{patch}` rejected without receipt.
+    for setting in [None, Some("off")] {
+        let mut server = Server::start_with(|command| {
+            command.current_dir(&*dir);
+            if let Some(value) = setting {
+                command.env("FASTEXEC_PATCH", value);
+            }
+        });
+        std::fs::write(dir.join("legacy.txt"), "foo\nfoo\n").unwrap();
+        let (ok_text, ok_err) = server.file(
+            "edit",
+            json!({
+                "path": "legacy.txt",
+                "edits": [{"oldText": "foo", "newText": "bar", "replaceAll": true}]
+            }),
+        );
+        assert!(!ok_err, "{setting:?}: {ok_text}");
+        assert!(
+            ok_text.contains("Successfully replaced 2 block(s)")
+                && ok_text.contains("2 replacements at lines 1, 2"),
+            "{setting:?}: {ok_text}"
+        );
+
+        let (fail_text, fail_err) = server.file(
+            "edit",
+            json!({
+                "path": "legacy.txt",
+                "edits": [{"oldText": "missing", "newText": "x", "replaceAll": true}]
+            }),
+        );
+        assert!(fail_err, "{setting:?}: {fail_text}");
+        assert!(
+            fail_text.contains("nothing was changed:")
+                && fail_text.contains("oldText was not found"),
+            "{setting:?}: {fail_text}"
+        );
+
+        assert_mcp_edit_param_rejected(
+            &mut server,
+            json!({"patch": "*** Begin Patch\n*** Add File: off_nope.txt\n+hi\n*** End Patch"}),
+            &format!("setting={setting:?} patch-off"),
+        );
+        assert!(!dir.join("off_nope.txt").exists());
+
+        for (label, bad_legacy) in [
+            ("missing edits", json!({"path": "legacy.txt"})),
+            ("missing path", json!({"edits": []})),
+            ("null path", json!({"path": null, "edits": []})),
+            (
+                "non-bool replaceAll",
+                json!({"path": "legacy.txt", "edits": [{"oldText": "bar", "newText": "baz", "replaceAll": "true"}]}),
+            ),
+        ] {
+            assert_mcp_edit_param_rejected(
+                &mut server,
+                bad_legacy,
+                &format!("setting={setting:?} {label}"),
+            );
+        }
+    }
+
+    // On (`FASTEXEC_PATCH=on`): legacy and patch both work, invalid shapes rejected without receipt.
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_PATCH", "on");
+    });
+
+    std::fs::write(dir.join("legacy_on.txt"), "one\none\n").unwrap();
+    let (leg_ok, leg_err) = server.file(
+        "edit",
+        json!({
+            "path": "legacy_on.txt",
+            "edits": [{"oldText": "one", "newText": "two", "replaceAll": true}]
+        }),
+    );
+    assert!(!leg_err, "{leg_ok}");
+    assert!(
+        leg_ok.contains("Successfully replaced 2 block(s)")
+            && leg_ok.contains("2 replacements at lines 1, 2"),
+        "{leg_ok}"
+    );
+    let (leg_fail, leg_fail_err) = server.file(
+        "edit",
+        json!({
+            "path": "legacy_on.txt",
+            "edits": [{"oldText": "nope", "newText": "x", "replaceAll": true}]
+        }),
+    );
+    assert!(leg_fail_err, "{leg_fail}");
+    assert!(leg_fail.contains("nothing was changed:"), "{leg_fail}");
+
+    let (patch_ok, patch_err) = server.file(
+        "edit",
+        json!({"patch": "*** Begin Patch\n*** Add File: on_ok.txt\n+hi\n*** End Patch"}),
+    );
+    assert!(!patch_err, "{patch_ok}");
+    assert_eq!(
+        patch_ok,
+        "Applied 1 patch section (1 added, 0 updated, 0 deleted, 0 moved)."
+    );
+    assert_eq!(std::fs::read(dir.join("on_ok.txt")).unwrap(), b"hi\n");
+
+    for (label, bad) in [
+        ("path only", json!({"path": "on_ok.txt"})),
+        ("edits only", json!({"edits": []})),
+        (
+            "mixed patch+path",
+            json!({"patch": "*** Begin Patch\n*** End Patch", "path": "on_ok.txt"}),
+        ),
+        (
+            "mixed patch+edits",
+            json!({"patch": "*** Begin Patch\n*** End Patch", "edits": []}),
+        ),
+        ("explicit null patch", json!({"patch": null})),
+        (
+            "legacy plus null patch",
+            json!({"path": "on_ok.txt", "edits": [], "patch": null}),
+        ),
+        ("null path", json!({"path": null, "edits": []})),
+        (
+            "unknown mode",
+            json!({"mode": "patch", "patch": "*** Begin Patch\n*** End Patch"}),
+        ),
+        ("empty object", json!({})),
+        ("empty patch", json!({"patch": ""})),
+        ("wrong type patch", json!({"patch": 123})),
+        ("array args", json!([])),
+        ("null args", json!(null)),
+    ] {
+        assert_mcp_edit_param_rejected(&mut server, bad, label);
+    }
+
+    // Nonempty whitespace-only `patch` reaches the parser and fails with a patch-domain receipt.
+    let (ws_text, ws_err) = server.file("edit", json!({"patch": "   \n"}));
+    assert!(ws_err, "{ws_text}");
+    assert!(
+        ws_text.contains("0 sections applied") && ws_text.contains("line 1"),
+        "{ws_text}"
+    );
+}
+
+#[test]
+fn edit_patch_grammar_byte_table_and_partial_commits_over_stdio() {
+    let dir = Scratch::new("patch-e2e-bytes");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_PATCH", "on");
+    });
+
+    // 1. Spec §3 grammar example: Add + Update+Move + Delete in one patch.
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("src/old.rs"), "fn value() {\n    1\n}\n").unwrap();
+    std::fs::write(dir.join("docs/obsolete.txt"), "bye\n").unwrap();
+    let grammar_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: docs/tip.txt\n",
+        "+Use the short name.\n",
+        "*** Update File: src/old.rs\n",
+        "*** Move to: src/new.rs\n",
+        "@@ fn value() {\n",
+        "-    1\n",
+        "+    2\n",
+        " }\n",
+        "*** End of File\n",
+        "*** Delete File: docs/obsolete.txt\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": grammar_patch}));
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Applied 3 patch sections (1 added, 0 updated, 1 deleted, 1 moved)."
+    );
+    assert_eq!(
+        std::fs::read(dir.join("docs/tip.txt")).unwrap(),
+        b"Use the short name.\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("src/new.rs")).unwrap(),
+        b"fn value() {\n    2\n}\n"
+    );
+    assert!(!dir.join("src/old.rs").exists());
+    assert!(!dir.join("docs/obsolete.txt").exists());
+
+    // 2. Byte table & edge cases: BOM, mixed endings, no final newline, empty file, deleting
+    // last/all lines, adding empty last line, CR+empty-LF boundary, literal markers.
+    std::fs::write(dir.join("t1.txt"), b"\xef\xbb\xbfa\r\nb").unwrap();
+    std::fs::write(dir.join("t2.txt"), b"a\nb").unwrap();
+    std::fs::write(dir.join("t3.txt"), b"a\r\nb\nc\n").unwrap();
+    std::fs::write(dir.join("t4.txt"), b"a\n").unwrap();
+    std::fs::write(dir.join("t5.txt"), b"a").unwrap();
+    std::fs::write(dir.join("t6.txt"), b"x\ny\rz").unwrap();
+    std::fs::write(dir.join("empty.txt"), b"").unwrap();
+    std::fs::write(dir.join("markers.txt"), b"*** End Patch\n@@\n").unwrap();
+
+    let byte_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: t1.txt\n",
+        "@@\n",
+        " b\n",
+        "+c\n",
+        "*** Update File: t2.txt\n",
+        "@@\n",
+        " a\n",
+        "-b\n",
+        "*** Update File: t3.txt\n",
+        "@@\n",
+        "-c\n",
+        "+d\n",
+        "*** Update File: t4.txt\n",
+        "@@\n",
+        "-a\n",
+        "*** Update File: t5.txt\n",
+        "@@\n",
+        "-a\n",
+        "+\n",
+        "*** Update File: t6.txt\n",
+        "@@\n",
+        " y\n",
+        "+\n",
+        "*** Update File: empty.txt\n",
+        "@@\n",
+        "+first\n",
+        "+\n",
+        "*** Update File: markers.txt\n",
+        "@@\n",
+        "-*** End Patch\n",
+        "+--- a\n",
+        "++++ b\n",
+        " @@\n",
+        "+*** Begin Patch\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": byte_patch}));
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Applied 8 patch sections (0 added, 8 updated, 0 deleted, 0 moved)."
+    );
+    assert_eq!(
+        std::fs::read(dir.join("t1.txt")).unwrap(),
+        b"\xef\xbb\xbfa\r\nb\r\nc"
+    );
+    assert_eq!(std::fs::read(dir.join("t2.txt")).unwrap(), b"a");
+    assert_eq!(std::fs::read(dir.join("t3.txt")).unwrap(), b"a\r\nb\nd\r\n");
+    assert_eq!(std::fs::read(dir.join("t4.txt")).unwrap(), b"");
+    assert_eq!(std::fs::read(dir.join("t5.txt")).unwrap(), b"\n");
+    assert_eq!(std::fs::read(dir.join("t6.txt")).unwrap(), b"x\ny\r\r\nz");
+    assert_eq!(std::fs::read(dir.join("empty.txt")).unwrap(), b"first\n\n");
+    assert_eq!(
+        std::fs::read(dir.join("markers.txt")).unwrap(),
+        b"--- a\n+++ b\n@@\n*** Begin Patch\n"
+    );
+
+    // 3. Invalid late syntax leaves zero disk changes.
+    let late_bad = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: never_created.txt\n",
+        "+nope\n",
+        "*** Update File: t2.txt\n",
+        "@@\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": late_bad}));
+    assert!(err, "{text}");
+    assert!(text.contains("0 sections applied"), "{text}");
+    assert!(!dir.join("never_created.txt").exists());
+
+    // 4. Earlier insertion cannot satisfy later match, and partial failure on section 2
+    // commits section 1 while leaving section 3 untouched.
+    std::fs::write(dir.join("partial_target.txt"), "alpha\nbeta\n").unwrap();
+    let partial_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: committed_sec1.txt\n",
+        "+kept\n",
+        "*** Update File: partial_target.txt\n",
+        "@@ alpha\n",
+        "+inserted\n",
+        "@@ inserted\n",
+        "+after\n",
+        "*** Add File: untouched_sec3.txt\n",
+        "+never\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": partial_patch}));
+    assert!(err, "{text}");
+    assert!(
+        text.contains("1 section applied; failed at section 2, line 7"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("nothing was changed") && !text.contains("original file was not replaced"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("committed_sec1.txt")).unwrap(),
+        b"kept\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("partial_target.txt")).unwrap(),
+        b"alpha\nbeta\n"
+    );
+    assert!(!dir.join("untouched_sec3.txt").exists());
+}
+
+#[test]
+fn edit_patch_safety_limits_and_refusals_over_stdio() {
+    let dir = Scratch::new("patch-e2e-safety");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_PATCH", "on");
+    });
+
+    // 1. NUL / invalid UTF-8 rejected for Update, Delete, Move-only.
+    for (name, bytes) in [
+        ("bad_utf8.txt", b"\xff\xfehello\n".as_slice()),
+        ("has_nul.txt", b"hello\0world\n".as_slice()),
+    ] {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        for patch in [
+            format!("*** Begin Patch\n*** Update File: {name}\n@@\n-hello\n+hi\n*** End Patch"),
+            format!("*** Begin Patch\n*** Delete File: {name}\n*** End Patch"),
+            format!(
+                "*** Begin Patch\n*** Update File: {name}\n*** Move to: moved_{name}\n*** End Patch"
+            ),
+        ] {
+            let (text, err) = server.file("edit", json!({"patch": patch}));
+            assert!(err, "{name}: {text}");
+            assert!(text.contains("0 sections applied"), "{name}: {text}");
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
+            assert!(!dir.join(format!("moved_{name}")).exists());
+        }
+    }
+
+    // 2. Final symlink refusal (live & dangling) on Unix.
+    #[cfg(unix)]
+    {
+        let real = dir.join("sym_target.txt");
+        std::fs::write(&real, b"one\n").unwrap();
+        let live_link = dir.join("live_link.txt");
+        let dangling_link = dir.join("dangling_link.txt");
+        std::os::unix::fs::symlink(&real, &live_link).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing/nested.txt"), &dangling_link).unwrap();
+
+        for link in ["live_link.txt", "dangling_link.txt"] {
+            for patch in [
+                format!("*** Begin Patch\n*** Add File: {link}\n+new\n*** End Patch"),
+                format!("*** Begin Patch\n*** Update File: {link}\n@@\n-one\n+two\n*** End Patch"),
+                format!("*** Begin Patch\n*** Delete File: {link}\n*** End Patch"),
+                format!(
+                    "*** Begin Patch\n*** Update File: {link}\n*** Move to: dst.txt\n*** End Patch"
+                ),
+                format!(
+                    "*** Begin Patch\n*** Update File: sym_target.txt\n*** Move to: {link}\n*** End Patch"
+                ),
+            ] {
+                let (text, err) = server.file("edit", json!({"patch": patch}));
+                assert!(err, "{link}: {text}");
+                assert!(text.contains("0 sections applied"), "{link}: {text}");
+            }
+        }
+        assert_eq!(std::fs::read(&real).unwrap(), b"one\n");
+        assert!(
+            std::fs::symlink_metadata(&live_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    // 3. Hard link refusal for Update, Delete, Move.
+    let hl1 = dir.join("hl1.txt");
+    let hl2 = dir.join("hl2.txt");
+    std::fs::write(&hl1, b"shared\n").unwrap();
+    std::fs::hard_link(&hl1, &hl2).unwrap();
+    for patch in [
+        "*** Begin Patch\n*** Update File: hl1.txt\n@@\n-shared\n+new\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: hl1.txt\n*** End Patch",
+        "*** Begin Patch\n*** Update File: hl1.txt\n*** Move to: hl3.txt\n*** End Patch",
+    ] {
+        let (text, err) = server.file("edit", json!({"patch": patch}));
+        assert!(err, "{text}");
+        assert!(text.contains("0 sections applied"), "{text}");
+        assert_eq!(std::fs::read(&hl1).unwrap(), b"shared\n");
+        assert!(!dir.join("hl3.txt").exists());
+    }
+
+    // 4. Destination collision & self-move refusal.
+    std::fs::write(dir.join("src_move.txt"), b"src\n").unwrap();
+    std::fs::write(dir.join("existing_dest.txt"), b"dst\n").unwrap();
+    for patch in [
+        "*** Begin Patch\n*** Update File: src_move.txt\n*** Move to: existing_dest.txt\n*** End Patch",
+        "*** Begin Patch\n*** Update File: src_move.txt\n*** Move to: src_move.txt\n*** End Patch",
+        "*** Begin Patch\n*** Update File: src_move.txt\n*** Move to: ./src_move.txt\n*** End Patch",
+    ] {
+        let (text, err) = server.file("edit", json!({"patch": patch}));
+        assert!(err, "{text}");
+        assert!(text.contains("0 sections applied"), "{text}");
+        assert_eq!(std::fs::read(dir.join("src_move.txt")).unwrap(), b"src\n");
+        assert_eq!(
+            std::fs::read(dir.join("existing_dest.txt")).unwrap(),
+            b"dst\n"
+        );
+    }
+
+    // 5. 64 sections succeed; 65 sections fail before any mutation.
+    let build_n_adds = |prefix: &str, n: usize| -> String {
+        let mut s = String::from("*** Begin Patch\n");
+        for i in 0..n {
+            s.push_str(&format!("*** Add File: {prefix}_{i}.txt\n+line {i}\n"));
+        }
+        s.push_str("*** End Patch");
+        s
+    };
+    let (ok64, err64) = server.file("edit", json!({"patch": build_n_adds("s64", 64)}));
+    assert!(!err64, "{ok64}");
+    assert_eq!(
+        ok64,
+        "Applied 64 patch sections (64 added, 0 updated, 0 deleted, 0 moved)."
+    );
+    assert!(dir.join("s64_63.txt").exists());
+
+    let (fail65, err65) = server.file("edit", json!({"patch": build_n_adds("s65", 65)}));
+    assert!(err65, "{fail65}");
+    assert!(fail65.contains("0 sections applied"), "{fail65}");
+    assert!(!dir.join("s65_0.txt").exists());
+}

@@ -3,6 +3,8 @@
 
 #[path = "support/daemon_log.rs"]
 mod daemon_log;
+#[path = "support/portable_schema.rs"]
+mod portable_schema;
 mod support;
 #[path = "support/word_budget.rs"]
 mod word_budget;
@@ -35,6 +37,7 @@ struct Fixture {
     public_url: Option<String>,
     /// `FASTEXEC_YOLO` passed to this fixture's commands when a case sets one.
     yolo: Option<String>,
+    patch: Option<String>,
     codemode: Option<String>,
     transfer: Option<String>,
     instructions_file: Option<String>,
@@ -71,6 +74,11 @@ impl Fixture {
 
     fn with_yolo(mut self, value: &str) -> Fixture {
         self.yolo = Some(value.to_owned());
+        self
+    }
+
+    fn with_patch(mut self, value: &str) -> Fixture {
+        self.patch = Some(value.to_owned());
         self
     }
 
@@ -126,6 +134,7 @@ impl Fixture {
             pid: std::cell::Cell::new(None),
             public_url: None,
             yolo: None,
+            patch: None,
             codemode: None,
             transfer: None,
             instructions_file: None,
@@ -171,6 +180,9 @@ impl Fixture {
         }
         if let Some(value) = &self.yolo {
             command.env("FASTEXEC_YOLO", value);
+        }
+        if let Some(value) = &self.patch {
+            command.env("FASTEXEC_PATCH", value);
         }
         if let Some(value) = &self.codemode {
             command.env("FASTEXEC_CODEMODE", value);
@@ -4166,4 +4178,435 @@ fn http_skills_response_lease_backpressure_and_disconnect_release() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn assert_http_patch_on_discovery(list_on: &Value, init_on: &Value, yolo: bool) {
+    let mut names: Vec<String> = list_on
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "codemode",
+            "edit",
+            "exec",
+            "instructions",
+            "read",
+            "transfer",
+            "write"
+        ]
+    );
+
+    let find = |name: &str| -> &Value {
+        list_on
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()
+    };
+    let on_edit = find("edit");
+    if yolo {
+        assert_eq!(on_edit["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(on_edit["annotations"]["destructiveHint"], json!(false));
+        assert_eq!(on_edit["annotations"]["idempotentHint"], json!(false));
+        assert_eq!(on_edit["annotations"]["openWorldHint"], json!(false));
+    }
+    assert!(
+        on_edit["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Prefer patch for code changes. Use path and edits for targeted replacements, line ranges or replaceAll."),
+        "{on_edit}"
+    );
+    let schema = &on_edit["inputSchema"];
+    portable_schema::assert_portable_flat("http.edit", schema);
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert!(schema.get("required").is_none(), "{schema}");
+    assert!(schema["properties"].get("mode").is_none(), "{schema}");
+    assert_eq!(schema["properties"]["patch"]["type"], "string");
+    assert_eq!(schema["properties"]["patch"]["minLength"], 1);
+    assert_eq!(
+        schema["properties"]["edits"]["items"]["required"],
+        json!(["oldText", "newText"])
+    );
+
+    let on_cm = find("codemode");
+    assert!(
+        on_cm["description"]
+            .as_str()
+            .unwrap()
+            .contains("Prefer patch"),
+        "{on_cm}"
+    );
+
+    let words = word_budget::advertised_words(
+        init_on["instructions"].as_str().unwrap(),
+        list_on.as_array().unwrap(),
+    );
+    assert!(words <= 4000, "{words} advertised words exceed 4000");
+}
+
+fn assert_http_edit_param_rejected(client: &mut Client, args: Value, label: &str) {
+    client.next_id += 1;
+    let id = client.next_id;
+    let resp = client.send(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "edit", "arguments": args},
+    }));
+    assert_eq!(resp.status, 200, "{label}: {}", resp.body);
+    let answer = resp.answer(id);
+    let text = if let Some(err) = answer.get("error") {
+        assert_eq!(err["code"], json!(-32602), "{label}: {answer}");
+        err["message"].as_str().unwrap_or_default().to_owned()
+    } else {
+        let result = &answer["result"];
+        assert!(result.is_object(), "{label}: {answer}");
+        assert!(
+            result.get("structuredContent").is_none(),
+            "{label}: unexpected structuredContent: {answer}"
+        );
+        assert_eq!(result["isError"], json!(true), "{label}: {answer}");
+        let msg = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            msg.starts_with("failed to deserialize parameters:")
+                || msg.contains("edit arguments must be a JSON object"),
+            "{label}: {answer}"
+        );
+        msg
+    };
+    assert!(
+        !text.contains("applied") && !text.contains("sourceUpdated"),
+        "{label}: unexpected patch receipt: {answer}"
+    );
+}
+
+#[test]
+fn http_patch_startup_validation_and_discovery() {
+    // 1. Invalid FASTEXEC_PATCH fails HTTP startup cleanly across `daemon start` and `daemon run`.
+    {
+        let fixture = Fixture::bare("patch-bad");
+        for bad in ["", "true"] {
+            for action in [
+                ["daemon", "start", "--http", "127.0.0.1:0"],
+                ["daemon", "run", "--http", "127.0.0.1:0"],
+            ] {
+                let output = fixture
+                    .command(&action)
+                    .env("FASTEXEC_PATCH", bad)
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&output.stdout);
+                let err = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{bad:?} {action:?}: {out}{err}"
+                );
+                assert!(
+                    err.contains("FASTEXEC_PATCH")
+                        && err.contains("expected on or off")
+                        && !err.contains("Ok(")
+                        && !err.contains("Err("),
+                    "{bad:?} {action:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Enabled with YOLO=true exposes flat portable schema, instructions=move, codemode hint,
+    // and stays <= 4000 words.
+    let mut on = Fixture::bare("patch-http-on-yolo")
+        .with_patch("on")
+        .with_codemode("true")
+        .with_transfer("true")
+        .with_instructions_tool("move")
+        .with_yolo("true");
+    on.start();
+    let mut c_on = Client::new(on.addr, on.tokens[0].clone());
+    let list_on = c_on.modern("tools/list", json!({}))["tools"].clone();
+    let mut legacy_on = Client::new(on.addr, on.tokens[0].clone());
+    let init_on = legacy_on.initialize();
+    assert_http_patch_on_discovery(&list_on, &init_on, true);
+}
+
+#[test]
+fn http_patch_multi_principal_execution_and_disabled_bypass() {
+    // 1. Patch OFF with multi-token + codemode (yolo=false): discovery + disabled bypass + legacy.
+    let (disc_off, list_off) = {
+        let mut fixture = Fixture::bare("patch-http-off")
+            .with_patch("off")
+            .with_codemode("true")
+            .with_transfer("true")
+            .with_instructions_tool("move")
+            .with_yolo("false");
+        let work = fixture.runtime.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        fixture.cwd = Some(work.clone());
+        fixture.tokens.push(random_token());
+        fixture.start();
+
+        let mut c_disc = Client::new(fixture.addr, fixture.tokens[0].clone());
+        let disc_off = c_disc.modern("server/discover", json!({}));
+        let list_off = c_disc.modern("tools/list", json!({}))["tools"].clone();
+        let off_edit = list_off
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "edit")
+            .unwrap();
+        assert!(off_edit["inputSchema"]["properties"].get("patch").is_none());
+        assert_eq!(
+            off_edit["inputSchema"]["required"],
+            json!(["path", "edits"])
+        );
+        let off_cm = list_off
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "codemode")
+            .unwrap();
+        assert!(
+            !off_cm["description"]
+                .as_str()
+                .unwrap()
+                .contains("Prefer patch"),
+            "{off_cm}"
+        );
+
+        std::fs::write(work.join("leg.txt"), "x\nx\n").unwrap();
+        for (idx, token) in fixture.tokens.iter().enumerate() {
+            let mut client = Client::new(fixture.addr, token.clone());
+            client.initialize();
+            assert_http_edit_param_rejected(
+                &mut client,
+                json!({"patch": "*** Begin Patch\n*** Add File: nope.txt\n+x\n*** End Patch"}),
+                &format!("http off principal {idx}"),
+            );
+            assert!(!work.join("nope.txt").exists());
+
+            let js_off = client.call_tool(
+                "codemode",
+                json!({"code": "try { await tools.edit({patch: '*** Begin Patch\\n*** Add File: js_nope.txt\\n+x\\n*** End Patch'}); return 'bad'; } catch (e) { return e.name + ':' + ('result' in e); }"}),
+            );
+            assert_ne!(js_off["isError"], true, "{js_off}");
+            let js_text = js_off["content"][0]["text"].as_str().unwrap();
+            assert!(js_text.starts_with("TypeError:false\n"), "{js_text}");
+
+            let py_off = client.call_tool(
+                "codemode",
+                json!({
+                    "language": "python",
+                    "code": "try:\n    await tools.edit(patch='*** Begin Patch\\n*** Add File: py_nope.txt\\n+x\\n*** End Patch')\nexcept RuntimeError as e:\n    m = str(e)\nassert m.startswith('ToolError[VALIDATION] edit:'), m\nassert 'sourceUpdated' not in m, m\nreturn 'ok'"
+                }),
+            );
+            assert_ne!(py_off["isError"], true, "{py_off}");
+            assert!(
+                py_off["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("ok\n"),
+                "{py_off}"
+            );
+        }
+
+        let mut legacy_client = Client::new(fixture.addr, fixture.tokens[0].clone());
+        legacy_client.initialize();
+        let leg_res = legacy_client.call_tool(
+            "edit",
+            json!({
+                "path": "leg.txt",
+                "edits": [{"oldText": "x", "newText": "y", "replaceAll": true}]
+            }),
+        );
+        assert_ne!(leg_res["isError"], true, "{leg_res}");
+        assert!(
+            leg_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("2 replacements at lines 1, 2"),
+            "{leg_res}"
+        );
+
+        (disc_off, list_off)
+    };
+
+    // 2. Patch ON across multiple principals (yolo=false): discovery parity + direct text/errors + JS/Python JSON.
+    let mut fixture = Fixture::bare("patch-http-on")
+        .with_patch("on")
+        .with_codemode("true")
+        .with_transfer("true")
+        .with_instructions_tool("move")
+        .with_yolo("false");
+    let work = fixture.runtime.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    fixture.cwd = Some(work.clone());
+    fixture.tokens.push(random_token());
+    fixture.start();
+
+    let mut c_disc = Client::new(fixture.addr, fixture.tokens[0].clone());
+    let disc_on = c_disc.modern("server/discover", json!({}));
+    let list_on = c_disc.modern("tools/list", json!({}))["tools"].clone();
+    assert_eq!(disc_on["instructions"], disc_off["instructions"]);
+    assert_eq!(disc_on["capabilities"], disc_off["capabilities"]);
+
+    let mut p0 = Client::new(fixture.addr, fixture.tokens[0].clone());
+    let init_on = p0.initialize();
+    assert_http_patch_on_discovery(&list_on, &init_on, false);
+
+    let find = |tools: &Value, name: &str| -> Value {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let off_edit = find(&list_off, "edit");
+    let on_edit = find(&list_on, "edit");
+    assert_eq!(on_edit["annotations"], off_edit["annotations"]);
+    assert_eq!(
+        on_edit["inputSchema"]["properties"]["path"],
+        off_edit["inputSchema"]["properties"]["path"]
+    );
+    assert_eq!(
+        on_edit["inputSchema"]["properties"]["edits"],
+        off_edit["inputSchema"]["properties"]["edits"]
+    );
+
+    let mut p1 = Client::new(fixture.addr, fixture.tokens[1].clone());
+    p1.initialize();
+
+    std::fs::write(work.join("p0_up.txt"), "before\n").unwrap();
+    let direct_ok = p0.call_tool(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Add File: p0_add.txt\n+hi\n*** Update File: p0_up.txt\n@@\n-before\n+after\n*** End Patch"
+        }),
+    );
+    assert_ne!(direct_ok["isError"], true, "{direct_ok}");
+    assert_eq!(
+        direct_ok["content"][0]["text"],
+        json!("Applied 2 patch sections (1 added, 1 updated, 0 deleted, 0 moved).")
+    );
+
+    for (label, bad) in [
+        ("empty patch", json!({"patch": ""})),
+        ("null patch", json!({"patch": null})),
+        ("mixed", json!({"patch": "x", "path": "p0_up.txt"})),
+        ("mode", json!({"mode": "patch", "patch": "x"})),
+        ("empty obj", json!({})),
+    ] {
+        assert_http_edit_param_rejected(&mut p0, bad, label);
+    }
+
+    let ws_direct = p0.call_tool("edit", json!({"patch": "   "}));
+    assert_eq!(ws_direct["isError"], json!(true), "{ws_direct}");
+    let ws_text = ws_direct["content"][0]["text"].as_str().unwrap();
+    assert!(
+        ws_text.contains("0 sections applied") && ws_text.contains("line 1"),
+        "{ws_text}"
+    );
+
+    std::fs::write(work.join("p0_partial.txt"), "real\n").unwrap();
+    let partial_direct = p0.call_tool(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Add File: p0_sec1.txt\n+kept\n*** Update File: p0_partial.txt\n@@\n-missing\n+no\n*** End Patch"
+        }),
+    );
+    assert_eq!(partial_direct["isError"], json!(true), "{partial_direct}");
+    let partial_text = partial_direct["content"][0]["text"].as_str().unwrap();
+    assert!(
+        partial_text.contains("1 section applied; failed at section 2, line 5"),
+        "{partial_text}"
+    );
+    assert_eq!(std::fs::read(work.join("p0_sec1.txt")).unwrap(), b"kept\n");
+
+    // Principal 1 runs nested JS & Python through HTTP codemode.
+    std::fs::write(work.join("cm_partial.txt"), "real\n").unwrap();
+    let js_res = p1.call_tool(
+        "codemode",
+        json!({
+            "code": r#"
+                const ok = await tools.edit({patch: "*** Begin Patch\n*** Add File: p1_js.txt\n+ok\n*** End Patch"});
+                let wsErr = null;
+                try { await tools.edit({patch: "   "}); } catch (e) { wsErr = {code: e.code, result: e.result}; }
+                let partErr = null;
+                try {
+                    await tools.edit({
+                        patch: "*** Begin Patch\n*** Add File: p1_sec1.txt\n+yes\n*** Update File: cm_partial.txt\n@@\n-missing\n+no\n*** End Patch"
+                    });
+                } catch (e) { partErr = {code: e.code, result: e.result}; }
+                return {ok, wsErr, partErr};
+            "#
+        }),
+    );
+    assert_ne!(js_res["isError"], true, "{js_res}");
+    let js_body = js_res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .split_once("\n\n[")
+        .unwrap()
+        .0;
+    assert_eq!(
+        serde_json::from_str::<Value>(js_body).unwrap(),
+        json!({
+            "ok": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
+            "wsErr": {"code": "VALIDATION", "result": {"applied": 0, "line": 1, "sourceUpdated": false}},
+            "partErr": {"code": "EDIT_FAILED", "result": {"applied": 1, "section": 2, "line": 5, "sourceUpdated": false}}
+        })
+    );
+
+    let py_res = p1.call_tool(
+        "codemode",
+        json!({
+            "language": "python",
+            "code": r#"
+r1 = await tools.edit(patch="*** Begin Patch\n*** Add File: p1_py.txt\n+one\n*** End Patch")
+r2 = await tools.edit({"patch": "*** Begin Patch\n*** Update File: p1_py.txt\n@@\n-one\n+two\n*** End Patch"})
+part = ""
+try:
+    await tools.edit(patch="*** Begin Patch\n*** Add File: p1_py_sec1.txt\n+s1\n*** Update File: cm_partial.txt\n@@\n-missing\n+no\n*** End Patch")
+except RuntimeError as e:
+    part = str(e)
+return {"r1": r1, "r2": r2, "part": part}
+"#
+        }),
+    );
+    assert_ne!(py_res["isError"], true, "{py_res}");
+    let py_body = py_res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .split_once("\n\n[")
+        .unwrap()
+        .0;
+    let py_json: Value = serde_json::from_str(py_body).unwrap();
+    assert_eq!(
+        py_json["r1"],
+        json!({"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0})
+    );
+    assert_eq!(
+        py_json["r2"],
+        json!({"applied": 1, "added": 0, "updated": 1, "deleted": 0, "moved": 0})
+    );
+    let part_lines: Vec<&str> = py_json["part"].as_str().unwrap().lines().collect();
+    assert!(part_lines[0].starts_with("ToolError[EDIT_FAILED] edit:"));
+    assert_eq!(
+        serde_json::from_str::<Value>(part_lines[1]).unwrap(),
+        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+    );
+    assert_eq!(std::fs::read(work.join("p1_py.txt")).unwrap(), b"two\n");
+    assert_eq!(std::fs::read(work.join("p1_py_sec1.txt")).unwrap(), b"s1\n");
 }
