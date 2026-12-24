@@ -42,13 +42,22 @@ pub(super) fn exec_description(launch: &LaunchContext, codemode: bool) -> String
     description
 }
 
-const CODEMODE_PATCH_NOTE: &str = "\n\nPrefer patch for code changes: await tools.edit({patch}) (JS) or tools.edit(patch=...) (Python). Returns {applied, added, updated, deleted, moved}; errors carry {applied, section, line, sourceUpdated}.";
+const CODEMODE_PATCH_NOTE: &str = "\n\nPrefer patch for code changes. tools.edit({patch}) or tools.edit(patch=...) returns {applied,added,updated,deleted,moved}. Patch failures carry {applied, sourceUpdated} plus optional section and line.";
 
 pub(super) fn codemode_description(patch: bool) -> String {
-    let mut description = include_str!("../description-codemode.md").to_owned();
-    if patch {
-        description.push_str(CODEMODE_PATCH_NOTE);
-    }
+    let base = include_str!("../description-codemode.md");
+    let mut description = if patch {
+        base.replace(
+            "edit returns path,",
+            "Legacy edit({path, edits}) returns path,",
+        )
+        .replace(
+            "{path, failures} on EDIT_FAILED",
+            "{path, failures} on legacy EDIT_FAILED",
+        ) + CODEMODE_PATCH_NOTE
+    } else {
+        base.to_owned()
+    };
     if cfg!(all(windows, feature = "legacy-windows")) {
         description.push('\n');
         description.push_str(WINPTY_NOTE);

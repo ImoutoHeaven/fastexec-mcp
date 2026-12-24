@@ -1,6 +1,6 @@
 //! Zero-copy Codex patch parser with upfront memory-lease accounting.
 
-use super::super::path::validate_patch_path_syntax;
+use super::super::path::{bounded_path_hint, validate_patch_path_syntax};
 use crate::lease::Lease;
 
 pub const MAX_SECTIONS: usize = 64;
@@ -53,11 +53,32 @@ impl ParseError {
         Self {
             kind: ParseErrorKind::Overload,
             message: format!(
-                "Server active memory budget ({limit} bytes) is full while parsing patch; nothing was changed."
+                "Server active memory budget ({limit} bytes) is full while parsing patch."
             ),
             section,
             line,
         }
+    }
+
+    fn in_body(mut self, scanner: &RecordScanner<'_>, section: usize, path: &str) -> Self {
+        if self.section.is_none() {
+            // A lexical error leaves pos at the start of the bad record. Lookahead
+            // can reach the next header or end marker while parsing this body.
+            let record = &scanner.src[scanner.pos..];
+            if record.starts_with("***")
+                && !record.starts_with(MOVE_TO_PREFIX)
+                && !record.starts_with(END_OF_FILE)
+            {
+                return self;
+            }
+            self.section = Some(section);
+        }
+        self.message = format!(
+            "{} ({}).",
+            self.message.trim_end_matches('.'),
+            bounded_path_hint(path)
+        );
+        self
     }
 }
 
@@ -334,18 +355,22 @@ fn parse_patch_inner<'a>(
                 lease,
                 retained,
                 memory_limit,
-            )?;
+            )
+            .map_err(|err| err.in_body(&scanner, cur_section, path))?;
             PatchOp::Add { path, lines }
         } else if rec.text.starts_with(DELETE_FILE_PREFIX) {
             let path = parse_header_path(rec, DELETE_FILE_PREFIX, cur_section)?;
-            if let Some(next) = scanner.peek()?
+            if let Some(next) = scanner
+                .peek()
+                .map_err(|err| err.in_body(&scanner, cur_section, path))?
                 && !is_section_boundary(next.text)
             {
                 return Err(ParseError::validation(
                     Some(cur_section),
                     Some(next.line),
                     "Delete file section must not contain body lines.",
-                ));
+                )
+                .in_body(&scanner, cur_section, path));
             }
             PatchOp::Delete { path }
         } else if rec.text.starts_with(UPDATE_FILE_PREFIX) {
@@ -357,7 +382,8 @@ fn parse_patch_inner<'a>(
                 lease,
                 retained,
                 memory_limit,
-            )?;
+            )
+            .map_err(|err| err.in_body(&scanner, cur_section, path))?;
             PatchOp::Update {
                 path,
                 move_to,

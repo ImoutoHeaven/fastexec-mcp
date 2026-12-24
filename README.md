@@ -117,7 +117,11 @@ With `FASTEXEC_PATCH=on` (default `off`), `edit` accepts either `patch` (a non-e
 }
 ```
 
-In `codemode`, call `await tools.edit({patch})` in JavaScript or `await tools.edit(patch=...)` in Python. A patch contains 1 to 64 sections (`*** Add File:`, `*** Update File:` with optional `*** Move to:`, or `*** Delete File:`). Sections commit in order. If a section fails, execution stops without rolling back earlier sections, and the error reports the applied count, failing section and line, and whether a move updated the source file before rename failed.
+In `codemode`, call `await tools.edit({patch})` in JavaScript or `await tools.edit(patch=...)` in Python. A patch contains 1 to 64 sections (`*** Add File:`, `*** Update File:` with optional `*** Move to:`, or `*** Delete File:`). The server checks the entire patch syntax before changing files, then applies sections in order. A failure stops execution and leaves completed sections in place.
+
+Patch errors report how many sections completed and identify the failing section and patch line when known. When a move changes the file contents, the server saves the source before renaming it. If the move fails after that save, the source keeps the edits and the failed move is excluded from the count. Nested calls report this as `sourceUpdated: true`.
+
+If a reply is lost or exceeds the delivery budget, changes may already be on disk. Inspect the files before retrying. Repeating a patch can apply the same change twice.
 
 ## Docs, testing, and license
 

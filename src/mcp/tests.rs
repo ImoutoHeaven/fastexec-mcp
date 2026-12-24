@@ -2286,7 +2286,19 @@ mod patch_tool_tests {
             let on_codemode = on.iter().find(|t| t.name == "codemode").unwrap();
             let cm_desc = on_codemode.description.as_deref().unwrap();
             assert!(cm_desc.contains("Prefer patch"), "{cm_desc}");
-            assert!(cm_desc.contains("tools.edit"), "{cm_desc}");
+            assert!(cm_desc.contains("tools.edit({patch})"), "{cm_desc}");
+            assert!(
+                cm_desc.contains("Legacy edit({path, edits}) returns path,"),
+                "{cm_desc}"
+            );
+            assert!(
+                cm_desc.contains("{path, failures} on legacy EDIT_FAILED"),
+                "{cm_desc}"
+            );
+            assert!(
+                cm_desc.contains("{applied, sourceUpdated} plus optional section and line"),
+                "{cm_desc}"
+            );
         }
     }
 

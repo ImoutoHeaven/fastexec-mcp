@@ -224,6 +224,33 @@ fn parser_accepts_spec_grammar_example_and_edge_constructs() {
 }
 
 #[test]
+fn parser_reports_the_known_body_section_and_only_a_bounded_path_hint() {
+    let pool = BytePool::new(DEFAULT_WORK_LIMIT);
+    let mut lease = Lease::empty(&pool);
+    let path = format!("src/{}.txt", "é".repeat(100));
+    let hint = bounded_path_hint(&path);
+    for (action, body, line) in [
+        ("Add", "+private\0payload", 4),
+        ("Add", " private", 4),
+        ("Update", "@@\n-private\rpayload", 5),
+        ("Update", "@@\n private", 4),
+        ("Delete", "+private", 4),
+        ("Delete", "+private\0payload", 4),
+    ] {
+        let patch = format!(
+            "*** Begin Patch\n*** Delete File: earlier.txt\n*** {action} File: {path}\n{body}\n*** End Patch"
+        );
+        let err = parse_patch(&patch, &mut lease, DEFAULT_WORK_LIMIT).unwrap_err();
+        assert_eq!(err.kind, ParseErrorKind::Validation);
+        assert_eq!((err.section, err.line), (Some(2), Some(line)));
+        assert!(err.message.contains(hint.as_ref()), "{}", err.message);
+        assert!(!err.message.contains(&path));
+        assert!(!err.message.contains("private"));
+        assert_eq!(lease.bytes(), 0);
+    }
+}
+
+#[test]
 fn parser_rejects_malformed_grammar_paths_and_section_limit() {
     let pool = BytePool::new(DEFAULT_WORK_LIMIT);
     let mut lease = Lease::empty(&pool);
@@ -421,6 +448,7 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
         let err = parse_patch(patch, &mut lease, DEFAULT_WORK_LIMIT).expect_err(patch);
         assert_eq!(err.kind, ParseErrorKind::Validation, "{patch}");
         assert_eq!(err.section, None, "must not blame section 1: {patch}");
+        assert!(!err.message.contains("a.txt"), "{}", err.message);
         assert_eq!(err.line, Some(expected_line), "{patch}");
     }
 
