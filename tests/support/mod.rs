@@ -25,6 +25,54 @@ pub fn scrub_fastexec_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Probes whether `dir` supports atomic exclusive rename without falling back to links or copies.
+#[allow(dead_code)]
+pub fn supports_exclusive_rename(dir: &std::path::Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let src = dir.join(format!(".fx-rename-probe-src-{pid}-{id}"));
+        let dst = dir.join(format!(".fx-rename-probe-dst-{pid}-{id}"));
+        let Ok(_file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&src)
+        else {
+            return true;
+        };
+        let c_src = CString::new(src.as_os_str().as_bytes()).expect("probe src path");
+        let c_dst = CString::new(dst.as_os_str().as_bytes()).expect("probe dst path");
+        // SAFETY: both C strings are NUL-terminated; RENAME_NOREPLACE probes kernel/seccomp support.
+        let moved = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c_src.as_ptr(),
+                libc::AT_FDCWD,
+                c_dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        let err = (moved != 0).then(std::io::Error::last_os_error);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+        !matches!(
+            err.and_then(|e| e.raw_os_error()),
+            Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
 /// Native FreeBSD queries and cleanup for fixture daemons. Becoming their reaper retains
 /// orphaned daemon PIDs until this harness explicitly waits for them, so a checked image
 /// cannot turn into an unrelated numeric PID between the ownership check and SIGKILL.

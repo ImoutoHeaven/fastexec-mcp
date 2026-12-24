@@ -32,6 +32,7 @@ mod portable_schema_tests {
             codemode: false,
             transfer: false,
             yolo: false,
+            patch: false,
         };
         let plain = Server::build_router(&launch, tools, None).list_all();
         assert!(!plain.iter().any(|tool| tool.name == "codemode"));
@@ -188,6 +189,7 @@ mod portable_schema_tests {
                 codemode: true,
                 transfer: true,
                 yolo: false,
+                patch: false,
             },
             None,
             InstructionsToolMode::Off,
@@ -489,6 +491,7 @@ mod instructions_tool_tests {
                 codemode: false,
                 transfer: false,
                 yolo,
+                patch: false,
             };
 
             let absent = Server::build_router(&launch, tools, None);
@@ -974,6 +977,77 @@ mod event_notification_tests {
             "clientInfo": { "name": "pool-isolation", "version": "1.0" }
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stdio_patch_delivery_overload_does_not_replay_an_append() {
+        use super::super::leases::RequestLeases;
+        use rmcp::model::{CallToolResponse, RequestId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "fastexec-patch-reply-{}",
+            id::random_chars(10).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("changes.txt");
+        std::fs::write(&path, b"base\n").unwrap();
+
+        // The input owner charges four copies of the ID. Leave enough for the
+        // file operation but less than one more ID for the outbound success.
+        const ID_BYTES: usize = 1 << 20;
+        let pool = lease::BytePool::new(4 * ID_BYTES + ID_BYTES / 2);
+        let control = lease::BytePool::new(2 * ID_BYTES);
+        let launch = Arc::new(
+            LaunchContext::new(dir.clone(), vec![(crate::env::PATCH.into(), "on".into())])
+                .with_memory(Arc::clone(&pool))
+                .with_control_memory(Arc::clone(&control)),
+        );
+        let leases = Arc::new(RequestLeases::default());
+        let tasks = Tasks::new(Limits::OFF).unwrap();
+        let server = Server::new(
+            Backend::Local {
+                service: Arc::new(Service::new(Arc::clone(&tasks), false)),
+                session: Arc::new(OnceLock::new()),
+                launch: Arc::clone(&launch),
+                daemon: false,
+            },
+            &launch,
+            None,
+            Tools {
+                patch: true,
+                ..Default::default()
+            },
+            None,
+            InstructionsToolMode::Off,
+        )
+        .with_stdio_leases(Arc::clone(&leases));
+        let (tx, _rx) = mpsc::channel(1);
+        let mut peer = rmcp::service::serve_directly(TestServer, PausedTransport(tx), None);
+        let id = RequestId::String("r".repeat(ID_BYTES).into());
+        let ctx = RequestContext::new(id.clone(), peer.peer().clone());
+        let call = serde_json::from_value(serde_json::json!({
+            "name": "edit",
+            "arguments": {"patch": "*** Begin Patch\n*** Update File: changes.txt\n+once\n*** End Patch"}
+        })).unwrap();
+        let CallToolResponse::Complete(reply) = server.call_tool(call, ctx).await.unwrap() else {
+            panic!("expected a terminal patch reply");
+        };
+        assert_eq!(reply.is_error, Some(true));
+        let text = &reply.content[0].as_text().unwrap().text;
+        assert!(text.contains("while delivering the result"), "{text}");
+        assert!(
+            text.contains("Inspect any affected files before retrying"),
+            "{text}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"base\nonce\n");
+        assert_eq!(pool.used(), 0);
+        assert!(control.used() >= ID_BYTES);
+        drop(reply);
+        drop(leases.take(&id).unwrap());
+        assert_eq!(control.used(), 0);
+        peer.close().await.unwrap();
+        tasks.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1895,6 +1969,7 @@ mod event_notification_tests {
                 codemode: false,
                 transfer: true,
                 yolo: false,
+                patch: false,
             },
             None,
             InstructionsToolMode::Off,
@@ -2083,5 +2158,259 @@ mod event_notification_tests {
         }
 
         peer.close().await.unwrap();
+    }
+}
+
+mod patch_tool_tests {
+    use super::*;
+    use crate::mcp::schema::codemode_description;
+    use serde_json::{Value, json};
+
+    fn schema_description_words(node: &Value) -> usize {
+        match node {
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| {
+                    if key == "description" {
+                        value.as_str().unwrap().split_whitespace().count()
+                    } else {
+                        schema_description_words(value)
+                    }
+                })
+                .sum(),
+            Value::Array(items) => items.iter().map(schema_description_words).sum(),
+            _ => 0,
+        }
+    }
+
+    fn advertised_words(instructions: &str, tools: &[rmcp::model::Tool]) -> usize {
+        let mut words = instructions.split_whitespace().count();
+        for tool in tools {
+            let text = tool.description.as_deref().unwrap();
+            let body = if tool.name == "exec" {
+                text.split_once("\n\nHost: ").unwrap().0
+            } else {
+                text
+            };
+            let schema = Value::Object((*tool.input_schema).clone());
+            words += body.split_whitespace().count() + schema_description_words(&schema);
+        }
+        words
+    }
+
+    fn assert_portable_flat(path: &str, schema: &Value) {
+        let obj = schema
+            .as_object()
+            .unwrap_or_else(|| panic!("{path}: not an object"));
+        for forbidden in [
+            "$ref",
+            "$defs",
+            "definitions",
+            "$schema",
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "not",
+            "prefixItems",
+            "additionalItems",
+            "patternProperties",
+            "dependentSchemas",
+            "format",
+        ] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "{path} contains {forbidden}: {schema}"
+            );
+        }
+        assert!(
+            obj.get("type").and_then(Value::as_str).is_some(),
+            "{path} lacks scalar string type: {schema}"
+        );
+        if let Some(items) = obj.get("items") {
+            assert_portable_flat(&format!("{path}.items"), items);
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                assert_portable_flat(&format!("{path}.{k}"), v);
+            }
+        }
+    }
+
+    #[test]
+    fn patch_off_keeps_edit_and_codemode_byte_for_byte_identical() {
+        let launch = LaunchContext::current().unwrap();
+        for yolo in [false, true] {
+            let tools = Tools {
+                codemode: true,
+                transfer: false,
+                yolo,
+                patch: false,
+            };
+            let listed = Server::build_router(&launch, tools, None).list_all();
+            let names: Vec<&str> = listed.iter().map(|t| t.name.as_ref()).collect();
+            assert_eq!(names, ["codemode", "edit", "exec", "read", "write"]);
+
+            let expected_edit = crate::mcp::schema::prepare_tool(Server::edit_tool_attr(), yolo);
+            let actual_edit = listed.iter().find(|t| t.name == "edit").unwrap();
+            assert_eq!(actual_edit.description, expected_edit.description);
+            assert_eq!(actual_edit.annotations, expected_edit.annotations);
+            assert_eq!(actual_edit.input_schema, expected_edit.input_schema);
+
+            let actual_codemode = listed.iter().find(|t| t.name == "codemode").unwrap();
+            assert_eq!(
+                actual_codemode.description.as_deref(),
+                Some(codemode_description(false).as_str())
+            );
+            assert!(
+                !actual_codemode
+                    .description
+                    .as_deref()
+                    .unwrap()
+                    .contains("Prefer patch")
+            );
+        }
+    }
+
+    #[test]
+    fn patch_on_exposes_flat_portable_schema_and_descriptions() {
+        let launch = LaunchContext::current().unwrap();
+        for yolo in [false, true] {
+            let off = Server::build_router(
+                &launch,
+                Tools {
+                    codemode: true,
+                    transfer: false,
+                    yolo,
+                    patch: false,
+                },
+                None,
+            )
+            .list_all();
+            let on = Server::build_router(
+                &launch,
+                Tools {
+                    codemode: true,
+                    transfer: false,
+                    yolo,
+                    patch: true,
+                },
+                None,
+            )
+            .list_all();
+            let off_names: Vec<&str> = off.iter().map(|t| t.name.as_ref()).collect();
+            let on_names: Vec<&str> = on.iter().map(|t| t.name.as_ref()).collect();
+            assert_eq!(on_names, off_names);
+
+            let off_edit = off.iter().find(|t| t.name == "edit").unwrap();
+            let on_edit = on.iter().find(|t| t.name == "edit").unwrap();
+            assert_eq!(on_edit.annotations, off_edit.annotations);
+
+            let desc = on_edit.description.as_deref().unwrap();
+            assert!(
+                desc.starts_with(
+                    "Prefer patch for code changes. Use path and edits for targeted replacements, line ranges or replaceAll."
+                ),
+                "{desc}"
+            );
+            for marker in [
+                "*** Begin Patch",
+                "*** Add File:",
+                "*** Update File:",
+                "*** Move to:",
+                "*** Delete File:",
+                "*** End of File",
+                "*** End Patch",
+                "@@",
+                "Sections apply in order",
+            ] {
+                assert!(desc.contains(marker), "missing {marker} in {desc}");
+            }
+
+            let schema = Value::Object((*on_edit.input_schema).clone());
+            assert_portable_flat("edit", &schema);
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(schema.get("required").is_none(), "{schema}");
+            assert_eq!(schema["properties"]["patch"]["type"], "string");
+            assert_eq!(schema["properties"]["patch"]["minLength"], 1);
+            assert!(
+                !schema["properties"]["patch"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let off_schema = Value::Object((*off_edit.input_schema).clone());
+            assert_eq!(
+                schema["properties"]["path"],
+                off_schema["properties"]["path"]
+            );
+            assert_eq!(
+                schema["properties"]["edits"],
+                off_schema["properties"]["edits"]
+            );
+            assert_eq!(
+                schema["properties"]["edits"]["items"]["required"],
+                json!(["oldText", "newText"])
+            );
+
+            let on_codemode = on.iter().find(|t| t.name == "codemode").unwrap();
+            let cm_desc = on_codemode.description.as_deref().unwrap();
+            assert!(cm_desc.contains("Prefer patch"), "{cm_desc}");
+            assert!(cm_desc.contains("tools.edit({patch})"), "{cm_desc}");
+            assert!(
+                cm_desc.contains("Legacy edit({path, edits}) returns path,"),
+                "{cm_desc}"
+            );
+            assert!(
+                cm_desc.contains("{path, failures} on legacy EDIT_FAILED"),
+                "{cm_desc}"
+            );
+            assert!(
+                cm_desc.contains("{applied, sourceUpdated} plus optional section and line"),
+                "{cm_desc}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_on_stays_within_advertised_word_limits() {
+        let launch = LaunchContext::current().unwrap();
+        let disabled_limit = if cfg!(windows) {
+            2659
+        } else if cfg!(target_os = "macos") {
+            2669
+        } else {
+            2600
+        };
+
+        let tools_min = Tools {
+            codemode: false,
+            transfer: false,
+            yolo: false,
+            patch: true,
+        };
+        let (inst_min, _) = compose_instructions(false, false, None, InstructionsToolMode::Off);
+        let listed_min = Server::build_router(&launch, tools_min, None).list_all();
+        let words_min = advertised_words(&inst_min, &listed_min);
+        assert!(
+            words_min <= disabled_limit,
+            "patch-on/codemode-off words {words_min} > {disabled_limit}"
+        );
+
+        let tools_max = Tools {
+            codemode: true,
+            transfer: true,
+            yolo: false,
+            patch: true,
+        };
+        let (inst_max, tool_inst) =
+            compose_instructions(false, true, None, InstructionsToolMode::Move);
+        let listed_max = Server::build_router(&launch, tools_max, tool_inst.as_deref()).list_all();
+        let words_max = advertised_words(&inst_max, &listed_max);
+        assert!(
+            words_max <= 4000,
+            "patch-on/all-on words {words_max} > 4000"
+        );
     }
 }

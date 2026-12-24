@@ -3319,3 +3319,322 @@ fn image_compression_preserves_animation_on_read_and_attach() {
         assert_eq!(block["data"], data);
     }
 }
+
+#[test]
+fn codemode_edit_patch_e2e_js_and_python_enabled_and_disabled() {
+    let dir = Scratch::new("cm-patch-e2e");
+    std::fs::create_dir_all(dir.join("sub_js")).unwrap();
+    std::fs::create_dir_all(dir.join("sub_py")).unwrap();
+
+    // 1. Patch OFF: JS throws TypeError without receipt, Python raises ToolError[VALIDATION] without receipt,
+    // and legacy `{path, edits}` with replaceAll preserves exact success and EDIT_FAILED shapes.
+    {
+        let mut server = Server::start_with(|command| {
+            command.current_dir(&*dir).env("FASTEXEC_CODEMODE", "true");
+        });
+        std::fs::write(dir.join("leg_off.txt"), "one\none\n").unwrap();
+
+        let js_off = code_result(
+            &mut server,
+            json!({
+                "code": r#"
+                    let patchErr = null;
+                    try { await tools.edit({patch: "*** Begin Patch\n*** Add File: nope.txt\n+x\n*** End Patch"}); }
+                    catch (e) { patchErr = {name: e.name, isToolError: e instanceof ToolError, hasResult: 'result' in e, msg: e.message}; }
+                    if (patchErr.name !== 'TypeError' || patchErr.isToolError || patchErr.hasResult) {
+                        throw new Error('unexpected off error: ' + JSON.stringify(patchErr));
+                    }
+                    const ok = await tools.edit({
+                        path: 'leg_off.txt',
+                        edits: [{oldText: 'one', newText: 'two', replaceAll: true}]
+                    });
+                    let fail = null;
+                    try {
+                        await tools.edit({
+                            path: 'leg_off.txt',
+                            edits: [{oldText: 'missing', newText: 'x', replaceAll: true}]
+                        });
+                    } catch (e) {
+                        fail = {code: e.code, path: e.result?.path, failures: e.result?.failures};
+                    }
+                    return {ok, fail};
+                "#
+            }),
+        );
+        let js_text = code_text(&js_off);
+        assert!(js_text.contains("[exited 0]"), "{js_off}");
+        let js_json: Value = serde_json::from_str(body_of(js_text)).unwrap();
+        assert_eq!(js_json["ok"]["replacements"], json!(2), "{js_json}");
+        assert_eq!(
+            js_json["ok"]["edits"],
+            json!([{"line": 1, "fuzzy": false, "count": 2, "lines": [1, 2]}]),
+            "{js_json}"
+        );
+        assert_eq!(js_json["fail"]["code"], json!("EDIT_FAILED"), "{js_json}");
+        assert!(
+            js_json["fail"]["failures"][0]["index"] == json!(0),
+            "{js_json}"
+        );
+        assert!(!dir.join("nope.txt").exists());
+
+        let py_off = code_result(
+            &mut server,
+            json!({
+                "language": "python",
+                "code": r#"
+msgs = []
+for call_fn in [
+    lambda: tools.edit(patch="*** Begin Patch\n*** Add File: py_nope.txt\n+x\n*** End Patch"),
+    lambda: tools.edit({"patch": "*** Begin Patch\n*** Add File: py_nope.txt\n+x\n*** End Patch"}),
+]:
+    try:
+        await call_fn()
+    except RuntimeError as e:
+        msgs.append(str(e))
+for m in msgs:
+    assert m.startswith("ToolError[VALIDATION] edit:"), m
+    assert "sourceUpdated" not in m and "applied" not in m, m
+return "py-off-ok"
+"#
+            }),
+        );
+        let py_text = code_text(&py_off);
+        assert!(py_text.contains("[exited 0]"), "{py_off}");
+        assert_eq!(body_of(py_text), "py-off-ok", "{py_off}");
+        assert!(!dir.join("py_nope.txt").exists());
+    }
+
+    // 2. Patch ON: JS + Python (keyword + positional dict), cwd override, param errors, whitespace-only, partial failure.
+    let mut server = Server::start_with(|command| {
+        command
+            .current_dir(&*dir)
+            .env("FASTEXEC_CODEMODE", "true")
+            .env("FASTEXEC_PATCH", "on");
+    });
+
+    // JS success with script-relative `cwd` override + exact structured JSON (including zeros).
+    let can_move = crate::support::supports_exclusive_rename(&dir);
+    if can_move {
+        let js_cwd = code_result(
+            &mut server,
+            json!({
+                "cwd": "sub_js",
+                "code": r#"
+                    const add = await tools.edit({
+                        patch: "*** Begin Patch\n*** Add File: rel.txt\n+a\n+b\n*** End Patch"
+                    });
+                    const mov = await tools.edit({
+                        patch: "*** Begin Patch\n*** Update File: rel.txt\n*** Move to: moved.txt\n@@\n-b\n+B\n*** End Patch"
+                    });
+                    return {add, mov};
+                "#
+            }),
+        );
+        let js_cwd_text = code_text(&js_cwd);
+        assert!(js_cwd_text.contains("[exited 0]"), "{js_cwd}");
+        assert_eq!(
+            serde_json::from_str::<Value>(body_of(js_cwd_text)).unwrap(),
+            json!({
+                "add": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
+                "mov": {"applied": 1, "added": 0, "updated": 0, "deleted": 0, "moved": 1}
+            })
+        );
+        assert_eq!(
+            std::fs::read(dir.join("sub_js/moved.txt")).unwrap(),
+            b"a\nB\n"
+        );
+        assert!(!dir.join("sub_js/rel.txt").exists());
+    } else {
+        let js_cwd = code_result(
+            &mut server,
+            json!({
+                "cwd": "sub_js",
+                "code": r#"
+                    const add = await tools.edit({
+                        patch: "*** Begin Patch\n*** Add File: rel.txt\n+a\n+b\n*** End Patch"
+                    });
+                    let movErr = null;
+                    try {
+                        await tools.edit({
+                            patch: "*** Begin Patch\n*** Update File: rel.txt\n*** Move to: moved.txt\n@@\n-b\n+B\n*** End Patch"
+                        });
+                    } catch (e) {
+                        movErr = {code: e.code, msg: e.message, result: e.result};
+                    }
+                    return {add, movErr};
+                "#
+            }),
+        );
+        let js_cwd_text = code_text(&js_cwd);
+        assert!(js_cwd_text.contains("[exited 0]"), "{js_cwd}");
+        let parsed: Value = serde_json::from_str(body_of(js_cwd_text)).unwrap();
+        assert_eq!(
+            parsed["add"],
+            json!({"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0})
+        );
+        assert_eq!(parsed["movErr"]["code"], json!("IO"));
+        assert!(
+            parsed["movErr"]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("source file was updated before move failed"),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["movErr"]["result"],
+            json!({"applied": 0, "section": 1, "line": 2, "sourceUpdated": true})
+        );
+        assert_eq!(
+            std::fs::read(dir.join("sub_js/rel.txt")).unwrap(),
+            b"a\nB\n"
+        );
+        assert!(!dir.join("sub_js/moved.txt").exists());
+    }
+
+    // JS parameter errors -> TypeError without receipt; whitespace-only -> ToolError VALIDATION;
+    // partial failure -> ToolError EDIT_FAILED with receipt; legacy replaceAll preserved.
+    std::fs::write(dir.join("js_partial.txt"), "actual\n").unwrap();
+    std::fs::write(dir.join("js_leg.txt"), "x\nx\n").unwrap();
+    let js_errs = code_result(
+        &mut server,
+        json!({
+            "code": r#"
+                for (const bad of [
+                    {patch: ''},
+                    {patch: null},
+                    {path: 'js_leg.txt', edits: [], patch: null},
+                    {patch: 'x', path: 'js_leg.txt'},
+                    {mode: 'patch', patch: 'x'},
+                    {},
+                ]) {
+                    let caught = null;
+                    try { await tools.edit(bad); } catch (e) { caught = e; }
+                    if (!caught || caught.name !== 'TypeError' || (caught instanceof ToolError) || 'result' in caught) {
+                        throw new Error('expected TypeError without result for ' + JSON.stringify(bad) + ': ' + caught);
+                    }
+                }
+
+                let wsErr = null;
+                try { await tools.edit({patch: '   '}); } catch (e) { wsErr = e; }
+                if (!(wsErr instanceof ToolError) || wsErr.tool !== 'edit' || wsErr.code !== 'VALIDATION') {
+                    throw new Error('expected ToolError VALIDATION for whitespace: ' + wsErr);
+                }
+
+                let partialErr = null;
+                try {
+                    await tools.edit({
+                        patch: "*** Begin Patch\n*** Add File: js_sec1.txt\n+ok\n*** Update File: js_partial.txt\n@@\n-missing\n+no\n*** End Patch"
+                    });
+                } catch (e) { partialErr = e; }
+                if (!(partialErr instanceof ToolError) || partialErr.tool !== 'edit' || partialErr.code !== 'EDIT_FAILED') {
+                    throw new Error('expected ToolError EDIT_FAILED for partial: ' + partialErr);
+                }
+
+                const legOk = await tools.edit({
+                    path: 'js_leg.txt',
+                    edits: [{oldText: 'x', newText: 'y', replaceAll: true}]
+                });
+                let legFail = null;
+                try {
+                    await tools.edit({path: 'js_leg.txt', edits: [{oldText: 'missing', newText: 'z', replaceAll: true}]});
+                } catch (e) {
+                    legFail = {code: e.code, failures: e.result?.failures};
+                }
+                return {wsResult: wsErr.result, partialResult: partialErr.result, legOk, legFail};
+            "#
+        }),
+    );
+    let js_errs_text = code_text(&js_errs);
+    assert!(js_errs_text.contains("[exited 0]"), "{js_errs}");
+    let js_errs_json: Value = serde_json::from_str(body_of(js_errs_text)).unwrap();
+    assert_eq!(
+        js_errs_json["wsResult"],
+        json!({"applied": 0, "line": 1, "sourceUpdated": false})
+    );
+    assert_eq!(
+        js_errs_json["partialResult"],
+        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+    );
+    assert_eq!(js_errs_json["legOk"]["replacements"], json!(2));
+    assert_eq!(js_errs_json["legFail"]["code"], json!("EDIT_FAILED"));
+    assert_eq!(std::fs::read(dir.join("js_sec1.txt")).unwrap(), b"ok\n");
+
+    // Python keyword + positional dict with `cwd` override, param errors, whitespace-only, partial failure.
+    std::fs::write(dir.join("sub_py/py_partial.txt"), "actual\n").unwrap();
+    let py_on = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "cwd": "sub_py",
+            "code": r#"
+r_kw = await tools.edit(patch="*** Begin Patch\n*** Add File: py_a.txt\n+one\n*** End Patch")
+r_dict = await tools.edit({"patch": "*** Begin Patch\n*** Update File: py_a.txt\n@@\n-one\n+two\n*** Add File: py_b.txt\n+tmp\n*** Delete File: py_b.txt\n*** End Patch"})
+
+for bad in [
+    {"patch": ""},
+    {"patch": None},
+    {"path": "py_a.txt", "edits": [], "patch": None},
+    {"patch": "x", "path": "py_a.txt"},
+    {"mode": "patch", "patch": "x"},
+    {},
+]:
+    try:
+        await tools.edit(bad)
+        raise AssertionError("expected failure")
+    except RuntimeError as e:
+        msg = str(e)
+        assert msg.startswith("ToolError[VALIDATION] edit:"), msg
+        assert "sourceUpdated" not in msg, msg
+
+ws_msg = ""
+try:
+    await tools.edit(patch="   ")
+except RuntimeError as e:
+    ws_msg = str(e)
+
+partial_msg = ""
+try:
+    await tools.edit(patch="*** Begin Patch\n*** Add File: py_sec1.txt\n+kept\n*** Update File: py_partial.txt\n@@\n-missing\n+no\n*** End Patch")
+except RuntimeError as e:
+    partial_msg = str(e)
+
+return {"r_kw": r_kw, "r_dict": r_dict, "ws_msg": ws_msg, "partial_msg": partial_msg}
+"#
+        }),
+    );
+    let py_on_text = code_text(&py_on);
+    assert!(py_on_text.contains("[exited 0]"), "{py_on}");
+    let py_on_json: Value = serde_json::from_str(body_of(py_on_text)).unwrap();
+    assert_eq!(
+        py_on_json["r_kw"],
+        json!({"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0})
+    );
+    assert_eq!(
+        py_on_json["r_dict"],
+        json!({"applied": 3, "added": 1, "updated": 1, "deleted": 1, "moved": 0})
+    );
+    let ws_lines: Vec<&str> = py_on_json["ws_msg"].as_str().unwrap().lines().collect();
+    assert!(ws_lines[0].starts_with("ToolError[VALIDATION] edit:"));
+    assert_eq!(
+        serde_json::from_str::<Value>(ws_lines[1]).unwrap(),
+        json!({"applied": 0, "line": 1, "sourceUpdated": false})
+    );
+    let partial_lines: Vec<&str> = py_on_json["partial_msg"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(partial_lines[0].starts_with("ToolError[EDIT_FAILED] edit:"));
+    assert_eq!(
+        serde_json::from_str::<Value>(partial_lines[1]).unwrap(),
+        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+    );
+    assert_eq!(
+        std::fs::read(dir.join("sub_py/py_a.txt")).unwrap(),
+        b"two\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("sub_py/py_sec1.txt")).unwrap(),
+        b"kept\n"
+    );
+}

@@ -4,6 +4,7 @@
 use super::control::{BRIDGE_LIMIT, Outcome, ProgramDelivery};
 use crate::env::{LaunchContext, ProbeWarning};
 use crate::files::edit::{EditError, EditFailure, EditMatch, FileEditData};
+use crate::files::patch::PatchOutcome;
 use crate::files::read::{FileReadData, MediaPayload};
 use crate::files::write::FileWriteData;
 use crate::files::{self, FileError};
@@ -718,7 +719,7 @@ fn encode_window(
     }
     if prepared.view.max_bytes < prepared.requested_max_bytes {
         warnings.push(
-            "kill output window narrowed to fit the 8 MiB control reserve; poll taskId or read logPath for remaining output"
+            "kill output window narrowed to fit the 8 MiB control reserve. For omitted output, read the log or poll the bare task ID from the beginning"
                 .into(),
         );
     }
@@ -1160,17 +1161,6 @@ pub(crate) fn encode_service_error(
     }
 }
 
-fn file_error_code(err: &FileError) -> &'static str {
-    match err {
-        FileError::Validation(_) => "VALIDATION",
-        FileError::NotFound(_) => "NOT_FOUND",
-        FileError::Limit(_) => "LIMIT",
-        FileError::Overload(_) => "OVERLOAD",
-        FileError::Cancelled(_) => "CANCELLED",
-        FileError::Io(_) => "IO",
-    }
-}
-
 pub(crate) fn encode_read_program(
     result: Result<FileReadData, FileError>,
     launch: &LaunchContext,
@@ -1255,7 +1245,7 @@ pub(crate) fn encode_read_program(
         }
         Err(FileError::Cancelled(msg)) => ProgramOutcome::cancelled(msg),
         Err(err) => {
-            let code = file_error_code(&err);
+            let code = err.code();
             let msg = err.into_message();
             let envelope: ErrEnvelope<'_, ()> = ErrEnvelope {
                 ok: false,
@@ -1303,7 +1293,7 @@ pub(crate) fn encode_write_program(
             }
         }
         Err(err) => {
-            let code = file_error_code(&err);
+            let code = err.code();
             let msg = err.into_message();
             let envelope: ErrEnvelope<'_, ()> = ErrEnvelope {
                 ok: false,
@@ -1377,7 +1367,7 @@ pub(crate) fn encode_edit_program(
                     Err(outcome) => outcome,
                 }
             } else {
-                let code = file_error_code(&err.error);
+                let code = err.error.code();
                 let msg = err.error.into_message();
                 let envelope: ErrEnvelope<'_, ()> = ErrEnvelope {
                     ok: false,
@@ -1396,6 +1386,75 @@ pub(crate) fn encode_edit_program(
                 }
             }
         }
+    }
+}
+
+pub(crate) fn encode_patch_program(
+    PatchOutcome {
+        result,
+        mut reserve,
+    }: PatchOutcome,
+    launch: &LaunchContext,
+    delivery: &ProgramDelivery<'_>,
+    _cancel: &CancellationToken,
+) -> ProgramOutcome {
+    let held = (reserve.bytes() > 0).then_some(&mut reserve);
+    let encoded = match result {
+        Ok(d) => admit_bridge_result(
+            &OkEnvelope {
+                ok: true,
+                value: &d,
+            },
+            held,
+            0,
+            launch,
+            delivery,
+            None,
+            None,
+        ),
+        Err(err) => {
+            let r = &err.receipt;
+            if matches!(err.error, FileError::Cancelled(_)) && r.applied == 0 && !r.source_updated {
+                return ProgramOutcome::cancelled(err.error.into_message());
+            }
+            let noun = if r.applied == 1 {
+                "section"
+            } else {
+                "sections"
+            };
+            let extra = if r.source_updated {
+                "; source file was updated before move failed"
+            } else {
+                ""
+            };
+            use std::fmt::Write;
+            let code = err.code();
+            let mut msg = err.error.into_message();
+            msg.truncate(msg.trim_end_matches('.').len());
+            let _ = write!(msg, " ({} {noun} applied{extra}).", r.applied);
+            admit_bridge_result(
+                &ErrEnvelope {
+                    ok: false,
+                    code,
+                    error: &msg,
+                    result: Some(r),
+                },
+                held,
+                msg.capacity(),
+                launch,
+                delivery,
+                None,
+                None,
+            )
+        }
+    };
+    drop(reserve);
+    match encoded {
+        Ok((text, mut lease)) => {
+            lease.shrink_to(text.capacity());
+            ProgramOutcome::value(text, lease)
+        }
+        Err(outcome) => outcome,
     }
 }
 

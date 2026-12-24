@@ -2,7 +2,10 @@ use super::leases::{
     Principal, RegisteredSession, RequestLeases, application_input_owner, deliver_tracked,
     http_context, inferred_base, request_input_owner, reserve_response_content,
 };
-use super::schema::{CodemodeArguments, codemode_description, exec_description, prepare_tool};
+use super::schema::{
+    CodemodeArguments, codemode_description, enabled_edit_description, enabled_edit_schema,
+    exec_description, prepare_tool,
+};
 use crate::codemode;
 use crate::config::{InstructionsToolMode, Tools, compose_instructions};
 use crate::endpoint;
@@ -164,11 +167,20 @@ impl Server {
             .with_route((
                 prepare_tool(Self::write_tool_attr(), tools.yolo),
                 Self::write,
-            ))
-            .with_route((prepare_tool(Self::edit_tool_attr(), tools.yolo), Self::edit));
+            ));
+        if tools.patch {
+            let mut edit = prepare_tool(Self::edit_tool_attr(), tools.yolo);
+            let legacy = edit.description.as_deref().unwrap_or_default().to_owned();
+            edit.description = Some(enabled_edit_description(&legacy).into());
+            edit.input_schema = Arc::new(enabled_edit_schema(&edit.input_schema));
+            router = router.with_route((edit, Self::edit_with_patch));
+        } else {
+            router =
+                router.with_route((prepare_tool(Self::edit_tool_attr(), tools.yolo), Self::edit));
+        }
         if tools.codemode {
             let mut codemode = Self::codemode_tool_attr();
-            codemode.description = Some(codemode_description().into());
+            codemode.description = Some(codemode_description(tools.patch).into());
             router = router.with_route((prepare_tool(codemode, tools.yolo), Self::codemode));
         }
         if tools.transfer {
@@ -521,6 +533,47 @@ impl Server {
         }
     }
 
+    fn edit_with_patch<'a>(
+        &'a self,
+        Parameters(request): Parameters<files::EditInput>,
+        context: RequestContext<RoleServer>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CallToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            let mut context = context;
+            if let Err(error) = self.admit_tool_input(&mut context, &request, false, 0) {
+                return error;
+            }
+            match &self.backend {
+                Backend::Local { launch, .. } => {
+                    let res = match request {
+                        files::EditInput::Legacy(req) => {
+                            render_files::edit_tracked(
+                                req,
+                                Arc::clone(launch),
+                                request_input_owner(&context),
+                            )
+                            .await
+                        }
+                        files::EditInput::Patch(req) => {
+                            render_files::patch_tracked(
+                                req,
+                                Arc::clone(launch),
+                                Some(context.ct.clone()),
+                                request_input_owner(&context),
+                            )
+                            .await
+                        }
+                    };
+                    self.deliver_local(&context, res, launch, false)
+                }
+                Backend::Daemon(endpoint) => {
+                    self.forward_daemon(endpoint, "edit", &request, None, &context)
+                        .await
+                }
+            }
+        })
+    }
+
     #[doc = "Publish one file at a URL that serves it for GET (download), HEAD (current size) and PUT (upload). The URL stops working after 10 minutes unused. Pack a directory with tar through exec first. Start every new upload with `curl -fsS -X PUT --data-binary '' \"$url?offset=0\"`, then `curl -fsS -T file \"$url\"`; on HTTP 413 or a broken connection, read the uploaded size with `curl -fsSI \"$url\"` and send the rest of the same unchanged file in parts, one at a time: `tail -c +$((off+1)) file | head -c 1048576 | curl -fsS -T - \"$url?offset=$off\"`. Download with `curl -fsS -o file \"$url\"`, resume with `curl -fsS -C - -o file \"$url\"`, and verify with sha256sum on both ends."]
     #[tool(
         name = "transfer",
@@ -691,7 +744,7 @@ impl Server {
             |meta| match meta {
                 Some(m) => overload_task_message(limit, m),
                 None => format!(
-                    "Server active memory budget ({limit} bytes) is full; retry once in-flight transfers complete.",
+                    "Server active memory budget ({limit} bytes) is full while delivering the result. The call may have run. Inspect any affected files before retrying.",
                 ),
             },
         )

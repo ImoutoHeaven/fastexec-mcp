@@ -58,6 +58,7 @@ Set environment variables on the client server entry for stdio, or in the daemon
 | `FASTEXEC_DAEMON` | `off` | Set `on` to share tasks across stdio sessions in one namespace and keep them running after disconnect. |
 | `FASTEXEC_NAMESPACE` | binary path | Namespace name used to group clients onto one daemon. |
 | `FASTEXEC_CODEMODE` | `false` | Set `true` to expose `codemode` for JavaScript workflows and stateful Python turns. |
+| `FASTEXEC_PATCH` | `off` | Set `on` to enable multi-file Codex patches (`patch`) in `edit` alongside `path` and `edits`. |
 | `FASTEXEC_TRANSFER` | `false` | Set `true` to expose `transfer`, publishing files at short-lived `/t/<id>` URLs. Treat each URL as a bearer credential. |
 | `FASTEXEC_PUBLIC_URL` | unset | External base URL (such as `https://example.com/mac/`) for `/t/` links behind a reverse proxy or on `0.0.0.0` / `[::]`. |
 | `FASTEXEC_HTTP_TOKEN` | unset | Whitespace-separated bearer tokens (each at least `16` visible ASCII characters) required for `--http`. |
@@ -105,6 +106,22 @@ Pass `language: "python"` to run stateful Python turns (Monty). A successful tur
 ```
 
 Use `tools.exec` with `python3` when you need CPython or third-party packages. Poll or kill running scripts with `exec` using their task handle.
+
+## Patch edits
+
+With `FASTEXEC_PATCH=on` (default `off`), `edit` accepts either `patch` (a non-empty string enclosed in `*** Begin Patch` and `*** End Patch`) or `path` and `edits`:
+
+```json
+{
+  "patch": "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-let n = 1;\n+let n = 2;\n*** End Patch"
+}
+```
+
+In `codemode`, call `await tools.edit({patch})` in JavaScript or `await tools.edit(patch=...)` in Python. A patch contains 1 to 64 sections (`*** Add File:`, `*** Update File:` with optional `*** Move to:`, or `*** Delete File:`). The server checks the entire patch syntax before changing files, then applies sections in order. A failure stops execution and leaves completed sections in place.
+
+Patch errors report how many sections completed and identify the failing section and patch line when known. When a move changes the file contents, the server saves the source before renaming it. If the move fails after that save, the source keeps the edits and the failed move is excluded from the count. Nested calls report this as `sourceUpdated: true`.
+
+If a reply is lost or exceeds the delivery budget, changes may already be on disk. Inspect the files before retrying. Repeating a patch can apply the same change twice.
 
 ## Docs, testing, and license
 

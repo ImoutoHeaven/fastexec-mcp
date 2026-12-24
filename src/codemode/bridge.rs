@@ -438,12 +438,12 @@ enum ToolCall {
     Exec(Box<service_schema::Request>),
     Read(files::ReadRequest),
     Write(files::WriteRequest),
-    Edit(files::EditRequest),
+    Edit(files::EditInput),
     Sleep(f64),
 }
 
 impl ToolCall {
-    fn parse(tool: &str, value: serde_json::Value) -> Result<Self, String> {
+    fn parse(tool: &str, value: serde_json::Value, patch_enabled: bool) -> Result<Self, String> {
         if !value.is_object() {
             return Err("Tool arguments must be an object.".into());
         }
@@ -461,9 +461,17 @@ impl ToolCall {
             "write" => serde_json::from_value(value)
                 .map(Self::Write)
                 .map_err(invalid),
-            "edit" => serde_json::from_value(value)
-                .map(Self::Edit)
-                .map_err(invalid),
+            "edit" => {
+                if patch_enabled {
+                    files::decode_edit_input(value)
+                        .map(Self::Edit)
+                        .map_err(|error| format!("Invalid {tool} arguments: {error}"))
+                } else {
+                    serde_json::from_value(value)
+                        .map(|req| Self::Edit(files::EditInput::Legacy(req)))
+                        .map_err(invalid)
+                }
+            }
             _ => Err("Available tools: exec, read, write, edit.".into()),
         }
     }
@@ -604,7 +612,7 @@ impl Host {
                 .and_then(|v| v.as_str())
                 .filter(|handle| crate::id::is_valid_task_handle(handle))
                 .map(str::to_owned);
-            let request = ToolCall::parse(tool, value)?;
+            let request = ToolCall::parse(tool, value, self.launch.patch_enabled())?;
             if let ToolCall::Exec(exec) = &request {
                 let mut report = lock(&self.script.0.report);
                 let info = &mut report
@@ -793,7 +801,7 @@ impl Host {
                             encode::encode_write_program(res, &launch, &delivery, &cancel)
                         })
                     }
-                    ToolCall::Edit(request) => {
+                    ToolCall::Edit(files::EditInput::Legacy(request)) => {
                         let permit = permit.expect("edit acquires an I/O permit");
                         let result = files::edit::edit_core(
                             request,
@@ -804,6 +812,20 @@ impl Host {
                         .await;
                         result.run(|res| {
                             encode::encode_edit_program(res, &launch, &delivery, &cancel)
+                        })
+                    }
+                    ToolCall::Edit(files::EditInput::Patch(request)) => {
+                        let permit = permit.expect("edit acquires an I/O permit");
+                        let result = files::patch::patch_core(
+                            request,
+                            Arc::clone(&launch),
+                            Some(permit),
+                            Some(cancel.clone()),
+                            input_owner.clone(),
+                        )
+                        .await;
+                        result.run(|res| {
+                            encode::encode_patch_program(res, &launch, &delivery, &cancel)
                         })
                     }
                 };

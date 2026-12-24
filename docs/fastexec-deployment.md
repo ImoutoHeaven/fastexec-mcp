@@ -126,3 +126,9 @@ For Cloudflare, use a named tunnel. Quick Tunnels do not support server-sent eve
 Set `FASTEXEC_HTTP_STATELESS=true` (default `false`) when serving legacy (`<= 2025-11-25`) MCP clients over `--http` behind an OAuth gateway or reverse proxy that evicts or drops session bindings across restarts.
 
 In stateless mode, `POST /mcp` handles `initialize` without returning an `Mcp-Session-Id` header, `notifications/initialized` returns `202 Accepted`, and `GET` or `DELETE` on `/mcp` returns `405 Method Not Allowed`. Tool calls return JSON and upgrade to SSE when emitting progress notifications. All stateless callers sharing the same `FASTEXEC_HTTP_TOKEN` share one session for `scope: "session"` task lists and background notices; configure multiple bearer tokens if separate task views are needed.
+
+## Patch policy and session ownership
+
+`FASTEXEC_PATCH` defaults to `off`, accepts only `on` or `off`, and fails startup on any other value. Local stdio reads `FASTEXEC_PATCH` from its own startup environment. Over a shared daemon (`FASTEXEC_DAEMON=on`), each connecting endpoint carries its own launch environment snapshot: the daemon's ambient setting never overrides connected sessions, a missing or invalid snapshot stays `off`, and reused Python REPL sessions evaluate `edit` calls under the calling endpoint's policy. An HTTP server (`--http`) applies its own startup environment to every authenticated principal.
+
+Changing `FASTEXEC_PATCH` requires starting a new stdio endpoint or restarting the HTTP server. Shell exports and `cwd` overrides do not change the active policy.

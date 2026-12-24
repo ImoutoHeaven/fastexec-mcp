@@ -1,5 +1,7 @@
 //! Contract tests through the real MCP stdio boundary: each test drives the built binary.
 
+#[path = "support/portable_schema.rs"]
+mod portable_schema;
 mod support;
 #[path = "support/transfer_http.rs"]
 mod transfer_http;

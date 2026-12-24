@@ -5,6 +5,7 @@
 //! daemon restart starts with none.
 
 use crate::id::{ALPHABET, random_chars};
+use crate::lease::{Owned, Owner};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -75,7 +76,7 @@ async fn file_identity(file: &tokio::fs::File) -> std::io::Result<FileIdentity> 
 
 struct Entry {
     /// The file as it was resolved when the URL was made.
-    path: Arc<PathBuf>,
+    path: Arc<Owned<PathBuf>>,
     /// When this entry was last used, for the idle sweep.
     last_used: Instant,
     /// Requests in progress, which keep the entry alive.
@@ -96,13 +97,18 @@ impl Transfers {
         }
     }
 
-    /// Publishes `path` and answers the id its URL carries.
+    #[cfg(test)]
     pub fn create(&self, path: PathBuf) -> Result<String, String> {
+        self.publish(Owned::new(path, Owner::default()))
+    }
+
+    /// Publish the resolved path with its share of the inspection workspace.
+    pub fn publish(&self, path: Owned<PathBuf>) -> Result<String, String> {
         self.create_at(path, Instant::now())
     }
 
-    /// `create` with the moment named, so a test can move time without sleeping.
-    fn create_at(&self, path: PathBuf, now: Instant) -> Result<String, String> {
+    /// `publish` with the moment named, so a test can move time without sleeping.
+    fn create_at(&self, path: Owned<PathBuf>, now: Instant) -> Result<String, String> {
         let id = random_chars(ID_LENGTH)
             .map_err(|error| format!("Cannot make a transfer id: {error}"))?;
         let entry = Entry {
@@ -167,12 +173,12 @@ fn sweep(entries: &mut HashMap<String, Entry>, now: Instant) {
 pub struct Admitted {
     table: Arc<Transfers>,
     id: String,
-    path: Arc<PathBuf>,
+    path: Arc<Owned<PathBuf>>,
 }
 
 impl Admitted {
     /// Shares the published path allocation with an admitted request or blocking worker.
-    pub fn path(&self) -> Arc<PathBuf> {
+    pub fn path(&self) -> Arc<Owned<PathBuf>> {
         Arc::clone(&self.path)
     }
 
@@ -298,9 +304,9 @@ mod tests {
         let entry = entries.get(&id).unwrap();
         assert!(Arc::ptr_eq(&entry.path, &shared));
         assert!(Arc::ptr_eq(&shared, &second.path()));
-        assert_eq!(shared.as_os_str().as_encoded_bytes().as_ptr(), bytes);
+        assert_eq!(shared.value.as_os_str().as_encoded_bytes().as_ptr(), bytes);
         assert_eq!(
-            shared.as_path(),
+            shared.value.as_path(),
             std::path::Path::new("relative/future/ordinary.txt")
         );
         assert_eq!(entry.active, 2);
@@ -353,10 +359,15 @@ mod tests {
     fn a_mint_sweeps_what_no_request_will_use() {
         let table = Arc::new(Transfers::new());
         let start = Instant::now();
-        let first = table.create_at(PathBuf::from("/tmp/a"), start).unwrap();
+        let first = table
+            .create_at(Owned::new(PathBuf::from("/tmp/a"), Owner::default()), start)
+            .unwrap();
         // A URL nobody asked for is gone once its idle time is up, and the new one is there.
         let later = table
-            .create_at(PathBuf::from("/tmp/b"), start + IDLE)
+            .create_at(
+                Owned::new(PathBuf::from("/tmp/b"), Owner::default()),
+                start + IDLE,
+            )
             .unwrap();
         let entries = lock(&table.entries);
         assert_eq!(
@@ -376,7 +387,7 @@ mod tests {
         let held = table.admit_at(&id, start).unwrap();
         // A request in progress pins the entry, however long the gap looks.
         let later = table.admit_at(&id, start + IDLE * 3).unwrap();
-        assert_eq!(held.path().as_path(), std::path::Path::new("/tmp/a"));
+        assert_eq!(held.path().value.as_path(), std::path::Path::new("/tmp/a"));
         // A release records the moment it ended, not the moment it was admitted at, so the
         // entry outlives the admission it was made under.
         drop(later);
@@ -399,7 +410,9 @@ mod tests {
         let table = Arc::new(Transfers::new());
         let start = Instant::now();
         assert!(table.is_idle(start));
-        let id = table.create_at(PathBuf::from("/tmp/a"), start).unwrap();
+        let id = table
+            .create_at(Owned::new(PathBuf::from("/tmp/a"), Owner::default()), start)
+            .unwrap();
         assert!(!table.is_idle(start));
         assert!(!table.is_idle(start + IDLE - Duration::from_secs(1)));
 
@@ -471,7 +484,7 @@ pub(crate) enum TransferEndpoint {
     },
 }
 
-pub(crate) type TransferInspection = Result<(std::path::PathBuf, String, Option<u64>), String>;
+pub(crate) type TransferInspection = Result<(Owned<PathBuf>, String, Option<u64>), String>;
 
 pub(crate) fn inspect_transfer_request(
     request: Request,
@@ -487,7 +500,9 @@ pub(crate) fn inspect_transfer_request(
                     let path = crate::files::path::resolve(&request.path, &launch)?;
                     let shown = crate::files::path::display_path(&path);
                     let bytes = inspect_transfer_target(&path, &shown, launch.memory(), lease)?;
-                    Ok::<_, String>((path, shown, bytes))
+                    // The URL and queued workers can outlive both the response and the input.
+                    let owner = Owner::new(lease.split_off(path.capacity()));
+                    Ok::<_, String>((Owned::new(path, owner), shown, bytes))
                 })
                 .unwrap_or_else(|message| {
                     crate::lease::Owned::new(Err(message), Default::default())
@@ -603,6 +618,39 @@ mod transfer_owner_tests {
             drop(inspected);
             assert_eq!(pool.used(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn published_path_stays_charged_until_the_last_worker_drops() {
+        let pool = crate::lease::BytePool::new(64 * 1024);
+        let context = Arc::new(
+            crate::env::LaunchContext::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")), Vec::new())
+                .with_memory(Arc::clone(&pool)),
+        );
+        let inspected = inspect_transfer_request(
+            Request {
+                path: "Cargo.toml".into(),
+            },
+            context,
+            Default::default(),
+        )
+        .await;
+        let table = Arc::new(Transfers::new());
+        let (path, shown, _) = inspected.value.unwrap();
+        let bytes = path.value.capacity();
+        let id = table.publish(path).unwrap();
+        drop(shown);
+        drop(inspected.owner);
+        assert!(bytes > 0);
+        assert_eq!(pool.used(), bytes);
+        let request = table.admit(&id).unwrap();
+        let worker = request.path();
+        assert!(!table.is_idle(Instant::now() + IDLE));
+        drop(request);
+        assert!(table.is_idle(Instant::now() + IDLE));
+        assert_eq!(pool.used(), bytes);
+        drop(worker);
+        assert_eq!(pool.used(), 0);
     }
 
     #[tokio::test]

@@ -8,9 +8,9 @@ use super::path::SaveBuffer;
 #[cfg(windows)]
 use super::path::save_memory_error;
 use super::path::{
-    append_path, canonical_target, display_path, ends_in_directory, native_path_bytes,
-    open_regular, read_target_link, reserve_target_workspace, resolve, target_memory_error,
-    with_path_workspace,
+    FileId, append_path, canonical_target, dir_identity, display_path, ends_in_directory,
+    native_path_bytes, open_regular, read_target_link, reserve_target_workspace, resolve,
+    target_memory_error, with_path_workspace,
 };
 use super::read::TEXT_BLOCK;
 use super::{FileError, WriteRequest, lock};
@@ -119,7 +119,7 @@ pub(crate) fn create_target_parents_in(
     Ok(target)
 }
 
-fn create_target_directories(path: &Path, pool: &Arc<BytePool>) -> io::Result<()> {
+pub(super) fn create_target_directories(path: &Path, pool: &Arc<BytePool>) -> io::Result<()> {
     let native_bytes = native_path_bytes(path).ok_or_else(|| target_memory_error(pool))?;
     let _native_lease = pool
         .try_acquire(native_bytes)
@@ -301,12 +301,27 @@ pub(super) fn read_edit_content(
     Ok((content, lease))
 }
 
+pub(super) fn revalidate_named_parent(
+    named_parent: &Path,
+    verified_parent: &Path,
+    expected_id: FileId,
+    pool: &Arc<BytePool>,
+) -> io::Result<()> {
+    if canonical_target(named_parent, pool)?.value != verified_parent
+        || dir_identity(verified_parent)? != expected_id
+    {
+        return Err(EditSource::changed());
+    }
+    Ok(())
+}
+
 pub(super) struct EditSource {
     path: PathBuf,
     pub(super) target: crate::lease::Owned<PathBuf>,
-    file: File,
+    pub(super) file: File,
     pub(super) content: String,
     _content_lease: Lease,
+    parent_id: Option<FileId>,
 }
 
 impl EditSource {
@@ -323,6 +338,26 @@ impl EditSource {
             file,
             content,
             _content_lease: lease,
+            parent_id: None,
+        })
+    }
+
+    pub(super) fn from_opened(
+        named_path: PathBuf,
+        target: crate::lease::Owned<PathBuf>,
+        parent_id: FileId,
+        mut file: File,
+        pool: &Arc<BytePool>,
+    ) -> io::Result<Self> {
+        let (content, mut lease) = read_edit_content(&mut file, pool)?;
+        lease.shrink_to(content.capacity());
+        Ok(Self {
+            path: named_path,
+            target,
+            file,
+            content,
+            _content_lease: lease,
+            parent_id: Some(parent_id),
         })
     }
 
@@ -336,20 +371,34 @@ impl EditSource {
         pool: &Arc<BytePool>,
     ) -> io::Result<()> {
         let current = current.ok_or_else(Self::changed)?;
-        let (named, _) = open_regular(&self.path)?;
-        if canonical_target(&self.path, pool)?.value != self.target.value {
+        let original = file_identity(&self.file)?;
+        if original != file_identity(current)? {
             return Err(Self::changed());
         }
-        #[cfg(unix)]
-        let identity = |file: &File| {
-            use std::os::unix::fs::MetadataExt;
-            file.metadata()
-                .map(|metadata| (metadata.dev(), metadata.ino()))
-        };
-        #[cfg(windows)]
-        let identity = windows_file_identity;
-        let original = identity(&self.file)?;
-        if original != identity(current)? || original != identity(&named)? {
+        if let Some(expected_parent) = self.parent_id {
+            let named_parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let verified_parent = self.target.value.parent().unwrap_or_else(|| Path::new("."));
+            revalidate_named_parent(named_parent, verified_parent, expected_parent, pool)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let now = std::fs::symlink_metadata(&self.target.value)?;
+                if !now.is_file() || (now.dev(), now.ino(), 0) != original {
+                    return Err(Self::changed());
+                }
+            }
+            #[cfg(windows)]
+            unchanged_windows_target(&self.file, &self.target.value)?;
+            return Ok(());
+        }
+        let (named, _) = open_regular(&self.path)?;
+        if canonical_target(&self.path, pool)?.value != self.target.value
+            || original != file_identity(&named)?
+        {
             return Err(Self::changed());
         }
         Ok(())
@@ -363,12 +412,16 @@ impl EditSource {
     pub(super) fn save(&self, bytes: &[u8], pool: &Arc<BytePool>) -> io::Result<()> {
         save_target(&self.target.value, bytes, Some(self), pool)
     }
+
+    pub(super) fn save_with_id(&self, bytes: &[u8], pool: &Arc<BytePool>) -> io::Result<FileId> {
+        save_target_id(&self.target.value, bytes, Some(self), pool)
+    }
 }
 
 /// A fully staged replacement, removed on every failure. Closing before removal also makes
 /// cleanup work on Windows.
 pub(super) struct Staged {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     pub(super) file: Option<File>,
     remove_on_drop: bool,
     #[cfg(target_os = "freebsd")]
@@ -732,7 +785,7 @@ pub(super) fn create_staging_file(path: &Path, private: bool) -> io::Result<File
 
 /// Replacing one hard-linked name would silently detach it from its peers. There is no atomic
 /// way to rewrite the shared inode, so require an explicit in-place update through exec instead.
-fn single_link(file: &File) -> io::Result<()> {
+pub(super) fn single_link(file: &File) -> io::Result<()> {
     #[cfg(unix)]
     let links = {
         use std::os::unix::fs::MetadataExt;
@@ -812,36 +865,29 @@ pub(super) fn preserve_xattrs(
             libc::flistxattr(fd, buffer, size, 0)
         }
     };
-    let count = list(from, std::ptr::null_mut(), 0);
-    if count < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOTSUP) {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    let mut names = SaveBuffer::<u8>::new(count as usize, pool)?;
-    if !names.data.is_empty() {
-        let count = list(from, names.data.as_mut_ptr().cast(), names.data.len());
+    let read_list = |fd| -> io::Result<SaveBuffer<u8>> {
+        let count = list(fd, std::ptr::null_mut(), 0);
         if count < 0 {
             return Err(io::Error::last_os_error());
         }
-        names.data.truncate(count as usize);
-    }
+        let mut buf = SaveBuffer::<u8>::new(count as usize, pool)?;
+        if !buf.data.is_empty() {
+            let n = list(fd, buf.data.as_mut_ptr().cast(), buf.data.len());
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            buf.data.truncate(n as usize);
+        }
+        Ok(buf)
+    };
+    let names = match read_list(from) {
+        Ok(buf) => buf,
+        Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     // The sibling may inherit a default ACL or other directory attributes the original does
     // not have. Remove those first; chmod alone could otherwise activate extra named ACL users.
-    let count = list(to, std::ptr::null_mut(), 0);
-    if count < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut inherited = SaveBuffer::<u8>::new(count as usize, pool)?;
-    if !inherited.data.is_empty() {
-        let count = list(to, inherited.data.as_mut_ptr().cast(), inherited.data.len());
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        inherited.data.truncate(count as usize);
-    }
+    let inherited = read_list(to)?;
     for name in inherited.data.split_inclusive(|&byte| byte == 0) {
         if names
             .data
@@ -886,38 +932,23 @@ pub(super) fn preserve_xattrs(
             return Err(io::Error::last_os_error());
         }
         let mut value = SaveBuffer::<u8>::new(size as usize, pool)?;
-        let size = read(value.data.as_mut_ptr().cast(), value.data.len());
+        let ptr = value.data.as_mut_ptr().cast();
+        let size = read(ptr, value.data.len());
         if size < 0 {
             return Err(io::Error::last_os_error());
         }
-        if size as usize > value.data.len() {
+        let len = size as usize;
+        if len > value.data.len() {
             return Err(io::Error::other(
                 "an extended attribute changed while it was being copied",
             ));
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: the names and buffers remain valid for the synchronous call.
-        let saved = unsafe {
-            libc::fsetxattr(
-                to,
-                name.as_ptr(),
-                value.data.as_ptr().cast(),
-                size as usize,
-                0,
-            )
-        };
+        // SAFETY: the name and buffer remain valid for the synchronous call.
+        let saved = unsafe { libc::fsetxattr(to, name.as_ptr(), ptr, len, 0) };
         #[cfg(target_os = "macos")]
         // SAFETY: same contract, with position and flags both zero.
-        let saved = unsafe {
-            libc::fsetxattr(
-                to,
-                name.as_ptr(),
-                value.data.as_ptr().cast(),
-                size as usize,
-                0,
-                0,
-            )
-        };
+        let saved = unsafe { libc::fsetxattr(to, name.as_ptr(), ptr, len, 0, 0) };
         if saved != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1154,7 +1185,7 @@ pub(super) fn replace_with_backup(
 /// A no-replace move works on filesystems without hard links and cannot overwrite a file that
 /// another writer created during a failed replacement's rollback.
 #[cfg(windows)]
-fn move_new_windows(source: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn move_new_windows(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1188,6 +1219,20 @@ pub(super) fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> 
     ))
 }
 
+pub(super) fn file_identity(file: &File) -> io::Result<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino(), 0))
+    }
+    #[cfg(windows)]
+    {
+        let (vol, hi, lo) = windows_file_identity(file)?;
+        Ok((u64::from(vol), u64::from(hi), u64::from(lo)))
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn unchanged_windows_target(original: &File, target: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1207,6 +1252,59 @@ pub(super) fn unchanged_windows_target(original: &File, target: &Path) -> io::Re
     Ok(())
 }
 
+pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let src = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let dst = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let (s, d) = (src.as_ptr(), dst.as_ptr());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: both paths are NUL-terminated; RENAME_NOREPLACE fails if `to` exists.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                s,
+                libc::AT_FDCWD,
+                d,
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: both paths are NUL-terminated; RENAME_EXCL refuses an existing name.
+        let rc = unsafe { libc::renamex_np(s, d, libc::RENAME_EXCL) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        crate::platform::freebsd_fs::rename_no_replace(from, to)
+    }
+    #[cfg(windows)]
+    {
+        move_new_windows(from, to)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exclusive rename is unsupported",
+        ))
+    }
+}
+
 /// Publishes a complete replacement. Windows ReplaceFile preserves the existing DACL and
 /// alternate streams; an ordinary rename would discard them. Ownership was copied beforehand.
 pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<()> {
@@ -1215,46 +1313,18 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
         if exists {
             return std::fs::rename(staged, target);
         }
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-            let source = CString::new(staged.as_os_str().as_bytes()).map_err(io::Error::other)?;
-            let destination =
-                CString::new(target.as_os_str().as_bytes()).map_err(io::Error::other)?;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            // Use the kernel entry point: the static musl shipped by supported Rust toolchains
-            // need not export the newer renameat2 C wrapper.
-            // SAFETY: both paths are terminated; the arguments match Linux renameat2's ABI.
-            let moved = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    source.as_ptr(),
-                    libc::AT_FDCWD,
-                    destination.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            };
-            #[cfg(target_os = "macos")]
-            // SAFETY: both paths are terminated and RENAME_EXCL refuses an existing name.
-            let moved = unsafe {
-                libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL)
-            };
-            if moved == 0 {
-                return Ok(());
+        match rename_no_replace(staged, target) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+                ) || err.kind() == io::ErrorKind::Unsupported =>
+            {
+                std::fs::hard_link(staged, target)
             }
-            let error = io::Error::last_os_error();
-            if !matches!(
-                error.raw_os_error(),
-                Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
-            ) {
-                return Err(error);
-            }
+            Err(err) => Err(err),
         }
-        // Older kernels/filesystems can still publish the complete inode with a link. Neither
-        // route overwrites a file or a symlink created meanwhile.
-        std::fs::hard_link(staged, target)
     }
     #[cfg(windows)]
     {
@@ -1268,14 +1338,13 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
         replace_with_backup(
             target,
             |backup| {
-                let backup: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
-                // SAFETY: all three terminated paths remain live for the call. Supplying a backup
-                // prevents ERROR_UNABLE_TO_MOVE_REPLACEMENT (1176) from deleting the original.
+                let b: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
+                // SAFETY: all three terminated paths remain live; backup prevents 1176 from deleting original.
                 if unsafe {
                     ReplaceFileW(
                         wide_target.as_ptr(),
                         wide_staged.as_ptr(),
-                        backup.as_ptr(),
+                        b.as_ptr(),
                         0,
                         std::ptr::null(),
                         std::ptr::null(),
@@ -1294,13 +1363,28 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
 /// Replaces an opaque snapshot in the task directory.
 pub(crate) fn replace_file_atomic(temp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        std::fs::rename(temp, target)
-    }
+    return std::fs::rename(temp, target);
     #[cfg(windows)]
-    {
-        publish(temp, target, target.try_exists()?)
-    }
+    return publish(temp, target, target.try_exists()?);
+}
+
+pub(super) fn preserve_new_defaults(
+    parent: &Path,
+    file: &File,
+    pool: &Arc<BytePool>,
+) -> io::Result<()> {
+    let defaults = Staged::new(parent, false)?;
+    let probe = defaults.file.as_ref().expect("a new probe file is open");
+    #[cfg(windows)]
+    preserve_windows_access(probe, file, false, pool)?;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    file.set_permissions(probe.metadata()?.permissions())?;
+    #[cfg(target_os = "freebsd")]
+    crate::platform::freebsd_fs::preserve(probe, file, false, pool)?;
+    #[cfg(target_os = "macos")]
+    macos_access::preserve(probe, file)?;
+    let _ = pool;
+    Ok(())
 }
 
 /// Stage the complete replacement before publishing, and reject an edit of a changed file.
@@ -1310,6 +1394,15 @@ pub(super) fn save_target(
     source: Option<&EditSource>,
     pool: &Arc<BytePool>,
 ) -> io::Result<()> {
+    save_target_id(target, bytes, source, pool).map(|_| ())
+}
+
+fn save_target_id(
+    target: &Path,
+    bytes: &[u8],
+    source: Option<&EditSource>,
+    pool: &Arc<BytePool>,
+) -> io::Result<FileId> {
     let mut original = match std::fs::symlink_metadata(target) {
         Ok(metadata) => {
             if !metadata.is_file() {
@@ -1320,18 +1413,30 @@ pub(super) fn save_target(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                // A replaced final symlink is not followed, and a raced FIFO cannot block.
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                // A replaced final symlink is not followed, and a raced FIFO/TTY cannot block or attach.
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
             }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+                };
+                options
+                    .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let file = options.open(target)?;
             #[cfg(windows)]
-            windows_file_identity(&file)?;
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+                // SAFETY: `file` owns this live handle; reject non-disk files before touching them.
+                if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+                    return Err(io::Error::other("the target is not a regular file"));
+                }
+                windows_file_identity(&file)?;
+            }
             if !file.metadata()?.is_file() {
                 return Err(io::Error::other("the target is not a regular file"));
             }
@@ -1350,60 +1455,24 @@ pub(super) fn save_target(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut staged = Staged::new(parent, true)?;
-    // An empty probe obtains the ordinary create mode/DACL under this directory without ever
-    // exposing staged content, and without changing the process-global Unix umask.
-    let defaults = if metadata.is_none() {
-        Some(Staged::new(parent, false)?)
-    } else {
-        None
-    };
     let file = staged.file.as_mut().expect("a new staging file is open");
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-    let permissions = match &metadata {
-        Some(metadata) => metadata.permissions(),
-        None => defaults
-            .as_ref()
-            .unwrap()
-            .file
-            .as_ref()
-            .unwrap()
-            .metadata()?
-            .permissions(),
-    };
     file.write_all(bytes)?;
-    #[cfg(windows)]
-    {
-        let source = original
-            .as_ref()
-            .or_else(|| defaults.as_ref().and_then(|probe| probe.file.as_ref()))
-            .unwrap();
-        preserve_windows_access(source, file, original.is_some(), pool)?;
-    }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))]
-    if let Some(metadata) = &metadata {
+    if let (Some(original), Some(metadata)) = (&original, &metadata) {
+        let _ = metadata;
+        #[cfg(windows)]
+        preserve_windows_access(original, file, true, pool)?;
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))]
         preserve_owner(file, metadata)?;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    if let Some(original) = &original {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         preserve_xattrs(original, file, pool)?;
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-    file.set_permissions(permissions)?;
-    #[cfg(target_os = "freebsd")]
-    {
-        let source = original
-            .as_ref()
-            .or_else(|| defaults.as_ref().and_then(|probe| probe.file.as_ref()))
-            .unwrap();
-        crate::platform::freebsd_fs::preserve(source, file, original.is_some(), pool)?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let source = original
-            .as_ref()
-            .or_else(|| defaults.as_ref().and_then(|probe| probe.file.as_ref()))
-            .unwrap();
-        macos_access::preserve(source, file)?;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        file.set_permissions(metadata.permissions())?;
+        #[cfg(target_os = "freebsd")]
+        crate::platform::freebsd_fs::preserve(original, file, true, pool)?;
+        #[cfg(target_os = "macos")]
+        macos_access::preserve(original, file)?;
+    } else {
+        preserve_new_defaults(parent, file, pool)?;
     }
     file.sync_all()?;
     if let Some(source) = source {
@@ -1426,8 +1495,10 @@ pub(super) fn save_target(
         #[cfg(windows)]
         unchanged_windows_target(original, target)?;
     }
+    let id = file_identity(staged.file.as_ref().expect("a new staging file is open"))?;
     drop(staged.file.take());
-    publish(&staged.path, target, original.is_some())
+    publish(&staged.path, target, original.is_some())?;
+    Ok(id)
 }
 
 #[cfg(all(

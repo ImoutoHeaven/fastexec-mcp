@@ -252,7 +252,7 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
     let overload_text = match &task_meta {
         Some(meta) => overload_task_message(daemon.memory.limit(), meta),
         None => format!(
-            "Server active memory budget ({} bytes) is full; retry once in-flight transfers complete.",
+            "Server active memory budget ({} bytes) is full while delivering the result. The call may have run. Inspect any affected files before retrying.",
             daemon.memory.limit()
         ),
     };

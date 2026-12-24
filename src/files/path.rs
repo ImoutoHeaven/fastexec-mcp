@@ -104,6 +104,130 @@ pub(super) fn ends_in_directory(path: &Path) -> bool {
     )
 }
 
+/// Rejects Windows NTFS alternate data stream syntax (`file:stream`, `C:/dir:ads/file`, etc.).
+#[cfg(any(windows, test))]
+pub(super) fn is_windows_ads_path(path: &str) -> bool {
+    let is_sep = |b: u8| b == b'/' || b == b'\\';
+    let bytes = path.as_bytes();
+    let rest = if bytes.len() >= 4
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && bytes[2] == b'?'
+        && is_sep(bytes[3])
+    {
+        &path[4..]
+    } else {
+        path
+    };
+    let rbytes = rest.as_bytes();
+    let tail = if rbytes.len() >= 2 && rbytes[0].is_ascii_alphabetic() && rbytes[1] == b':' {
+        &rest[2..]
+    } else {
+        rest
+    };
+    tail.contains(':')
+}
+
+/// Truncates diagnostic path hints at <= 128 UTF-8 bytes so oversized headers stay bounded.
+pub(crate) fn bounded_path_hint(path: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_BYTES: usize = 128;
+    if path.len() <= MAX_BYTES {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut end = MAX_BYTES - 3;
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&path[..end]);
+    out.push_str("...");
+    std::borrow::Cow::Owned(out)
+}
+
+/// Rejects Windows drive roots, Git Bash `/c` roots, and UNC roots/shares without allocating.
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_root_or_share_only(path: &str) -> bool {
+    let is_sep = |b: u8| b == b'/' || b == b'\\';
+    let bytes = path.as_bytes();
+    if !bytes.is_empty() && bytes.iter().all(|&b| is_sep(b)) {
+        return true;
+    }
+    if bytes.len() >= 4
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && bytes[2] == b'?'
+        && is_sep(bytes[3])
+    {
+        let rest = &path[4..];
+        if (rest.len() == 3 && rest.eq_ignore_ascii_case("unc"))
+            || (rest.len() >= 4
+                && rest.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && is_sep(rest.as_bytes()[3]))
+        {
+            return rest[3..]
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .count()
+                <= 2;
+        }
+        return rest
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .take(2)
+            .count()
+            <= 1;
+    }
+    if bytes.len() >= 2
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && !bytes.get(2).is_some_and(|&b| is_sep(b))
+    {
+        return path[2..]
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .count()
+            <= 2;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return bytes[2..].iter().all(|&b| is_sep(b));
+    }
+    bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2..].iter().all(|&b| b == b'/')
+}
+
+/// Validates syntactic patch-path constraints before any filesystem work or `resolve`.
+pub(crate) fn validate_patch_path_syntax(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.chars().all(char::is_whitespace) {
+        return Err("Patch path must not be empty or whitespace-only.".into());
+    }
+    if path == "~" || ends_in_directory(Path::new(path)) {
+        let hint = bounded_path_hint(path);
+        return Err(format!(
+            "Patch path {hint} must name a file, not a directory."
+        ));
+    }
+    #[cfg(windows)]
+    {
+        if is_windows_root_or_share_only(path) {
+            let hint = bounded_path_hint(path);
+            return Err(format!(
+                "Patch path {hint} must name a file, not a root or share directory."
+            ));
+        }
+        if is_windows_ads_path(path) {
+            let hint = bounded_path_hint(path);
+            return Err(format!(
+                "Patch path {hint} must not contain a Windows alternate data stream."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rebuilds paths without `PathBuf::push`, which folds `..` on Windows verbatim paths.
 fn clean_components(path: &Path) -> PathBuf {
     use std::path::Component;
@@ -510,7 +634,8 @@ pub(super) fn canonical_target(
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW, SECURITY_ANONYMOUS,
+        SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS,
     };
     let input_bytes = native_path_bytes(path).ok_or_else(|| target_memory_error(pool))?;
     let _input_lease = pool
@@ -519,6 +644,7 @@ pub(super) fn canonical_target(
     // Match std::fs::canonicalize: reopen the current name, with normalized DOS output.
     let file = OpenOptions::new()
         .access_mode(0)
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     // SAFETY: a zero-length call queries the required UTF-16 units, including NUL.
@@ -639,4 +765,62 @@ pub(super) fn read_target_link(
         value,
         crate::lease::Owner::new(lease),
     ))
+}
+
+pub(super) type FileId = (u64, u64, u64);
+
+pub(super) fn dir_identity(dir: &Path) -> io::Result<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::other("the parent is not a directory"));
+        }
+        Ok((meta.dev(), meta.ino(), 0))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
+        };
+        let handle = OpenOptions::new()
+            .read(true)
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)?;
+        // SAFETY: `handle` owns the open directory handle and `info` is a writable output buffer.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io::Error::other("the parent is not a directory"));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            // Allow OneDrive/Cloud Files non-surrogate reparse points; reject symlinks/junctions.
+            // SAFETY: `handle` owns the open directory handle and `tag` receives FILE_ATTRIBUTE_TAG_INFO.
+            let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    FileAttributeTagInfo,
+                    std::ptr::from_mut(&mut tag).cast(),
+                    std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            };
+            if ok == 0 || tag.ReparseTag & 0x2000_0000 != 0 {
+                return Err(io::Error::other("the parent is not a directory"));
+            }
+        }
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexHigh),
+            u64::from(info.nFileIndexLow),
+        ))
+    }
 }

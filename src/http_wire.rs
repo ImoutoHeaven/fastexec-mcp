@@ -2,7 +2,7 @@
 
 use crate::files::path::{native_path_bytes, open_regular, open_regular_for_upload};
 use crate::files::write::create_target_parents_in;
-use crate::lease::{BytePool, Lease};
+use crate::lease::{BytePool, Lease, Owned};
 use crate::transfer::{self, Admitted, Transfers};
 use ::http::{HeaderMap, Method, Request, Response, StatusCode, Version, header};
 use bytes::Bytes;
@@ -311,7 +311,7 @@ enum Presence {
 
 /// Reserve Rust's native path argument buffers inside the worker that uses them.
 async fn transfer_file<T: Send + 'static>(
-    path: Arc<PathBuf>,
+    path: Arc<Owned<PathBuf>>,
     pool: Arc<BytePool>,
     operation: impl FnOnce(&Path) -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
@@ -322,15 +322,15 @@ async fn transfer_file<T: Send + 'static>(
                 "Server active memory budget is full while preparing a transfer file operation.",
             )
         };
-        let bytes = native_path_bytes(&path).ok_or_else(memory)?;
+        let bytes = native_path_bytes(&path.value).ok_or_else(memory)?;
         let _lease = pool.try_acquire(bytes).ok_or_else(memory)?;
-        operation(&path)
+        operation(&path.value)
     })
     .await
     .map_err(std::io::Error::other)?
 }
 
-async fn presence(path: Arc<PathBuf>, memory: &Arc<BytePool>) -> Presence {
+async fn presence(path: Arc<Owned<PathBuf>>, memory: &Arc<BytePool>) -> Presence {
     match transfer_file(path, Arc::clone(memory), |path| std::fs::metadata(path)).await {
         Ok(metadata) if metadata.is_file() => Presence::File(metadata.len()),
         Ok(_) => Presence::NotAFile,
@@ -481,7 +481,7 @@ async fn prepare_upload(
         Presence::Missing => {
             let requested = Arc::clone(&path);
             let pool = Arc::clone(memory);
-            tokio::task::spawn_blocking(move || create_target_parents_in(&requested, &pool))
+            tokio::task::spawn_blocking(move || create_target_parents_in(&requested.value, &pool))
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -870,8 +870,11 @@ mod tests {
             crate::id::random_chars(12).unwrap()
         ));
         std::fs::create_dir(&directory).unwrap();
-        let path = Arc::new(directory.join("ordinary.txt"));
-        let required = native_path_bytes(&path).unwrap();
+        let path = Arc::new(Owned::new(
+            directory.join("ordinary.txt"),
+            Default::default(),
+        ));
+        let required = native_path_bytes(&path.value).unwrap();
         for cap in [required - 1, required, required + 1] {
             let pool = BytePool::new(cap);
             let operation_pool = Arc::clone(&pool);
@@ -882,11 +885,14 @@ mod tests {
             .await;
             if cap < required {
                 assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
-                assert!(!path.exists(), "refusal must precede the native file call");
+                assert!(
+                    !path.value.exists(),
+                    "refusal must precede the native file call"
+                );
             } else {
                 drop(result.unwrap());
-                assert!(path.exists());
-                std::fs::remove_file(path.as_path()).unwrap();
+                assert!(path.value.exists());
+                std::fs::remove_file(path.value.as_path()).unwrap();
             }
             assert_eq!(pool.used(), 0);
         }
@@ -905,8 +911,8 @@ mod tests {
 
     #[tokio::test]
     async fn native_file_worker_keeps_its_lease_after_waiter_cancellation() {
-        let path = Arc::new(std::env::temp_dir());
-        let required = native_path_bytes(&path).unwrap();
+        let path = Arc::new(Owned::new(std::env::temp_dir(), Default::default()));
+        let required = native_path_bytes(&path.value).unwrap();
         let pool = BytePool::new(required);
         let worker_pool = Arc::clone(&pool);
         let operation_pool = Arc::clone(&pool);

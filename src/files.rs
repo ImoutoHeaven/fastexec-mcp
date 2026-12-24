@@ -5,6 +5,7 @@
 //! because they rewrite it.
 
 pub(crate) mod edit;
+pub(crate) mod patch;
 pub(crate) mod path;
 pub(crate) mod read;
 pub(crate) mod write;
@@ -28,6 +29,17 @@ pub enum FileError {
 }
 
 impl FileError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Validation(_) => "VALIDATION",
+            Self::NotFound(_) => "NOT_FOUND",
+            Self::Limit(_) => "LIMIT",
+            Self::Overload(_) => "OVERLOAD",
+            Self::Cancelled(_) => "CANCELLED",
+            Self::Io(_) => "IO",
+        }
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::Validation(msg)
@@ -125,4 +137,113 @@ pub struct Edit {
     #[schemars(extend("default" = false))]
     #[serde(default, skip_serializing_if = "is_false")]
     pub replace_all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PatchRequest {
+    pub patch: String,
+}
+
+#[derive(Debug)]
+pub enum EditInput {
+    Legacy(EditRequest),
+    Patch(PatchRequest),
+}
+
+impl Serialize for EditInput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Legacy(request) => request.serialize(serializer),
+            Self::Patch(request) => request.serialize(serializer),
+        }
+    }
+}
+
+struct EditInputVisitor;
+
+impl<'de> serde::de::Visitor<'de> for EditInputVisitor {
+    type Value = EditInput;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object with either `patch` or both `path` and `edits`")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        use serde::de::Error;
+        let mut patch: Option<String> = None;
+        let mut path: Option<String> = None;
+        let mut edits: Option<Vec<Edit>> = None;
+
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "patch" => {
+                    if patch.is_some() {
+                        return Err(M::Error::duplicate_field("patch"));
+                    }
+                    if path.is_some() || edits.is_some() {
+                        return Err(M::Error::custom(
+                            "`patch` cannot be combined with `path` or `edits`",
+                        ));
+                    }
+                    patch = Some(map.next_value::<String>()?);
+                }
+                "path" => {
+                    if path.is_some() {
+                        return Err(M::Error::duplicate_field("path"));
+                    }
+                    if patch.is_some() {
+                        return Err(M::Error::custom(
+                            "`patch` cannot be combined with `path` or `edits`",
+                        ));
+                    }
+                    path = Some(map.next_value::<String>()?);
+                }
+                "edits" => {
+                    if edits.is_some() {
+                        return Err(M::Error::duplicate_field("edits"));
+                    }
+                    if patch.is_some() {
+                        return Err(M::Error::custom(
+                            "`patch` cannot be combined with `path` or `edits`",
+                        ));
+                    }
+                    edits = Some(map.next_value::<Vec<Edit>>()?);
+                }
+                other => {
+                    return Err(M::Error::unknown_field(other, &["patch", "path", "edits"]));
+                }
+            }
+        }
+
+        match (patch, path, edits) {
+            (Some(patch), None, None) => {
+                if patch.is_empty() {
+                    return Err(M::Error::custom("`patch` must not be empty"));
+                }
+                Ok(EditInput::Patch(PatchRequest { patch }))
+            }
+            (None, Some(path), Some(edits)) => Ok(EditInput::Legacy(EditRequest { path, edits })),
+            (None, Some(_), None) => Err(M::Error::missing_field("edits")),
+            (None, None, Some(_)) => Err(M::Error::missing_field("path")),
+            (None, None, None) => Err(M::Error::custom(
+                "missing edit arguments: provide either `patch` or both `path` and `edits`",
+            )),
+            (Some(_), _, _) => Err(M::Error::custom(
+                "`patch` cannot be combined with `path` or `edits`",
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EditInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(EditInputVisitor)
+    }
+}
+
+pub fn decode_edit_input(value: serde_json::Value) -> Result<EditInput, String> {
+    if !value.is_object() {
+        return Err("edit arguments must be a JSON object".into());
+    }
+    serde_json::from_value(value).map_err(|error| error.to_string())
 }

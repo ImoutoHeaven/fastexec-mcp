@@ -1015,10 +1015,28 @@ fn server_instructions_and_tool_descriptions_stay_within_their_word_budget() {
     };
     for (mut server, enabled, limit) in [
         (Server::start(), false, disabled_limit),
+        (
+            Server::start_with(|command| {
+                command.env("FASTEXEC_PATCH", "on");
+            }),
+            false,
+            disabled_limit,
+        ),
         (codemode_server(), true, 4000),
         (
             Server::start_with(|command| {
                 command
+                    .env("FASTEXEC_CODEMODE", "true")
+                    .env("FASTEXEC_TRANSFER", "true")
+                    .env("FASTEXEC_INSTRUCTIONS_TOOL", "move");
+            }),
+            true,
+            4000,
+        ),
+        (
+            Server::start_with(|command| {
+                command
+                    .env("FASTEXEC_PATCH", "on")
                     .env("FASTEXEC_CODEMODE", "true")
                     .env("FASTEXEC_TRANSFER", "true")
                     .env("FASTEXEC_INSTRUCTIONS_TOOL", "move");
@@ -1906,4 +1924,204 @@ fn stdio_survives_pre_init_notifications_errors_and_budget_overload_keeping_task
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn fastexec_patch_env_validation_and_discovery_contract() {
+    // 1. Invalid FASTEXEC_PATCH values fail startup with exit 1 and no Rust Debug wrappers.
+    let mut invalid: Vec<std::ffi::OsString> = [
+        "", "true", "false", "1", "0", "ON", "OFF", "On", " on ", " off ", "yes",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        invalid.push(std::ffi::OsString::from_vec(vec![0xff]));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        invalid.push(std::ffi::OsString::from_wide(&[0xD800]));
+    }
+    for bad in invalid {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fastexec"));
+        crate::support::scrub_fastexec_env(&mut command);
+        let output = command
+            .env("FASTEXEC_PATCH", &bad)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{bad:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("FASTEXEC_PATCH")
+                && stderr.contains("expected on or off")
+                && !stderr.contains("Ok(")
+                && !stderr.contains("Err("),
+            "{bad:?}: {stderr:?}"
+        );
+    }
+
+    // 2. Unset and explicit `off` produce byte-for-byte identical discovery across YOLO modes.
+    for yolo in ["false", "true"] {
+        let mut unset = Server::start_with(|command| {
+            command
+                .env("FASTEXEC_CODEMODE", "true")
+                .env("FASTEXEC_YOLO", yolo);
+        });
+        let mut off = Server::start_with(|command| {
+            command
+                .env("FASTEXEC_PATCH", "off")
+                .env("FASTEXEC_CODEMODE", "true")
+                .env("FASTEXEC_YOLO", yolo);
+        });
+        let unset_init = unset.request("initialize", stdio_init_params());
+        let off_init = off.request("initialize", stdio_init_params());
+        assert_eq!(unset_init["result"], off_init["result"], "yolo={yolo}");
+
+        let unset_list = unset.request("tools/list", json!({}));
+        let off_list = off.request("tools/list", json!({}));
+        let unset_edit = find_tool(&unset_list, "edit").unwrap();
+        let off_edit = find_tool(&off_list, "edit").unwrap();
+        assert_eq!(unset_edit, off_edit, "yolo={yolo}");
+        assert!(
+            unset_edit["inputSchema"]["properties"]
+                .get("patch")
+                .is_none(),
+            "{unset_edit}"
+        );
+        assert_eq!(
+            unset_edit["inputSchema"]["required"],
+            json!(["path", "edits"]),
+            "{unset_edit}"
+        );
+        let unset_cm = find_tool(&unset_list, "codemode").unwrap();
+        let off_cm = find_tool(&off_list, "codemode").unwrap();
+        assert_eq!(unset_cm, off_cm, "yolo={yolo}");
+        assert!(
+            !unset_cm["description"]
+                .as_str()
+                .unwrap()
+                .contains("Prefer patch"),
+            "{unset_cm}"
+        );
+    }
+
+    // 3. Enabled (`FASTEXEC_PATCH=on`) with YOLO, instructions-tool=move, and codemode.
+    let dir = Scratch::new("patch-discovery");
+    std::fs::create_dir_all(&*dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "Host guidance note.\n").unwrap();
+
+    for yolo in ["false", "true"] {
+        let mut off = Server::start_with(|command| {
+            command
+                .current_dir(&*dir)
+                .env("FASTEXEC_PATCH", "off")
+                .env("FASTEXEC_YOLO", yolo)
+                .env("FASTEXEC_INSTRUCTIONS_TOOL", "move")
+                .env("FASTEXEC_INSTRUCTIONS_FILE", "note.txt")
+                .env("FASTEXEC_CODEMODE", "true");
+        });
+        let mut on = Server::start_with(|command| {
+            command
+                .current_dir(&*dir)
+                .env("FASTEXEC_PATCH", "on")
+                .env("FASTEXEC_YOLO", yolo)
+                .env("FASTEXEC_INSTRUCTIONS_TOOL", "move")
+                .env("FASTEXEC_INSTRUCTIONS_FILE", "note.txt")
+                .env("FASTEXEC_CODEMODE", "true");
+        });
+
+        let off_discover = off.request("server/discover", json!({}));
+        let on_discover = on.request("server/discover", json!({}));
+        assert_eq!(
+            on_discover["result"]["instructions"], off_discover["result"]["instructions"],
+            "yolo={yolo}: {on_discover}"
+        );
+        assert_eq!(
+            on_discover["result"]["capabilities"], off_discover["result"]["capabilities"],
+            "yolo={yolo}: {on_discover}"
+        );
+
+        let off_list = off.request("tools/list", json!({}));
+        let on_list = on.request("tools/list", json!({}));
+
+        let tool_names = |listed: &Value| -> Vec<String> {
+            let mut names: Vec<String> = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(
+            tool_names(&on_list),
+            ["codemode", "edit", "exec", "instructions", "read", "write"],
+            "yolo={yolo}"
+        );
+        assert_eq!(tool_names(&on_list), tool_names(&off_list), "yolo={yolo}");
+
+        let off_edit = find_tool(&off_list, "edit").unwrap();
+        let on_edit = find_tool(&on_list, "edit").unwrap();
+        assert_eq!(
+            on_edit["annotations"], off_edit["annotations"],
+            "yolo={yolo}"
+        );
+
+        let desc = on_edit["description"].as_str().unwrap();
+        assert!(
+            desc.starts_with(
+                "Prefer patch for code changes. Use path and edits for targeted replacements, line ranges or replaceAll."
+            ),
+            "yolo={yolo}: {desc}"
+        );
+        for marker in [
+            "*** Begin Patch",
+            "*** Add File:",
+            "*** Update File:",
+            "*** Move to:",
+            "*** Delete File:",
+            "*** End of File",
+            "*** End Patch",
+            "@@",
+            "Sections apply in order",
+        ] {
+            assert!(desc.contains(marker), "missing {marker} in {desc}");
+        }
+
+        let schema = &on_edit["inputSchema"];
+        crate::portable_schema::assert_portable_flat("edit", schema);
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema.get("required").is_none(), "{schema}");
+        assert!(schema["properties"].get("mode").is_none(), "{schema}");
+        assert_eq!(
+            schema["properties"]["path"],
+            off_edit["inputSchema"]["properties"]["path"]
+        );
+        assert_eq!(
+            schema["properties"]["edits"],
+            off_edit["inputSchema"]["properties"]["edits"]
+        );
+        assert_eq!(
+            schema["properties"]["edits"]["items"]["required"],
+            json!(["oldText", "newText"])
+        );
+        assert_eq!(schema["properties"]["patch"]["type"], "string");
+        assert_eq!(schema["properties"]["patch"]["minLength"], 1);
+        assert!(
+            !schema["properties"]["patch"]["description"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        let on_cm = find_tool(&on_list, "codemode").unwrap();
+        let cm_desc = on_cm["description"].as_str().unwrap();
+        assert!(cm_desc.contains("Prefer patch"), "{cm_desc}");
+    }
 }

@@ -250,6 +250,36 @@ mod stdio_transport_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
+    async fn local_stdio_releases_expired_transfer_paths_without_traffic() {
+        use crate::transfer::{IDLE, Transfers};
+
+        let table = Arc::new(Transfers::new());
+        let path = std::path::PathBuf::from("unused.txt");
+        let pool = lease::BytePool::new(path.capacity());
+        let owner = lease::Owner::new(pool.try_acquire(path.capacity()).unwrap());
+        table.publish(lease::Owned::new(path, owner)).unwrap();
+
+        // Freeze after publication, which timestamps entries on the standard clock.
+        tokio::time::pause();
+        let stop = CancellationToken::new();
+        let sweeper = tokio::spawn(super::super::stdio::sweep_local_transfers(
+            Arc::clone(&table),
+            stop.clone(),
+        ));
+        tokio::time::sleep(IDLE / 2).await;
+        assert_eq!(pool.used(), pool.limit());
+        tokio::time::sleep(IDLE).await;
+        assert_eq!(pool.used(), 0);
+
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), sweeper)
+            .await
+            .expect("shutdown should interrupt the cleanup timer")
+            .unwrap();
+        assert_eq!(Arc::strong_count(&table), 1);
+    }
+
+    #[tokio::test]
     async fn stdio_transport_isolates_progress_frees_cancelled_requests_and_shrinks_line_buf() {
         let pool = lease::BytePool::new(2000);
         let leases = Arc::new(RequestLeases::default());
@@ -1208,6 +1238,7 @@ mod g15_http_daemon_wiring_tests {
                     codemode: false,
                     transfer: true,
                     yolo: false,
+                    patch: false,
                 },
                 launch,
                 public_root: None,

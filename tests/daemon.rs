@@ -3988,3 +3988,434 @@ fn http_stateless_env_validation_and_non_http_isolation() {
         "expected fail-fast error while daemon running: {stderr:?}"
     );
 }
+
+fn assert_daemon_edit_param_rejected(endpoint: &mut Endpoint, args: Value, label: &str) {
+    let reply = endpoint.request("tools/call", json!({"name": "edit", "arguments": args}));
+    let text = if let Some(err) = reply.get("error") {
+        assert_eq!(err["code"], json!(-32602), "{label}: {reply}");
+        err["message"].as_str().unwrap_or_default().to_owned()
+    } else {
+        let result = &reply["result"];
+        assert!(result.is_object(), "{label}: {reply}");
+        assert!(
+            result.get("structuredContent").is_none(),
+            "{label}: unexpected structuredContent: {reply}"
+        );
+        assert_eq!(result["isError"], json!(true), "{label}: {reply}");
+        let msg = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            msg.starts_with("failed to deserialize parameters:")
+                || msg.contains("edit arguments must be a JSON object"),
+            "{label}: {reply}"
+        );
+        msg
+    };
+    assert!(
+        !text.contains("applied") && !text.contains("sourceUpdated"),
+        "{label}: unexpected patch receipt: {reply}"
+    );
+}
+
+fn python_session_id_from_text(text: &str) -> String {
+    text.lines()
+        .find_map(|line| line.split(" · session ").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("missing python session id in:\n{text}"))
+        .to_owned()
+}
+
+#[test]
+fn daemon_patch_policy_isolates_endpoints_across_daemon_defaults_and_python_repl() {
+    #[cfg(unix)]
+    let build = sha256(Path::new(env!("CARGO_BIN_EXE_fastexec")));
+
+    for daemon_default in ["off", "on"] {
+        let fixture = Fixture::new(&format!("patch-{daemon_default}"));
+        let work = fixture.runtime.join("work");
+        let sub = work.join("cwd_sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let started = fixture
+            .command(&["daemon", "start"])
+            .env("FASTEXEC_PATCH", daemon_default)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&started.stdout);
+        let err = String::from_utf8_lossy(&started.stderr);
+        if let Some(pid) = pid_of(&out) {
+            fixture.pid.set(Some(pid));
+        }
+        assert_eq!(started.status.code(), Some(0), "{out}{err}");
+
+        let mut ep_off = Endpoint::start_with(&fixture, |cmd| {
+            cmd.current_dir(&work)
+                .env("FASTEXEC_PATCH", "off")
+                .env("FASTEXEC_CODEMODE", "true");
+        });
+        let mut ep_on = Endpoint::start_with(&fixture, |cmd| {
+            cmd.current_dir(&work)
+                .env("FASTEXEC_PATCH", "on")
+                .env("FASTEXEC_CODEMODE", "true");
+        });
+
+        // Discovery reflects each endpoint's own launch snapshot, regardless of daemon default.
+        let off_tools = ep_off.request("tools/list", json!({}))["result"]["tools"].clone();
+        let on_tools = ep_on.request("tools/list", json!({}))["result"]["tools"].clone();
+        let off_edit = off_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "edit")
+            .unwrap();
+        let on_edit = on_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "edit")
+            .unwrap();
+        assert_eq!(
+            off_edit["inputSchema"]["required"],
+            json!(["path", "edits"])
+        );
+        assert!(on_edit["inputSchema"].get("required").is_none());
+        assert!(on_edit["inputSchema"]["properties"].get("patch").is_some());
+
+        // Off endpoint rejects direct MCP `{patch}`, JS `{patch}`, Python `patch=...`,
+        // even after shell `export FASTEXEC_PATCH=on`, while legacy `replaceAll` works.
+        let (sh_text, sh_err) = ep_off.call(json!({
+            "action": "start",
+            "command": "export FASTEXEC_PATCH=on; printf ok",
+            "waitMs": 10000
+        }));
+        assert!(!sh_err, "{sh_text}");
+
+        assert_daemon_edit_param_rejected(
+            &mut ep_off,
+            json!({"patch": "*** Begin Patch\n*** Add File: off_direct.txt\n+x\n*** End Patch"}),
+            &format!("{daemon_default} off direct"),
+        );
+        assert!(!work.join("off_direct.txt").exists());
+
+        std::fs::write(work.join("daemon_leg.txt"), "a\na\n").unwrap();
+        let (leg_text, leg_err) = ep_off.file(
+            "edit",
+            json!({
+                "path": "daemon_leg.txt",
+                "edits": [{"oldText": "a", "newText": "b", "replaceAll": true}]
+            }),
+        );
+        assert!(!leg_err, "{leg_text}");
+        assert!(
+            leg_text.contains("2 replacements at lines 1, 2"),
+            "{leg_text}"
+        );
+
+        let (js_off_text, js_off_err) = ep_off.file(
+            "codemode",
+            json!({
+                "code": "try { await tools.edit({patch: '*** Begin Patch\\n*** Add File: off_js.txt\\n+x\\n*** End Patch'}); return 'unexpected'; } catch (e) { return e.name + ':' + ('result' in e); }"
+            }),
+        );
+        assert!(!js_off_err, "{js_off_text}");
+        assert_eq!(Endpoint::split_output(&js_off_text).0, "TypeError:false");
+        assert!(!work.join("off_js.txt").exists());
+
+        // On endpoint applies patches via daemon stdio (text), partial failure, and JS/Python (JSON).
+        let (on_ok, on_err) = ep_on.file(
+            "edit",
+            json!({"patch": "*** Begin Patch\n*** Add File: on_direct.txt\n+hello\n*** End Patch"}),
+        );
+        assert!(!on_err, "{on_ok}");
+        assert_eq!(
+            on_ok,
+            "Applied 1 patch section (1 added, 0 updated, 0 deleted, 0 moved)."
+        );
+
+        std::fs::write(work.join("on_partial.txt"), "actual\n").unwrap();
+        let (on_part_text, on_part_err) = ep_on.file(
+            "edit",
+            json!({
+                "patch": "*** Begin Patch\n*** Add File: on_sec1.txt\n+ok\n*** Update File: on_partial.txt\n@@\n-missing\n+no\n*** End Patch"
+            }),
+        );
+        assert!(on_part_err, "{on_part_text}");
+        assert!(
+            on_part_text.contains("1 section applied; failed at section 2, line 5"),
+            "{on_part_text}"
+        );
+        assert_eq!(std::fs::read(work.join("on_sec1.txt")).unwrap(), b"ok\n");
+
+        for (label, bad) in [
+            ("empty patch", json!({"patch": ""})),
+            ("null patch", json!({"patch": null})),
+            (
+                "legacy with null patch",
+                json!({"path": "x", "edits": [], "patch": null}),
+            ),
+            ("mixed", json!({"patch": "x", "path": "x"})),
+            ("mode", json!({"mode": "patch", "patch": "x"})),
+            ("empty obj", json!({})),
+        ] {
+            assert_daemon_edit_param_rejected(&mut ep_on, bad, label);
+        }
+
+        let (ws_text, ws_err) = ep_on.file("edit", json!({"patch": "   "}));
+        assert!(ws_err, "{ws_text}");
+        assert!(
+            ws_text.contains("0 sections applied") && ws_text.contains("line 1"),
+            "{ws_text}"
+        );
+
+        let (js_on_text, js_on_err) = ep_on.file(
+            "codemode",
+            json!({
+                "cwd": "cwd_sub",
+                "code": r#"
+                    const res = await tools.edit({
+                        patch: "*** Begin Patch\n*** Add File: sub_js.txt\n+sub\n*** End Patch"
+                    });
+                    return res;
+                "#
+            }),
+        );
+        assert!(!js_on_err, "{js_on_text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(Endpoint::split_output(&js_on_text).0).unwrap(),
+            json!({"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0})
+        );
+        assert_eq!(std::fs::read(sub.join("sub_js.txt")).unwrap(), b"sub\n");
+
+        // Reconnect and reuse Python REPL sessions across opposite caller policies.
+        let (py_on_t1, py_on_err1) = ep_on.file(
+            "codemode",
+            json!({
+                "language": "python",
+                "code": "val_from_on = 41\nreturn val_from_on"
+            }),
+        );
+        assert!(!py_on_err1, "{py_on_t1}");
+        let sid_on = python_session_id_from_text(&py_on_t1);
+
+        let (py_off_t1, py_off_err1) = ep_off.file(
+            "codemode",
+            json!({
+                "language": "python",
+                "code": "val_from_off = 77\nreturn val_from_off"
+            }),
+        );
+        assert!(!py_off_err1, "{py_off_t1}");
+        let sid_off = python_session_id_from_text(&py_off_t1);
+
+        ep_on.close();
+        ep_off.close();
+
+        // Off endpoint reuses `sid_on`: state survives, but patch call follows caller's OFF policy.
+        let mut ep_off_reuse = Endpoint::start_with(&fixture, |cmd| {
+            cmd.current_dir(&work)
+                .env("FASTEXEC_PATCH", "off")
+                .env("FASTEXEC_CODEMODE", "true");
+        });
+        let (reuse_off_text, reuse_off_err) = ep_off_reuse.file(
+            "codemode",
+            json!({
+                "language": "python",
+                "sessionId": sid_on,
+                "code": r#"
+assert val_from_on == 41
+try:
+    await tools.edit(patch="*** Begin Patch\n*** Add File: reuse_off_nope.txt\n+x\n*** End Patch")
+    raise AssertionError("expected validation error")
+except RuntimeError as e:
+    msg = str(e)
+assert msg.startswith("ToolError[VALIDATION] edit:"), msg
+assert "sourceUpdated" not in msg, msg
+return "reused-off-rejected"
+"#
+            }),
+        );
+        assert!(!reuse_off_err, "{reuse_off_text}");
+        assert_eq!(
+            Endpoint::split_output(&reuse_off_text).0,
+            "reused-off-rejected"
+        );
+        assert!(!work.join("reuse_off_nope.txt").exists());
+        ep_off_reuse.close();
+
+        // On endpoint reuses `sid_off`: state survives, and patch call follows caller's ON policy.
+        let mut ep_on_reuse = Endpoint::start_with(&fixture, |cmd| {
+            cmd.current_dir(&work)
+                .env("FASTEXEC_PATCH", "on")
+                .env("FASTEXEC_CODEMODE", "true");
+        });
+        let (reuse_on_text, reuse_on_err) = ep_on_reuse.file(
+            "codemode",
+            json!({
+                "language": "python",
+                "sessionId": sid_off,
+                "code": r#"
+assert val_from_off == 77
+res = await tools.edit(patch="*** Begin Patch\n*** Add File: reuse_on_ok.txt\n+yes\n*** End Patch")
+return res
+"#
+            }),
+        );
+        assert!(!reuse_on_err, "{reuse_on_text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(Endpoint::split_output(&reuse_on_text).0).unwrap(),
+            json!({"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0})
+        );
+        assert_eq!(
+            std::fs::read(work.join("reuse_on_ok.txt")).unwrap(),
+            b"yes\n"
+        );
+        ep_on_reuse.close();
+
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::net::UnixStream;
+
+            let ns_dir = std::fs::read_dir(fixture.runtime.join("ns"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.is_dir())
+                .expect("namespace directory");
+            let namespace = ns_dir.file_name().unwrap().to_string_lossy().into_owned();
+            let primary = ns_dir.join("sock");
+            let socket = if primary.as_os_str().len() <= 100 {
+                primary
+            } else {
+                let uid = std::fs::metadata(&ns_dir).unwrap().uid();
+                #[cfg(target_os = "android")]
+                let fallback = std::env::temp_dir().join(format!("fastexec-{uid}"));
+                #[cfg(not(target_os = "android"))]
+                let fallback = PathBuf::from(format!("/tmp/fastexec-{uid}"));
+                fallback_socket(&fallback, &fixture.runtime, &namespace)
+            };
+
+            let send_frame = |stream: &mut UnixStream, frame: &Value| {
+                let body = serde_json::to_vec(frame).unwrap();
+                let mut wire = u32::try_from(body.len()).unwrap().to_le_bytes().to_vec();
+                wire.extend_from_slice(&body);
+                stream.write_all(&wire).unwrap();
+                stream.flush().unwrap();
+            };
+            let recv_frame = |stream: &mut UnixStream| -> Value {
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf).unwrap();
+                let reply_len = u32::from_le_bytes(len_buf) as usize;
+                let mut reply_buf = vec![0u8; reply_len];
+                stream.read_exact(&mut reply_buf).unwrap();
+                serde_json::from_slice(&reply_buf).unwrap()
+            };
+
+            // Missing, `off`, and invalid `FASTEXEC_PATCH` in Hello must reject raw `{patch}` IPC call.
+            for (idx, env_list) in [
+                vec![],
+                vec![json!(["FASTEXEC_PATCH", "off"])],
+                vec![json!(["FASTEXEC_PATCH", "true"])],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut stream = UnixStream::connect(&socket).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                send_frame(
+                    &mut stream,
+                    &json!({
+                        "type": "hello",
+                        "protocol": 6,
+                        "namespace": namespace,
+                        "build": build,
+                        "session": format!("rawipc{idx}0000000000"),
+                        "connection": 1,
+                        "client_name": "raw-ipc-test",
+                        "cwd": work.to_string_lossy().into_owned(),
+                        "env": env_list,
+                    }),
+                );
+                let welcome = recv_frame(&mut stream);
+                assert_eq!(welcome["type"], json!("welcome"), "{welcome}");
+
+                send_frame(
+                    &mut stream,
+                    &json!({
+                        "type": "call",
+                        "id": 1,
+                        "tool": "edit",
+                        "request_id": "1",
+                        "arguments": {"patch": "*** Begin Patch\n*** Add File: raw_bypass.txt\n+nope\n*** End Patch"}
+                    }),
+                );
+                let result = recv_frame(&mut stream);
+                assert_eq!(result["type"], json!("result"), "{result}");
+                assert_eq!(result["result"]["isError"], json!(true), "{result}");
+                let text = result["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    text.contains("failed to deserialize parameters:"),
+                    "{daemon_default} case {idx}: {text}"
+                );
+                assert!(
+                    !text.contains("applied") && !text.contains("sourceUpdated"),
+                    "{text}"
+                );
+                assert!(!work.join("raw_bypass.txt").exists());
+                send_frame(&mut stream, &json!({"type": "bye"}));
+            }
+
+            // Valid `FASTEXEC_PATCH=on` in Hello allows raw `{patch}` IPC call even if daemon default is `off`.
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            send_frame(
+                &mut stream,
+                &json!({
+                    "type": "hello",
+                    "protocol": 6,
+                    "namespace": namespace,
+                    "build": build,
+                    "session": "rawipcon00000000",
+                    "connection": 1,
+                    "client_name": "raw-ipc-test",
+                    "cwd": work.to_string_lossy().into_owned(),
+                    "env": [["FASTEXEC_PATCH", "on"]],
+                }),
+            );
+            let welcome = recv_frame(&mut stream);
+            assert_eq!(welcome["type"], json!("welcome"), "{welcome}");
+            send_frame(
+                &mut stream,
+                &json!({
+                    "type": "call",
+                    "id": 1,
+                    "tool": "edit",
+                    "request_id": "1",
+                    "arguments": {"patch": "*** Begin Patch\n*** Add File: raw_allowed.txt\n+yes\n*** End Patch"}
+                }),
+            );
+            let result = recv_frame(&mut stream);
+            assert_eq!(result["type"], json!("result"), "{result}");
+            assert_ne!(result["result"]["isError"], json!(true), "{result}");
+            assert_eq!(
+                result["result"]["content"][0]["text"],
+                json!("Applied 1 patch section (1 added, 0 updated, 0 deleted, 0 moved).")
+            );
+            assert_eq!(
+                std::fs::read(work.join("raw_allowed.txt")).unwrap(),
+                b"yes\n"
+            );
+            send_frame(&mut stream, &json!({"type": "bye"}));
+        }
+
+        let (code, _, stop_err) = fixture.run(&["daemon", "stop"]);
+        assert_eq!(code, 0, "{stop_err}");
+    }
+}
