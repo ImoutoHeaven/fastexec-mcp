@@ -1255,6 +1255,8 @@ mod event_notification_tests {
             )
             .unwrap();
         }
+        std::fs::write(dir.join("demo/module.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(dir.join("demo/zeros.bin"), [0; 3072]).unwrap();
         let catalog_pool = lease::BytePool::new(4 << 20);
         let catalog = Arc::new(crate::skills::load(&dir, &catalog_pool).unwrap());
         let pool = lease::BytePool::new(2 << 20);
@@ -1345,6 +1347,36 @@ mod event_notification_tests {
         drop(directory);
         drop(held);
         assert_eq!(pool.used(), 0);
+
+        let encoded = "A".repeat(4096);
+        for (id, name, field, payload) in [
+            (10, "docs/guide-000.md", "text", "# Guide\n"),
+            (11, "module.wasm", "blob", "AGFzbQEAAAA="),
+            (12, "zeros.bin", "blob", encoded.as_str()),
+        ] {
+            let uri = format!("skill://demo/{name}");
+            let request = serde_json::from_value(serde_json::json!({"uri": uri})).unwrap();
+            let rmcp::model::ReadResourceResponse::Complete(response) = server
+                .handle_read_resource(request, context(id))
+                .await
+                .unwrap()
+            else {
+                panic!("expected a complete skill resource");
+            };
+            let result = serde_json::to_value(&response).unwrap();
+            let item = &result["contents"][0];
+            assert_eq!(item["uri"], uri);
+            assert_eq!(item[field], payload);
+            let bytes = std::mem::size_of::<rmcp::model::ResourceContents>()
+                + uri.len()
+                + item["mimeType"].as_str().unwrap().len()
+                + payload.len();
+            let held = check_queued(id, bytes);
+            assert_eq!(held.0.bytes(), bytes);
+            drop(response);
+            drop(held);
+            assert_eq!(pool.used(), 0);
+        }
 
         let full = pool.try_acquire(pool.limit()).unwrap();
         assert_eq!(

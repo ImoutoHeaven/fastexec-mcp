@@ -169,6 +169,159 @@ async fn cancellation_keeps_attachment_worker_memory_and_reader_pinned() {
     tasks.shutdown();
 }
 
+fn medium_png() -> Vec<u8> {
+    let mut png = base64::engine::general_purpose::STANDARD
+        .decode(pixel_url().split_once(',').unwrap().1)
+        .unwrap();
+    png.resize(1600, 0);
+    png
+}
+
+#[tokio::test]
+async fn eof_poll_measures_the_first_attachment_and_skip_notice_without_a_footer() {
+    let (service, tasks, session, entry) = finished_script("return undefined;").await;
+    let task = &tasks.all()[0];
+    let reader = entry.reader(Some("9999")).unwrap();
+    let request = json!({"action":"poll", "taskId":reader.handle(&task.id), "waitMs":0});
+    let png = medium_png();
+
+    for deliver in [true, false] {
+        let empty = exec_agent_json(
+            &service,
+            request.clone(),
+            script_ctx(&session),
+            AgentDelivery::default(),
+        )
+        .await
+        .result;
+        assert_eq!(empty.is_error, Some(false));
+        let measure = |result: &CallToolResult| {
+            crate::render::budget::measure_outbound_len(&AgentDelivery::default(), result).unwrap()
+        };
+        let attachment = tasks
+            .store_attachment(task, crate::media::MediaKind::Image, "image/png", &png)
+            .unwrap();
+        if !deliver {
+            // A queue reminder fits here but the skip notice does not. Refuse without
+            // moving the watermark so a larger frame can still report this item.
+            let launch = Arc::new(
+                session
+                    .launch
+                    .for_session()
+                    .with_outbound_limit(measure(&empty) + 128),
+            );
+            let mut ctx = script_ctx(&session);
+            ctx.launch = Some(&launch);
+            let refused =
+                exec_agent_json(&service, request.clone(), ctx, AgentDelivery::default()).await;
+            let text = text_of(&refused.result);
+            assert!(refused.overload && text.contains("frame limit"), "{text}");
+            assert_eq!(
+                reader.read_gate().lock_owned().await.attachments_seen,
+                attachment.index - 1
+            );
+        }
+        let path_len = crate::files::path::display_path(&attachment.path).len();
+        // Leave room for one image or just its warning, but not a full background footer.
+        let limit = measure(&empty)
+            + if deliver {
+                // Keep 128 bytes of slack for changes in the status line.
+                attachment.base64_len + 3 * path_len + 256 + 128
+            } else {
+                path_len + 320
+            };
+        let launch = Arc::new(session.launch.for_session().with_outbound_limit(limit));
+        let mut ctx = script_ctx(&session);
+        ctx.launch = Some(&launch);
+        let result = exec_agent_json(&service, request.clone(), ctx, AgentDelivery::default())
+            .await
+            .result;
+        let text = text_of(&result);
+        assert_eq!(result.is_error, Some(false), "{text}");
+        assert!(measure(&result) <= limit);
+        assert_eq!(image_count(&result), usize::from(deliver), "{text}");
+        assert_eq!(
+            text.contains("attachment #2") && text.contains("exceeds"),
+            !deliver,
+            "{text}"
+        );
+        assert!(!text.contains("remain queued"), "{text}");
+        assert_eq!(
+            reader.read_gate().lock_owned().await.attachments_seen,
+            attachment.index
+        );
+    }
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn eviction_after_preparation_warns_once_for_unavailable_attachments() {
+    let png = medium_png();
+    for (action, limit, delivered) in [("poll", 4600, 1), ("kill", 4600, 1), ("kill", 2048, 0)] {
+        let (service, tasks, session, entry) = finished_script("return undefined;").await;
+        let task = &tasks.all()[0];
+        for _ in 0..2 {
+            tasks
+                .store_attachment(task, crate::media::MediaKind::Image, "image/png", &png)
+                .unwrap();
+        }
+        let reader = entry.reader(Some("9999")).unwrap();
+        let handle = reader.handle(&task.id);
+        let launch = Arc::new(session.launch.for_session().with_outbound_limit(limit));
+        let mut ctx = script_ctx(&session);
+        ctx.launch = Some(&launch);
+        let prepared = service
+            .exec_core(
+                serde_json::from_value(json!({"action":action, "taskId":handle})).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        // Preparation pinned both files, but only this reply can still deliver them.
+        tasks.evict_log(task);
+        let result = finish_exec_agent(&service, Ok(prepared), &ctx, &AgentDelivery::default())
+            .await
+            .result;
+        let text = text_of(&result);
+        assert_eq!(result.is_error, Some(false), "{text}");
+        assert_eq!(image_count(&result), delivered, "{text}");
+        assert_eq!(
+            reader.read_gate().lock_owned().await.attachments_seen,
+            delivered
+        );
+        assert_eq!(text.matches("evicted under").count(), 1, "{text}");
+        assert!(
+            text.contains("remaining stored attachments are unavailable"),
+            "{text}"
+        );
+        assert!(!text.contains("poll taskId"), "{text}");
+
+        let next = exec_agent_json(
+            &service,
+            json!({"action":"poll", "taskId":handle, "waitMs":0}),
+            script_ctx(&session),
+            AgentDelivery::default(),
+        )
+        .await
+        .result;
+        let text = text_of(&next);
+        assert_eq!(image_count(&next), 0);
+        assert_eq!(text.matches("evicted under").count(), 1, "{text}");
+        assert!(
+            text.contains("stored output and attachments are unavailable"),
+            "{text}"
+        );
+        assert_eq!(
+            reader.read_gate().lock_owned().await.attachments_seen,
+            delivered
+        );
+        tasks.shutdown();
+    }
+}
+
 #[tokio::test]
 async fn codemode_attachments_deliver_all_without_count_cap_and_reattach_on_bare_id() {
     let (service, tasks, session) = script_fixture();

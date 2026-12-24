@@ -242,11 +242,28 @@ impl Server {
         use base64::Engine as _;
 
         let catalog = self.require_skills::<ReadResourceRequestMethod>(&context)?;
-        let read = catalog
+        let mut read = catalog
             .read_resource(&request.uri, self.pools().0, &context.ct)
             .await
             .map_err(skill_read_error_to_rmcp)?;
-        let mut staging = read.lease;
+        let metadata = std::mem::size_of::<ResourceContents>() + read.mime_type.len();
+        // The URI and encoded blob live through both encoding and response construction.
+        // Raw bytes are dropped before the MIME string and contents vector are allocated.
+        let peak = match &read.content {
+            SkillContent::Text(text) => text.capacity().saturating_add(metadata),
+            SkillContent::Blob(bytes) => base64::encoded_len(bytes.len(), true)
+                .unwrap_or(usize::MAX)
+                .saturating_add(bytes.capacity().max(metadata)),
+        };
+        if !read
+            .lease
+            .try_resize(read.uri.capacity().saturating_add(peak))
+        {
+            return Err(rmcp::ErrorData::internal_error(
+                "Server active memory budget is full while preparing the response",
+                None,
+            ));
+        }
         let contents = match read.content {
             SkillContent::Text(text) => ResourceContents::TextResourceContents {
                 uri: read.uri,
@@ -255,26 +272,10 @@ impl Server {
                 meta: None,
             },
             SkillContent::Blob(bytes) => {
-                let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
-                let Some(peak) = staging.bytes().checked_add(encoded_len) else {
-                    drop(bytes);
-                    drop(staging);
-                    return Err(rmcp::ErrorData::internal_error(
-                        "Server active memory budget is full while preparing the response",
-                        None,
-                    ));
-                };
-                if !staging.try_resize(peak) {
-                    drop(bytes);
-                    drop(staging);
-                    return Err(rmcp::ErrorData::internal_error(
-                        "Server active memory budget is full while preparing the response",
-                        None,
-                    ));
-                }
                 let blob = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 drop(bytes);
-                let _ = staging.try_resize(blob.len());
+                read.lease
+                    .shrink_to(read.uri.capacity() + metadata + blob.capacity());
                 ResourceContents::BlobResourceContents {
                     uri: read.uri,
                     mime_type: Some(read.mime_type.to_owned()),
@@ -286,7 +287,7 @@ impl Server {
         let result = ReadResourceResult::new(vec![contents])
             .with_ttl_ms(0)
             .with_cache_scope(CacheScope::Public);
-        self.deliver_skill_response(&context, result, staging)
+        self.deliver_skill_response(&context, result, read.lease)
             .map(ReadResourceResponse::Complete)
     }
 

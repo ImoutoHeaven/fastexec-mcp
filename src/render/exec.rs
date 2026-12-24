@@ -434,6 +434,7 @@ async fn render_window_agent(
 
     let mut packed_blocks = Vec::new();
     let total_unseen = unseen.len();
+    let require_progress = action != Action::Kill && !had_new_text;
     if total_unseen > 0 {
         let base_candidate = build_candidate(
             &window_val,
@@ -468,6 +469,10 @@ async fn render_window_agent(
                 .saturating_add(shown_path.len().saturating_mul(3))
                 .saturating_add(256);
             let solo_wire = min_envelope_wire.saturating_add(item_wire_delta);
+            // At EOF, solo_wire already tests the first item against the actual base.
+            // Keep the footer reserve for peak memory, but let final admission size
+            // this item or its skip notice so an empty poll cannot queue it forever.
+            let measure_first = require_progress && planned.is_empty();
 
             let at_queue_head = planned
                 .iter()
@@ -478,10 +483,10 @@ async fn render_window_agent(
                     meta.index, meta.mime, meta.size, meta.base64_len, outbound_limit
                 );
                 let warn_delta = msg.len().saturating_add(64);
-                if running_wire.saturating_add(warn_delta) > effective_cap {
+                if !measure_first && running_wire.saturating_add(warn_delta) > effective_cap {
                     break;
                 }
-                running_wire += warn_delta;
+                running_wire = running_wire.saturating_add(warn_delta);
                 planned.push(PlannedAttachment::Degraded {
                     index: meta.index,
                     warning: msg,
@@ -489,7 +494,7 @@ async fn render_window_agent(
                 continue;
             }
 
-            if running_wire.saturating_add(item_wire_delta) > effective_cap {
+            if !measure_first && running_wire.saturating_add(item_wire_delta) > effective_cap {
                 break;
             }
 
@@ -520,7 +525,7 @@ async fn render_window_agent(
             }
         }
 
-        if planned.is_empty() && stopped_on_memory && action != Action::Kill && !had_new_text {
+        if planned.is_empty() && stopped_on_memory && require_progress {
             let m = TaskMeta {
                 bare_task_id: task.id.clone(),
                 log_path: crate::files::path::display_path(&task.log_path),
@@ -537,7 +542,6 @@ async fn render_window_agent(
                 let held = (pack_lease, workspace, read);
                 let mut out = Vec::with_capacity(planned.len());
                 let mut blocks = Vec::with_capacity(planned.len());
-                let mut saw_eviction = false;
                 for entry in planned {
                     match entry {
                         PlannedAttachment::Degraded { index, warning } => {
@@ -575,10 +579,7 @@ async fn render_window_agent(
                                         held,
                                     );
                                 }
-                                Err(_) if task_for_pack.evicted() => {
-                                    saw_eviction = true;
-                                    break;
-                                }
+                                Err(_) if task_for_pack.evicted() => break,
                                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                                     return (
                                         Err(format!(
@@ -599,7 +600,7 @@ async fn render_window_agent(
                         }
                     }
                 }
-                (Ok((out, blocks, saw_eviction)), held)
+                (Ok((out, blocks)), held)
             });
             let (packed, held) = tokio::select! {
                 biased;
@@ -615,14 +616,7 @@ async fn render_window_agent(
             let (pack_lease, packed_workspace, packed_read) = held;
             read = packed_read;
             workspace = packed_workspace;
-            let (encoded_steps, blocks, evicted_mid_pack) = packed?;
-            bundle.steps = encoded_steps;
-            packed_blocks = blocks;
-            if evicted_mid_pack {
-                bundle.tail_warnings.push(
-                    "log evicted under the 4 GiB total limit; remaining stored attachments are unavailable".into(),
-                );
-            }
+            (bundle.steps, packed_blocks) = packed?;
             if pack_lease.bytes() > 0 {
                 bundle.lease = Some(pack_lease);
             }
@@ -634,6 +628,27 @@ async fn render_window_agent(
         .value
         .as_ref()
         .map_or(String::new(), |(line, _)| format!("\n{line}"));
+    // Pinned files can still be read after eviction. Only the unhandled tail is lost.
+    let evicted_after_read = total_unseen > 0 && !snapshot.evicted && task.evicted();
+    const KILL_DEFERRED: &str = "unseen attachment(s) deferred to fit the 8 MiB control reserve or active memory budget; poll taskId without input to retrieve them";
+    let update_queued_warning = |bundle: &mut AttachmentBundle, kill_warning: &str| {
+        bundle.tail_warnings.clear();
+        let remaining = total_unseen.saturating_sub(bundle.steps.len());
+        if remaining == 0 || snapshot.evicted {
+            return;
+        }
+        let seen_now = bundle.steps.last().map_or(initial_seen, PackStep::index);
+        bundle.tail_warnings.push(if evicted_after_read {
+            "log evicted under the 4 GiB total limit; remaining stored attachments are unavailable".into()
+        } else if action == Action::Kill {
+            kill_warning.into()
+        } else if seen_now > initial_seen {
+            format!("{remaining} attachment(s) remain queued after #{seen_now}; poll taskId without input to retrieve the next batch")
+        } else {
+            format!("{remaining} attachment(s) remain queued; poll taskId without input to retrieve them")
+        });
+    };
+    update_queued_warning(&mut bundle, KILL_DEFERRED);
     let mut candidate = build_candidate(
         &window_val,
         &bundle,
@@ -644,58 +659,21 @@ async fn render_window_agent(
     );
 
     if total_unseen > 0 {
-        let update_queued_warning = |steps: &[PackStep], tail: &mut Vec<String>, evicted: bool| {
-            tail.retain(|w| w.contains("evicted under the 4 GiB"));
-            if evicted {
-                return;
-            }
-            let remaining = total_unseen.saturating_sub(steps.len());
-            if remaining > 0 {
-                if action == Action::Kill {
-                    tail.push(
-                            "unseen attachment(s) deferred to fit the 8 MiB control reserve or active memory budget; poll taskId without input to retrieve them".into(),
-                        );
-                } else {
-                    let seen_now = steps.last().map_or(initial_seen, PackStep::index);
-                    if seen_now > initial_seen {
-                        tail.push(format!(
-                                "{remaining} attachment(s) remain queued after #{seen_now}; poll taskId without input to retrieve the next batch"
-                            ));
-                    } else {
-                        tail.push(format!(
-                                "{remaining} attachment(s) remain queued; poll taskId without input to retrieve them"
-                            ));
-                    }
-                }
-            }
-        };
-
-        let evicted_now = snapshot.evicted || task.evicted();
-        update_queued_warning(&bundle.steps, &mut bundle.tail_warnings, evicted_now);
-        let blocks = candidate.content.split_off(1);
-        drop(candidate);
-        candidate = build_candidate(
-            &window_val,
-            &bundle,
-            &extra_kill_warnings,
-            &footer,
-            active_max_bytes,
-            blocks,
-        );
         while !bundle.steps.is_empty()
             && measure_outbound_len(delivery, &candidate)? > effective_cap
         {
-            if bundle.steps.len() == 1
-                && !had_new_text
-                && action != Action::Kill
-                && let PackStep::Delivered {
+            if bundle.steps.len() == 1 && require_progress {
+                let PackStep::Delivered {
                     index,
                     mime,
                     bytes,
                     base64_len,
                     shown_path,
                 } = &bundle.steps[0]
-            {
+                else {
+                    // Admission must reject an oversized skip notice without advancing.
+                    break;
+                };
                 let msg = format!(
                     "attachment #{index} [{mime}] ({bytes} B, {base64_len} base64 B) exceeds the {outbound_limit} B outbound frame limit and was skipped; inspect or transfer {shown_path}"
                 );
@@ -713,7 +691,7 @@ async fn render_window_agent(
                     bundle.lease = None;
                 }
             }
-            update_queued_warning(&bundle.steps, &mut bundle.tail_warnings, evicted_now);
+            update_queued_warning(&mut bundle, KILL_DEFERRED);
             let blocks = candidate.content.split_off(1);
             drop(candidate);
             candidate = build_candidate(
@@ -743,9 +721,10 @@ async fn render_window_agent(
             candidate.content.truncate(1);
             bundle.steps.clear();
             bundle.lease = None;
-            bundle.tail_warnings = vec![
-                "unseen attachment(s) deferred because active media memory is full; poll taskId without input to retrieve them".into(),
-            ];
+            update_queued_warning(
+                &mut bundle,
+                "unseen attachment(s) deferred because active media memory is full; poll taskId without input to retrieve them",
+            );
             let blocks = candidate.content.split_off(1);
             drop(candidate);
             candidate = build_candidate(
