@@ -8,9 +8,9 @@ use super::path::SaveBuffer;
 #[cfg(windows)]
 use super::path::save_memory_error;
 use super::path::{
-    append_path, canonical_target, display_path, ends_in_directory, native_path_bytes,
-    open_regular, read_target_link, reserve_target_workspace, resolve, target_memory_error,
-    with_path_workspace,
+    FileId, append_path, canonical_target, dir_identity, display_path, ends_in_directory,
+    native_path_bytes, open_regular, read_target_link, reserve_target_workspace, resolve,
+    target_memory_error, with_path_workspace,
 };
 use super::read::TEXT_BLOCK;
 use super::{FileError, WriteRequest, lock};
@@ -301,7 +301,19 @@ pub(super) fn read_edit_content(
     Ok((content, lease))
 }
 
-pub(super) type DirIdFn = fn(&Path) -> io::Result<FileId>;
+pub(super) fn revalidate_named_parent(
+    named_parent: &Path,
+    verified_parent: &Path,
+    expected_id: FileId,
+    pool: &Arc<BytePool>,
+) -> io::Result<()> {
+    if canonical_target(named_parent, pool)?.value != verified_parent
+        || dir_identity(verified_parent)? != expected_id
+    {
+        return Err(EditSource::changed());
+    }
+    Ok(())
+}
 
 pub(super) struct EditSource {
     path: PathBuf,
@@ -309,7 +321,7 @@ pub(super) struct EditSource {
     pub(super) file: File,
     pub(super) content: String,
     _content_lease: Lease,
-    parent_check: Option<(FileId, DirIdFn)>,
+    parent_id: Option<FileId>,
 }
 
 impl EditSource {
@@ -326,7 +338,7 @@ impl EditSource {
             file,
             content,
             _content_lease: lease,
-            parent_check: None,
+            parent_id: None,
         })
     }
 
@@ -334,7 +346,6 @@ impl EditSource {
         named_path: PathBuf,
         target: crate::lease::Owned<PathBuf>,
         parent_id: FileId,
-        dir_id_fn: DirIdFn,
         mut file: File,
         pool: &Arc<BytePool>,
     ) -> io::Result<Self> {
@@ -346,7 +357,7 @@ impl EditSource {
             file,
             content,
             _content_lease: lease,
-            parent_check: Some((parent_id, dir_id_fn)),
+            parent_id: Some(parent_id),
         })
     }
 
@@ -364,18 +375,14 @@ impl EditSource {
         if original != file_identity(current)? {
             return Err(Self::changed());
         }
-        if let Some((expected_parent, dir_id_fn)) = self.parent_check {
+        if let Some(expected_parent) = self.parent_id {
             let named_parent = self
                 .path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let verified_parent = self.target.value.parent().unwrap_or_else(|| Path::new("."));
-            if canonical_target(named_parent, pool)?.value != verified_parent
-                || dir_id_fn(verified_parent)? != expected_parent
-            {
-                return Err(Self::changed());
-            }
+            revalidate_named_parent(named_parent, verified_parent, expected_parent, pool)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -1174,8 +1181,6 @@ pub(super) fn replace_with_backup(
         }
     }
 }
-
-pub(super) type FileId = (u64, u64, u64);
 
 /// A no-replace move works on filesystems without hard links and cannot overwrite a file that
 /// another writer created during a failed replacement's rollback.

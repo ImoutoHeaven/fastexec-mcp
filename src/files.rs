@@ -29,6 +29,17 @@ pub enum FileError {
 }
 
 impl FileError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Validation(_) => "VALIDATION",
+            Self::NotFound(_) => "NOT_FOUND",
+            Self::Limit(_) => "LIMIT",
+            Self::Overload(_) => "OVERLOAD",
+            Self::Cancelled(_) => "CANCELLED",
+            Self::Io(_) => "IO",
+        }
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::Validation(msg)

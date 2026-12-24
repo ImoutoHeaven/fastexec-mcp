@@ -1161,17 +1161,6 @@ pub(crate) fn encode_service_error(
     }
 }
 
-fn file_error_code(err: &FileError) -> &'static str {
-    match err {
-        FileError::Validation(_) => "VALIDATION",
-        FileError::NotFound(_) => "NOT_FOUND",
-        FileError::Limit(_) => "LIMIT",
-        FileError::Overload(_) => "OVERLOAD",
-        FileError::Cancelled(_) => "CANCELLED",
-        FileError::Io(_) => "IO",
-    }
-}
-
 pub(crate) fn encode_read_program(
     result: Result<FileReadData, FileError>,
     launch: &LaunchContext,
@@ -1256,7 +1245,7 @@ pub(crate) fn encode_read_program(
         }
         Err(FileError::Cancelled(msg)) => ProgramOutcome::cancelled(msg),
         Err(err) => {
-            let code = file_error_code(&err);
+            let code = err.code();
             let msg = err.into_message();
             let envelope: ErrEnvelope<'_, ()> = ErrEnvelope {
                 ok: false,
@@ -1304,7 +1293,7 @@ pub(crate) fn encode_write_program(
             }
         }
         Err(err) => {
-            let code = file_error_code(&err);
+            let code = err.code();
             let msg = err.into_message();
             let envelope: ErrEnvelope<'_, ()> = ErrEnvelope {
                 ok: false,
@@ -1378,7 +1367,7 @@ pub(crate) fn encode_edit_program(
                     Err(outcome) => outcome,
                 }
             } else {
-                let code = file_error_code(&err.error);
+                let code = err.error.code();
                 let msg = err.error.into_message();
                 let envelope: ErrEnvelope<'_, ()> = ErrEnvelope {
                     ok: false,

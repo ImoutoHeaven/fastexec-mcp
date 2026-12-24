@@ -2,12 +2,12 @@
 
 use super::super::FileError;
 use super::super::path::{
-    bounded_path_hint, canonical_target, display_path, ends_in_directory, path_workspace_bytes,
-    reserve_target_workspace, resolve,
+    FileId, bounded_path_hint, canonical_target, dir_identity, display_path, ends_in_directory,
+    path_workspace_bytes, reserve_target_workspace, resolve,
 };
 use super::super::write::{
-    EditSource, FileId, Staged, create_target_directories, file_identity, preserve_new_defaults,
-    publish, rename_no_replace, single_link, verify_edit_content,
+    EditSource, Staged, create_target_directories, file_identity, preserve_new_defaults, publish,
+    rename_no_replace, revalidate_named_parent, single_link, verify_edit_content,
 };
 use super::apply::{ApplyBudget, ApplyError, ApplyErrorKind, apply_update_blocks};
 use super::parse::{ParseError, ParseErrorKind, ParsedPatch, PatchOp, parse_patch};
@@ -70,14 +70,7 @@ impl PatchError {
         if self.edit_failed {
             return "EDIT_FAILED";
         }
-        match self.error {
-            FileError::Validation(_) => "VALIDATION",
-            FileError::NotFound(_) => "NOT_FOUND",
-            FileError::Limit(_) => "LIMIT",
-            FileError::Overload(_) => "OVERLOAD",
-            FileError::Cancelled(_) => "CANCELLED",
-            FileError::Io(_) => "IO",
-        }
+        self.error.code()
     }
 
     pub fn message(&self) -> &str {
@@ -509,20 +502,6 @@ fn reserve_section_workspace(
     Ok(bounded_path_hint(&shown).into_owned())
 }
 
-fn revalidate_named_parent(
-    named_parent: &Path,
-    verified_parent: &Path,
-    expected_id: FileId,
-    pool: &Arc<BytePool>,
-) -> io::Result<()> {
-    if canonical_target(named_parent, pool)?.value != verified_parent
-        || dir_identity(verified_parent)? != expected_id
-    {
-        return Err(EditSource::changed());
-    }
-    Ok(())
-}
-
 fn execute_add(
     pos: SectionPos,
     resolved: &Path,
@@ -854,7 +833,6 @@ fn open_patch_source(
         resolved.to_path_buf(),
         verified_target,
         parent_id,
-        dir_identity,
         file,
         pool,
     )?;
@@ -889,62 +867,6 @@ fn split_parent_and_leaf(path: &Path) -> io::Result<(&Path, &OsStr)> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     Ok((parent, leaf))
-}
-
-fn dir_identity(dir: &Path) -> io::Result<FileId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::other("the parent is not a directory"));
-        }
-        Ok((meta.dev(), meta.ino(), 0))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandle,
-            GetFileInformationByHandleEx,
-        };
-        let handle = OpenOptions::new()
-            .read(true)
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(dir)?;
-        // SAFETY: `handle` owns the open directory handle and `info` is a writable output buffer.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(io::Error::other("the parent is not a directory"));
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            // Allow OneDrive/Cloud Files non-surrogate reparse points; reject symlinks/junctions.
-            // SAFETY: `handle` owns the open directory handle and `tag` receives FILE_ATTRIBUTE_TAG_INFO.
-            let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    handle.as_raw_handle(),
-                    FileAttributeTagInfo,
-                    std::ptr::from_mut(&mut tag).cast(),
-                    std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-                )
-            };
-            if ok == 0 || tag.ReparseTag & 0x2000_0000 != 0 {
-                return Err(io::Error::other("the parent is not a directory"));
-            }
-        }
-        Ok((
-            u64::from(info.dwVolumeSerialNumber),
-            u64::from(info.nFileIndexHigh),
-            u64::from(info.nFileIndexLow),
-        ))
-    }
 }
 
 fn open_no_follow(path: &Path) -> io::Result<File> {
