@@ -564,7 +564,7 @@ pub(super) async fn kill_and_lock_reader(
     }
 }
 
-pub(crate) fn kill_pending_note(task: &Task, snapshot: &Snapshot) -> Option<&'static str> {
+pub(super) fn kill_pending_note(task: &Task, snapshot: &Snapshot) -> Option<&'static str> {
     if snapshot.state == "running" || snapshot.kept || !*task.tree_done().borrow() {
         Some(if task.is_script() {
             "the script did not end within 5 s; poll later to confirm"

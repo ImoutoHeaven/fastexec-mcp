@@ -255,7 +255,13 @@ async fn kill_projection_preserves_the_selected_range_across_append_close_and_ev
             &b"mAFTER\n"[..]
         };
 
-        for (wire, evict) in [(300 << 10, false), (90 << 10, false), (90 << 10, true)] {
+        for (wire, evict, tree_done) in [
+            (300 << 10, false, true),
+            (300 << 10, false, false),
+            (90 << 10, false, true),
+            (90 << 10, false, false),
+            (90 << 10, true, true),
+        ] {
             let tasks = Tasks::new(Limits::OFF).unwrap();
             let launch =
                 LaunchContext::new(std::env::temp_dir(), Vec::new()).with_outbound_limit(wire);
@@ -267,7 +273,7 @@ async fn kill_projection_preserves_the_selected_range_across_append_close_and_ev
                 "range",
                 None,
                 Some(finished_final(false)),
-                true,
+                tree_done,
             );
             let reader = entry.reader(Some("w001")).unwrap();
             let handle = reader.handle(&task.id);
@@ -284,6 +290,8 @@ async fn kill_projection_preserves_the_selected_range_across_append_close_and_ev
                 .await
                 .unwrap();
             assert!(reader.read.try_lock().is_err());
+            // The ender can finish between preparation and wire admission.
+            task.tree_done.send_replace(true);
             if evict {
                 tasks.evict_log(&task);
             } else {
@@ -316,6 +324,10 @@ async fn kill_projection_preserves_the_selected_range_across_append_close_and_ev
                 text.contains("kill output window narrowed"),
                 wire == 90 << 10
             );
+            assert_eq!(
+                text.contains("the tree did not exit within 5 s"),
+                !tree_done
+            );
             assert_eq!(text.contains("lines omitted"), wire == 90 << 10);
             assert_eq!(text.contains("auto-decoded as GBK"), gbk);
             assert!(!text.contains("AFTER"));
@@ -346,4 +358,65 @@ async fn kill_projection_preserves_the_selected_range_across_append_close_and_ev
             tasks.shutdown();
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kill_warning_in_program_output_belongs_to_the_prepared_read() {
+    use crate::codemode::control::{Outcome, ProgramDelivery};
+    use crate::service::{Consumer, Service, schema::ExecPolicy};
+    use serde_json::json;
+
+    let tasks = Tasks::new(Limits::OFF).unwrap();
+    let launch = LaunchContext::new(std::env::temp_dir(), Vec::new());
+    let session = Session::new("kill".into(), "kill".into(), Arc::new(launch));
+    let service = Service::new(Arc::clone(&tasks), false);
+    let (task, _) = make_synthetic_process_task(
+        &tasks,
+        &session,
+        "end",
+        None,
+        Some(finished_final(false)),
+        false,
+    );
+    write_test_log(&task, b"", true);
+    let (_, script, _worker) = crate::codemode::prepare_worker().unwrap();
+    for pending_id in [1, 2] {
+        let mut ctx = test_exec_context(&session);
+        let request = serde_json::from_value(json!({"action":"kill","taskId":task.id})).unwrap();
+        let prepared = service
+            .exec_core(
+                request,
+                ExecPolicy::PROGRAM,
+                Consumer::Program,
+                &mut ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        task.tree_done.send_replace(true);
+        script.test_pending_result(pending_id, 0, 16 << 10);
+        let encoded = crate::codemode::encode::encode_exec_program(
+            prepared,
+            &ctx,
+            &ProgramDelivery {
+                script: &script,
+                pending_id,
+                is_control: true,
+            },
+        );
+        let Outcome::Value(payload) = encoded.outcome else {
+            panic!("expected a Program result");
+        };
+        let result: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+        let warnings = result["value"]["warnings"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(
+            warnings.contains(&json!(
+                "the tree did not exit within 5 s; poll later to confirm"
+            )),
+            pending_id == 1
+        );
+    }
+    tasks.shutdown();
 }

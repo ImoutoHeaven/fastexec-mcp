@@ -12,9 +12,8 @@ use crate::lease::Lease;
 use crate::media;
 use crate::service::core::{
     PollInputReceipt, PreparedSnapshot, ScriptReport, ServiceError, TaskMeta, encoding_warning,
-    kill_pending_note, metadata_members, metadata_workspace_bytes, output_incomplete,
-    overload_task_message, resize_metadata_workspace, task_io_ok, task_warnings_for_agent,
-    window_read_error,
+    metadata_members, metadata_workspace_bytes, output_incomplete, overload_task_message,
+    resize_metadata_workspace, task_io_ok, task_warnings_for_agent, window_read_error,
 };
 use crate::service::schema::{Action, ExecPolicy, Request};
 use crate::service::{
@@ -266,6 +265,7 @@ async fn render_window_agent(
         unseen,
         window: mut window_val,
         had_new_text,
+        kill_note,
         initial_seen,
         action,
         task,
@@ -328,7 +328,7 @@ async fn render_window_agent(
         if let Some(note) = &wait {
             status_with_log.push_str(note);
             status_no_log.push_str(note);
-        } else if let Some(note) = kill_pending_note(&task, snapshot) {
+        } else if let Some(note) = kill_note {
             warnings_list.push(note.to_owned());
         }
         let mut attached_summary = Vec::new();

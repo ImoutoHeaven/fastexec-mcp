@@ -1,7 +1,7 @@
 use super::core::{
     Consumer, ExecContext, PollInputReceipt, PreparedList, PreparedSnapshot, ReadTarget,
-    RenderSlot, ScriptReport, ServiceError, script_report, task_error, task_render_permit,
-    text_workspace_bytes, window_read_error,
+    RenderSlot, ScriptReport, ServiceError, kill_pending_note, script_report, task_error,
+    task_render_permit, text_workspace_bytes, window_read_error,
 };
 use super::schema::{Action, View};
 use crate::env::ProbeWarning;
@@ -49,6 +49,7 @@ pub struct PreparedWindow {
     pub(crate) unseen: Vec<AttachmentLease>,
     pub(crate) window: Window,
     pub(crate) had_new_text: bool,
+    pub(crate) kill_note: Option<&'static str>,
     pub(crate) initial_seen: usize,
     pub(crate) action: Action,
     pub(crate) task: Arc<Task>,
@@ -234,6 +235,11 @@ pub(super) async fn prepare_window_or_screen(
         .map_err(|error| window_read_error(error, launch, &task))?;
     let (_, read) = &pending.3;
     metadata.refresh(&task, launch, action, read.state.cursor)?;
+    let kill_note = if action == Action::Kill {
+        kill_pending_note(&task, &metadata.value)
+    } else {
+        None
+    };
     let script = script_report(tasks, &task, &metadata.value, launch, action)?;
     let (_, unseen, had_new_text, (workspace, read), budget) = pending;
     view.max_bytes = budget;
@@ -249,6 +255,7 @@ pub(super) async fn prepare_window_or_screen(
         unseen,
         window,
         had_new_text,
+        kill_note,
         initial_seen,
         action,
         task,

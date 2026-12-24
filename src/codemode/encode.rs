@@ -10,7 +10,7 @@ use crate::files::{self, FileError};
 use crate::lease::{Lease, Owner};
 use crate::platform::members::Member;
 use crate::service::core::{
-    ServiceError, encoding_warning, kill_pending_note, output_incomplete, task_io_ok, task_warnings,
+    ServiceError, encoding_warning, output_incomplete, task_io_ok, task_warnings,
 };
 use crate::service::schema::action_name;
 use crate::service::{
@@ -713,9 +713,7 @@ fn encode_window(
 
     let snapshot = &prepared.report.metadata.value;
     let mut warnings = task_warnings(snapshot);
-    if prepared.read.wait_end().is_none()
-        && let Some(note) = kill_pending_note(&prepared.task, snapshot)
-    {
+    if let Some(note) = prepared.kill_note {
         warnings.push(note.to_owned());
     }
     if prepared.view.max_bytes < prepared.requested_max_bytes {
