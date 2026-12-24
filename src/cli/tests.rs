@@ -1208,6 +1208,7 @@ mod g15_http_daemon_wiring_tests {
                     codemode: false,
                     transfer: true,
                     yolo: false,
+                    patch: false,
                 },
                 launch,
                 public_root: None,

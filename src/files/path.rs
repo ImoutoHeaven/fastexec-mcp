@@ -104,6 +104,125 @@ pub(super) fn ends_in_directory(path: &Path) -> bool {
     )
 }
 
+/// Rejects Windows NTFS alternate data stream syntax (`file:stream`, `C:/dir:ads/file`, etc.).
+#[cfg(any(windows, test))]
+pub(super) fn is_windows_ads_path(path: &str) -> bool {
+    let rest = path
+        .strip_prefix("\\\\?\\")
+        .or_else(|| path.strip_prefix("//?/"))
+        .unwrap_or(path);
+    let bytes = rest.as_bytes();
+    let tail = if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && bytes.get(2).is_some_and(|&b| b == b'/' || b == b'\\')
+    {
+        &rest[3..]
+    } else {
+        rest
+    };
+    tail.contains(':')
+}
+
+/// Truncates diagnostic path hints at <= 128 UTF-8 bytes so oversized headers stay bounded.
+pub(crate) fn bounded_path_hint(path: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_BYTES: usize = 128;
+    if path.len() <= MAX_BYTES {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut end = MAX_BYTES - 3;
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&path[..end]);
+    out.push_str("...");
+    std::borrow::Cow::Owned(out)
+}
+
+/// Rejects Windows drive roots, Git Bash `/c` roots, and UNC roots/shares without allocating.
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_root_or_share_only(path: &str) -> bool {
+    let is_sep = |b: u8| b == b'/' || b == b'\\';
+    let bytes = path.as_bytes();
+    if !bytes.is_empty() && bytes.iter().all(|&b| is_sep(b)) {
+        return true;
+    }
+    if bytes.len() >= 4
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && bytes[2] == b'?'
+        && is_sep(bytes[3])
+    {
+        let rest = &path[4..];
+        if (rest.len() == 3 && rest.eq_ignore_ascii_case("unc"))
+            || (rest.len() >= 4
+                && rest.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+                && is_sep(rest.as_bytes()[3]))
+        {
+            return rest[3..]
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .count()
+                <= 2;
+        }
+        return rest
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .take(2)
+            .count()
+            <= 1;
+    }
+    if bytes.len() >= 2
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && !bytes.get(2).is_some_and(|&b| is_sep(b))
+    {
+        return path[2..]
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .count()
+            <= 2;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return bytes[2..].iter().all(|&b| is_sep(b));
+    }
+    bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2..].iter().all(|&b| b == b'/')
+}
+
+/// Validates syntactic patch-path constraints before any filesystem work or `resolve`.
+pub(crate) fn validate_patch_path_syntax(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.chars().all(char::is_whitespace) {
+        return Err("Patch path must not be empty or whitespace-only.".into());
+    }
+    if path == "~" || ends_in_directory(Path::new(path)) {
+        let hint = bounded_path_hint(path);
+        return Err(format!(
+            "Patch path {hint} must name a file, not a directory."
+        ));
+    }
+    #[cfg(windows)]
+    {
+        if is_windows_ads_path(path) {
+            let hint = bounded_path_hint(path);
+            return Err(format!(
+                "Patch path {hint} must not contain a Windows alternate data stream."
+            ));
+        }
+        if is_windows_root_or_share_only(path) {
+            let hint = bounded_path_hint(path);
+            return Err(format!(
+                "Patch path {hint} must name a file, not a root or share directory."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rebuilds paths without `PathBuf::push`, which folds `..` on Windows verbatim paths.
 fn clean_components(path: &Path) -> PathBuf {
     use std::path::Component;

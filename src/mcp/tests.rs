@@ -32,6 +32,7 @@ mod portable_schema_tests {
             codemode: false,
             transfer: false,
             yolo: false,
+            patch: false,
         };
         let plain = Server::build_router(&launch, tools, None).list_all();
         assert!(!plain.iter().any(|tool| tool.name == "codemode"));
@@ -188,6 +189,7 @@ mod portable_schema_tests {
                 codemode: true,
                 transfer: true,
                 yolo: false,
+                patch: false,
             },
             None,
             InstructionsToolMode::Off,
@@ -489,6 +491,7 @@ mod instructions_tool_tests {
                 codemode: false,
                 transfer: false,
                 yolo,
+                patch: false,
             };
 
             let absent = Server::build_router(&launch, tools, None);
@@ -1895,6 +1898,7 @@ mod event_notification_tests {
                 codemode: false,
                 transfer: true,
                 yolo: false,
+                patch: false,
             },
             None,
             InstructionsToolMode::Off,

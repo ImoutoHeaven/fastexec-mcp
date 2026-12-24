@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub const IMAGE_COMPRESS: &str = "FASTEXEC_IMAGE_COMPRESS";
 pub const MAX_MEDIA_BYTES: &str = "FASTEXEC_MAX_MEDIA_BYTES";
+pub const PATCH: &str = "FASTEXEC_PATCH";
 pub const DEFAULT_MAX_MEDIA_BYTES: u64 = 100 << 20;
 pub const MIN_MAX_MEDIA_BYTES: u64 = 1 << 20;
 pub const MAX_MAX_MEDIA_BYTES: u64 = 360 << 20;
@@ -38,6 +39,17 @@ pub fn parse_max_media_bytes(value: Option<&OsStr>) -> Result<u64, String> {
             "invalid {MAX_MEDIA_BYTES} {value:?}; expected an integer in {MIN_MAX_MEDIA_BYTES}..={MAX_MAX_MEDIA_BYTES}"
         )
     })
+}
+
+pub fn parse_patch(value: Option<&OsStr>) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.to_str() {
+        Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        _ => Err(format!("invalid {PATCH} {value:?}; expected on or off")),
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -222,6 +234,10 @@ impl LaunchContext {
 
     pub fn max_media_bytes(&self) -> Result<u64, String> {
         parse_max_media_bytes(self.var(MAX_MEDIA_BYTES))
+    }
+
+    pub fn patch_enabled(&self) -> bool {
+        parse_patch(self.var(PATCH)).unwrap_or(false)
     }
 
     /// This context with `name` removed from its environment and future login snapshots, so the
@@ -585,6 +601,59 @@ mod tests {
         let custom_ctx = context(&[(IMAGE_COMPRESS, "true"), (MAX_MEDIA_BYTES, "2097152")]);
         assert_eq!(custom_ctx.image_compress(), Ok(true));
         assert_eq!(custom_ctx.max_media_bytes(), Ok(2_097_152));
+    }
+
+    #[test]
+    fn patch_env_setting_validates_strictly_and_defaults_off_in_launch_context() {
+        assert_eq!(parse_patch(None), Ok(false));
+        assert_eq!(parse_patch(Some(OsStr::new("off"))), Ok(false));
+        assert_eq!(parse_patch(Some(OsStr::new("on"))), Ok(true));
+        for bad in [
+            "", "true", "false", "1", "0", "ON", "OFF", "On", " on ", " off ", "yes",
+        ] {
+            let err = parse_patch(Some(OsStr::new(bad))).unwrap_err();
+            assert_eq!(err, format!("invalid {PATCH} {bad:?}; expected on or off"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = OsStr::from_bytes(b"\xff");
+            let err = parse_patch(Some(bad)).unwrap_err();
+            assert!(
+                err.starts_with(&format!("invalid {PATCH} "))
+                    && err.ends_with("; expected on or off"),
+                "{err}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_wide(&[0xD800]);
+            let err = parse_patch(Some(&bad)).unwrap_err();
+            assert!(
+                err.starts_with(&format!("invalid {PATCH} "))
+                    && err.ends_with("; expected on or off"),
+                "{err}"
+            );
+        }
+
+        assert!(!context(&[]).patch_enabled());
+        assert!(!context(&[(PATCH, "off")]).patch_enabled());
+        assert!(context(&[(PATCH, "on")]).patch_enabled());
+        for bad in ["", "true", "1", "ON", " on "] {
+            assert!(!context(&[(PATCH, bad)]).patch_enabled(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let ctx = LaunchContext::new(
+                std::env::temp_dir(),
+                vec![(OsString::from(PATCH), OsString::from_vec(vec![0xff]))],
+            );
+            assert!(!ctx.patch_enabled());
+        }
     }
 
     #[cfg(unix)]

@@ -36,16 +36,19 @@ pub struct Tools {
     pub codemode: bool,
     pub transfer: bool,
     pub yolo: bool,
+    pub patch: bool,
 }
 
 impl Tools {
     pub fn from_env() -> Result<Self, String> {
         env::parse_image_compress(std::env::var_os(env::IMAGE_COMPRESS).as_deref())?;
         env::parse_max_media_bytes(std::env::var_os(env::MAX_MEDIA_BYTES).as_deref())?;
+        let patch = env::parse_patch(std::env::var_os(env::PATCH).as_deref())?;
         Ok(Self {
             codemode: codemode()?,
             transfer: transfer()?,
             yolo: yolo()?,
+            patch,
         })
     }
 }
@@ -632,6 +635,29 @@ mod yolo_tests {
                 && error.ends_with("; expected true or false"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn tools_default_and_patch_env_validation_match_contract() {
+        assert_eq!(
+            super::Tools::default(),
+            super::Tools {
+                codemode: false,
+                transfer: false,
+                yolo: false,
+                patch: false,
+            }
+        );
+        assert_eq!(crate::env::parse_patch(None), Ok(false));
+        assert_eq!(crate::env::parse_patch(Some(OsStr::new("off"))), Ok(false));
+        assert_eq!(crate::env::parse_patch(Some(OsStr::new("on"))), Ok(true));
+        for bad in ["", "true", "false", "1", "0", "ON", "OFF", " on ", " off "] {
+            let error = crate::env::parse_patch(Some(OsStr::new(bad))).unwrap_err();
+            assert_eq!(
+                error,
+                format!("invalid {} {bad:?}; expected on or off", crate::env::PATCH)
+            );
+        }
     }
 }
 

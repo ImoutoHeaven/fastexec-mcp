@@ -426,6 +426,7 @@ fn real_http_service(
         codemode: true,
         transfer: false,
         yolo: false,
+        patch: false,
     };
     let (instructions, tool_instructions) =
         crate::config::compose_instructions(true, false, None, InstructionsToolMode::Off);
@@ -1549,6 +1550,7 @@ async fn http2_authority_mints_transfer_url_without_host_header_and_blocks_useri
             codemode: false,
             transfer: true,
             yolo: false,
+            patch: false,
         },
         launch,
         public_root: None,
