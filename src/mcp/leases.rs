@@ -341,6 +341,20 @@ struct RequestLeaseState {
 const MAX_RECENT_CANCELLED: usize = 1024;
 
 impl RequestLeases {
+    /// Charge one JSON-RPC line, including the newline. Only short frames can use control memory.
+    pub(crate) fn reserve_stdio_frame<T: serde::Serialize>(
+        message: &T,
+        pool: &Arc<lease::BytePool>,
+        control: &Arc<lease::BytePool>,
+    ) -> std::io::Result<Option<lease::Lease>> {
+        let bytes = lease::json_len(message)?.saturating_add(1);
+        Ok(pool.try_acquire(bytes).or_else(|| {
+            (bytes <= 64 * 1024)
+                .then(|| control.try_acquire(bytes))
+                .flatten()
+        }))
+    }
+
     pub(crate) fn on_request(&self, id: &rmcp::model::RequestId) {
         let mut state = self
             .0

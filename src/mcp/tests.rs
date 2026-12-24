@@ -1054,7 +1054,7 @@ mod event_notification_tests {
         }
 
         // 2. Main pool saturated (0 bytes), control pool ample: initialize and instructions stay
-        // refused, while discover, list_tools, event_error_to_rmcp, and progress fall back to control.
+        // refused, while discover, list_tools, event errors and progress can use control memory.
         {
             let (server, pool, control) = make_server(0, 64 * 1024);
             let (outgoing, mut queued) = mpsc::channel(4);
@@ -1231,6 +1231,264 @@ mod event_notification_tests {
             drop(returned);
             assert_eq!(pool.used(), 0);
         }
+    }
+
+    fn stdio_event_server(
+        pool: &Arc<lease::BytePool>,
+        control: &Arc<lease::BytePool>,
+        projection: &Arc<lease::BytePool>,
+        leases: &Arc<super::super::leases::RequestLeases>,
+    ) -> (Server, String) {
+        use serde_json::json;
+
+        let mut service = Service::new(Tasks::new(Limits::OFF).unwrap(), false);
+        service.event_bus = Arc::new(events::EventBus::with_config(
+            "epoch".into(),
+            8,
+            1 << 20,
+            8,
+            lease::BytePool::new(1 << 20),
+            Arc::clone(projection),
+        ));
+        let cursor = service.event_bus().current_cursor();
+        for id in ["one", "two"] {
+            let event = json!({
+                "source": "work", "name": "report", "eventId": id, "data": "a".repeat(40 << 10)
+            });
+            service
+                .event_bus()
+                .publish_external(serde_json::from_value(event).unwrap())
+                .unwrap();
+        }
+        let launch = Arc::new(
+            LaunchContext::new(std::env::temp_dir(), Vec::new())
+                .with_memory(Arc::clone(pool))
+                .with_control_memory(Arc::clone(control)),
+        );
+        let server = Server::new(
+            Backend::Local {
+                service: Arc::new(service),
+                session: Arc::new(OnceLock::new()),
+                launch: Arc::clone(&launch),
+                daemon: false,
+            },
+            &launch,
+            None,
+            Tools::default(),
+            None,
+            InstructionsToolMode::Off,
+        )
+        .with_stdio_leases(Arc::clone(leases));
+        (server, cursor)
+    }
+
+    #[tokio::test]
+    async fn stdio_stream_completion_keeps_metadata_after_notifications_drain() {
+        use super::super::leases::RequestLeases;
+        use rmcp::model::RequestId;
+        use serde_json::json;
+
+        let projection = lease::BytePool::new(1 << 20);
+        let pool = lease::BytePool::new(1 << 20);
+        let control = lease::BytePool::new(128 << 10);
+        let leases = Arc::new(RequestLeases::default());
+        let (server, cursor) = stdio_event_server(&pool, &control, &projection, &leases);
+        let (tx, mut queued) = mpsc::channel(1);
+        let mut peer = rmcp::service::serve_directly(TestServer, PausedTransport(tx), None);
+        for cancel in [true, false] {
+            let id = RequestId::String("subscription".into());
+            let ctx = RequestContext::new(id.clone(), peer.peer().clone());
+            let ct = ctx.ct.clone();
+            let params = Some(json!({"name": events::EVENT_EXTERNAL, "cursor": cursor}));
+            let drain = async {
+                let active = queued.recv().await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(&active.message).unwrap()["method"],
+                    "notifications/events/active"
+                );
+                drop(active.message);
+                let metadata = pool.used();
+                assert!(metadata > 0);
+                if cancel {
+                    ct.cancel();
+                    let _ = active.complete.send(());
+                } else {
+                    // Refuse the first queued event after releasing the active notice.
+                    let full = projection.try_acquire(projection.limit()).unwrap();
+                    active.complete.send(()).unwrap();
+                    let terminated = queued.recv().await.unwrap();
+                    let notice = serde_json::to_value(&terminated.message).unwrap();
+                    assert_eq!(notice["method"], "notifications/events/terminated");
+                    assert_eq!(notice["params"]["error"]["code"], -32025);
+                    drop(terminated.message);
+                    terminated.complete.send(()).unwrap();
+                    drop(full);
+                }
+                metadata
+            };
+            let (result, metadata) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(server.handle_events_stream(params, ctx), drain)
+                })
+                .await
+                .unwrap();
+            let result = result.unwrap();
+            assert_eq!(
+                result.0,
+                json!({
+                    "resultType": "complete",
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": "subscription"}
+                })
+            );
+            let held = leases.take(&id);
+            assert_eq!(held.is_some(), !cancel);
+            assert_eq!(pool.used(), if cancel { 0 } else { metadata });
+            drop(result);
+            drop(held);
+            assert_eq!(pool.used(), 0);
+            assert_eq!(control.used(), 0);
+            assert_eq!(projection.used(), 0);
+        }
+        peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_event_replies_hold_the_projection_until_encoding_and_wire_until_write() {
+        use super::super::leases::RequestLeases;
+        use crate::cli::stdio::StdioTransport;
+        use rmcp::model::{RequestId, ServerResult};
+        use serde_json::json;
+
+        let projection = lease::BytePool::new(1 << 20);
+        let pool = lease::BytePool::new(1 << 20);
+        let control = lease::BytePool::new(128 << 10);
+        let leases = Arc::new(RequestLeases::default());
+        let (server, cursor) = stdio_event_server(&pool, &control, &projection, &leases);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut peer = rmcp::service::serve_directly(TestServer, PausedTransport(tx), None);
+        let context = |id| RequestContext::new(id, peer.peer().clone());
+        let poll = || Some(json!({"name": events::EVENT_EXTERNAL, "cursor": cursor}));
+
+        let (mut reader, writer) = tokio::io::duplex(64);
+        let mut transport = StdioTransport::with_pools(
+            tokio::io::empty(),
+            writer,
+            Arc::clone(&leases),
+            Arc::clone(&pool),
+            Arc::clone(&control),
+        );
+        let unknown = || Some(json!({"name": "no.such.event"}));
+        for case in ["list", "poll", "poll-error", "stream-error"] {
+            let id = RequestId::String(case.into());
+            let ctx = context(id.clone());
+            let (message, source) = if case.ends_with("-error") {
+                let error = if case == "poll-error" {
+                    server.handle_events_poll(unknown(), ctx).await.unwrap_err()
+                } else {
+                    server
+                        .handle_events_stream(unknown(), ctx)
+                        .await
+                        .unwrap_err()
+                };
+                assert_eq!(error.code.0, -32023);
+                let std::borrow::Cow::Owned(message) = &error.message else {
+                    panic!("the event error must own its dynamic message");
+                };
+                assert!(message.contains("no.such.event"));
+                assert_eq!(control.used(), message.capacity() + 256);
+                assert_eq!(error.data, Some(json!({"kind": "event"})));
+                (
+                    ServerJsonRpcMessage::error(error, Some(id.clone())),
+                    &control,
+                )
+            } else {
+                let result = if case == "list" {
+                    server.handle_events_list(None, ctx).await.unwrap()
+                } else {
+                    server.handle_events_poll(poll(), ctx).await.unwrap()
+                };
+                assert_eq!(result.0["events"].as_array().unwrap().len(), 2);
+                let message =
+                    ServerJsonRpcMessage::response(ServerResult::CustomResult(result), id.clone());
+                assert_eq!(pool.used(), lease::json_len(&message).unwrap() + 1);
+                (message, &projection)
+            };
+            let wire = lease::json_len(&message).unwrap() + 1;
+            assert!(source.used() > 0, "queued {case} lost its owner");
+            assert!(!leases.on_cancel(&id));
+
+            let mut sending = Box::pin(transport.send(message));
+            assert!(leases.take(&id).is_none());
+            assert!(source.used() > 0);
+            tokio::select! {
+                biased;
+                _ = &mut sending => panic!("the frame must wait for the reader"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(source.used(), 0);
+            assert_eq!(pool.used(), wire);
+            let mut frame = vec![0; wire];
+            tokio::try_join!(
+                sending,
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut frame)
+            )
+            .unwrap();
+            assert_eq!(frame.last(), Some(&b'\n'));
+            assert_eq!(pool.used(), 0);
+            assert_eq!(control.used(), 0);
+        }
+
+        let cancelled = RequestId::Number(3);
+        assert!(leases.on_cancel(&cancelled));
+        assert!(
+            server
+                .handle_events_poll(poll(), context(cancelled.clone()))
+                .await
+                .is_err()
+        );
+        assert!(leases.take(&cancelled).is_none());
+        assert_eq!(projection.used(), 0);
+        assert_eq!(pool.used(), 0);
+
+        let id = RequestId::Number(6);
+        let ctx = context(id.clone());
+        ctx.ct.cancel();
+        assert!(server.handle_events_poll(unknown(), ctx).await.is_err());
+        assert!(leases.take(&id).is_none());
+        assert_eq!(control.used(), 0);
+        assert_eq!(pool.used(), 0);
+
+        let full = pool.try_acquire(pool.limit()).unwrap();
+        let id = RequestId::Number(4);
+        let list = server
+            .handle_events_list(None, context(id.clone()))
+            .await
+            .unwrap();
+        let held = leases.take(&id).unwrap();
+        assert_eq!(control.used(), held.1.bytes());
+        assert!(control.used() > 0);
+        drop(list);
+        drop(held);
+
+        // Even a roomy control pool cannot absorb a large poll frame.
+        let id = RequestId::Number(5);
+        let err = server
+            .handle_events_poll(poll(), context(id.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code.0, -32025);
+        assert_eq!(
+            err.data,
+            Some(json!({"limit": "process_memory", "max": pool.limit()}))
+        );
+        let held = leases.take(&id).unwrap();
+        assert!(control.used() > held.1.bytes());
+        drop(err);
+        drop(held);
+        assert_eq!(projection.used(), 0);
+        assert_eq!(control.used(), 0);
+        drop(full);
+        peer.close().await.unwrap();
     }
 
     #[tokio::test]

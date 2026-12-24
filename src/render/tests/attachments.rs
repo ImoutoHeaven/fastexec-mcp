@@ -177,6 +177,352 @@ fn medium_png() -> Vec<u8> {
     png
 }
 
+async fn add_background_task(
+    service: &Arc<Service>,
+    tasks: &Arc<Tasks>,
+    session: &Arc<Session>,
+    running: bool,
+) -> (String, Arc<TaskEntry>) {
+    let ((noticed, background, _), _) = crate::codemode::spawn_script(
+        tasks,
+        crate::codemode::ScriptSpawnArgs {
+            code: if running {
+                "await sleep(60000);"
+            } else {
+                "return undefined;"
+            }
+            .into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::clone(&session.launch),
+            kill_after_ms: None,
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(service),
+            input_owner: Default::default(),
+        },
+        session,
+        "meta".into(),
+    )
+    .unwrap();
+    if !running {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            noticed.done().wait_for(|done| *done),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    (noticed.id.clone(), background)
+}
+
+#[tokio::test]
+async fn a_temporary_footer_cannot_permanently_skip_a_fitting_attachment() {
+    let (service, tasks, session, entry) = finished_script("return undefined;").await;
+    let task = tasks.all().pop().unwrap();
+    tasks
+        .store_attachment(
+            &task,
+            crate::media::MediaKind::Image,
+            "image/png",
+            &medium_png(),
+        )
+        .unwrap();
+    let delivery = AgentDelivery::default();
+    let request =
+        |suffix| json!({"action":"poll", "taskId":format!("{}.{suffix}", task.id), "waitMs":0});
+    let full = exec_agent_json(
+        &service,
+        request("7777"),
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await;
+    let limit = crate::render::budget::measure_outbound_len(&delivery, &full.result).unwrap();
+    assert_eq!(image_count(&full.result), 1);
+    let (id, notice) = add_background_task(&service, &tasks, &session, false).await;
+    let launch = Arc::new(session.launch.for_session().with_outbound_limit(limit));
+    let reader = entry.reader(Some("9999")).unwrap();
+    for attempt in 0..2 {
+        let mut ctx = script_ctx(&session);
+        ctx.launch = Some(&launch);
+        let reply = exec_agent_json(&service, request("9999"), ctx, AgentDelivery::default()).await;
+        let text = text_of(&reply.result);
+        assert_eq!(reply.result.is_error, Some(false), "{text}");
+        assert!(!text.contains("skipped"), "{text}");
+        assert_eq!(text.contains(&id), attempt == 0);
+        assert!(notice.is_reported());
+        assert_eq!(image_count(&reply.result), attempt);
+        assert_eq!(
+            reader.read_gate().lock_owned().await.attachments_seen,
+            attempt
+        );
+    }
+    // A running notice can repeat indefinitely. Send the attachment first,
+    // then show the running task on the next poll.
+    let (id, notice) = add_background_task(&service, &tasks, &session, true).await;
+    for images in [1, 0] {
+        let mut ctx = script_ctx(&session);
+        ctx.launch = Some(&launch);
+        let reply = exec_agent_json(&service, request("8888"), ctx, AgentDelivery::default()).await;
+        let text = text_of(&reply.result);
+        assert_eq!(image_count(&reply.result), images, "{text}");
+        assert_eq!(text.contains(&id), images == 0);
+        assert!(!notice.is_reported());
+    }
+    tasks.find(&id).unwrap().kill().unwrap();
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn http_polls_deliver_a_contiguous_prefix_under_the_same_attachment_budget() {
+    for show_notice in [false, true] {
+        check_http_prefix(show_notice).await;
+    }
+}
+
+async fn check_http_prefix(show_notice: bool) {
+    let (service, tasks, session, entry) = finished_script("return undefined;").await;
+    let task = tasks.all().pop().unwrap();
+    let png = medium_png();
+    let count = 256;
+    for _ in 0..count {
+        tasks
+            .store_attachment(&task, crate::media::MediaKind::Image, "image/png", &png)
+            .unwrap();
+    }
+    let pool = crate::lease::BytePool::new(2 << 20);
+    let launch = Arc::new(session.launch.for_session().with_memory(Arc::clone(&pool)));
+    let reader = entry.reader(Some("9999")).unwrap();
+    let mut ctx = script_ctx(&session);
+    ctx.launch = Some(&launch);
+    let request = json!({"action":"poll", "taskId":reader.handle(&task.id), "waitMs":0});
+    // All base64 bodies fit, but their MIME strings and visible receipts don't.
+    let room = count * base64::encoded_len(png.len(), true).unwrap() + 4096;
+    let mut seen = 0;
+    let notice = if show_notice {
+        Some(add_background_task(&service, &tasks, &session, false).await)
+    } else {
+        None
+    };
+    for refuse in [true, false, false] {
+        let prepared = service
+            .exec_core(
+                serde_json::from_value(request.clone()).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        let held = pool.try_acquire(pool.limit() - pool.used() - room).unwrap();
+        let delivery = AgentDelivery {
+            http_response: true,
+            claim_response: if refuse { Some(&|| false) } else { None },
+            ..Default::default()
+        };
+        let reply = finish_exec_agent(&service, Ok(prepared), &ctx, &delivery).await;
+        let text = text_of(&reply.result);
+        if refuse {
+            assert!(text.contains("Cancelled"), "{text}");
+            if let Some((_, notice)) = &notice {
+                assert!(!notice.is_reported());
+            }
+            assert!(session.claim_outside().is_claimed());
+            assert_eq!(reader.read_gate().lock_owned().await.attachments_seen, 0);
+            drop((reply, held));
+            assert_eq!(pool.used(), 0);
+            continue;
+        }
+        assert_eq!(reply.result.is_error, Some(false), "{text}");
+        if let Some((id, notice)) = &notice {
+            assert_eq!(text.contains(id), seen == 0);
+            assert!(notice.is_reported());
+        }
+        let delivered = image_count(&reply.result);
+        assert!(delivered > 0);
+        assert!(text.contains(&format!("Attached: #{} ", seen + 1)));
+        seen += delivered;
+        assert_eq!(reader.read_gate().lock_owned().await.attachments_seen, seen);
+        assert_eq!(text.contains("remain queued"), seen < count);
+        let payload = result_payload_capacity(&reply.result);
+        assert!(payload <= room);
+        assert_eq!(pool.used() - held.bytes(), payload);
+        drop((reply, held));
+        assert_eq!(pool.used(), 0);
+    }
+    assert_eq!(seen, count);
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn the_first_attachment_and_pending_notices_can_take_separate_polls() {
+    let (service, tasks, session, entry) = finished_script("return undefined;").await;
+    let task = tasks.all().pop().unwrap();
+    tasks
+        .store_attachment(
+            &task,
+            crate::media::MediaKind::Image,
+            "image/png",
+            &medium_png(),
+        )
+        .unwrap();
+    let (id, notice) = add_background_task(&service, &tasks, &session, false).await;
+    service
+        .event_bus
+        .publish_external(crate::events::ExternalEventInput {
+            event_type: None,
+            source: "build".into(),
+            topic: None,
+            name: "finished".into(),
+            event_id: "attachment-batch".into(),
+            timestamp: None,
+            data: json!({}),
+        })
+        .unwrap();
+    // The completed task fits alone. Its workspace cannot coexist with the image.
+    let bytes = 256 + 128 + tasks.find(&id).unwrap().id.capacity();
+    let room = crate::service::core::metadata_workspace_bytes(bytes) + 1024;
+    let pool = crate::lease::BytePool::new(2 << 20);
+    let launch = Arc::new(session.launch.for_session().with_memory(Arc::clone(&pool)));
+    let reader = entry.reader(Some("9999")).unwrap();
+    let mut ctx = script_ctx(&session);
+    ctx.launch = Some(&launch);
+    let request = json!({"action":"poll", "taskId":reader.handle(&task.id), "waitMs":0});
+    for attempt in 0..5 {
+        let prepared = service
+            .exec_core(
+                serde_json::from_value(request.clone()).unwrap(),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        let held = pool.try_acquire(pool.available() - room).unwrap();
+        let delivery = AgentDelivery {
+            http_response: true,
+            claim_response: if attempt == 0 { Some(&|| false) } else { None },
+            ..Default::default()
+        };
+        let reply = finish_exec_agent(&service, Ok(prepared), &ctx, &delivery).await;
+        let text = text_of(&reply.result);
+        assert!(!reply.overload, "{text}");
+        assert_eq!(text.contains("Cancelled"), attempt == 0, "{text}");
+        assert_eq!(
+            image_count(&reply.result),
+            usize::from(attempt == 1),
+            "{text}"
+        );
+        assert_eq!(text.contains(&id), attempt == 2, "{text}");
+        assert_eq!(text.contains("External events:"), attempt == 3, "{text}");
+        assert_eq!(notice.is_reported(), attempt >= 2);
+        assert_eq!(session.claim_outside().is_claimed(), attempt < 2);
+        assert_eq!(
+            reader.read_gate().lock_owned().await.attachments_seen,
+            usize::from(attempt > 0)
+        );
+        drop((reply, held));
+        assert_eq!(pool.used(), 0);
+    }
+    tasks.shutdown();
+}
+
+#[tokio::test]
+async fn a_single_attachment_fits_its_measured_read_and_delivery_peak() {
+    for (kind, mime, bytes) in [
+        (crate::media::MediaKind::Image, "image/png", medium_png()),
+        (
+            crate::media::MediaKind::Document,
+            "application/pdf",
+            b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n".to_vec(),
+        ),
+    ] {
+        let (service, tasks, session, entry) = finished_script("return undefined;").await;
+        let task = &tasks.all()[0];
+        let meta = tasks.store_attachment(task, kind, mime, &bytes).unwrap();
+        let pool = crate::lease::BytePool::new(2 << 20);
+        let launch = Arc::new(session.launch.for_session().with_memory(Arc::clone(&pool)));
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = RenderSlot::new(&slots);
+        for delivery in [
+            AgentDelivery {
+                http_response: true,
+                ..Default::default()
+            },
+            AgentDelivery::default(),
+            AgentDelivery {
+                daemon_ipc: Some(DaemonDelivery {
+                    slot: &slot,
+                    ipc_body_overhead: crate::ipc::result_body_overhead(1),
+                }),
+                ..Default::default()
+            },
+        ] {
+            let mut peak = 0;
+            for shortage in [None, Some(1), Some(0)] {
+                let reader = entry.reader(None).unwrap();
+                let mut ctx = script_ctx(&session);
+                ctx.launch = Some(&launch);
+                let request =
+                    json!({"action":"poll", "taskId":reader.handle(&task.id), "waitMs":0});
+                let prepared = service
+                    .exec_core(
+                        serde_json::from_value(request).unwrap(),
+                        ExecPolicy::AGENT,
+                        Consumer::Agent,
+                        &mut ctx,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let held = shortage.map(|missing| {
+                    pool.try_acquire(pool.limit() - pool.used() - (peak - missing))
+                        .unwrap()
+                });
+                let reply = finish_exec_agent(&service, Ok(prepared), &ctx, &delivery).await;
+                assert_eq!(
+                    reply.overload,
+                    shortage == Some(1),
+                    "{kind:?} HTTP={} daemon={} peak={peak} shortage={shortage:?}",
+                    delivery.http_response,
+                    delivery.daemon_ipc.is_some()
+                );
+                if reply.overload {
+                    assert_eq!(reader.read_gate().lock_owned().await.attachments_seen, 0);
+                } else {
+                    assert_eq!(reply.result.content.len(), 2);
+                    assert_eq!(reader.read_gate().lock_owned().await.attachments_seen, 1);
+                    let wire = if delivery.http_response {
+                        0
+                    } else {
+                        crate::render::budget::frame_lengths(&delivery, &reply.result)
+                            .unwrap()
+                            .1
+                    };
+                    let expected = result_payload_capacity(&reply.result) + wire;
+                    assert_eq!(
+                        pool.used() - held.as_ref().map_or(0, Lease::bytes),
+                        expected
+                    );
+                    let measured = expected.max(meta.base64_len + bytes.len());
+                    if shortage.is_none() {
+                        peak = measured;
+                    } else {
+                        assert_eq!(peak, measured);
+                    }
+                }
+                drop((reply, held));
+                assert_eq!(pool.used(), 0);
+            }
+        }
+        tasks.shutdown();
+    }
+}
+
 #[tokio::test]
 async fn eof_poll_measures_the_first_attachment_and_skip_notice_without_a_footer() {
     let (service, tasks, session, entry) = finished_script("return undefined;").await;

@@ -48,8 +48,11 @@ fn annotation_payload_capacity(annotations: &Option<rmcp::model::Annotations>) -
 }
 
 pub(crate) fn result_payload_capacity(result: &CallToolResult) -> usize {
-    let content = result
-        .content
+    content_payload_capacity(&result.content).saturating_add(meta_payload_capacity(&result.meta))
+}
+
+pub(super) fn content_payload_capacity(content: &[ContentBlock]) -> usize {
+    content
         .iter()
         .map(|block| {
             let (payload, meta, annotations) = match block {
@@ -121,8 +124,7 @@ pub(crate) fn result_payload_capacity(result: &CallToolResult) -> usize {
                 .saturating_add(meta_payload_capacity(meta))
                 .saturating_add(annotation_payload_capacity(annotations))
         })
-        .fold(0, usize::saturating_add);
-    content.saturating_add(meta_payload_capacity(&result.meta))
+        .fold(0, usize::saturating_add)
 }
 
 pub(crate) fn unleased_result_payload_capacity(
@@ -179,7 +181,7 @@ pub(super) fn admit_mcp_frame(
     let launch = ctx.launch();
     let pool = launch.memory();
     let outbound_limit = launch.outbound_limit();
-    let frame_len = measure_outbound_len(delivery, result)?;
+    let (frame_len, wire) = frame_lengths(delivery, result)?;
     if frame_len > outbound_limit {
         let m = meta();
         return Err(ServiceError::Overload(
@@ -190,64 +192,25 @@ pub(super) fn admit_mcp_frame(
             Some(m),
         ));
     }
-    let b64_bytes = result_payload_capacity(result);
-    if let Some(daemon_ipc) = &delivery.daemon_ipc {
-        let wire_len = ipc_wire_len(daemon_ipc, result)?;
-        if action == Action::Kill || action == Action::List {
-            return Ok(held_lease.take());
-        }
-        let Some(peak) = b64_bytes.checked_add(wire_len) else {
-            let m = meta();
-            return Err(ServiceError::Overload(
-                overload_task_message(pool.limit(), &m),
-                Some(m),
-            ));
-        };
-        let admitted = match held_lease.as_mut() {
-            Some(lease) => lease.try_resize(peak).then(|| held_lease.take()).flatten(),
-            None => pool.try_acquire(peak),
-        };
-        match admitted {
-            Some(lease) => Ok(Some(lease)),
-            None => {
-                let m = meta();
-                Err(ServiceError::Overload(
-                    overload_task_message(pool.limit(), &m),
-                    Some(m),
-                ))
-            }
-        }
-    } else {
-        let outbound = frame_len;
-        let Some(peak) = outbound
-            .checked_mul(if delivery.http_response { 0 } else { 1 })
-            .and_then(|wire| b64_bytes.checked_add(wire))
-        else {
-            let m = meta();
-            return Err(ServiceError::Overload(
-                overload_task_message(pool.limit(), &m),
-                Some(m),
-            ));
-        };
-        let admitted = match held_lease.as_mut() {
-            Some(lease) => lease.try_resize(peak).then(|| held_lease.take()).flatten(),
-            None => pool.try_acquire(peak).or_else(|| {
-                (action == Action::Kill && peak <= crate::lease::CONTROL_LIMIT)
-                    .then(|| launch.control_memory().try_acquire(peak))
-                    .flatten()
-            }),
-        };
-        match admitted {
-            Some(lease) => Ok(Some(lease)),
-            None => {
-                let m = meta();
-                Err(ServiceError::Overload(
-                    overload_task_message(pool.limit(), &m),
-                    Some(m),
-                ))
-            }
-        }
+    if delivery.daemon_ipc.is_some() && matches!(action, Action::Kill | Action::List) {
+        return Ok(held_lease.take());
     }
+    let overload = || {
+        let m = meta();
+        ServiceError::Overload(overload_task_message(pool.limit(), &m), Some(m))
+    };
+    let peak = result_payload_capacity(result)
+        .checked_add(wire)
+        .ok_or_else(overload)?;
+    let admitted = match held_lease.as_mut() {
+        Some(lease) => lease.try_resize(peak).then(|| held_lease.take()).flatten(),
+        None => pool.try_acquire(peak).or_else(|| {
+            (action == Action::Kill && peak <= crate::lease::CONTROL_LIMIT)
+                .then(|| launch.control_memory().try_acquire(peak))
+                .flatten()
+        }),
+    };
+    admitted.map(Some).ok_or_else(overload)
 }
 
 pub(super) fn held_members_text(snapshot: &Snapshot) -> String {
@@ -278,12 +241,6 @@ pub(super) fn members(members: &[Member]) -> String {
     text
 }
 
-fn rpc_result_len(delivery: &AgentDelivery<'_>, result: &CallToolResult) -> Result<usize, String> {
-    crate::lease::json_len(result)
-        .map(|n| n.saturating_add(delivery.rpc_id_bytes).saturating_add(256))
-        .map_err(|err| format!("Cannot measure result JSON: {err}."))
-}
-
 pub(super) fn ipc_wire_len(
     daemon_ipc: &DaemonDelivery<'_>,
     result: &CallToolResult,
@@ -297,21 +254,18 @@ pub(super) fn ipc_wire_len(
         .map_err(|err| format!("Cannot measure result JSON: {err}."))
 }
 
-pub(super) fn local_wire_len(
-    delivery: &AgentDelivery<'_>,
-    result: &CallToolResult,
-) -> Result<usize, String> {
-    if let Some(daemon_ipc) = &delivery.daemon_ipc {
-        ipc_wire_len(daemon_ipc, result)
-    } else {
-        rpc_result_len(delivery, result)
-    }
-}
-
 pub(super) fn measure_outbound_len(
     delivery: &AgentDelivery<'_>,
     result: &CallToolResult,
 ) -> Result<usize, String> {
+    frame_lengths(delivery, result).map(|(outbound, _)| outbound)
+}
+
+/// Measure the outbound bound and the wire bytes held locally in one pass.
+pub(super) fn frame_lengths(
+    delivery: &AgentDelivery<'_>,
+    result: &CallToolResult,
+) -> Result<(usize, usize), String> {
     let rpc_body = crate::lease::json_len(result)
         .map_err(|err| format!("Cannot measure result JSON: {err}."))?;
     let rpc_bound = rpc_body
@@ -319,9 +273,12 @@ pub(super) fn measure_outbound_len(
         .saturating_add(256);
     if let Some(daemon_ipc) = &delivery.daemon_ipc {
         let ipc_body = rpc_body.saturating_add(daemon_ipc.ipc_body_overhead);
-        Ok(rpc_bound.max(ipc_body))
+        Ok((rpc_bound.max(ipc_body), ipc_body.saturating_add(4)))
     } else {
-        Ok(rpc_bound)
+        Ok((
+            rpc_bound,
+            if delivery.http_response { 0 } else { rpc_bound },
+        ))
     }
 }
 
@@ -354,9 +311,51 @@ impl PackStep {
 
 #[derive(Default)]
 pub(super) struct AttachmentBundle {
-    pub(super) steps: Vec<PackStep>,
+    /// Each step records the planned output charge for the prefix ending there.
+    pub(super) steps: Vec<(PackStep, usize)>,
     pub(super) tail_warnings: Vec<String>,
     pub(super) lease: Option<Lease>,
+}
+
+impl AttachmentBundle {
+    /// Let a single background snapshot reclaim provisional space after encoding.
+    /// Discard each optional block before releasing the bytes that protected it.
+    pub(super) fn reclaim(
+        &mut self,
+        blocks: &mut Vec<ContentBlock>,
+        require_progress: bool,
+    ) -> bool {
+        let Some(lease) = self.lease.as_mut() else {
+            return false;
+        };
+        let Some((_, planned)) = self.steps.last() else {
+            return false;
+        };
+        if lease.bytes() > *planned {
+            // Raw file bytes no longer overlap with base64.
+            lease.shrink_to(*planned);
+        } else if require_progress && self.steps.len() == 1 {
+            // Preserve the first item. Admission will measure it with the actual footer.
+            let live = match &self.steps[0].0 {
+                PackStep::Delivered { .. } => content_payload_capacity(blocks),
+                PackStep::Degraded { warning, .. } => warning.capacity(),
+            };
+            if live >= lease.bytes() {
+                return false;
+            }
+            lease.shrink_to(live);
+        } else {
+            if matches!(self.steps.pop(), Some((PackStep::Delivered { .. }, _))) {
+                blocks.pop();
+            }
+            if let Some((_, bytes)) = self.steps.last() {
+                lease.shrink_to(*bytes);
+            } else {
+                self.lease = None;
+            }
+        }
+        true
+    }
 }
 
 /// Formats complete warnings outside the body budget.

@@ -367,12 +367,19 @@ pub(crate) fn metadata_members(
     launch: &LaunchContext,
     action: Action,
 ) -> Result<Option<Vec<Member>>, String> {
+    metadata_members_with(tree, workspace, |held, target| {
+        resize_metadata_workspace(held, target, launch, action)
+    })
+}
+
+pub(crate) fn metadata_members_with(
+    tree: &Tree,
+    workspace: &mut Lease,
+    resize: impl Fn(&mut Lease, usize) -> Result<(), String>,
+) -> Result<Option<Vec<Member>>, String> {
     let retained = workspace.bytes();
     let (members, refused) = {
-        let mut reserve = |bytes| {
-            resize_metadata_workspace(workspace, retained.saturating_add(bytes), launch, action)
-                .is_ok()
-        };
+        let mut reserve = |bytes| resize(workspace, retained.saturating_add(bytes)).is_ok();
         let mut budget = MemberBudget::new(&mut reserve);
         let members = tree.members_with_budget(&mut budget);
         (members, budget.refused())
@@ -388,11 +395,9 @@ pub(crate) fn metadata_members(
             .map(|member| member.name.capacity().saturating_add(32))
             .fold(0, usize::saturating_add)
     });
-    if let Err(error) = resize_metadata_workspace(
+    if let Err(error) = resize(
         workspace,
         retained.saturating_add(metadata_workspace_bytes(text)),
-        launch,
-        action,
     ) {
         drop(members);
         workspace.shrink_to(retained);
