@@ -65,6 +65,46 @@ class Tier3Tests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("nonzero binary unit and integration tests", result.stdout)
 
+    def test_filtered_run_requires_a_pass_across_the_selected_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = []
+            for kind, stem in (("bin", "fastexec"), ("test", "freebsd_pty")):
+                exe = root / (stem + "-abc")
+                exe.write_text(
+                    "#!/bin/sh\n"
+                    "case \"$1\" in --list|--help|-h) exit 0 ;; esac\n"
+                    "passed=0\n"
+                    f'if [ "{stem}" = fastexec ] && [ "$1" = current ]; then passed=1; fi\n'
+                    'status=ok\n'
+                    f'if [ "{stem}" = fastexec ] && [ "$2" = --color ]; then status="\x1b[32mok\x1b(B\x1b[m"; fi\n'
+                    'echo "test result: $status. $passed passed; 0 failed;"\n')
+                exe.chmod(0o755)
+                artifacts.append(json.dumps({"reason": "compiler-artifact", "target": {"kind": [kind]},
+                                             "profile": {"test": True}, "executable": str(exe)}))
+            artifacts.append(json.dumps({"reason": "build-finished", "success": True}))
+            cargo = root / "cargo"
+            cargo.write_text("#!/bin/sh\ncat <<'EOF'\n" + "\n".join(artifacts) + "\nEOF\n")
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            for args, expected in [
+                (["--", "old", "--exact"], 1),
+                (["--only", "fastexec", "--", "old", "--color", "always", "--exact"], 1),
+                (["--", "current", "--color", "always", "--exact"], 0),
+                (["--", "old", "--exact", "--skip", "--list"], 1),
+                (["--only", "freebsd_pty"], 1),
+                (["--only", "fastexec", "--", "--skip", "current"], 1),
+                (["--", "current", "--exact"], 0),  # The platform-only binary has zero tests.
+                (["--", "--list"], 0),
+                (["--", "--help"], 0),
+            ]:
+                with self.subTest(args=args):
+                    result = subprocess.run([sys.executable, CI / "run-tests.py", *args],
+                                            cwd=root, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    if expected:
+                        self.assertIn("no tests passed", result.stdout)
+
     def test_win7_pe_requires_x64_and_both_6x_versions(self):
         check = runpy.run_path(str(CI / "check-win7-imports.py"))["check"]
         with tempfile.TemporaryDirectory() as tmp:

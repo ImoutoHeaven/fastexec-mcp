@@ -12,7 +12,7 @@ use crate::platform::members::Member;
 use crate::service::core::{
     ServiceError, encoding_warning, kill_pending_note, output_incomplete, task_io_ok, task_warnings,
 };
-use crate::service::schema::Action;
+use crate::service::schema::action_name;
 use crate::service::{
     ExecContext, PreparedExec, PreparedList, PreparedScreen, PreparedTranscript, PreparedWindow,
     ReadDelivery,
@@ -464,16 +464,6 @@ fn is_empty_slice<T>(v: &[T]) -> bool {
     v.is_empty()
 }
 
-fn action_str(action: Action) -> &'static str {
-    match action {
-        Action::Start => "start",
-        Action::Poll => "poll",
-        Action::Kill => "kill",
-        Action::List => "list",
-        Action::Transcript => "transcript",
-    }
-}
-
 fn io_failure_message(snapshot: &Snapshot) -> String {
     let mut parts = Vec::new();
     if let Some(err) = &snapshot.input_error {
@@ -796,7 +786,7 @@ fn encode_window(
     let log_path = files::path::display_path(&prepared.task.log_path);
     let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecWindowDto {
-        action: action_str(prepared.action),
+        action: action_name(prepared.action),
         task_id: prepared.report.reader.handle(&prepared.task.id),
         kind: if prepared.task.is_script() {
             "codemode"
@@ -987,7 +977,7 @@ fn encode_screen(
     let log_path = files::path::display_path(&prepared.task.log_path);
     let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecWindowDto {
-        action: action_str(prepared.action),
+        action: action_name(prepared.action),
         task_id: prepared.report.reader.handle(&prepared.task.id),
         kind: if prepared.task.is_script() {
             "codemode"

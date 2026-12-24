@@ -598,23 +598,23 @@ impl Host {
             }
             let value: serde_json::Value =
                 serde_json::from_str(arguments).map_err(|error| error.to_string())?;
-            let info = CallInfo {
-                tool: tool.to_owned(),
-                action: value
-                    .get("action")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                task_id: value
-                    .get("taskId")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-            };
+            // Pending recovery details can outlive the input lease after settlement.
+            let task_id = value
+                .get("taskId")
+                .and_then(|v| v.as_str())
+                .filter(|handle| crate::id::is_valid_task_handle(handle))
+                .map(str::to_owned);
             let request = ToolCall::parse(tool, value)?;
-            lock(&self.script.0.report)
-                .pending
-                .get_mut(&id)
-                .expect("the call was just admitted")
-                .info = info;
+            if let ToolCall::Exec(exec) = &request {
+                let mut report = lock(&self.script.0.report);
+                let info = &mut report
+                    .pending
+                    .get_mut(&id)
+                    .expect("the call was just admitted")
+                    .info;
+                info.action = Some(service_schema::action_name(exec.action).into());
+                info.task_id = task_id;
+            }
             Ok(request)
         })();
         let request = match parsed {

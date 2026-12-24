@@ -270,15 +270,23 @@ def main():
                 failures.append(f"{os.path.basename(path)} exit {status}")
         named = []
         passed_kinds = set()
+        saw_summary = False
         for path, log_path in logs.items():
             with open(log_path, encoding="utf-8", errors="replace") as log:
                 for line in log:
                     if re.search(r"\btest \S+ \.\.\. ignored\b", line):
                         named.append(line.strip())
-                    if re.match(r"^test result: ok\. [1-9][0-9]* passed;", line):
-                        passed_kinds.update(every[path])
+                    # libtest wraps "ok" in terminal-specific color and reset sequences.
+                    summary = re.match(r"^test result: (?:\x1b\S*)?ok(?:\x1b\S*)?\. ([0-9]+) passed;", line)
+                    if summary:
+                        saw_summary = True
+                        if int(summary.group(1)):
+                            passed_kinds.update(every[path])
         if options.prebuilt and not {"bin", "test"} <= passed_kinds:
             failures.append("prebuilt suite must pass nonzero binary unit and integration tests")
+        # Help and listing have no summary. A platform-specific executable can be empty.
+        if (options.only or options.tests) and saw_summary and not passed_kinds and not failures:
+            failures.append("no tests passed across the selected executables")
         say(f"ignored tests on {sys.platform}: {len(named)}", handle)
         for line in named:
             say(f"  {line}", handle)

@@ -400,6 +400,45 @@ fn bridge_host(
 }
 
 #[tokio::test]
+async fn settled_calls_retain_only_valid_task_handles_for_recovery() {
+    let fixture = Fixture::new();
+    let memory = BytePool::new(4 << 20);
+    let control = BytePool::new(4096);
+    let (_control, script, _worker) = prepare_worker().unwrap();
+    let mut host = bridge_host(&fixture, &script, &memory, &control);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    script.set_async_settled_tx(Some(tx));
+    let huge = "x".repeat(256 << 10);
+    for (action, handle, expected) in [
+        ("list", huge.as_str(), None),
+        ("list", "aaaaaaaa-1.bad", None),
+        ("poll", "aaaaaaaa-1", Some("aaaaaaaa-1")),
+        ("poll", "aaaaaaaa-1.abcd", Some("aaaaaaaa-1.abcd")),
+    ] {
+        let args = json!({"action":action, "taskId":handle}).to_string();
+        let id = unwrap_sync_ok(host.call("exec", &args));
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, id);
+        let Outcome::Value(payload) = reply.outcome else {
+            panic!("expected a tool error");
+        };
+        if action == "list" {
+            let error: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+            assert_eq!(error["code"], "VALIDATION");
+        }
+        drop(payload);
+        assert_eq!(memory.used(), 0);
+        let report = lock(&script.0.report);
+        let info = &report.pending[&id].info;
+        assert_eq!(info.action.as_deref(), Some(action));
+        assert!(info.task_id.as_deref() == expected);
+    }
+}
+
+#[tokio::test]
 async fn text_buffer_bridge_control_classification_preserves_main_admission() {
     let fixture = Fixture::new();
     let memory = BytePool::new(4096);
