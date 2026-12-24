@@ -1,24 +1,135 @@
 //! Shared execution resources, snapshots, and diagnostics for Agent and Program delivery.
 
-use super::schema::Action;
+use super::schema::{Action, ListState, View};
 use crate::env::LaunchContext;
 use crate::files;
 use crate::id::parse_handle;
-use crate::lease::Lease;
+use crate::lease::{Lease, Owner};
 use crate::platform::members::{Member, MemberBudget};
 use crate::platform::process::Tree;
-use crate::tasks::script::{CallInfo, ReplSessionReport, ReportSnapshot};
-use crate::tasks::session::{Reader, TaskEntry};
+use crate::tasks::script::{
+    CallInfo, QueuedStartGuard, ReplSessionReport, ReportSnapshot, ScriptControl,
+};
+use crate::tasks::session::{Reader, Session, TaskEntry};
 use crate::tasks::state::{ReadState, Snapshot, Task};
-use crate::tasks::{self, TaskError, Tasks};
+use crate::tasks::{self, ListedTask, TaskError, Tasks};
 use crate::term::output::Window;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{OnceCell, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 const KILL_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Consumer {
+    Agent,
+    Program,
+}
+
+/// Shared core execution context for both Agent and Program calls.
+pub struct ExecContext<'a> {
+    pub session: &'a Arc<Session>,
+    pub launch: Option<&'a Arc<LaunchContext>>,
+    pub cancel: CancellationToken,
+    /// The call replaces this with its latest progress message; a forwarder sends them.
+    pub progress: Option<watch::Sender<Option<(f64, String)>>>,
+    /// The daemon's call ID, kept on a task a start creates so `list` can name the call that
+    /// started it. The stdio adapter has no call IDs, so it passes `None`.
+    pub call_id: Option<u64>,
+    pub parent_task_id: Option<String>,
+    /// Tracks an admitted nested `exec start` until it enters `registry.tasks`.
+    pub queued_guard: Option<QueuedStartGuard>,
+    /// Nested script handle; records starts before cancellation and checks task ownership.
+    pub on_started: Option<&'a ScriptControl>,
+    /// Keeps decoded arguments alive through worker-owned copies after caller cancellation.
+    pub input_owner: Owner,
+}
+
+impl<'a> ExecContext<'a> {
+    pub(crate) fn launch(&self) -> &'a Arc<LaunchContext> {
+        self.launch.unwrap_or(&self.session.launch)
+    }
+}
+
+pub struct PreparedList {
+    pub(crate) total_count: usize,
+    pub(crate) items: Vec<ListedTask>,
+    pub(crate) parent_filter: Option<String>,
+    pub(crate) state_filter: Option<ListState>,
+    pub(crate) view: View,
+    pub(crate) workspace: Lease,
+    pub(crate) permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl PreparedList {
+    /// Marks only tasks started by the calling script (top-level, active children, and folded
+    /// finished children) reported in `session`, without modifying outer-session entries or
+    /// `keeps_reported`.
+    pub(crate) fn commit_program(self, session: &Session, on_started: Option<&ScriptControl>) {
+        let owns = |task: &Task| on_started.is_some_and(|script| script.owns(&task.id));
+        for item in &self.items {
+            if owns(&item.task)
+                && let Some(entry) = session.existing(&item.task)
+            {
+                entry.mark_reported(&item.snapshot);
+            }
+            if let Some(children) = &item.children {
+                for (child, snapshot) in &children.active_tasks {
+                    if owns(child)
+                        && let Some(entry) = session.existing(child)
+                    {
+                        entry.mark_reported(snapshot);
+                    }
+                }
+                for (child, tree_ended) in &children.folded_finished {
+                    if owns(child)
+                        && let Some(entry) = session.existing(child)
+                    {
+                        entry.mark_finished_reported(*tree_ended);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct ReadTarget {
+    pub(super) task: Arc<Task>,
+    pub(super) entry: Arc<TaskEntry>,
+    pub(super) reader: Arc<Reader>,
+    pub(super) state: OwnedMutexGuard<ReadState>,
+}
+
+/// A handle's read gate, held by queued waits and blocking reads even after cancellation.
+pub(super) async fn read_gate(
+    reader: &Reader,
+    cancel: &CancellationToken,
+) -> Result<OwnedMutexGuard<ReadState>, ServiceError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            Err(ServiceError::Cancelled(
+                "Cancelled before the output was read; the task keeps running.".into(),
+            ))
+        }
+        state = reader.read_gate().lock_owned() => Ok(state),
+    }
+}
+
+pub(super) fn task_error(error: TaskError, task: &Task) -> ServiceError {
+    match error {
+        TaskError::Overload(message) => ServiceError::Overload(
+            message,
+            Some(TaskMeta {
+                bare_task_id: task.id.clone(),
+                log_path: files::path::display_path(&task.log_path),
+            }),
+        ),
+        error => error.into(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PollInputReceipt {
@@ -125,6 +236,67 @@ impl<'a> RenderSlot<'a> {
                 .await,
         )
     }
+}
+
+pub(super) const RENDER_WAIT: Duration = Duration::from_millis(100);
+
+pub(super) async fn render_permit(
+    render_slot: Option<&RenderSlot<'_>>,
+    cancel: &CancellationToken,
+) -> Result<Option<Arc<OwnedSemaphorePermit>>, ServiceError> {
+    let Some(slot) = render_slot else {
+        return Ok(None);
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ServiceError::Cancelled(
+            "Cancelled while reading output; use poll to continue.".into(),
+        )),
+        permit = slot.hold() => Ok(Some(permit)),
+    }
+}
+
+pub(super) async fn task_render_permit(
+    render_slot: Option<&RenderSlot<'_>>,
+    cancel: &CancellationToken,
+    action: Action,
+    task: &Task,
+    reader: &Reader,
+) -> Result<Option<Arc<OwnedSemaphorePermit>>, ServiceError> {
+    let Some(slot) = render_slot else {
+        return Ok(None);
+    };
+    if action == Action::Kill {
+        return render_permit(render_slot, cancel).await;
+    }
+    if let Some(permit) = slot.try_hold() {
+        return Ok(Some(permit));
+    }
+    // Keep the cursor transaction intact, but yield to kill on this reader
+    // so queued polls cannot each add a render timeout to its wait.
+    let mut kills = reader.pending_kills();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ServiceError::Cancelled(
+            "Cancelled while reading output; use poll to continue.".into(),
+        )),
+        _ = kills.wait_for(|count| *count > 0) => {}
+        _ = tokio::time::sleep(RENDER_WAIT) => {}
+        permit = slot.hold() => return Ok(Some(permit)),
+    }
+    let recovery = match action {
+        Action::Poll => "Poll the same task for output only. Do not resend input, keys, or resize.",
+        Action::Transcript => "Repeat transcript for the same task or read its log.",
+        _ => "Poll the task or read its log. Do not replay the original operation.",
+    };
+    Err(task_error(
+        tasks::TaskError::Overload(format!(
+            "The task exists and may still be running. Its output was not read because the daemon is rendering other results.\ntaskId: {}\nlogPath: {}\n{recovery}",
+            reader.handle(&task.id),
+            files::path::display_path(&task.log_path),
+        )),
+        task,
+    ))
 }
 
 pub(crate) fn text_workspace_bytes(bytes: usize) -> usize {
@@ -247,11 +419,23 @@ impl PreparedSnapshot {
         )
     }
 
+    #[cfg(test)]
     pub(crate) async fn new(
         task: &Arc<Task>,
         launch: &Arc<LaunchContext>,
         action: Action,
     ) -> Result<Self, ServiceError> {
+        Self::with_read(task, launch, action, ())
+            .await
+            .map(|(snapshot, ())| snapshot)
+    }
+
+    pub(super) async fn with_read<T: Send + 'static>(
+        task: &Arc<Task>,
+        launch: &Arc<LaunchContext>,
+        action: Action,
+        read: T,
+    ) -> Result<(Self, T), ServiceError> {
         let mut workspace = Lease::empty(launch.memory());
         let fixed = task
             .id
@@ -273,14 +457,17 @@ impl PreparedSnapshot {
                 resize_metadata_workspace(&mut workspace, target, launch, action)
             })
             .map_err(|_| Self::overload(launch, task))?;
-        let mut snapshot = Self { value, workspace };
-        if !snapshot.value.kept {
-            return Ok(snapshot);
+        // A cancelled caller must not let another read overtake a queued member query.
+        let held = (Self { value, workspace }, read);
+        if !held.0.value.kept {
+            return Ok(held);
         }
 
         let task = Arc::clone(task);
         let launch = Arc::clone(launch);
         tokio::task::spawn_blocking(move || {
+            let mut held = held;
+            let snapshot = &mut held.0;
             let workspace = std::cell::RefCell::new(&mut snapshot.workspace);
             task.sample_members(
                 &mut snapshot.value,
@@ -292,7 +479,7 @@ impl PreparedSnapshot {
                 &mut |tree| metadata_members(tree, &mut workspace.borrow_mut(), &launch, action),
             )
             .map_err(|_| Self::overload(&launch, &task))?;
-            Ok(snapshot)
+            Ok(held)
         })
         .await
         .map_err(|error| format!("Cannot inspect the task's remaining processes: {error}."))?

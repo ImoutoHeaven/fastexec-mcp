@@ -357,14 +357,39 @@ async fn codemode_greedy_packing_eof_continuation_identical_dedup_and_single_ove
         .set_len(1599)
         .unwrap();
     let fresh_req = json!({"action": "poll", "taskId": format!("{bare}.9999"), "waitMs": 0});
-    let changed = exec_agent_json(
-        &service,
-        fresh_req.clone(),
-        script_ctx(&session),
-        AgentDelivery::default(),
-    )
-    .await
-    .result;
+    let reader = session
+        .entry(&tasks.find(bare).unwrap())
+        .reader(Some("9999"))
+        .unwrap();
+    let memory = crate::lease::BytePool::new(2 << 20);
+    let launch = Arc::new(
+        session
+            .launch
+            .for_session()
+            .with_memory(Arc::clone(&memory)),
+    );
+    let mut ctx = script_ctx(&session);
+    ctx.launch = Some(&launch);
+    let slots = Arc::new(Semaphore::new(1));
+    let prepared = service
+        .exec_core(
+            serde_json::from_value(fresh_req.clone()).unwrap(),
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut ctx,
+            Some(&RenderSlot::new(&slots)),
+        )
+        .await
+        .unwrap();
+    let mut next_read = Box::pin(reader.read_gate().lock_owned());
+    let observed = ReadWake::observe(&memory, &slots, next_read.as_mut());
+    let changed = finish_exec_agent(&service, Ok(prepared), &ctx, &AgentDelivery::default())
+        .await
+        .result;
+    assert!(observed.woken.load(Ordering::Acquire));
+    assert_eq!(observed.used.load(Ordering::Relaxed), 0);
+    assert_eq!(observed.permits.load(Ordering::Relaxed), 1);
+    drop(next_read.await);
     assert_eq!(changed.is_error, Some(true));
     assert!(changed.structured_content.is_none());
     assert!(

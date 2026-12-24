@@ -20,10 +20,10 @@
 
 #include "Scraper.h"
 #include "ConsoleFont.h"
+#include "FrameComparison.h"
 #include "Win32Console.h"
 #include "../shared/WinptyAssert.h"
 #include <algorithm>
-#include <cstring>
 #include <utility>
 
 namespace {
@@ -31,17 +31,6 @@ namespace {
 constexpr int maxCells = 8 * 1024 * 1024 / sizeof(CHAR_INFO);
 int historyRows(int width) {
     return std::min(16384, maxCells / width);
-}
-
-bool sameRow(const CHAR_INFO *a, const CHAR_INFO *b, int width) {
-    return std::memcmp(a, b, width * sizeof(CHAR_INFO)) == 0;
-}
-
-bool blank(const CHAR_INFO *cells, int width) {
-    for (int i = 0; i < width; ++i) {
-        if (cells[i].Char.UnicodeChar != L' ' || cells[i].Attributes != 7) return false;
-    }
-    return true;
 }
 
 // Shrink the viewport before changing the buffer and keep the cursor in view.
@@ -144,14 +133,9 @@ bool Scraper::Snapshot::readRows(const Win32ConsoleBuffer &source, int start) {
     return first > earliest;
 }
 
-bool Scraper::Frame::compatible(const Frame &other) const {
-    return buffer == other.buffer && width == other.width &&
-           height == other.height && left == other.left;
-}
-
 void Scraper::Frame::captureWithHistory(const Win32ConsoleBuffer &source,
                                         const Frame &previous, bool resized) {
-    const bool continuous = !resized && compatible(previous) && fullHeight;
+    const bool continuous = !resized && FrameComparison::compatible(*this, previous) && fullHeight;
     int start = continuous ? std::min(top, previous.top) : top;
     if (!previous.width && !resized && fullHeight) start = 0;
     // At the bottom the buffer itself may shift. Keep one viewport of
@@ -165,149 +149,36 @@ void Scraper::Frame::captureWithHistory(const Win32ConsoleBuffer &source,
 }
 
 int Scraper::Frame::extendedStart(const Frame &previous) const {
-    if (!canShift(previous)) return first;
+    if (!FrameComparison::canShift(*this, previous)) return first;
     const int limit = std::max(0, first - 2048);
-    if (historyChanged(previous)) return limit;
+    if (FrameComparison::historyChanged(*this, previous)) return limit;
     // A run of identical rows can hide a shift in the short sample.
     if (previous.first < first &&
-        (top > previous.top || !sameRow(row(top), previous.row(top), height * width))) {
+        (top > previous.top || !FrameComparison::sameRow(row(top), previous.row(top), height * width))) {
         return std::max(previous.first, limit);
     }
     return first;
 }
 
-bool Scraper::Frame::canShift(const Frame &previous) const {
-    return top + height == buffer.Y && height >= 3 &&
-           top >= previous.top && previous.top >= first;
-}
-
-// The first move to the bottom can also shift the buffer, even with
-// zero history. Once stationary, only changed history warrants a search.
-bool Scraper::Frame::historyChanged(const Frame &previous) const {
-    const int start = std::max(first, previous.first);
-    const int count = previous.top - start + (top > previous.top ? height - 1 : 0);
-    return count && !sameRow(row(start), previous.row(start), count * width);
-}
-
-// Search backwards from the last finished row. This puts the viewport
-// first and the older history last. KMP compares a linear number of rows
-// even when a single edit interrupts thousands of identical lines.
-int Scraper::Frame::findViewport(const Frame &previous) const {
-    const int rows = height - 1;
-    const int last = previous.top + rows - 1;
-    const int length = std::min(last - previous.first + 1, last - first);
-    if (length < rows) return -1;
-
-    std::vector<int> border(length);
-    auto extend = [&](int count, const CHAR_INFO *line) {
-        while (!sameRow(previous.row(last - count), line, width)) {
-            if (!count) return 0;
-            count = border[count - 1];
-        }
-        return count + 1;
-    };
-    for (int i = 1; i < length; ++i) {
-        border[i] = extend(border[i - 1], previous.row(last - i));
-    }
-
-    int match = -1;
-    int count = 0;
-    for (int y = last - 1; y >= first; --y) {
-        count = extend(count, row(y));
-        if (count == length) {
-            if (match != -1) return -1;
-            match = y + count - rows;
-            count = border[count - 1];
-        }
-    }
-    // A shorter match is valid only at the start of the current sample.
-    // Its longest proper border may contain another complete viewport.
-    if (count < rows) return match;
-    if (match != -1 || border[count - 1] >= rows) return -1;
-    return first + count - rows;
-}
-
-// A match alone can be an old copy with one line edited. Check whether
-// a row left its source and appeared at a different destination. Follow
-// the displacement through runs of equal rows to check both ends.
-bool Scraper::Frame::hasMotion(const Frame &previous, int y) const {
-    const int step = previous.top - y;
-    const int overlap = std::min(previous.top - previous.first, y - first);
-    const int start = std::max(previous.first, y - overlap);
-    const int end = y + height - 1;
-    auto changes = [&](int from, int to, int stride) {
-        int count = 0;
-        for (int i = from; i < to && count < 2; i += stride) {
-            if (!sameRow(row(i), previous.row(i), width)) ++count;
-        }
-        return count;
-    };
-    if (start >= end) {
-        // An unseen copy can match the whole prefix. A single history
-        // edit needs more evidence than a change to the title row.
-        const int history = std::min(height, previous.top - previous.first);
-        if (overlap < history) return false;
-        const int moved = changes(previous.top - history, previous.top, 1);
-        return moved > 1 || (moved == 1 && changes(previous.top, end + step, 1) > 1);
-    }
-    for (int dest = start; dest < end && dest < start + step; ++dest) {
-        if (changes(dest, end + step, step) > 1) return true;
-    }
-    return false;
-}
-
-int Scraper::Frame::scrollFrom(const Frame &previous) const {
-    if (!fullHeight) return 0;
-    if (!previous.width) return top - first;
-    const int distance = top - previous.top;
-    if (!canShift(previous) || !historyChanged(previous)) return distance;
-    const int y = findViewport(previous);
-    if (y < 0 || !hasMotion(previous, y)) return distance;
-    return top - y;
-}
-
-bool Scraper::Frame::stableResize(const Frame &previous) const {
-    if (top || previous.top || left || previous.left || !previous.width) return false;
-    // Live may wrap blank cells or scroll to keep its last cursor in view.
-    if ((width < previous.width && (previous.cursor.X < 0 || previous.cursor.X >= width)) ||
-        (height < previous.height && (previous.cursor.Y < 0 || previous.cursor.Y >= height))) {
-        return false;
-    }
-    // A row that may have wrapped can move every subsequent row in Live.
-    const int limit = std::min(width, previous.width) - 1;
-    for (int y = 0; y < previous.height; ++y) {
-        const int from = y < height ? limit : 0;
-        const auto *line = previous.row(y);
-        if (!blank(line + from, previous.width - from)) return false;
-        // Live can use two columns for a single native cell. Its width
-        // may change even when an app keeps the same narrow viewport.
-        int extra = 0;
-        for (int x = 0; x < from; ++x) {
-            if (line[x].Char.UnicodeChar >= 0x80) ++extra;
-            if (x + extra >= limit && !blank(line + x, 1)) return false;
-        }
-    }
-    return true;
-}
-
 void Scraper::Frame::render(Terminal &output, const Frame &old, bool resized) const {
-    const bool compare = resized ? stableResize(old) :
-        compatible(old) && top >= old.top && old.top >= first &&
-        (fullHeight || top == old.top);
-    if (old.width && !compare) output.reset();
-    if (resized && compare) output.resized(old.cursor);
-    const int scroll = !resized && (compare || !old.width) ? scrollFrom(old) : 0;
+    emit(output, old, resized, FrameComparison::compare(*this, old, resized));
+}
+
+void Scraper::Frame::emit(Terminal &output, const Frame &old, bool resized, Change change) const {
+    if (old.width && !change.reuse) output.reset();
+    if (resized && change.reuse) output.resized(old.cursor);
+    const int scroll = change.scroll;
     for (int y = top - scroll; y < top + height; ++y) {
         const int index = y - (top - scroll);
         const auto *line = row(y);
         const bool pushed = index >= height;
-        const auto *prior = compare && !pushed && index < old.height
+        const auto *prior = change.reuse && !pushed && index < old.height
             ? old.row(old.top + index) : nullptr;
         if (prior) {
             const int common = std::min(old.width, width);
-            if (sameRow(line, prior, common) &&
-                blank(line + common, width - common) &&
-                blank(prior + common, old.width - common)) continue;
+            if (FrameComparison::sameRow(line, prior, common) &&
+                FrameComparison::blank(line + common, width - common) &&
+                FrameComparison::blank(prior + common, old.width - common)) continue;
         }
         if (pushed) output.scroll(height);
         const int column = y == top + cursor.Y ? cursor.X : -1;
@@ -321,9 +192,9 @@ void Scraper::Frame::advance(Frame &previous, bool resized) {
     // A short sample must not erase evidence of an earlier copy, even
     // just before reaching the bottom. Retain history for comparison
     // while the shared rows above the viewport agree.
-    if (!resized && fullHeight && previous.fullHeight && compatible(previous) &&
-        top == previous.top && previous.first < first &&
-        sameRow(row(first), previous.row(first), (top - first) * width)) {
+    if (!resized && fullHeight && previous.fullHeight &&
+        FrameComparison::compatible(*this, previous) && top == previous.top && previous.first < first &&
+        FrameComparison::sameRow(row(first), previous.row(first), (top - first) * width)) {
         std::copy_n(row(top), height * width,
                     previous.cells.data() + (top - previous.first) * width);
         previous.cursor = cursor;

@@ -409,7 +409,7 @@ fn pty_auto_answer_broken_pipe_leaves_input_error_none() {
     drop(pipe_reader);
     let (input_tx, input_rx) = mpsc::channel();
     *lock(&task.input) = Some(input_tx.clone());
-    answer_program(&task, &input_tx, b"\x1b[1;1R".to_vec());
+    write::answer_program(&task, &input_tx, b"\x1b[1;1R".to_vec());
     assert_eq!(task.queued.load(Ordering::SeqCst), 6);
     drop(input_tx);
 
@@ -584,5 +584,74 @@ fn rejected_pty_write_leaves_input_risk_and_epoch_unchanged() {
     assert_eq!(*lock(&full_pty.pty_input_risk), None);
     assert_eq!(full_pty.risk_epoch.load(Ordering::SeqCst), 0);
 
+    tasks.shutdown();
+}
+
+#[test]
+fn lost_poll_attachment_releases_input_before_waiting_for_the_winner() {
+    use crate::service::{Consumer, Service, core::ServiceError, schema::ExecPolicy};
+    use std::task::{Context, Waker};
+
+    let (runtime, tasks, session) = fixture(Limits::OFF);
+    let task = simulated_pty_task(&tasks, 80, 24, false);
+    let (sender, writes) = mpsc::channel();
+    *lock(&task.input) = Some(sender);
+    let service = Service::new(Arc::clone(&tasks), false);
+    let entry = session.entry(&task);
+    let busy: Vec<_> = (0..15)
+        .map(|i| entry.reader(Some(&format!("{i:04}"))).unwrap())
+        .collect();
+    let request = |key| {
+        serde_json::from_value(serde_json::json!({
+            "action":"poll", "taskId":format!("{}.{key}",task.id), "input":"x", "waitMs":0
+        }))
+        .unwrap()
+    };
+    runtime.block_on(async {
+        let gate = task.input_gate.lock().await;
+        let mut ctx = test_exec_context(&session);
+        let mut poll = std::pin::pin!(service.exec_core(
+            request("zzzz"),
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut ctx,
+            None,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(poll.as_mut().poll(&mut cx).is_pending());
+        let winner = entry.reader(Some("zzzz")).unwrap();
+        let read = winner.read_gate().lock_owned().await;
+        drop(gate);
+        assert!(poll.as_mut().poll(&mut cx).is_pending());
+        assert!(task.input_gate.try_lock().is_ok());
+        assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        let refused = service
+            .exec_core(
+                request("yyyy"),
+                ExecPolicy::AGENT,
+                Consumer::Agent,
+                &mut test_exec_context(&session),
+                None,
+            )
+            .await;
+        assert!(matches!(refused, Err(ServiceError::Overload(_, _))));
+        drop(read);
+        assert!(poll.as_mut().poll(&mut cx).is_pending());
+        let input = writes.try_recv().unwrap();
+        task.queued.fetch_sub(input.bytes.len(), Ordering::SeqCst);
+        input.done.unwrap().send(Ok(())).unwrap();
+        drop(poll.await.unwrap());
+        assert!(
+            winner
+                .read_gate()
+                .try_lock()
+                .unwrap()
+                .pending_pty_risk
+                .is_some()
+        );
+        assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    });
+    drop(busy);
     tasks.shutdown();
 }

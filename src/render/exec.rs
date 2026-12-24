@@ -19,13 +19,13 @@ use crate::service::core::{
 use crate::service::schema::{Action, ExecPolicy, Request};
 use crate::service::{
     Consumer, ExecContext, PreparedExec, PreparedScreen, PreparedTranscript, PreparedWindow,
-    Service, StagedRead,
+    ReadDelivery, Service,
 };
 use crate::tasks;
 use crate::tasks::input::{PtyInputRisk, resolve_pty_warning};
-use crate::tasks::session::{OutsideClaim, Reader, Session, TaskEntry};
+use crate::tasks::session::{OutsideClaim, Reader, Session};
 use crate::tasks::state::{ReadState, Snapshot, Task};
-use crate::term::output::{self, Window, WindowSpec};
+use crate::term::output::{self, Window};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
 use std::fs::File;
@@ -116,15 +116,7 @@ pub(super) struct Background<'a> {
     pub(super) claim: OutsideClaim<'a>,
 }
 
-fn commit_agent_report(
-    session: &Session,
-    entry: &TaskEntry,
-    reader: &Reader,
-    shown: &Snapshot,
-    mut background: Background<'_>,
-) {
-    reader.mark_reported(shown);
-    entry.mark_reported(shown);
+fn commit_background(session: &Session, mut background: Background<'_>) {
     for (task, shown) in background
         .value
         .take()
@@ -261,15 +253,15 @@ async fn render_window_agent(
     ),
     ServiceError,
 > {
-    // Declare `read` first so reverse-order local drops always release `workspace` and `permit`
-    // before unlocking `read_gate`.
+    // Declare `read` first so the workspace drops before the reader unlocks.
     let mut read;
-    let mut permit;
     let mut workspace;
+    // Drop the report before dropping a completed job that still holds the read guard.
+    let mut narrowing;
+    let mut packing;
     let PreparedWindow {
         workspace: w,
-        permit: p,
-        metadata,
+        mut report,
         script,
         unseen,
         window: mut window_val,
@@ -277,27 +269,25 @@ async fn render_window_agent(
         initial_seen,
         action,
         task,
-        entry,
-        reader: task_reader,
         view,
         requested_max_bytes,
-        ended,
-        mut startup_warning,
         input_receipt,
-        mark_session_entry: _,
         read: r,
     } = prepared;
     read = r;
-    permit = p;
     workspace = w;
 
     let launch = ctx.launch();
     let pool = Arc::clone(launch.memory());
     let outbound_limit = launch.outbound_limit();
-    let snapshot = &metadata.value;
-    let delivered_warning = startup_warning.as_mut().and_then(ProbeWarning::message);
+    let snapshot = &report.metadata.value;
+    let task_reader = &report.reader;
+    let delivered_warning = report
+        .startup_warning
+        .as_mut()
+        .and_then(ProbeWarning::message);
     let (pty_warning, next_seen_pty_risk) =
-        reader_pty_warning(snapshot.pty_input_risk, &read.state, input_receipt);
+        reader_pty_warning(snapshot.pty_input_risk, read.input_state(), input_receipt);
     let mut extra_kill_warnings: Vec<String> = Vec::new();
     if view.max_bytes < requested_max_bytes {
         extra_kill_warnings.push(
@@ -305,6 +295,9 @@ async fn render_window_agent(
         );
     }
     let io_ok = task_io_ok(snapshot);
+    let wait = read
+        .wait_end()
+        .map(|ended| wait_note(ended, view.conditions));
     let build_candidate = |window_ref: &Window,
                            bundle_ref: &AttachmentBundle,
                            extra_warns: &[String],
@@ -315,7 +308,7 @@ async fn render_window_agent(
         let mut status_with_log = status_line(
             &task,
             snapshot,
-            &task_reader,
+            task_reader,
             true,
             script.as_ref(),
             input_receipt,
@@ -323,7 +316,7 @@ async fn render_window_agent(
         let mut status_no_log = status_line(
             &task,
             snapshot,
-            &task_reader,
+            task_reader,
             false,
             script.as_ref(),
             input_receipt,
@@ -332,10 +325,9 @@ async fn render_window_agent(
         if let Some(warning) = pty_warning {
             warnings_list.push(warning.to_owned());
         }
-        if let Some(ended) = &ended {
-            let note = wait_note(ended, view.conditions);
-            status_with_log.push_str(&note);
-            status_no_log.push_str(&note);
+        if let Some(note) = &wait {
+            status_with_log.push_str(note);
+            status_no_log.push_str(note);
         } else if let Some(note) = kill_pending_note(&task, snapshot) {
             warnings_list.push(note.to_owned());
         }
@@ -402,49 +394,38 @@ async fn render_window_agent(
     drop(pre_check);
 
     if action == Action::Kill && pre_check_len.saturating_add(516) > effective_cap {
-        let state_guard = read.into_guard();
         let reader_narrow = Arc::clone(&task);
         let narrow_budget = view.max_bytes.min(64 * 1024);
-        let explicit_encoding = view.encoding.or(task.encoding);
-        let spec = WindowSpec {
-            truncate: view.truncate,
-            budget: narrow_budget,
-            raw: view.raw,
-            clean: !task.is_script(),
-            keep_nul: view.keep_nul,
-            include_markers: view.inline_markers,
-            encoding: explicit_encoding.unwrap_or(encoding_rs::UTF_8),
-            source: "log",
-        };
-        let narrow_win;
         let control = Arc::clone(launch.control_memory());
-        (narrow_win, workspace, permit, read) = tokio::task::spawn_blocking(move || {
-            let mut staged = StagedRead::new(state_guard);
-            let mut win = reader_narrow.read_window_with_markers(
-                &mut staged.state,
-                spec,
-                explicit_encoding,
-                None,
-                &mut workspace,
+        let held = (workspace, read);
+        narrowing = tokio::task::spawn_blocking(move || {
+            let mut held = held;
+            let window = held.1.narrow(
+                &reader_narrow,
+                window_val,
+                narrow_budget,
+                &mut held.0,
+                &control,
             );
-            if win
-                .as_ref()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
-            {
-                let mut line_workspace = Lease::empty(&control);
-                win = reader_narrow.read_window_with_markers(
-                    &mut staged.state,
-                    spec,
-                    explicit_encoding,
-                    None,
-                    &mut line_workspace,
-                );
+            (window, held)
+        });
+        let (narrowed, resources) = (&mut narrowing)
+            .await
+            .map_err(|error| format!("Internal failure while narrowing kill output: {error}."))?;
+        (workspace, read) = resources;
+        window_val = narrowed.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::OutOfMemory {
+                return window_read_error(error, launch, &task);
             }
-            (win, workspace, permit, staged)
-        })
-        .await
-        .map_err(|error| format!("Internal failure while narrowing kill output: {error}."))?;
-        window_val = narrow_win.map_err(|error| window_read_error(error, launch, &task))?;
+            let meta = TaskMeta {
+                bare_task_id: task.id.clone(),
+                log_path: crate::files::path::display_path(&task.log_path),
+            };
+            ServiceError::Overload(format!(
+                "Cannot reproduce the captured kill output: {error}. Poll the same task for output only.\ntaskId: {}\nlogPath: {}",
+                task_reader.handle(&task.id), meta.log_path,
+            ), Some(meta))
+        })?;
         extra_kill_warnings.push(
             "kill output window narrowed to fit the 8 MiB control reserve; poll taskId or read logPath for remaining output".into(),
         );
@@ -552,81 +533,89 @@ async fn render_window_agent(
 
         if !planned.is_empty() {
             let task_for_pack = Arc::clone(&task);
-            let (encoded_steps, blocks, evicted_mid_pack, held) = tokio::select! {
+            packing = tokio::task::spawn_blocking(move || {
+                let held = (pack_lease, workspace, read);
+                let mut out = Vec::with_capacity(planned.len());
+                let mut blocks = Vec::with_capacity(planned.len());
+                let mut saw_eviction = false;
+                for entry in planned {
+                    match entry {
+                        PlannedAttachment::Degraded { index, warning } => {
+                            out.push(PackStep::Degraded { index, warning });
+                        }
+                        PlannedAttachment::Select(att) => {
+                            let meta = att.meta();
+                            let shown = crate::files::path::display_path(&meta.path);
+                            let mut data = vec![0; meta.size as usize];
+                            let read_res = File::open(&meta.path).and_then(|mut file| {
+                                file.read_exact(&mut data)?;
+                                file.read(&mut [0; 1])
+                            });
+                            match read_res {
+                                Ok(0) => {
+                                    let encoded = media::encode_base64(&data);
+                                    drop(data);
+                                    let block = media_content_block(
+                                        meta.kind, &meta.mime, encoded, &meta.path,
+                                    );
+                                    out.push(PackStep::Delivered {
+                                        index: meta.index,
+                                        mime: meta.mime.clone(),
+                                        bytes: meta.size,
+                                        base64_len: meta.base64_len,
+                                        shown_path: shown,
+                                    });
+                                    blocks.push(block);
+                                }
+                                Ok(_) => {
+                                    return (
+                                        Err(format!(
+                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
+                                        )),
+                                        held,
+                                    );
+                                }
+                                Err(_) if task_for_pack.evicted() => {
+                                    saw_eviction = true;
+                                    break;
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                                    return (
+                                        Err(format!(
+                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
+                                        )),
+                                        held,
+                                    );
+                                }
+                                Err(error) => {
+                                    return (
+                                        Err(format!(
+                                            "Cannot read stored attachment {shown}: {error}."
+                                        )),
+                                        held,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                (Ok((out, blocks, saw_eviction)), held)
+            });
+            let (packed, held) = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
                     return Err(ServiceError::Cancelled(
                         "Cancelled before output was committed; the task keeps running.".into(),
                     ));
                 }
-                packed = tokio::task::spawn_blocking(move || {
-                    let held = (pack_lease, workspace, permit, read);
-                    let mut out = Vec::with_capacity(planned.len());
-                    let mut blocks = Vec::with_capacity(planned.len());
-                    let mut saw_eviction = false;
-                    for entry in planned {
-                        match entry {
-                            PlannedAttachment::Degraded { index, warning } => {
-                                out.push(PackStep::Degraded { index, warning });
-                            }
-                            PlannedAttachment::Select(att) => {
-                                let meta = att.meta();
-                                let shown = crate::files::path::display_path(&meta.path);
-                                let mut data = vec![0; meta.size as usize];
-                                let read_res = File::open(&meta.path).and_then(|mut file| {
-                                    file.read_exact(&mut data)?;
-                                    file.read(&mut [0; 1])
-                                });
-                                match read_res {
-                                    Ok(0) => {
-                                        let encoded = media::encode_base64(&data);
-                                        drop(data);
-                                        let block = media_content_block(
-                                            meta.kind, &meta.mime, encoded, &meta.path,
-                                        );
-                                        out.push(PackStep::Delivered {
-                                            index: meta.index,
-                                            mime: meta.mime.clone(),
-                                            bytes: meta.size,
-                                            base64_len: meta.base64_len,
-                                            shown_path: shown,
-                                        });
-                                        blocks.push(block);
-                                    }
-                                    Ok(_) => {
-                                        return Err(format!(
-                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
-                                        ));
-                                    }
-                                    Err(_) if task_for_pack.evicted() => {
-                                        saw_eviction = true;
-                                        break;
-                                    }
-                                    Err(error)
-                                        if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-                                    {
-                                        return Err(format!(
-                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
-                                        ));
-                                    }
-                                    Err(error) => {
-                                        return Err(format!(
-                                            "Cannot read stored attachment {shown}: {error}."
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok::<_, String>((out, blocks, saw_eviction, held))
-                }) => packed.map_err(|error| {
+                packed = &mut packing => packed.map_err(|error| {
                     format!("Internal failure while encoding attachments: {error}.")
-                })??,
+                })?,
             };
-            let (pack_lease, packed_workspace, packed_permit, packed_read) = held;
+            let (pack_lease, packed_workspace, packed_read) = held;
             read = packed_read;
-            permit = packed_permit;
             workspace = packed_workspace;
+            let (encoded_steps, blocks, evicted_mid_pack) = packed?;
             bundle.steps = encoded_steps;
             packed_blocks = blocks;
             if evicted_mid_pack {
@@ -772,20 +761,16 @@ async fn render_window_agent(
         Err(err) => return Err(err),
     };
     drop(window_val);
+    drop(script);
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, action)?;
     let (candidate, payload_owner) = result;
-    if let Some(warning) = startup_warning {
-        warning.commit();
-    }
-    let _permit = permit;
-    read.state.attachments_seen = bundle.steps.last().map_or(initial_seen, PackStep::index);
-    read.state.pending_pty_risk = None;
-    read.state.seen_pty_risk = next_seen_pty_risk;
-    let state = read.commit();
-    task_reader.mark_delivered();
-    commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
-    drop(state);
+    read.commit(
+        report,
+        ReadDelivery::Agent(next_seen_pty_risk),
+        bundle.steps.last().map(PackStep::index),
+        || commit_background(ctx.session, background),
+    );
     let meta = TaskMeta {
         bare_task_id: task.id.clone(),
         log_path: crate::files::path::display_path(&task.log_path),
@@ -807,13 +792,11 @@ async fn render_transcript_agent(
     ),
     ServiceError,
 > {
-    let mut read;
-    let _permit;
+    let read;
     let workspace;
     let PreparedTranscript {
         workspace: w,
-        permit: p,
-        metadata,
+        report,
         window,
         transcript_path,
         transcript_lines,
@@ -823,27 +806,24 @@ async fn render_transcript_agent(
         transcript_error: _,
         transcript_warnings,
         task,
-        entry,
-        reader: task_reader,
         view,
-        mark_session_entry: _,
         read: r,
     } = prepared;
     read = r;
-    _permit = p;
     workspace = w;
 
     let launch = ctx.launch();
-    let snapshot = &metadata.value;
+    let snapshot = &report.metadata.value;
+    let task_reader = &report.reader;
     let transcript_note = format!(
         " · transcript {transcript_lines} lines, final through {final_lines}; this read starts at line {first_line} · {transcript_path}",
     );
-    let mut status_with_log = status_line(&task, snapshot, &task_reader, true, None, None);
+    let mut status_with_log = status_line(&task, snapshot, task_reader, true, None, None);
     status_with_log.push_str(&transcript_note);
-    let mut status_no_log = status_line(&task, snapshot, &task_reader, false, None, None);
+    let mut status_no_log = status_line(&task, snapshot, task_reader, false, None, None);
     status_no_log.push_str(&transcript_note);
     let (pty_warning, next_seen_pty_risk) =
-        reader_pty_warning(snapshot.pty_input_risk, &read.state, None);
+        reader_pty_warning(snapshot.pty_input_risk, read.input_state(), None);
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {
         warnings_list.push(warning.to_owned());
@@ -883,12 +863,12 @@ async fn render_transcript_agent(
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, Action::Transcript)?;
     let (candidate, payload_owner) = result;
-    read.state.pending_pty_risk = None;
-    read.state.seen_pty_risk = next_seen_pty_risk;
-    let state = read.commit();
-    task_reader.mark_delivered();
-    commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
-    drop(state);
+    read.commit(
+        report,
+        ReadDelivery::Agent(next_seen_pty_risk),
+        None,
+        || commit_background(ctx.session, background),
+    );
     let meta = TaskMeta {
         bare_task_id: task.id.clone(),
         log_path: crate::files::path::display_path(&task.log_path),
@@ -910,13 +890,11 @@ async fn render_screen_agent(
     ),
     ServiceError,
 > {
-    let mut read;
-    let _permit;
+    let read;
     let workspace;
     let PreparedScreen {
         workspace: w,
-        permit: p,
-        metadata,
+        mut report,
         screen_rows,
         cols,
         rows_count,
@@ -924,28 +902,27 @@ async fn render_screen_agent(
         window,
         action,
         task,
-        entry,
-        reader: task_reader,
         view,
-        ended,
-        mut startup_warning,
         input_receipt,
-        mark_session_entry: _,
         read: r,
     } = prepared;
     read = r;
-    _permit = p;
     workspace = w;
 
     let launch = ctx.launch();
-    let snapshot = &metadata.value;
+    let snapshot = &report.metadata.value;
+    let task_reader = &report.reader;
     let (pty_warning, next_seen_pty_risk) =
-        reader_pty_warning(snapshot.pty_input_risk, &read.state, input_receipt);
+        reader_pty_warning(snapshot.pty_input_risk, read.input_state(), input_receipt);
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {
         warnings_list.push(warning.to_owned());
     }
-    if let Some(warning) = startup_warning.as_mut().and_then(ProbeWarning::message) {
+    if let Some(warning) = report
+        .startup_warning
+        .as_mut()
+        .and_then(ProbeWarning::message)
+    {
         warnings_list.push(warning.to_owned());
     }
     if let Some(enc_warn) = encoding_warning(&window) {
@@ -960,13 +937,13 @@ async fn render_screen_agent(
     let (row, col) = (cursor.0 + 1, cursor.1 + 1);
     let screen_note = format!(
         "{} · screen {cols}x{rows_count}, cursor row {row} col {col}",
-        wait_note(&ended, view.conditions),
+        wait_note(read.screen_wait(), view.conditions),
     );
     let room = view.max_bytes;
     let full_len =
         screen_rows.iter().map(String::len).sum::<usize>() + screen_rows.len().saturating_sub(1);
     let need_log = needs_log_in_status(snapshot, 0, None) || full_len > room;
-    let mut status = status_line(&task, snapshot, &task_reader, need_log, None, input_receipt);
+    let mut status = status_line(&task, snapshot, task_reader, need_log, None, input_receipt);
     status.push_str(&screen_note);
     if task_reader.is_fresh() {
         status.push_str(NEW_READER_NOTE);
@@ -986,15 +963,12 @@ async fn render_screen_agent(
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, action)?;
     let (candidate, payload_owner) = result;
-    if let Some(warning) = startup_warning {
-        warning.commit();
-    }
-    read.state.pending_pty_risk = None;
-    read.state.seen_pty_risk = next_seen_pty_risk;
-    let state = read.commit();
-    task_reader.mark_delivered();
-    commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
-    drop(state);
+    read.commit(
+        report,
+        ReadDelivery::Agent(next_seen_pty_risk),
+        None,
+        || commit_background(ctx.session, background),
+    );
     let meta = TaskMeta {
         bare_task_id: task.id.clone(),
         log_path: crate::files::path::display_path(&task.log_path),

@@ -304,25 +304,42 @@ fn pty_warning_distinguishes_writes_unseen_retries_and_snapshot_reads() {
 
 #[tokio::test]
 async fn staged_read_drop_rolls_back_seen_pty_risk() {
-    use crate::service::StagedRead;
     use crate::tasks::input::PtyInputRisk;
 
-    let tasks = Tasks::new(tasks::Limits::OFF).unwrap();
-    let launch = Arc::new(LaunchContext::new(std::env::temp_dir(), Vec::new()));
-    let session = Session::new("pty-rb".into(), "pty-rb".into(), launch);
-    let (task, _, _) = tasks.test_auto_encoding_task(&session, b"ok\n");
-    let entry = session.entry(&task);
+    let (service, tasks, session) = script_fixture();
+    let (task, entry, _) = tasks.test_auto_encoding_task(&session, b"ok\n");
     let reader = entry.reader(Some("rb01")).unwrap();
+    let request = json!({"action":"poll", "taskId":reader.handle(&task.id), "waitMs":0});
+    let risk = Some((PtyInputRisk::Canonical, 1));
+    reader.read_gate().lock_owned().await.pending_pty_risk = risk;
+    let refused = exec_agent_json(
+        &service,
+        request.clone(),
+        script_ctx(&session),
+        AgentDelivery {
+            claim_response: Some(&|| false),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(text_of(&refused.result).contains("Cancelled"));
     {
-        let mut guard = reader.read_gate().lock_owned().await;
-        guard.pending_pty_risk = Some((PtyInputRisk::Canonical, 1));
-        let mut staged = StagedRead::new(guard);
-        assert_eq!(staged.state.seen_pty_risk, None);
-        staged.state.seen_pty_risk = staged.state.pending_pty_risk.take();
+        let state = reader.read_gate().lock_owned().await;
+        assert_eq!(state.seen_pty_risk, None);
+        assert_eq!(state.pending_pty_risk, risk);
+        assert_eq!(state.cursor, 0);
     }
+    let delivered = exec_agent_json(
+        &service,
+        request,
+        script_ctx(&session),
+        AgentDelivery::default(),
+    )
+    .await;
+    assert!(text_of(&delivered.result).contains(PtyInputRisk::Canonical.full_message()));
     let state = reader.read_gate().lock_owned().await;
-    assert_eq!(state.seen_pty_risk, None);
-    assert_eq!(state.pending_pty_risk, Some((PtyInputRisk::Canonical, 1)));
+    assert_eq!(state.seen_pty_risk, risk);
+    assert_eq!(state.pending_pty_risk, None);
     drop(state);
     tasks.shutdown();
 }

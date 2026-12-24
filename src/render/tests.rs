@@ -25,6 +25,42 @@ mod attachments;
 mod list;
 mod pty_receipts;
 
+struct ReadWake {
+    memory: Arc<crate::lease::BytePool>,
+    slots: Arc<Semaphore>,
+    used: AtomicUsize,
+    permits: AtomicUsize,
+    woken: AtomicBool,
+}
+
+impl Wake for ReadWake {
+    fn wake(self: Arc<Self>) {
+        self.used.store(self.memory.used(), Ordering::Relaxed);
+        self.permits
+            .store(self.slots.available_permits(), Ordering::Relaxed);
+        self.woken.store(true, Ordering::Release);
+    }
+}
+
+impl ReadWake {
+    fn observe(
+        memory: &Arc<crate::lease::BytePool>,
+        slots: &Arc<Semaphore>,
+        next: std::pin::Pin<&mut impl Future>,
+    ) -> Arc<Self> {
+        let observed = Arc::new(Self {
+            memory: Arc::clone(memory),
+            slots: Arc::clone(slots),
+            used: AtomicUsize::new(usize::MAX),
+            permits: AtomicUsize::new(usize::MAX),
+            woken: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&observed));
+        assert!(next.poll(&mut Context::from_waker(&waker)).is_pending());
+        observed
+    }
+}
+
 fn script_fixture() -> (Arc<Service>, Arc<Tasks>, Arc<Session>) {
     let tasks = Tasks::new(tasks::Limits::OFF).unwrap();
     let service = Arc::new(Service::new(Arc::clone(&tasks), false));

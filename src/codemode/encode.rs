@@ -15,6 +15,7 @@ use crate::service::core::{
 use crate::service::schema::Action;
 use crate::service::{
     ExecContext, PreparedExec, PreparedList, PreparedScreen, PreparedTranscript, PreparedWindow,
+    ReadDelivery,
 };
 use crate::tasks::script::{CallInfo, ReplSessionReport};
 use crate::tasks::state::{Snapshot, Task};
@@ -720,9 +721,9 @@ fn encode_window(
         final_seen = meta.index;
     }
 
-    let snapshot = &prepared.metadata.value;
+    let snapshot = &prepared.report.metadata.value;
     let mut warnings = task_warnings(snapshot);
-    if prepared.ended.is_none()
+    if prepared.read.wait_end().is_none()
         && let Some(note) = kill_pending_note(&prepared.task, snapshot)
     {
         warnings.push(note.to_owned());
@@ -734,6 +735,7 @@ fn encode_window(
         );
     }
     if let Some(warning) = prepared
+        .report
         .startup_warning
         .as_mut()
         .and_then(ProbeWarning::message)
@@ -795,7 +797,7 @@ fn encode_window(
     let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecWindowDto {
         action: action_str(prepared.action),
-        task_id: prepared.reader.handle(&prepared.task.id),
+        task_id: prepared.report.reader.handle(&prepared.task.id),
         kind: if prepared.task.is_script() {
             "codemode"
         } else {
@@ -808,7 +810,7 @@ fn encode_window(
         output: &prepared.window.text,
         truncated: prepared.window.truncated(),
         log_path,
-        wait_ended_by: prepared.ended.as_ref().map(wait_ended_dto),
+        wait_ended_by: prepared.read.wait_end().map(wait_ended_dto),
         omitted_lines,
         omitted_range,
         cut_lines: prepared.window.cut_lines,
@@ -816,7 +818,7 @@ fn encode_window(
         rows: None,
         cursor: None,
         omitted_rows: 0,
-        new_reader: prepared.reader.is_fresh(),
+        new_reader: prepared.report.reader.is_fresh(),
         keep_tree: prepared.task.keep,
         kept_running: snapshot.kept,
         tree_ended: snapshot.tree_ended,
@@ -855,26 +857,16 @@ fn encode_window(
     drop(dto);
     match encoded {
         Ok((text, mut lease)) => {
-            registrations.disarm();
-            drop(registrations);
-            if let Some(warning) = prepared.startup_warning.take() {
-                warning.commit();
-            }
-            prepared.read.state.attachments_seen = final_seen;
-            let state = prepared.read.commit();
-            prepared.reader.mark_delivered();
-            prepared.reader.mark_reported(&prepared.metadata.value);
-            if prepared.mark_session_entry {
-                prepared.entry.mark_reported(&prepared.metadata.value);
-            }
             drop(prepared.window);
-            drop(prepared.metadata);
             drop(prepared.script);
-            drop(prepared.ended);
             drop(prepared.unseen);
             lease.shrink_to(text.capacity());
-            drop(prepared.permit);
-            drop(state);
+            prepared.read.commit(
+                prepared.report,
+                ReadDelivery::Program,
+                Some(final_seen),
+                move || registrations.disarm(),
+            );
             ProgramOutcome::value(text, lease)
         }
         Err(outcome) => outcome,
@@ -886,7 +878,7 @@ fn encode_transcript(
     ctx: &ExecContext<'_>,
     delivery: &ProgramDelivery<'_>,
 ) -> ProgramOutcome {
-    let snapshot = &prepared.metadata.value;
+    let snapshot = &prepared.report.metadata.value;
     let mut warnings = task_warnings(snapshot);
     warnings.extend(prepared.transcript_warnings.iter().cloned());
     if let Some(enc_warn) = encoding_warning(&prepared.window) {
@@ -901,7 +893,7 @@ fn encode_transcript(
     let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecTranscriptDto {
         action: "transcript",
-        task_id: prepared.reader.handle(&prepared.task.id),
+        task_id: prepared.report.reader.handle(&prepared.task.id),
         kind: if prepared.task.is_script() {
             "codemode"
         } else {
@@ -921,7 +913,7 @@ fn encode_transcript(
         omitted_lines,
         omitted_range,
         cut_lines: prepared.window.cut_lines,
-        new_reader: prepared.reader.is_fresh(),
+        new_reader: prepared.report.reader.is_fresh(),
         transcript_incomplete: prepared.transcript_incomplete,
         transcript_error: prepared.transcript_error.as_deref(),
         encoding_errors: prepared.window.bad_lines,
@@ -957,20 +949,14 @@ fn encode_transcript(
     drop(dto);
     match encoded {
         Ok((text, mut lease)) => {
-            let state = prepared.read.commit();
-            prepared.reader.mark_delivered();
-            prepared.reader.mark_reported(&prepared.metadata.value);
-            if prepared.mark_session_entry {
-                prepared.entry.mark_reported(&prepared.metadata.value);
-            }
             drop(prepared.window);
-            drop(prepared.metadata);
             drop(prepared.transcript_path);
             drop(prepared.transcript_error);
             drop(prepared.transcript_warnings);
             lease.shrink_to(text.capacity());
-            drop(prepared.permit);
-            drop(state);
+            prepared
+                .read
+                .commit(prepared.report, ReadDelivery::Program, None, || {});
             ProgramOutcome::value(text, lease)
         }
         Err(outcome) => outcome,
@@ -982,9 +968,10 @@ fn encode_screen(
     ctx: &ExecContext<'_>,
     delivery: &ProgramDelivery<'_>,
 ) -> ProgramOutcome {
-    let snapshot = &prepared.metadata.value;
+    let snapshot = &prepared.report.metadata.value;
     let mut warnings = task_warnings(snapshot);
     if let Some(warning) = prepared
+        .report
         .startup_warning
         .as_mut()
         .and_then(ProbeWarning::message)
@@ -1001,7 +988,7 @@ fn encode_screen(
     let task_meta = (prepared.task.id.clone(), log_path.clone());
     let dto = ExecWindowDto {
         action: action_str(prepared.action),
-        task_id: prepared.reader.handle(&prepared.task.id),
+        task_id: prepared.report.reader.handle(&prepared.task.id),
         kind: if prepared.task.is_script() {
             "codemode"
         } else {
@@ -1014,7 +1001,7 @@ fn encode_screen(
         output: &body,
         truncated: omitted_rows > 0 || line_cut,
         log_path,
-        wait_ended_by: Some(wait_ended_dto(&prepared.ended)),
+        wait_ended_by: Some(wait_ended_dto(prepared.read.screen_wait())),
         omitted_lines: 0,
         omitted_range: None,
         cut_lines: u64::from(line_cut),
@@ -1022,7 +1009,7 @@ fn encode_screen(
         rows: Some(prepared.rows_count),
         cursor: Some([row, col]),
         omitted_rows,
-        new_reader: prepared.reader.is_fresh(),
+        new_reader: prepared.report.reader.is_fresh(),
         keep_tree: prepared.task.keep,
         kept_running: snapshot.kept,
         tree_ended: snapshot.tree_ended,
@@ -1059,22 +1046,12 @@ fn encode_screen(
     drop(body);
     match encoded {
         Ok((text, mut lease)) => {
-            if let Some(warning) = prepared.startup_warning.take() {
-                warning.commit();
-            }
-            let state = prepared.read.commit();
-            prepared.reader.mark_delivered();
-            prepared.reader.mark_reported(&prepared.metadata.value);
-            if prepared.mark_session_entry {
-                prepared.entry.mark_reported(&prepared.metadata.value);
-            }
             drop(prepared.screen_rows);
             drop(prepared.window);
-            drop(prepared.metadata);
-            drop(prepared.ended);
             lease.shrink_to(text.capacity());
-            drop(prepared.permit);
-            drop(state);
+            prepared
+                .read
+                .commit(prepared.report, ReadDelivery::Program, None, || {});
             ProgramOutcome::value(text, lease)
         }
         Err(outcome) => outcome,

@@ -173,6 +173,65 @@ fn list_reports_only_confirmed_pty_sizes_in_flat_and_folded_rows() {
 }
 
 #[test]
+fn screen_and_transcript_commit_independent_progress() {
+    use serde_json::json;
+
+    let (runtime, tasks, session) = fixture(Limits::OFF);
+    let service = crate::service::Service::new(Arc::clone(&tasks), false);
+    let task = simulated_pty_task(&tasks, 80, 24, false);
+    let reader = session.entry(&task).reader(Some("aaaa")).unwrap();
+    let handle = reader.handle(&task.id);
+    reader.read.try_lock().unwrap().attachments_seen = 3;
+    write_test_log(&task, b"screen\r\nlater\n", false);
+    {
+        let mut pty = lock(task.terminal.as_ref().unwrap());
+        pty.live.process(b"screen\r\n", Instant::now(), None);
+        pty.spool.append("past\n", &task, &tasks.quota, &*tasks);
+    }
+    let present = |request| {
+        let direct = runtime.block_on(crate::render::exec_agent_json(
+            &service,
+            request,
+            test_exec_context(&session),
+            crate::render::types::AgentDelivery::default(),
+        ));
+        let text = &direct.result.content[0].as_text().unwrap().text;
+        assert_ne!(direct.result.is_error, Some(true), "{text}");
+        text.clone()
+    };
+    let progress = || {
+        let state = reader.read.try_lock().unwrap();
+        assert_eq!(state.attachments_seen, 3);
+        (state.cursor, state.shown)
+    };
+    let screen = json!({"action":"poll","taskId":handle,"screen":true,"waitMs":0});
+    let transcript = json!({"action":"transcript","taskId":handle});
+    assert!(present(screen.clone()).contains("screen"));
+    assert_eq!(progress(), (8, (0, 0)));
+    let first = present(transcript.clone());
+    assert!(
+        first.contains("past") && first.contains("screen"),
+        "{first}"
+    );
+    assert_eq!(progress(), (8, (5, 1)));
+    let second = present(transcript);
+    assert!(
+        !second.contains("past") && second.contains("screen"),
+        "{second}"
+    );
+    assert_eq!(progress(), (8, (5, 1)));
+    let stream = present(json!({"action":"poll","taskId":handle,"waitMs":0}));
+    assert!(
+        stream.contains("later") && !stream.contains("screen"),
+        "{stream}"
+    );
+    assert_eq!(progress(), (14, (5, 1)));
+    present(screen);
+    assert_eq!(progress(), (14, (5, 1)));
+    tasks.shutdown();
+}
+
+#[test]
 fn failed_resize_warns_on_every_transcript_read_without_losing_history() {
     use crate::codemode::control::{Outcome, ProgramDelivery};
     use serde_json::json;

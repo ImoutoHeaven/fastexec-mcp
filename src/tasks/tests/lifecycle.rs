@@ -390,7 +390,7 @@ fn process_deadline_counts_time_before_arming_but_script_waits_for_publication()
 
 #[test]
 fn cancelling_a_queued_member_query_keeps_its_snapshot_charged() {
-    use crate::service::{core::PreparedSnapshot, schema::Action};
+    use crate::service::{Consumer, Service, core::RenderSlot, schema::ExecPolicy};
     use std::future::Future;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -405,7 +405,7 @@ fn cancelling_a_queued_member_query_keeps_its_snapshot_charged() {
             LaunchContext::new(std::env::temp_dir(), Vec::new()).with_memory(Arc::clone(&memory)),
         );
         let session = Session::new("test".into(), "test".into(), Arc::clone(&launch));
-        let (task, _) = make_synthetic_process_task(
+        let (task, entry) = make_synthetic_process_task(
             &tasks,
             &session,
             "held",
@@ -420,7 +420,22 @@ fn cancelling_a_queued_member_query_keeps_its_snapshot_charged() {
             let _ = blocked.recv();
         });
         ready.await.unwrap();
-        let mut sampling = Box::pin(PreparedSnapshot::new(&task, &launch, Action::Poll));
+        let reader = entry.reader(Some("keep")).unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = RenderSlot::new(&slots);
+        let service = Service::new(Arc::clone(&tasks), false);
+        let mut ctx = test_exec_context(&session);
+        let request = serde_json::from_value(serde_json::json!({
+            "action":"poll","taskId":reader.handle(&task.id),"waitMs":0,"maxBytes":100
+        }))
+        .unwrap();
+        let mut sampling = Box::pin(service.exec_core(
+            request,
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut ctx,
+            Some(&slot),
+        ));
         std::future::poll_fn(|cx| {
             assert!(sampling.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
@@ -429,16 +444,19 @@ fn cancelling_a_queued_member_query_keeps_its_snapshot_charged() {
         let charge = memory.used();
         assert!(charge > 0);
         drop(sampling);
+        drop(slot);
+        assert!(reader.read.try_lock().is_err());
+        assert_eq!(slots.available_permits(), 0);
         assert_eq!(memory.used(), charge);
         release.send(()).unwrap();
         blocker.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while memory.used() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(5), reader.read_gate().lock_owned())
+            .await
+            .unwrap();
+        assert_eq!(state.cursor, 0);
+        assert!(reader.is_fresh());
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(memory.used(), 0);
         tasks.shutdown();
     });
 }

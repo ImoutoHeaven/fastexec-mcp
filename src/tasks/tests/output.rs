@@ -223,3 +223,127 @@ fn log_tail_eviction_during_partial_write_reclaims_each_charge_once() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn kill_projection_preserves_the_selected_range_across_append_close_and_eviction() {
+    use crate::render::{exec_agent_json, finish_exec_agent, types::AgentDelivery};
+    use crate::service::{Consumer, Service, schema::ExecPolicy};
+    use serde_json::json;
+
+    for gbk in [false, true] {
+        let line = if gbk {
+            encoding_rs::GBK
+                .encode("中文自动编码检测输出行，用于测试强制缩窄窗口时保持编码一致。\n")
+                .0
+                .into_owned()
+        } else {
+            b"line before the split escape sequence\n".to_vec()
+        };
+        let lines = (110 * 1024) / line.len();
+        let mut initial = line.repeat(lines);
+        let end = if gbk {
+            let end = initial.len();
+            initial.push(0xd6); // First byte of 中.
+            end
+        } else {
+            initial.extend_from_slice(b"\x1b[31");
+            initial.len()
+        };
+        let tail = if gbk {
+            &b"\xd0AFTER\n"[..]
+        } else {
+            &b"mAFTER\n"[..]
+        };
+
+        for (wire, evict) in [(300 << 10, false), (90 << 10, false), (90 << 10, true)] {
+            let tasks = Tasks::new(Limits::OFF).unwrap();
+            let launch =
+                LaunchContext::new(std::env::temp_dir(), Vec::new()).with_outbound_limit(wire);
+            let session = Session::new("range".into(), "range".into(), Arc::new(launch));
+            let service = Service::new(Arc::clone(&tasks), false);
+            let (task, entry) = make_synthetic_process_task(
+                &tasks,
+                &session,
+                "range",
+                None,
+                Some(finished_final(false)),
+                true,
+            );
+            let reader = entry.reader(Some("w001")).unwrap();
+            let handle = reader.handle(&task.id);
+            assert!(tasks.reserve(initial.len() as u64));
+            write_test_log(&task, &initial, false);
+
+            let mut ctx = test_exec_context(&session);
+            let request = serde_json::from_value(
+                json!({"action": "kill", "taskId": handle, "maxBytes":200000}),
+            )
+            .unwrap();
+            let prepared = service
+                .exec_core(request, ExecPolicy::AGENT, Consumer::Agent, &mut ctx, None)
+                .await
+                .unwrap();
+            assert!(reader.read.try_lock().is_err());
+            if evict {
+                tasks.evict_log(&task);
+            } else {
+                assert!(tasks.reserve(tail.len() as u64));
+                File::options()
+                    .append(true)
+                    .open(&task.log_path)
+                    .unwrap()
+                    .write_all(tail)
+                    .unwrap();
+                let mut out = lock(&task.out);
+                out.written += tail.len() as u64;
+                out.readable = out.written;
+                out.lines += 1;
+                out.closed = true;
+            }
+            let result =
+                finish_exec_agent(&service, Ok(prepared), &ctx, &AgentDelivery::default()).await;
+            let text = &result.result.content[0].as_text().unwrap().text;
+            if evict {
+                assert!(result.overload && text.contains(&handle), "{text}");
+                assert_eq!(result.task_meta.unwrap().bare_task_id, task.id);
+                assert_eq!(reader.read.try_lock().unwrap().cursor, 0);
+                assert!(reader.is_fresh() && !entry.is_reported());
+                tasks.shutdown();
+                continue;
+            }
+            assert_ne!(result.result.is_error, Some(true), "{text}");
+            assert_eq!(
+                text.contains("kill output window narrowed"),
+                wire == 90 << 10
+            );
+            assert_eq!(text.contains("lines omitted"), wire == 90 << 10);
+            assert_eq!(text.contains("auto-decoded as GBK"), gbk);
+            assert!(!text.contains("AFTER"));
+            {
+                let state = reader.read.try_lock().unwrap();
+                assert_eq!(
+                    (state.cursor, state.lines_before),
+                    (end as u64, lines as u64)
+                );
+                assert_eq!(state.detected_encoding, gbk.then_some(encoding_rs::GBK));
+            }
+            let poll = exec_agent_json(
+                &service,
+                json!({"action":"poll", "taskId":handle, "waitMs":0}),
+                ctx,
+                AgentDelivery::default(),
+            )
+            .await;
+            let text = &poll.result.content[0].as_text().unwrap().text;
+            assert!(
+                text.starts_with(if gbk { "中AFTER" } else { "AFTER" }),
+                "{text}"
+            );
+            assert_eq!(
+                reader.read.try_lock().unwrap().lines_before,
+                lines as u64 + 1
+            );
+            tasks.shutdown();
+        }
+    }
+}

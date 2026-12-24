@@ -280,3 +280,17 @@ pub(super) fn test_exec_context(session: &Arc<Session>) -> crate::service::ExecC
         input_owner: Default::default(),
     }
 }
+
+pub(super) fn write_test_log(task: &Task, bytes: &[u8], closed: bool) {
+    std::fs::write(&task.log_path, bytes).unwrap();
+    let mut out = lock(&task.out);
+    let len = bytes.len() as u64;
+    out.written = len;
+    out.readable = if closed {
+        len
+    } else {
+        len - crate::term::output::incomplete_utf8_suffix(bytes) as u64
+    };
+    out.closed = closed;
+    out.lines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
+}

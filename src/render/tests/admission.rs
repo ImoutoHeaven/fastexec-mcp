@@ -1,22 +1,5 @@
 use super::*;
 
-struct ReadWake {
-    memory: Arc<crate::lease::BytePool>,
-    slots: Arc<Semaphore>,
-    used: AtomicUsize,
-    permits: AtomicUsize,
-    woken: AtomicBool,
-}
-
-impl Wake for ReadWake {
-    fn wake(self: Arc<Self>) {
-        self.used.store(self.memory.used(), Ordering::Relaxed);
-        self.permits
-            .store(self.slots.available_permits(), Ordering::Relaxed);
-        self.woken.store(true, Ordering::Release);
-    }
-}
-
 #[test]
 fn response_snapshot_cancellation_releases_metadata_but_keeps_queued_window_owned() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -90,21 +73,8 @@ fn response_snapshot_cancellation_releases_metadata_but_keeps_queued_window_owne
         drop(slot);
         assert_eq!(memory.used(), text_workspace_bytes(100));
         assert_eq!(slots.available_permits(), 0);
-        let observed = Arc::new(ReadWake {
-            memory: Arc::clone(&memory),
-            slots: Arc::clone(&slots),
-            used: AtomicUsize::new(usize::MAX),
-            permits: AtomicUsize::new(usize::MAX),
-            woken: AtomicBool::new(false),
-        });
-        let waker = Waker::from(Arc::clone(&observed));
         let mut next_read = Box::pin(reader.read_gate().lock_owned());
-        assert!(
-            next_read
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
+        let observed = ReadWake::observe(&memory, &slots, next_read.as_mut());
         release.send(()).unwrap();
         blocker.await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -335,6 +305,71 @@ async fn rpc_id_budget_refusal_precedes_reader_commit_on_local_and_daemon_paths(
 }
 
 #[tokio::test]
+async fn matched_output_is_released_before_agent_delivery_wakes_the_next_reader() {
+    let (service, tasks, session) = script_fixture();
+    let ((task, _, reader), _) = crate::codemode::spawn_script(
+        &tasks,
+        crate::codemode::ScriptSpawnArgs {
+            code: "text('ready'); await sleep(60000);".into(),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::clone(&session.launch),
+            kill_after_ms: None,
+            transfer: false,
+            call_id: None,
+            service: Arc::clone(&service),
+            input_owner: Default::default(),
+        },
+        &session,
+        "m001".into(),
+    )
+    .unwrap();
+    let memory = crate::lease::BytePool::new(4 << 20);
+    let launch = Arc::new(
+        session
+            .launch
+            .for_session()
+            .with_memory(Arc::clone(&memory)),
+    );
+    let mut ctx = script_ctx(&session);
+    ctx.launch = Some(&launch);
+    let request = serde_json::from_value(json!({
+        "action":"poll", "taskId": reader.handle(&task.id),
+        "returnWhen":{"outputContains":["ready"]}, "waitMs":5000, "maxBytes":100
+    }))
+    .unwrap();
+    let slots = Arc::new(Semaphore::new(1));
+    let slot = RenderSlot::new(&slots);
+    let prepared = service
+        .exec_core(
+            request,
+            ExecPolicy::AGENT,
+            Consumer::Agent,
+            &mut ctx,
+            Some(&slot),
+        )
+        .await
+        .unwrap();
+    drop(slot);
+    let mut next = Box::pin(reader.read_gate().lock_owned());
+    let observed = ReadWake::observe(&memory, &slots, next.as_mut());
+    let outcome = finish_exec_agent(
+        &service,
+        Ok(prepared),
+        &script_ctx(&session),
+        &AgentDelivery::default(),
+    )
+    .await;
+    let text = text_of(&outcome.result);
+    assert!(text.contains(r#"output matched "ready""#), "{text}");
+    assert!(observed.woken.load(Ordering::Acquire));
+    assert_eq!(observed.used.load(Ordering::Relaxed), 0);
+    assert_eq!(observed.permits.load(Ordering::Relaxed), 1);
+    assert!(next.await.cursor > 0);
+    tasks.shutdown();
+}
+
+#[tokio::test]
 async fn daemon_ipc_wire_lease_and_tight_pool_boundary_are_exact_across_call_ids() {
     for call_id in [7_u64, u64::MAX] {
         // 1. Text-only poll admission: exact wire lease and tight BytePool boundary.
@@ -445,7 +480,13 @@ async fn daemon_ipc_wire_lease_and_tight_pool_boundary_are_exact_across_call_ids
             let mut admit_ctx = script_ctx(&session);
             admit_ctx.launch = Some(&tight_launch);
             admit_ctx.call_id = Some(call_id);
+            let mut next_read = Box::pin(reader.read_gate().lock_owned());
+            let observed = ReadWake::observe(prep_launch.memory(), &slots, next_read.as_mut());
             let outcome = finish_exec_agent(&service, Ok(prepared), &admit_ctx, &delivery()).await;
+            assert!(observed.woken.load(Ordering::Acquire));
+            // The next reader can reuse the entire preparation pool on success or refusal.
+            assert_eq!(observed.used.load(Ordering::Relaxed), 0);
+            drop(next_read.await);
             if !expect_ok {
                 assert!(outcome.overload, "{:?}", outcome.result);
                 assert!(reader.is_fresh());
