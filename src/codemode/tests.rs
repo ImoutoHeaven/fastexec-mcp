@@ -5421,7 +5421,7 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     );
 
     // 4. Tight BytePool: section 1 commits, section 2 hits OVERLOAD; receipt survives with 0 free pool bytes.
-    let tight_pool = BytePool::new(48 * 1024);
+    let tight_pool = BytePool::new(256 * 1024);
     let tight_launch = Arc::new(
         LaunchContext::new(
             fixture.dir.clone(),
@@ -5431,7 +5431,7 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     );
     std::fs::write(
         fixture.dir.join("big.txt"),
-        format!("head\n{}\n", "x".repeat(42 * 1024)),
+        format!("head\n{}\n", "x".repeat(250 * 1024)),
     )
     .unwrap();
     let mid_patch = concat!(

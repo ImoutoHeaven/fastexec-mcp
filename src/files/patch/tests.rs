@@ -2121,13 +2121,22 @@ fn patch_enforces_section_limits_work_limits_and_byte_pool_budgets() {
     assert!(!scratch.0.join("never_dir").exists());
 
     // Tight BytePool after section 1 -> section 1 commits, section 2 fails OVERLOAD (applied: 1).
-    let big_body = "x".repeat(48 * 1024);
-    scratch.file("big.txt", format!("{big_body}\n").as_bytes());
-    let mid_launch = patch_launch_with_pool(&scratch.0, 48 * 1024);
-    let mid_patch = format!(
-        "*** Begin Patch\n*** Add File: mid_ok.txt\n+ok\n*** Update File: big.txt\n@@\n-{big_body}\n+y\n*** End Patch"
+    scratch.file(
+        "big.txt",
+        format!("head\n{}\n", "x".repeat(250 * 1024)).as_bytes(),
     );
-    let err_mid = run_fs_patch(&mid_patch, &mid_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    let mid_launch = patch_launch_with_pool(&scratch.0, 256 * 1024);
+    let mid_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: mid_ok.txt\n",
+        "+ok\n",
+        "*** Update File: big.txt\n",
+        "@@\n",
+        "-head\n",
+        "+y\n",
+        "*** End Patch",
+    );
+    let err_mid = run_fs_patch(mid_patch, &mid_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
     assert_eq!(err_mid.code(), "OVERLOAD");
     assert_eq!(err_mid.receipt.applied, 1);
     assert_eq!(err_mid.receipt.section, Some(2));
