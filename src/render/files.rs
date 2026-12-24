@@ -328,7 +328,8 @@ pub(crate) fn format_patch_error(err: &PatchError) -> String {
     let cause = err.message().trim_end_matches('.');
     let applied = err.receipt.applied;
     let section_noun = if applied == 1 { "section" } else { "sections" };
-    let mut out = format!("{cause} ({applied} {section_noun} applied");
+    let mut out = String::with_capacity(cause.len() + 192);
+    let _ = write!(out, "{cause} ({applied} {section_noun} applied");
     match (err.receipt.section, err.receipt.line) {
         (Some(section), Some(line)) => {
             let _ = write!(out, "; failed at section {section}, line {line}");
@@ -343,6 +344,8 @@ pub(crate) fn format_patch_error(err: &PatchError) -> String {
     }
     if err.receipt.source_updated {
         out.push_str("; source file was updated before move failed");
+    } else if err.move_failed {
+        out.push_str("; this move did not update the source file");
     }
     out.push_str(").");
     out

@@ -1427,20 +1427,20 @@ pub(crate) fn encode_patch_program(
             } else {
                 ""
             };
-            let msg = format!(
-                "{} ({} {noun} applied{extra}).",
-                err.message().trim_end_matches('.'),
-                r.applied
-            );
+            use std::fmt::Write;
+            let code = err.code();
+            let mut msg = err.error.into_message();
+            msg.truncate(msg.trim_end_matches('.').len());
+            let _ = write!(msg, " ({} {noun} applied{extra}).", r.applied);
             admit_bridge_result(
                 &ErrEnvelope {
                     ok: false,
-                    code: err.code(),
+                    code,
                     error: &msg,
                     result: Some(r),
                 },
                 held,
-                0,
+                msg.capacity(),
                 launch,
                 delivery,
                 None,

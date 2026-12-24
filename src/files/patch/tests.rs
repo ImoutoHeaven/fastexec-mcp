@@ -1931,6 +1931,12 @@ fn patch_move_handles_collisions_aliases_post_save_recheck_and_rename_errors() {
         );
         let err = run_fs_patch(&bad_move, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
         assert_eq!(err.code(), "IO");
+        assert_eq!(err.receipt.line, Some(3));
+        let shown = super::super::path::display_path(&scratch.0.join(dest));
+        assert!(
+            err.message().contains(bounded_path_hint(&shown).as_ref()),
+            "{err}"
+        );
         assert!(!err.receipt.source_updated);
         assert_eq!(
             std::fs::read(scratch.0.join("dir/src.txt")).unwrap(),
@@ -2489,7 +2495,7 @@ fn patch_sanitize_cause_preserves_windows_recovery_path_and_strips_single_file_c
     );
     assert_eq!(changed_sanitized, "the file changed after it was read");
 
-    let long_dir = format!("C:/Users/Administrator/{}/workspace", "nested/".repeat(26));
+    let long_dir = format!("C:/nothing was changed/{}/workspace", "nested/".repeat(510));
     let target = format!("{long_dir}/document.txt");
     let backup = format!("{long_dir}\\.fastexec-save-0123456789abcdef0123456789abcdef");
     assert!(target.len() >= 215);

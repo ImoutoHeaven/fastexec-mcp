@@ -4986,7 +4986,7 @@ fn encode_patch_program_formats_success_error_and_cancellation() {
         vec![(crate::env::PATCH.into(), "on".into())],
     ));
 
-    let long_dir = format!("C:/Users/Administrator/{}/workspace", "nested/".repeat(26));
+    let long_dir = format!("C:/nothing was changed/{}/workspace", "nested/".repeat(510));
     let backup = format!("{long_dir}\\.fastexec-save-0123456789abcdef0123456789abcdef");
     let raw_recovery = format!(
         "could not replace {long_dir}/doc.txt (Access is denied. (os error 5)) or restore it (Access is denied. (os error 5)); the original file is preserved at {backup}"
@@ -5012,6 +5012,7 @@ fn encode_patch_program_formats_success_error_and_cancellation() {
     );
     let rename_out =
         crate::files::patch::patch_for_test(move_patch, &patch_launch, Some(&rename_hooks));
+    assert!(rename_out.value.reserve.bytes() >= backup.len() * 3);
     script.test_pending_result(4, 0, 8192);
     let delivery4 = ProgramDelivery {
         script: &script,

@@ -47,6 +47,7 @@ pub struct PatchError {
     pub error: FileError,
     pub receipt: PatchReceipt,
     pub edit_failed: bool,
+    pub move_failed: bool,
 }
 
 impl PatchError {
@@ -55,6 +56,7 @@ impl PatchError {
             error,
             receipt,
             edit_failed: false,
+            move_failed: false,
         }
     }
 
@@ -63,7 +65,13 @@ impl PatchError {
             error: FileError::Validation(message.into()),
             receipt,
             edit_failed: true,
+            move_failed: false,
         }
+    }
+
+    fn for_move(mut self) -> Self {
+        self.move_failed = true;
+        self
     }
 
     pub fn code(&self) -> &'static str {
@@ -330,12 +338,16 @@ fn execute_patch_inner(
                     .move_to
                     .as_deref()
                     .expect("move section resolved destination path");
-                execute_move(pos, &paths.path, dest, blocks, &mut state).map(|()| moved += 1)
+                execute_move(pos, &paths.path, dest, blocks, &mut state)
+                    .map_err(PatchError::for_move)
+                    .map(|()| moved += 1)
             }
         };
-        state.lease.shrink_to(baseline);
         match outcome {
-            Ok(()) => state.applied += 1,
+            Ok(()) => {
+                state.lease.shrink_to(baseline);
+                state.applied += 1;
+            }
             Err(err) => {
                 failure = Some(err);
                 break;
@@ -346,9 +358,17 @@ fn execute_patch_inner(
     let applied = state.applied;
     drop(resolved);
     drop(parsed);
-    drop(work_lease);
     let result = match failure {
-        Some(err) => Err(err),
+        Some(err) => {
+            // Long Windows recovery paths can outgrow the fixed receipt budget.
+            // Keep part of the existing target workspace for formatting and delivery.
+            let peak = err.message().len().saturating_mul(4).saturating_add(1024);
+            if peak > reserve.bytes() {
+                work_lease.shrink_to(peak);
+                reserve = work_lease;
+            }
+            Err(err)
+        }
         None => Ok(PatchData {
             applied,
             added,
@@ -401,19 +421,30 @@ fn resolve_all_sections(
             PatchOp::Add { path, .. } | PatchOp::Delete { path } => (*path, None),
             PatchOp::Update { path, move_to, .. } => (*path, *move_to),
         };
-        let path = resolve_one(raw_path, launch, lease, &mut retained, pos, memory_limit)?;
+        let path = resolve_one(raw_path, launch, lease, &mut retained, pos, memory_limit).map_err(
+            |err| {
+                if raw_move.is_some() {
+                    err.for_move()
+                } else {
+                    err
+                }
+            },
+        )?;
         let move_to = match raw_move {
-            Some(dest) => Some(resolve_one(
-                dest,
-                launch,
-                lease,
-                &mut retained,
-                SectionPos {
-                    section: pos.section,
-                    line: pos.line + 1,
-                },
-                memory_limit,
-            )?),
+            Some(dest) => Some(
+                resolve_one(
+                    dest,
+                    launch,
+                    lease,
+                    &mut retained,
+                    SectionPos {
+                        section: pos.section,
+                        line: pos.line + 1,
+                    },
+                    memory_limit,
+                )
+                .map_err(PatchError::for_move)?,
+            ),
             None => None,
         };
         out.push(ResolvedSection { path, move_to });
@@ -702,9 +733,15 @@ fn execute_move<'a>(
         )
     };
 
-    let map_dest = |err: io::Error| map_commit_io_error(err, state.applied, pos, &hint_src, false);
+    let dest_pos = SectionPos {
+        line: pos.line + 1,
+        ..pos
+    };
+    let hint_dest = reserve_section_workspace(dest_resolved, dest_pos, state)?;
+    let dest_error =
+        |err, saved| map_commit_io_error(err, state.applied, dest_pos, &hint_dest, saved);
+    let map_dest = |err| dest_error(err, false);
     let (dest_parent, dest_leaf) = split_parent_and_leaf(dest_resolved).map_err(map_dest)?;
-    reserve_target_workspace(dest_resolved, state.lease, state.pool).map_err(map_dest)?;
 
     match std::fs::symlink_metadata(dest_resolved) {
         Ok(_) => {
@@ -758,7 +795,8 @@ fn execute_move<'a>(
         source_updated = true;
         saved_id
     } else {
-        file_identity(&source.file).map_err(map_dest)?
+        file_identity(&source.file)
+            .map_err(|err| map_commit_io_error(err, state.applied, pos, &hint_src, false))?
     };
 
     let map_post =
@@ -786,22 +824,23 @@ fn execute_move<'a>(
     drop(current_src);
     drop(source);
 
+    let map_dest_post = |err| dest_error(err, source_updated);
     revalidate_named_parent(
         dest_parent,
         &verified_dest_parent.value,
         dest_parent_id,
         state.pool,
     )
-    .map_err(map_post)?;
+    .map_err(map_dest_post)?;
     match std::fs::symlink_metadata(&dest_target) {
         Ok(_) => {
-            return Err(map_post(io::Error::new(
+            return Err(map_dest_post(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "move destination appeared before rename",
             )));
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(map_post(err)),
+        Err(err) => return Err(map_dest_post(err)),
     }
 
     rename_exclusive(pos.section, &src_target, &dest_target, state.hooks).map_err(map_post)?;
@@ -994,20 +1033,18 @@ fn bound_utf8(text: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
 
 pub(super) fn sanitize_cause(raw: &str) -> String {
     const RECOVERY_MARKER: &str = "; the original file is preserved at ";
-    let cleaned = raw
-        .replace("; nothing was changed.", "")
-        .replace("; the original file was not replaced.", "")
-        .replace("; the file operation was not dispatched.", "")
-        .replace("; read it again and retry the edit", "")
-        .replace("nothing was changed", "the section failed");
-    let trimmed = cleaned.trim_end_matches('.').trim();
-    if let Some((prefix, recovery_path)) = trimmed.split_once(RECOVERY_MARKER) {
-        let bounded_prefix = bound_utf8(prefix.trim_end(), 256);
-        let max_recovery = 3072usize.saturating_sub(RECOVERY_MARKER.len());
-        let bounded_recovery = bound_utf8(recovery_path, max_recovery);
-        return format!("{bounded_prefix}{RECOVERY_MARKER}{bounded_recovery}");
+    // A backup is a sibling with a generated name. Only bound the explanation.
+    if let Some((prefix, recovery)) = raw.split_once(RECOVERY_MARKER) {
+        let prefix = bound_utf8(prefix, 256);
+        return format!("{prefix}{RECOVERY_MARKER}{recovery}");
     }
-    bound_utf8(trimmed, 512).into_owned()
+    let cause = raw
+        .trim_end_matches('.')
+        .trim_end_matches("; nothing was changed")
+        .trim_end_matches("; the original file was not replaced")
+        .trim_end_matches("; the file operation was not dispatched")
+        .trim_end_matches("; read it again and retry the edit");
+    bound_utf8(cause, 512).into_owned()
 }
 
 fn section_error(
@@ -1098,7 +1135,7 @@ fn map_apply_error(err: ApplyError, applied: usize, pos: SectionPos) -> PatchErr
         line: Some(fail_line),
         source_updated: false,
     };
-    let msg = format!("{}.", sanitize_cause(&err.message));
+    let msg = err.message;
     match err.kind {
         ApplyErrorKind::EditFailed => PatchError::edit_failed(msg, receipt),
         ApplyErrorKind::Limit => PatchError::new(FileError::Limit(msg), receipt),
