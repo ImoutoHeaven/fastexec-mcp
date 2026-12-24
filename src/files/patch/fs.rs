@@ -1,23 +1,128 @@
 //! Safe, ordered filesystem execution engine for parsed Codex patches.
 
+use super::super::FileError;
 use super::super::path::{
     bounded_path_hint, canonical_target, display_path, ends_in_directory, path_workspace_bytes,
     reserve_target_workspace, resolve,
 };
 use super::super::write::{
     EditSource, FileId, Staged, create_target_directories, file_identity, preserve_new_defaults,
-    publish, single_link, verify_edit_content,
+    publish, rename_no_replace, single_link, verify_edit_content,
 };
 use super::apply::{ApplyBudget, ApplyError, ApplyErrorKind, apply_update_blocks};
 use super::parse::{ParseError, ParseErrorKind, ParsedPatch, PatchOp, parse_patch};
 use crate::env::LaunchContext;
 use crate::lease::{BytePool, Lease, Owned};
+use serde::Serialize;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PatchData {
+    pub applied: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub moved: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchReceipt {
+    pub applied: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub source_updated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchError {
+    pub error: FileError,
+    pub receipt: PatchReceipt,
+    pub edit_failed: bool,
+}
+
+impl PatchError {
+    pub fn new(error: FileError, receipt: PatchReceipt) -> Self {
+        Self {
+            error,
+            receipt,
+            edit_failed: false,
+        }
+    }
+
+    pub fn edit_failed(message: impl Into<String>, receipt: PatchReceipt) -> Self {
+        Self {
+            error: FileError::Validation(message.into()),
+            receipt,
+            edit_failed: true,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        if self.edit_failed {
+            return "EDIT_FAILED";
+        }
+        match self.error {
+            FileError::Validation(_) => "VALIDATION",
+            FileError::NotFound(_) => "NOT_FOUND",
+            FileError::Limit(_) => "LIMIT",
+            FileError::Overload(_) => "OVERLOAD",
+            FileError::Cancelled(_) => "CANCELLED",
+            FileError::Io(_) => "IO",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        self.error.message()
+    }
+}
+
+impl fmt::Display for PatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl From<ParseError> for PatchError {
+    fn from(err: ParseError) -> Self {
+        let error = match err.kind {
+            ParseErrorKind::Validation => FileError::Validation(err.message),
+            ParseErrorKind::Limit => FileError::Limit(err.message),
+            ParseErrorKind::Overload => FileError::Overload(err.message),
+        };
+        Self::new(
+            error,
+            PatchReceipt {
+                applied: 0,
+                section: err.section,
+                line: err.line,
+                source_updated: false,
+            },
+        )
+    }
+}
+
+pub(super) fn empty_receipt() -> PatchReceipt {
+    PatchReceipt {
+        applied: 0,
+        section: None,
+        line: None,
+        source_updated: false,
+    }
+}
+
+pub struct PatchOutcome {
+    pub result: Result<PatchData, PatchError>,
+    pub(crate) reserve: Lease,
+}
 
 const DIAGNOSTIC_RESERVE: usize = 4096;
 const ADD_STAGE_BUFFER: usize = 8192;
@@ -46,13 +151,6 @@ struct ResolvedSection {
     move_to: Option<PathBuf>,
 }
 
-pub(super) type ExecCounts = (usize, usize, usize, usize, usize);
-
-pub(super) struct FsPatchOutcome {
-    pub(super) result: Result<ExecCounts, ExecError>,
-    pub(super) reserve: Lease,
-}
-
 struct ExecState<'a> {
     applied: usize,
     work_used: usize,
@@ -68,61 +166,12 @@ struct SectionPos {
     line: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ExecErrorKind {
-    Validation,
-    NotFound,
-    EditFailed,
-    Limit,
-    Overload,
-    Cancelled,
-    Io,
-}
-
-pub(super) struct ExecError {
-    pub(super) kind: ExecErrorKind,
-    pub(super) message: String,
-    pub(super) applied: usize,
-    pub(super) section: Option<usize>,
-    pub(super) line: Option<usize>,
-    pub(super) source_updated: bool,
-}
-
-impl From<ParseError> for ExecError {
-    fn from(err: ParseError) -> Self {
-        let kind = match err.kind {
-            ParseErrorKind::Validation => ExecErrorKind::Validation,
-            ParseErrorKind::Limit => ExecErrorKind::Limit,
-            ParseErrorKind::Overload => ExecErrorKind::Overload,
-        };
-        Self {
-            kind,
-            message: err.message,
-            applied: 0,
-            section: err.section,
-            line: err.line,
-            source_updated: false,
-        }
-    }
-}
-
-fn empty_exec_error(kind: ExecErrorKind, message: impl Into<String>) -> ExecError {
-    ExecError {
-        kind,
-        message: message.into(),
-        applied: 0,
-        section: None,
-        line: None,
-        source_updated: false,
-    }
-}
-
 pub(super) fn execute_patch(
     patch: &str,
     launch: &LaunchContext,
     cancel: Option<&CancellationToken>,
     work_limit: usize,
-) -> Owned<FsPatchOutcome> {
+) -> Owned<PatchOutcome> {
     execute_patch_inner(patch, launch, cancel, work_limit, None)
 }
 
@@ -133,7 +182,7 @@ pub(super) fn execute_patch_for_test(
     cancel: Option<&CancellationToken>,
     work_limit: usize,
     hooks: Option<&TestHooks>,
-) -> Owned<FsPatchOutcome> {
+) -> Owned<PatchOutcome> {
     execute_patch_inner(patch, launch, cancel, work_limit, hooks)
 }
 
@@ -143,14 +192,14 @@ fn execute_patch_inner(
     cancel: Option<&CancellationToken>,
     work_limit: usize,
     hooks: Option<&TestHooks>,
-) -> Owned<FsPatchOutcome> {
+) -> Owned<PatchOutcome> {
     let pool = launch.memory();
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Owned::new(
-            FsPatchOutcome {
-                result: Err(empty_exec_error(
-                    ExecErrorKind::Cancelled,
-                    "Cancelled before applying patch.",
+            PatchOutcome {
+                result: Err(PatchError::new(
+                    FileError::Cancelled("Cancelled before applying patch.".into()),
+                    empty_receipt(),
                 )),
                 reserve: Lease::empty(pool),
             },
@@ -160,10 +209,10 @@ fn execute_patch_inner(
 
     if !launch.patch_enabled() {
         return Owned::new(
-            FsPatchOutcome {
-                result: Err(empty_exec_error(
-                    ExecErrorKind::Validation,
-                    "Patch mode is disabled; set FASTEXEC_PATCH=on.",
+            PatchOutcome {
+                result: Err(PatchError::new(
+                    FileError::Validation("Patch mode is disabled; set FASTEXEC_PATCH=on.".into()),
+                    empty_receipt(),
                 )),
                 reserve: Lease::empty(pool),
             },
@@ -175,12 +224,12 @@ fn execute_patch_inner(
     let mut reserve = Lease::empty(pool);
     if !reserve.try_grow(DIAGNOSTIC_RESERVE) {
         return Owned::new(
-            FsPatchOutcome {
-                result: Err(empty_exec_error(
-                    ExecErrorKind::Overload,
-                    format!(
+            PatchOutcome {
+                result: Err(PatchError::new(
+                    FileError::Overload(format!(
                         "Server active memory budget ({memory_limit} bytes) is full while preparing patch."
-                    ),
+                    )),
+                    empty_receipt(),
                 )),
                 reserve,
             },
@@ -194,7 +243,7 @@ fn execute_patch_inner(
         Err(err) => {
             drop(work_lease);
             return Owned::new(
-                FsPatchOutcome {
+                PatchOutcome {
                     result: Err(err.into()),
                     reserve,
                 },
@@ -209,7 +258,7 @@ fn execute_patch_inner(
             drop(parsed);
             drop(work_lease);
             return Owned::new(
-                FsPatchOutcome {
+                PatchOutcome {
                     result: Err(err),
                     reserve,
                 },
@@ -224,10 +273,10 @@ fn execute_patch_inner(
         drop(parsed);
         drop(work_lease);
         return Owned::new(
-            FsPatchOutcome {
-                result: Err(empty_exec_error(
-                    ExecErrorKind::Cancelled,
-                    "Cancelled before applying patch.",
+            PatchOutcome {
+                result: Err(PatchError::new(
+                    FileError::Cancelled("Cancelled before applying patch.".into()),
+                    empty_receipt(),
                 )),
                 reserve,
             },
@@ -255,6 +304,18 @@ fn execute_patch_inner(
             section: idx + 1,
             line: section.line,
         };
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            failure = Some(PatchError::new(
+                FileError::Cancelled("Cancelled before section.".into()),
+                PatchReceipt {
+                    applied: state.applied,
+                    section: Some(pos.section),
+                    line: Some(pos.line),
+                    source_updated: false,
+                },
+            ));
+            break;
+        }
         let outcome = match &section.op {
             PatchOp::Add { lines, .. } => {
                 execute_add(pos, &paths.path, lines, &mut state).map(|()| added += 1)
@@ -295,9 +356,15 @@ fn execute_patch_inner(
     drop(work_lease);
     let result = match failure {
         Some(err) => Err(err),
-        None => Ok((applied, added, updated, deleted, moved)),
+        None => Ok(PatchData {
+            applied,
+            added,
+            updated,
+            deleted,
+            moved,
+        }),
     };
-    Owned::new(FsPatchOutcome { result, reserve }, Default::default())
+    Owned::new(PatchOutcome { result, reserve }, Default::default())
 }
 
 fn resolve_all_sections(
@@ -305,7 +372,7 @@ fn resolve_all_sections(
     launch: &LaunchContext,
     lease: &mut Lease,
     memory_limit: usize,
-) -> Result<Vec<ResolvedSection>, ExecError> {
+) -> Result<Vec<ResolvedSection>, PatchError> {
     let mut retained = lease.bytes();
     let count = parsed.sections.len();
     let vec_bytes = count
@@ -348,7 +415,10 @@ fn resolve_all_sections(
                 launch,
                 lease,
                 &mut retained,
-                pos,
+                SectionPos {
+                    section: pos.section,
+                    line: pos.line + 1,
+                },
                 memory_limit,
             )?),
             None => None,
@@ -378,7 +448,7 @@ fn resolve_one(
     retained: &mut usize,
     pos: SectionPos,
     memory_limit: usize,
-) -> Result<PathBuf, ExecError> {
+) -> Result<PathBuf, PatchError> {
     let hint = bounded_path_hint(raw);
     let workspace = path_workspace_bytes(raw, launch, 0);
     let peak = retained
@@ -400,7 +470,7 @@ fn resolve_one(
             drop(cause);
             lease.shrink_to(*retained);
             return Err(section_error(
-                ExecErrorKind::Validation,
+                FileError::Validation,
                 &bounded,
                 0,
                 pos,
@@ -429,7 +499,7 @@ fn reserve_section_workspace(
     path: &Path,
     pos: SectionPos,
     state: &mut ExecState<'_>,
-) -> Result<String, ExecError> {
+) -> Result<String, PatchError> {
     if let Err(err) = reserve_target_workspace(path, state.lease, state.pool) {
         let fallback = path.to_string_lossy();
         let hint = bounded_path_hint(&fallback);
@@ -458,7 +528,7 @@ fn execute_add(
     resolved: &Path,
     lines: &[&str],
     state: &mut ExecState<'_>,
-) -> Result<(), ExecError> {
+) -> Result<(), PatchError> {
     let hint = reserve_section_workspace(resolved, pos, state)?;
     let map_err = |err: io::Error| map_commit_io_error(err, state.applied, pos, &hint, false);
 
@@ -475,8 +545,18 @@ fn execute_add(
         Err(err) => return Err(map_err(err)),
     }
 
-    create_target_directories(resolved, state.pool).map_err(&map_err)?;
-    let verified_parent = canonical_target(parent, state.pool).map_err(&map_err)?;
+    if !state.lease.try_grow(ADD_STAGE_BUFFER) {
+        return Err(map_err(target_memory_error_io(state.pool)));
+    }
+
+    let verified_parent = match canonical_target(parent, state.pool) {
+        Ok(verified) => verified,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            create_target_directories(resolved, state.pool).map_err(&map_err)?;
+            canonical_target(parent, state.pool).map_err(&map_err)?
+        }
+        Err(err) => return Err(map_err(err)),
+    };
     let parent_id = dir_identity(&verified_parent.value).map_err(&map_err)?;
     let verified_target = verified_parent.value.join(leaf);
     reserve_target_workspace(&verified_target, state.lease, state.pool).map_err(&map_err)?;
@@ -490,10 +570,6 @@ fn execute_add(
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(map_err(err)),
-    }
-
-    if !state.lease.try_grow(ADD_STAGE_BUFFER) {
-        return Err(map_err(target_memory_error_io(state.pool)));
     }
 
     let mut staged = Staged::new(&verified_parent.value, true).map_err(&map_err)?;
@@ -540,7 +616,7 @@ fn execute_update<'a>(
     resolved: &Path,
     blocks: &[super::parse::UpdateBlock<'a>],
     state: &mut ExecState<'_>,
-) -> Result<(), ExecError> {
+) -> Result<(), PatchError> {
     let hint = reserve_section_workspace(resolved, pos, state)?;
     let (source, _) =
         open_patch_source(pos.section, resolved, state.pool, state.lease, state.hooks)
@@ -570,7 +646,7 @@ fn execute_delete(
     pos: SectionPos,
     resolved: &Path,
     state: &mut ExecState<'_>,
-) -> Result<(), ExecError> {
+) -> Result<(), PatchError> {
     let hint = reserve_section_workspace(resolved, pos, state)?;
     let map_source = |err: io::Error| map_source_io_error(err, state.applied, pos, &hint);
     let map_commit = |err: io::Error| map_commit_io_error(err, state.applied, pos, &hint, false);
@@ -611,7 +687,7 @@ fn execute_move<'a>(
     dest_resolved: &Path,
     blocks: &[super::parse::UpdateBlock<'a>],
     state: &mut ExecState<'_>,
-) -> Result<(), ExecError> {
+) -> Result<(), PatchError> {
     let hint_src = reserve_section_workspace(src_resolved, pos, state)?;
     let map_src = |err: io::Error| map_source_io_error(err, state.applied, pos, &hint_src);
 
@@ -830,8 +906,9 @@ fn dir_identity(dir: &Path) -> io::Result<FileId> {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            GetFileInformationByHandle,
+            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
         };
         let handle = OpenOptions::new()
             .read(true)
@@ -843,10 +920,24 @@ fn dir_identity(dir: &Path) -> io::Result<FileId> {
         if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-        {
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(io::Error::other("the parent is not a directory"));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            // Allow OneDrive/Cloud Files non-surrogate reparse points; reject symlinks/junctions.
+            // SAFETY: `handle` owns the open directory handle and `tag` receives FILE_ATTRIBUTE_TAG_INFO.
+            let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    FileAttributeTagInfo,
+                    std::ptr::from_mut(&mut tag).cast(),
+                    std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            };
+            if ok == 0 || tag.ReparseTag & 0x2000_0000 != 0 {
+                return Err(io::Error::other("the parent is not a directory"));
+            }
         }
         Ok((
             u64::from(info.dwVolumeSerialNumber),
@@ -955,66 +1046,7 @@ fn rename_exclusive(
     #[cfg(not(test))]
     let _ = (section, hooks);
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let source = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
-        let destination = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
-        // SAFETY: both paths are NUL-terminated; RENAME_NOREPLACE fails if `to` exists or on EXDEV.
-        let moved = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                destination.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if moved == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let source = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
-        let destination = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
-        // SAFETY: both paths are NUL-terminated; RENAME_EXCL fails if `to` exists.
-        let moved =
-            unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
-        if moved == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        crate::platform::freebsd_fs::rename_no_replace(from, to)
-    }
-    #[cfg(windows)]
-    {
-        super::super::write::move_new_windows(from, to)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "freebsd",
-        windows
-    )))]
-    {
-        let _ = (from, to);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "exclusive rename is not supported on this platform",
-        ))
-    }
+    rename_no_replace(from, to)
 }
 
 fn target_memory_error_io(pool: &BytePool) -> io::Error {
@@ -1027,45 +1059,58 @@ fn target_memory_error_io(pool: &BytePool) -> io::Error {
     )
 }
 
-fn sanitize_cause(raw: &str) -> String {
+fn bound_utf8(text: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}...", &text[..end]))
+}
+
+pub(super) fn sanitize_cause(raw: &str) -> String {
+    const RECOVERY_MARKER: &str = "; the original file is preserved at ";
     let cleaned = raw
         .replace("; nothing was changed.", "")
         .replace("; the original file was not replaced.", "")
         .replace("; the file operation was not dispatched.", "")
+        .replace("; read it again and retry the edit", "")
         .replace("nothing was changed", "the section failed");
     let trimmed = cleaned.trim_end_matches('.').trim();
-    if trimmed.len() <= 512 {
-        return trimmed.to_owned();
+    if let Some((prefix, recovery_path)) = trimmed.split_once(RECOVERY_MARKER) {
+        let bounded_prefix = bound_utf8(prefix.trim_end(), 256);
+        let max_recovery = 3072usize.saturating_sub(RECOVERY_MARKER.len());
+        let bounded_recovery = bound_utf8(recovery_path, max_recovery);
+        return format!("{bounded_prefix}{RECOVERY_MARKER}{bounded_recovery}");
     }
-    let mut end = 509;
-    while !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &trimmed[..end])
+    bound_utf8(trimmed, 512).into_owned()
 }
 
 fn section_error(
-    kind: ExecErrorKind,
+    make_error: fn(String) -> FileError,
     cause: &str,
     applied: usize,
     pos: SectionPos,
     path_hint: &str,
     source_updated: bool,
-) -> ExecError {
+) -> PatchError {
     let cause = sanitize_cause(cause);
     let message = if path_hint.is_empty() || cause.contains(path_hint) {
         format!("{cause}.")
     } else {
         format!("{cause} ({path_hint}).")
     };
-    ExecError {
-        kind,
-        message,
-        applied,
-        section: Some(pos.section),
-        line: Some(pos.line),
-        source_updated,
-    }
+    PatchError::new(
+        make_error(message),
+        PatchReceipt {
+            applied,
+            section: Some(pos.section),
+            line: Some(pos.line),
+            source_updated,
+        },
+    )
 }
 
 fn overload_at(
@@ -1074,17 +1119,18 @@ fn overload_at(
     line: Option<usize>,
     source_updated: bool,
     memory_limit: usize,
-) -> ExecError {
-    ExecError {
-        kind: ExecErrorKind::Overload,
-        message: format!(
+) -> PatchError {
+    PatchError::new(
+        FileError::Overload(format!(
             "Server active memory budget ({memory_limit} bytes) is full while applying patch."
-        ),
-        applied,
-        section,
-        line,
-        source_updated,
-    }
+        )),
+        PatchReceipt {
+            applied,
+            section,
+            line,
+            source_updated,
+        },
+    )
 }
 
 fn map_source_io_error(
@@ -1092,13 +1138,13 @@ fn map_source_io_error(
     applied: usize,
     pos: SectionPos,
     path_hint: &str,
-) -> ExecError {
-    let kind = match err.kind() {
-        io::ErrorKind::NotFound => ExecErrorKind::NotFound,
-        io::ErrorKind::OutOfMemory => ExecErrorKind::Overload,
-        _ => ExecErrorKind::Io,
+) -> PatchError {
+    let make_error = match err.kind() {
+        io::ErrorKind::NotFound => FileError::NotFound,
+        io::ErrorKind::OutOfMemory => FileError::Overload,
+        _ => FileError::Io,
     };
-    section_error(kind, &err.to_string(), applied, pos, path_hint, false)
+    section_error(make_error, &err.to_string(), applied, pos, path_hint, false)
 }
 
 fn map_commit_io_error(
@@ -1107,13 +1153,13 @@ fn map_commit_io_error(
     pos: SectionPos,
     path_hint: &str,
     source_updated: bool,
-) -> ExecError {
-    let kind = match err.kind() {
-        io::ErrorKind::OutOfMemory => ExecErrorKind::Overload,
-        _ => ExecErrorKind::Io,
+) -> PatchError {
+    let make_error = match err.kind() {
+        io::ErrorKind::OutOfMemory => FileError::Overload,
+        _ => FileError::Io,
     };
     section_error(
-        kind,
+        make_error,
         &err.to_string(),
         applied,
         pos,
@@ -1122,20 +1168,62 @@ fn map_commit_io_error(
     )
 }
 
-fn map_apply_error(err: ApplyError, applied: usize, pos: SectionPos) -> ExecError {
+fn map_apply_error(err: ApplyError, applied: usize, pos: SectionPos) -> PatchError {
     let fail_line = err.line.unwrap_or(pos.line);
-    let kind = match err.kind {
-        ApplyErrorKind::EditFailed => ExecErrorKind::EditFailed,
-        ApplyErrorKind::Limit => ExecErrorKind::Limit,
-        ApplyErrorKind::Overload => ExecErrorKind::Overload,
-        ApplyErrorKind::Io => ExecErrorKind::Io,
-    };
-    ExecError {
-        kind,
-        message: format!("{}.", sanitize_cause(&err.message)),
+    let receipt = PatchReceipt {
         applied,
         section: Some(pos.section),
         line: Some(fail_line),
         source_updated: false,
+    };
+    let msg = format!("{}.", sanitize_cause(&err.message));
+    match err.kind {
+        ApplyErrorKind::EditFailed => PatchError::edit_failed(msg, receipt),
+        ApplyErrorKind::Limit => PatchError::new(FileError::Limit(msg), receipt),
+        ApplyErrorKind::Overload => PatchError::new(FileError::Overload(msg), receipt),
+        ApplyErrorKind::Io => PatchError::new(FileError::Io(msg), receipt),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn supports_exclusive_rename(dir: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let src = dir.join(format!(".fx-rename-probe-src-{pid}-{id}"));
+        let dst = dir.join(format!(".fx-rename-probe-dst-{pid}-{id}"));
+        let Ok(_file) = OpenOptions::new().write(true).create_new(true).open(&src) else {
+            return true;
+        };
+        let c_src = CString::new(src.as_os_str().as_bytes()).expect("probe src path");
+        let c_dst = CString::new(dst.as_os_str().as_bytes()).expect("probe dst path");
+        // SAFETY: both C strings are NUL-terminated; RENAME_NOREPLACE probes kernel/seccomp support.
+        let moved = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c_src.as_ptr(),
+                libc::AT_FDCWD,
+                c_dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        let err = (moved != 0).then(io::Error::last_os_error);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+        !matches!(
+            err.and_then(|e| e.raw_os_error()),
+            Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = dir;
+        true
     }
 }

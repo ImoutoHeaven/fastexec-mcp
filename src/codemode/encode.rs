@@ -449,15 +449,6 @@ struct EditFailedDto<'a> {
     failures: &'a [EditFailure],
 }
 
-#[derive(Serialize)]
-struct PatchDto {
-    applied: usize,
-    added: usize,
-    updated: usize,
-    deleted: usize,
-    moved: usize,
-}
-
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -1423,13 +1414,7 @@ pub(crate) fn encode_patch_program(
         Ok(d) => admit_bridge_result(
             &OkEnvelope {
                 ok: true,
-                value: &PatchDto {
-                    applied: d.applied,
-                    added: d.added,
-                    updated: d.updated,
-                    deleted: d.deleted,
-                    moved: d.moved,
-                },
+                value: &d,
             },
             held,
             0,

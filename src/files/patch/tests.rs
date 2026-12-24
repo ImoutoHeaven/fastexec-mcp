@@ -1,8 +1,8 @@
 use super::super::path::{bounded_path_hint, is_windows_ads_path, is_windows_root_or_share_only};
-use super::super::write::write_core;
+use super::super::write::{EditSource, write_core};
 use super::super::{EditInput, PatchRequest, WriteRequest, decode_edit_input};
 use super::apply::{ApplyBudget, ApplyErrorKind, apply_update_blocks};
-use super::fs::{TestHooks, execute_patch_for_test};
+use super::fs::{TestHooks, execute_patch_for_test, sanitize_cause, supports_exclusive_rename};
 use super::parse::{ParseErrorKind, PatchOp, parse_patch};
 use super::{DEFAULT_WORK_LIMIT, MAX_SECTIONS, PatchData, PatchError, PatchReceipt, patch_core};
 use crate::env::{LaunchContext, PATCH};
@@ -455,6 +455,8 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
         "C:/",
         "C:\\",
         "C:///",
+        "\\\\?\\C:",
+        "//?/C:",
         "\\\\?\\C:\\",
         "//?/C:/",
         "\\\\?\\😀",
@@ -500,11 +502,16 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
     for bad in [
         "foo.txt:stream",
         "foo.txt:stream:$DATA",
+        "foo:bar",
+        "/c/foo:bar",
         "dir/foo.txt:ads",
         "C:/dir/foo.txt:ads",
+        "C:/dir/file.txt:ads",
         "C:\\dir:ads\\foo.txt",
+        "C:foo.txt:stream",
         "\\\\?\\C:\\dir\\foo.txt:ads",
-        "C:foo.txt",
+        "\\\\?/C:/dir/file.txt:ads",
+        "\\\\?\\UNC\\s\\sh\\f:ads",
         ":ads",
     ] {
         assert!(is_windows_ads_path(bad), "expected ADS rejection for {bad}");
@@ -514,10 +521,25 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
         "dir/foo.txt",
         "C:/dir/foo.txt",
         "C:\\dir\\foo.txt",
+        "C:foo.txt",
         "\\\\?\\C:\\dir\\foo.txt",
+        "\\\\?/C:/dir/file.txt",
+        "//?\\C:\\dir\\file.txt",
         "/c/dir/foo.txt",
     ] {
         assert!(!is_windows_ads_path(ok), "expected valid path for {ok}");
+    }
+    #[cfg(windows)]
+    {
+        let root_err = super::super::path::validate_patch_path_syntax("C:").unwrap_err();
+        assert!(root_err.contains("root or share directory"), "{root_err}");
+        let verbatim_root_err =
+            super::super::path::validate_patch_path_syntax("\\\\?\\C:").unwrap_err();
+        assert!(
+            verbatim_root_err.contains("root or share directory"),
+            "{verbatim_root_err}"
+        );
+        assert!(super::super::path::validate_patch_path_syntax("C:foo.txt").is_ok());
     }
 
     // 64 sections accepted (moves count once); 65th rejected with Limit.
@@ -1158,7 +1180,7 @@ fn run_fs_patch(
 ) -> Result<PatchData, PatchError> {
     let pool = launch.memory();
     let owned = execute_patch_for_test(patch, launch, None, work_limit, hooks);
-    let result = owned.run(|o| o.result.map(PatchData::from).map_err(PatchError::from));
+    let result = owned.run(|o| o.result);
     assert_eq!(pool.used(), 0, "pool leases must return on drop");
     result
 }
@@ -1219,7 +1241,8 @@ async fn patch_executes_spec_grammar_example_single_ops_and_repeated_paths() {
         "*** Delete File: docs/obsolete.txt\n",
         "*** End Patch\n"
     );
-    let ok = patch_core(
+    let can_move = supports_exclusive_rename(&scratch.0);
+    let res = patch_core(
         PatchRequest {
             patch: grammar_example.into(),
         },
@@ -1229,28 +1252,47 @@ async fn patch_executes_spec_grammar_example_single_ops_and_repeated_paths() {
         Owner::default(),
     )
     .await
-    .run(|o| o.result)
-    .expect("grammar example");
-    assert_eq!(
-        ok,
-        PatchData {
-            applied: 3,
-            added: 1,
-            updated: 0,
-            deleted: 1,
-            moved: 1,
-        }
-    );
-    assert_eq!(
-        std::fs::read(scratch.0.join("docs/tip.txt")).unwrap(),
-        b"Use the short name.\n"
-    );
-    assert!(!scratch.0.join("src/old.rs").exists());
-    assert_eq!(
-        std::fs::read(scratch.0.join("src/new.rs")).unwrap(),
-        b"fn value() {\n    2\n}\n"
-    );
-    assert!(!scratch.0.join("docs/obsolete.txt").exists());
+    .run(|o| o.result);
+    if can_move {
+        let ok = res.expect("grammar example");
+        assert_eq!(
+            ok,
+            PatchData {
+                applied: 3,
+                added: 1,
+                updated: 0,
+                deleted: 1,
+                moved: 1,
+            }
+        );
+        assert_eq!(
+            std::fs::read(scratch.0.join("docs/tip.txt")).unwrap(),
+            b"Use the short name.\n"
+        );
+        assert!(!scratch.0.join("src/old.rs").exists());
+        assert_eq!(
+            std::fs::read(scratch.0.join("src/new.rs")).unwrap(),
+            b"fn value() {\n    2\n}\n"
+        );
+        assert!(!scratch.0.join("docs/obsolete.txt").exists());
+    } else {
+        let err = res.expect_err("legacy Linux refuses exclusive move");
+        assert_eq!(err.code(), "IO");
+        assert_eq!(err.receipt.applied, 1);
+        assert_eq!(err.receipt.section, Some(2));
+        assert_eq!(err.receipt.line, Some(4));
+        assert!(err.receipt.source_updated);
+        assert_eq!(
+            std::fs::read(scratch.0.join("docs/tip.txt")).unwrap(),
+            b"Use the short name.\n"
+        );
+        assert_eq!(
+            std::fs::read(scratch.0.join("src/old.rs")).unwrap(),
+            b"fn value() {\n    2\n}\n"
+        );
+        assert!(!scratch.0.join("src/new.rs").exists());
+        assert!(scratch.0.join("docs/obsolete.txt").exists());
+    }
 
     // Standalone move-only (no change blocks), standalone update, and repeated path chain:
     // Add -> Update -> Update+Move -> Delete on the same logical flow.
@@ -1279,24 +1321,71 @@ async fn patch_executes_spec_grammar_example_single_ops_and_repeated_paths() {
         "*** Delete File: nested/chain2.txt\n",
         "*** End Patch"
     );
-    let chain_ok = run_fs_patch(chain, &launch, DEFAULT_WORK_LIMIT, None).expect("chain");
-    assert_eq!(
-        chain_ok,
-        PatchData {
-            applied: 6,
-            added: 1,
-            updated: 2,
-            deleted: 1,
-            moved: 2,
-        }
-    );
-    assert!(!scratch.0.join("move_only.txt").exists());
-    assert_eq!(
-        std::fs::read(scratch.0.join("moved_only.txt")).unwrap(),
-        b"stay same\n"
-    );
-    assert!(!scratch.0.join("chain.txt").exists());
-    assert!(!scratch.0.join("nested/chain2.txt").exists());
+    let chain_res = run_fs_patch(chain, &launch, DEFAULT_WORK_LIMIT, None);
+    if can_move {
+        let chain_ok = chain_res.expect("chain");
+        assert_eq!(
+            chain_ok,
+            PatchData {
+                applied: 6,
+                added: 1,
+                updated: 2,
+                deleted: 1,
+                moved: 2,
+            }
+        );
+        assert!(!scratch.0.join("move_only.txt").exists());
+        assert_eq!(
+            std::fs::read(scratch.0.join("moved_only.txt")).unwrap(),
+            b"stay same\n"
+        );
+        assert!(!scratch.0.join("chain.txt").exists());
+        assert!(!scratch.0.join("nested/chain2.txt").exists());
+    } else {
+        let err = chain_res.expect_err("move-only refused on legacy Linux");
+        assert_eq!(err.code(), "IO");
+        assert_eq!(err.receipt.applied, 0);
+        assert_eq!(err.receipt.section, Some(1));
+        assert!(!err.receipt.source_updated);
+        assert_eq!(
+            std::fs::read(scratch.0.join("move_only.txt")).unwrap(),
+            b"stay same\n"
+        );
+        assert!(!scratch.0.join("moved_only.txt").exists());
+        assert!(!scratch.0.join("chain.txt").exists());
+
+        // Add -> Update -> Delete repeated path chain without moves still succeeds.
+        let non_move_chain = concat!(
+            "*** Begin Patch\n",
+            "*** Add File: chain.txt\n",
+            "+one\n",
+            "+two\n",
+            "*** Update File: chain.txt\n",
+            "@@\n",
+            "-two\n",
+            "+TWO\n",
+            "*** Update File: chain.txt\n",
+            "@@\n",
+            " one\n",
+            "+middle\n",
+            " TWO\n",
+            "*** Delete File: chain.txt\n",
+            "*** End Patch"
+        );
+        let ok = run_fs_patch(non_move_chain, &launch, DEFAULT_WORK_LIMIT, None)
+            .expect("non-move chain");
+        assert_eq!(
+            ok,
+            PatchData {
+                applied: 4,
+                added: 1,
+                updated: 2,
+                deleted: 1,
+                moved: 0,
+            }
+        );
+        assert!(!scratch.0.join("chain.txt").exists());
+    }
 }
 
 #[test]
@@ -1406,6 +1495,19 @@ fn patch_fs_preserves_spec_byte_table_and_handles_early_vs_late_failures() {
     assert_eq!(err.receipt.line, Some(4));
     assert!(!err.receipt.source_updated);
     assert!(!scratch.0.join("also_absent.txt").exists());
+
+    // Move destination resolve failure reports the `*** Move to:` line (line 3), not header line 2.
+    let bad_move_resolve = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: a.txt\n",
+        "*** Move to: ~/dst.txt\n",
+        "*** End Patch"
+    );
+    let move_res_err =
+        run_fs_patch(bad_move_resolve, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(move_res_err.code(), "VALIDATION");
+    assert_eq!(move_res_err.receipt.section, Some(1));
+    assert_eq!(move_res_err.receipt.line, Some(3));
 
     // Earlier insertion cannot satisfy later match; section 1 commits, section 2 fails EDIT_FAILED.
     scratch.file("existing.txt", b"alpha\nbeta\n");
@@ -1563,12 +1665,32 @@ fn patch_refuses_symlinks_dangling_links_hard_links_and_special_files() {
         "*** Delete File: dir_link/sub/item2.txt\n",
         "*** End Patch"
     );
-    assert_eq!(
-        run_fs_patch(anc_patch, &launch, DEFAULT_WORK_LIMIT, None)
+    let anc_res = run_fs_patch(anc_patch, &launch, DEFAULT_WORK_LIMIT, None);
+    if supports_exclusive_rename(&scratch.0) {
+        assert_eq!(anc_res.unwrap().applied, 4);
+    } else {
+        let err = anc_res.expect_err("move refused on legacy Linux");
+        assert_eq!(err.code(), "IO");
+        assert_eq!(err.receipt.applied, 2);
+        assert_eq!(err.receipt.section, Some(3));
+        assert!(!err.receipt.source_updated);
+        assert_eq!(
+            std::fs::read(scratch.0.join("dir_link/sub/item.txt")).unwrap(),
+            b"world\n"
+        );
+        assert!(!scratch.0.join("dir_link/sub/item2.txt").exists());
+        assert_eq!(
+            run_fs_patch(
+                "*** Begin Patch\n*** Delete File: dir_link/sub/item.txt\n*** End Patch",
+                &launch,
+                DEFAULT_WORK_LIMIT,
+                None,
+            )
             .unwrap()
             .applied,
-        4
-    );
+            1
+        );
+    }
 
     // 3. Hard links (nlink > 1) refused for Update, Delete, Move.
     let hl1 = scratch.file("hl1.txt", b"shared\n");
@@ -1908,6 +2030,7 @@ fn patch_move_handles_collisions_aliases_post_save_recheck_and_rename_errors() {
     assert!(err.receipt.source_updated);
     assert!(!err.message().contains("Applied"));
     assert!(!err.message().contains("source file was updated"));
+    assert!(!err.message().contains("read it again and retry the edit"));
     assert_eq!(
         std::fs::read(scratch.0.join("recheck_src.txt")).unwrap(),
         b"v2_raced\n"
@@ -1983,6 +2106,19 @@ fn patch_enforces_section_limits_work_limits_and_byte_pool_budgets() {
     assert_eq!(err_tiny.code(), "OVERLOAD");
     assert_eq!(err_tiny.receipt.applied, 0);
     assert!(!scratch.0.join("never.txt").exists());
+
+    // Tight pool that passes parse/resolve but fails ADD_STAGE_BUFFER creates ZERO parent dirs.
+    let add_stage_launch = patch_launch_with_pool(&scratch.0, 11 * 1024);
+    let err_add_stage = run_fs_patch(
+        "*** Begin Patch\n*** Add File: never_dir/never.txt\n+x\n*** End Patch",
+        &add_stage_launch,
+        DEFAULT_WORK_LIMIT,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err_add_stage.code(), "OVERLOAD");
+    assert_eq!(err_add_stage.receipt.applied, 0);
+    assert!(!scratch.0.join("never_dir").exists());
 
     // Tight BytePool after section 1 -> section 1 commits, section 2 fails OVERLOAD (applied: 1).
     let big_body = "x".repeat(48 * 1024);
@@ -2132,6 +2268,50 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
     assert_eq!(lock_err.receipt.applied, 0);
     assert!(!scratch.0.join("blocked_cancel.txt").exists());
     assert_eq!(launch.memory().used(), 0);
+
+    // 5. Cancellation triggered during section 1 stops BEFORE section 2 mutates disk.
+    let mid_cancel = CancellationToken::new();
+    let mid_cancel_hook = mid_cancel.clone();
+    let cancel_hook = TestHooks {
+        before_commit: Some(Box::new(move |sec, _path| {
+            if sec == 1 {
+                mid_cancel_hook.cancel();
+            }
+        })),
+        ..Default::default()
+    };
+    let cancel_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: cancel_sec1.txt\n",
+        "+one\n",
+        "*** Add File: cancel_sec2.txt\n",
+        "+two\n",
+        "*** End Patch"
+    );
+    let mid_err = execute_patch_for_test(
+        cancel_patch,
+        &launch,
+        Some(&mid_cancel),
+        DEFAULT_WORK_LIMIT,
+        Some(&cancel_hook),
+    )
+    .run(|o| o.result)
+    .unwrap_err();
+    assert!(matches!(mid_err.error, FileError::Cancelled(_)));
+    assert_eq!(
+        mid_err.receipt,
+        PatchReceipt {
+            applied: 1,
+            section: Some(2),
+            line: Some(4),
+            source_updated: false,
+        }
+    );
+    assert_eq!(
+        std::fs::read(scratch.0.join("cancel_sec1.txt")).unwrap(),
+        b"one\n"
+    );
+    assert!(!scratch.0.join("cancel_sec2.txt").exists());
 }
 
 #[test]
@@ -2283,4 +2463,51 @@ fn patch_revalidates_ancestor_symlinks_at_commit_and_bounds_resolve_errors() {
         "resolve error must be bounded, got {} bytes",
         err.message().len()
     );
+}
+
+#[test]
+fn patch_sanitize_cause_preserves_windows_recovery_path_and_strips_single_file_claims() {
+    let changed_sanitized = sanitize_cause(&EditSource::changed().to_string());
+    assert!(
+        !changed_sanitized.contains("read it again and retry the edit"),
+        "{changed_sanitized}"
+    );
+    assert_eq!(changed_sanitized, "the file changed after it was read");
+
+    let long_dir = format!("C:/Users/Administrator/{}/workspace", "nested/".repeat(26));
+    let target = format!("{long_dir}/document.txt");
+    let backup = format!("{long_dir}\\.fastexec-save-0123456789abcdef0123456789abcdef");
+    assert!(target.len() >= 215);
+    let raw = format!(
+        "could not replace {target} (Access is denied. (os error 5)) or restore it (Access is denied. (os error 5)); the original file is preserved at {backup}"
+    );
+    let cleaned = sanitize_cause(&raw);
+    let marker = "; the original file is preserved at ";
+    let (prefix, kept_backup) = cleaned
+        .split_once(marker)
+        .expect("recovery marker must be preserved");
+    assert!(prefix.len() <= 256, "prefix len={}", prefix.len());
+    assert_eq!(kept_backup, backup);
+    assert!(cleaned.ends_with(".fastexec-save-0123456789abcdef0123456789abcdef"));
+
+    // Verify end-to-end through patch_for_test + rename_override too.
+    let scratch = Scratch::new("patch-recovery-cause");
+    let launch = patch_launch(&scratch.0, None);
+    scratch.file("a.txt", b"before\n");
+    let raw_clone = raw.clone();
+    let hook = TestHooks {
+        rename_override: Some(Box::new(move |_sec, _from, _to| {
+            Some(Err(io::Error::other(raw_clone.clone())))
+        })),
+        ..Default::default()
+    };
+    let err = super::patch_for_test(
+        "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-before\n+after\n*** End Patch",
+        &launch,
+        Some(&hook),
+    )
+    .run(|o| o.result)
+    .unwrap_err();
+    assert!(err.receipt.source_updated);
+    assert!(err.message().contains(&backup), "{}", err.message());
 }

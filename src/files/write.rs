@@ -858,36 +858,29 @@ pub(super) fn preserve_xattrs(
             libc::flistxattr(fd, buffer, size, 0)
         }
     };
-    let count = list(from, std::ptr::null_mut(), 0);
-    if count < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOTSUP) {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    let mut names = SaveBuffer::<u8>::new(count as usize, pool)?;
-    if !names.data.is_empty() {
-        let count = list(from, names.data.as_mut_ptr().cast(), names.data.len());
+    let read_list = |fd| -> io::Result<SaveBuffer<u8>> {
+        let count = list(fd, std::ptr::null_mut(), 0);
         if count < 0 {
             return Err(io::Error::last_os_error());
         }
-        names.data.truncate(count as usize);
-    }
+        let mut buf = SaveBuffer::<u8>::new(count as usize, pool)?;
+        if !buf.data.is_empty() {
+            let n = list(fd, buf.data.as_mut_ptr().cast(), buf.data.len());
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            buf.data.truncate(n as usize);
+        }
+        Ok(buf)
+    };
+    let names = match read_list(from) {
+        Ok(buf) => buf,
+        Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     // The sibling may inherit a default ACL or other directory attributes the original does
     // not have. Remove those first; chmod alone could otherwise activate extra named ACL users.
-    let count = list(to, std::ptr::null_mut(), 0);
-    if count < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut inherited = SaveBuffer::<u8>::new(count as usize, pool)?;
-    if !inherited.data.is_empty() {
-        let count = list(to, inherited.data.as_mut_ptr().cast(), inherited.data.len());
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        inherited.data.truncate(count as usize);
-    }
+    let inherited = read_list(to)?;
     for name in inherited.data.split_inclusive(|&byte| byte == 0) {
         if names
             .data
@@ -932,38 +925,23 @@ pub(super) fn preserve_xattrs(
             return Err(io::Error::last_os_error());
         }
         let mut value = SaveBuffer::<u8>::new(size as usize, pool)?;
-        let size = read(value.data.as_mut_ptr().cast(), value.data.len());
+        let ptr = value.data.as_mut_ptr().cast();
+        let size = read(ptr, value.data.len());
         if size < 0 {
             return Err(io::Error::last_os_error());
         }
-        if size as usize > value.data.len() {
+        let len = size as usize;
+        if len > value.data.len() {
             return Err(io::Error::other(
                 "an extended attribute changed while it was being copied",
             ));
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: the names and buffers remain valid for the synchronous call.
-        let saved = unsafe {
-            libc::fsetxattr(
-                to,
-                name.as_ptr(),
-                value.data.as_ptr().cast(),
-                size as usize,
-                0,
-            )
-        };
+        // SAFETY: the name and buffer remain valid for the synchronous call.
+        let saved = unsafe { libc::fsetxattr(to, name.as_ptr(), ptr, len, 0) };
         #[cfg(target_os = "macos")]
         // SAFETY: same contract, with position and flags both zero.
-        let saved = unsafe {
-            libc::fsetxattr(
-                to,
-                name.as_ptr(),
-                value.data.as_ptr().cast(),
-                size as usize,
-                0,
-                0,
-            )
-        };
+        let saved = unsafe { libc::fsetxattr(to, name.as_ptr(), ptr, len, 0, 0) };
         if saved != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1269,6 +1247,59 @@ pub(super) fn unchanged_windows_target(original: &File, target: &Path) -> io::Re
     Ok(())
 }
 
+pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let src = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let dst = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let (s, d) = (src.as_ptr(), dst.as_ptr());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: both paths are NUL-terminated; RENAME_NOREPLACE fails if `to` exists.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                s,
+                libc::AT_FDCWD,
+                d,
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: both paths are NUL-terminated; RENAME_EXCL refuses an existing name.
+        let rc = unsafe { libc::renamex_np(s, d, libc::RENAME_EXCL) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        crate::platform::freebsd_fs::rename_no_replace(from, to)
+    }
+    #[cfg(windows)]
+    {
+        move_new_windows(from, to)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exclusive rename is unsupported",
+        ))
+    }
+}
+
 /// Publishes a complete replacement. Windows ReplaceFile preserves the existing DACL and
 /// alternate streams; an ordinary rename would discard them. Ownership was copied beforehand.
 pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<()> {
@@ -1277,46 +1308,18 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
         if exists {
             return std::fs::rename(staged, target);
         }
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-            let source = CString::new(staged.as_os_str().as_bytes()).map_err(io::Error::other)?;
-            let destination =
-                CString::new(target.as_os_str().as_bytes()).map_err(io::Error::other)?;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            // Use the kernel entry point: the static musl shipped by supported Rust toolchains
-            // need not export the newer renameat2 C wrapper.
-            // SAFETY: both paths are terminated; the arguments match Linux renameat2's ABI.
-            let moved = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    source.as_ptr(),
-                    libc::AT_FDCWD,
-                    destination.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            };
-            #[cfg(target_os = "macos")]
-            // SAFETY: both paths are terminated and RENAME_EXCL refuses an existing name.
-            let moved = unsafe {
-                libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL)
-            };
-            if moved == 0 {
-                return Ok(());
+        match rename_no_replace(staged, target) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+                ) || err.kind() == io::ErrorKind::Unsupported =>
+            {
+                std::fs::hard_link(staged, target)
             }
-            let error = io::Error::last_os_error();
-            if !matches!(
-                error.raw_os_error(),
-                Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
-            ) {
-                return Err(error);
-            }
+            Err(err) => Err(err),
         }
-        // Older kernels/filesystems can still publish the complete inode with a link. Neither
-        // route overwrites a file or a symlink created meanwhile.
-        std::fs::hard_link(staged, target)
     }
     #[cfg(windows)]
     {
@@ -1330,14 +1333,13 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
         replace_with_backup(
             target,
             |backup| {
-                let backup: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
-                // SAFETY: all three terminated paths remain live for the call. Supplying a backup
-                // prevents ERROR_UNABLE_TO_MOVE_REPLACEMENT (1176) from deleting the original.
+                let b: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
+                // SAFETY: all three terminated paths remain live; backup prevents 1176 from deleting original.
                 if unsafe {
                     ReplaceFileW(
                         wide_target.as_ptr(),
                         wide_staged.as_ptr(),
-                        backup.as_ptr(),
+                        b.as_ptr(),
                         0,
                         std::ptr::null(),
                         std::ptr::null(),
@@ -1356,13 +1358,9 @@ pub(super) fn publish(staged: &Path, target: &Path, exists: bool) -> io::Result<
 /// Replaces an opaque snapshot in the task directory.
 pub(crate) fn replace_file_atomic(temp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        std::fs::rename(temp, target)
-    }
+    return std::fs::rename(temp, target);
     #[cfg(windows)]
-    {
-        publish(temp, target, target.try_exists()?)
-    }
+    return publish(temp, target, target.try_exists()?);
 }
 
 pub(super) fn preserve_new_defaults(
@@ -1410,18 +1408,30 @@ fn save_target_id(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                // A replaced final symlink is not followed, and a raced FIFO cannot block.
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                // A replaced final symlink is not followed, and a raced FIFO/TTY cannot block or attach.
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
             }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+                };
+                options
+                    .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let file = options.open(target)?;
             #[cfg(windows)]
-            windows_file_identity(&file)?;
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+                // SAFETY: `file` owns this live handle; reject non-disk files before touching them.
+                if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+                    return Err(io::Error::other("the target is not a regular file"));
+                }
+                windows_file_identity(&file)?;
+            }
             if !file.metadata()?.is_file() {
                 return Err(io::Error::other("the target is not a regular file"));
             }

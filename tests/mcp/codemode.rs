@@ -3413,35 +3413,83 @@ return "py-off-ok"
     });
 
     // JS success with script-relative `cwd` override + exact structured JSON (including zeros).
-    let js_cwd = code_result(
-        &mut server,
-        json!({
-            "cwd": "sub_js",
-            "code": r#"
-                const add = await tools.edit({
-                    patch: "*** Begin Patch\n*** Add File: rel.txt\n+a\n+b\n*** End Patch"
-                });
-                const mov = await tools.edit({
-                    patch: "*** Begin Patch\n*** Update File: rel.txt\n*** Move to: moved.txt\n@@\n-b\n+B\n*** End Patch"
-                });
-                return {add, mov};
-            "#
-        }),
-    );
-    let js_cwd_text = code_text(&js_cwd);
-    assert!(js_cwd_text.contains("[exited 0]"), "{js_cwd}");
-    assert_eq!(
-        serde_json::from_str::<Value>(body_of(js_cwd_text)).unwrap(),
-        json!({
-            "add": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
-            "mov": {"applied": 1, "added": 0, "updated": 0, "deleted": 0, "moved": 1}
-        })
-    );
-    assert_eq!(
-        std::fs::read(dir.join("sub_js/moved.txt")).unwrap(),
-        b"a\nB\n"
-    );
-    assert!(!dir.join("sub_js/rel.txt").exists());
+    let can_move = crate::support::supports_exclusive_rename(&dir);
+    if can_move {
+        let js_cwd = code_result(
+            &mut server,
+            json!({
+                "cwd": "sub_js",
+                "code": r#"
+                    const add = await tools.edit({
+                        patch: "*** Begin Patch\n*** Add File: rel.txt\n+a\n+b\n*** End Patch"
+                    });
+                    const mov = await tools.edit({
+                        patch: "*** Begin Patch\n*** Update File: rel.txt\n*** Move to: moved.txt\n@@\n-b\n+B\n*** End Patch"
+                    });
+                    return {add, mov};
+                "#
+            }),
+        );
+        let js_cwd_text = code_text(&js_cwd);
+        assert!(js_cwd_text.contains("[exited 0]"), "{js_cwd}");
+        assert_eq!(
+            serde_json::from_str::<Value>(body_of(js_cwd_text)).unwrap(),
+            json!({
+                "add": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
+                "mov": {"applied": 1, "added": 0, "updated": 0, "deleted": 0, "moved": 1}
+            })
+        );
+        assert_eq!(
+            std::fs::read(dir.join("sub_js/moved.txt")).unwrap(),
+            b"a\nB\n"
+        );
+        assert!(!dir.join("sub_js/rel.txt").exists());
+    } else {
+        let js_cwd = code_result(
+            &mut server,
+            json!({
+                "cwd": "sub_js",
+                "code": r#"
+                    const add = await tools.edit({
+                        patch: "*** Begin Patch\n*** Add File: rel.txt\n+a\n+b\n*** End Patch"
+                    });
+                    let movErr = null;
+                    try {
+                        await tools.edit({
+                            patch: "*** Begin Patch\n*** Update File: rel.txt\n*** Move to: moved.txt\n@@\n-b\n+B\n*** End Patch"
+                        });
+                    } catch (e) {
+                        movErr = {code: e.code, msg: e.message, result: e.result};
+                    }
+                    return {add, movErr};
+                "#
+            }),
+        );
+        let js_cwd_text = code_text(&js_cwd);
+        assert!(js_cwd_text.contains("[exited 0]"), "{js_cwd}");
+        let parsed: Value = serde_json::from_str(body_of(js_cwd_text)).unwrap();
+        assert_eq!(
+            parsed["add"],
+            json!({"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0})
+        );
+        assert_eq!(parsed["movErr"]["code"], json!("IO"));
+        assert!(
+            parsed["movErr"]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("source file was updated before move failed"),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["movErr"]["result"],
+            json!({"applied": 0, "section": 1, "line": 2, "sourceUpdated": true})
+        );
+        assert_eq!(
+            std::fs::read(dir.join("sub_js/rel.txt")).unwrap(),
+            b"a\nB\n"
+        );
+        assert!(!dir.join("sub_js/moved.txt").exists());
+    }
 
     // JS parameter errors -> TypeError without receipt; whitespace-only -> ToolError VALIDATION;
     // partial failure -> ToolError EDIT_FAILED with receipt; legacy replaceAll preserved.

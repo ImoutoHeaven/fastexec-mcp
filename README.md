@@ -109,7 +109,7 @@ Use `tools.exec` with `python3` when you need CPython or third-party packages. P
 
 ## Patch edits
 
-With `FASTEXEC_PATCH=on` (default `off`), `edit` keeps one tool name and accepts two exclusive argument forms: `patch` (a non-empty string enclosed in `*** Begin Patch` and `*** End Patch`), or `path` and `edits`:
+With `FASTEXEC_PATCH=on` (default `off`), `edit` accepts either `patch` (a non-empty string enclosed in `*** Begin Patch` and `*** End Patch`) or `path` and `edits`:
 
 ```json
 {

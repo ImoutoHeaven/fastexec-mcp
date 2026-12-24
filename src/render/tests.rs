@@ -431,5 +431,65 @@ async fn patch_tracked_real_failure_formats_without_duplication() {
         "{formatted}"
     );
 
+    // 3. Real failing move via before_move_recheck after section 1 -> sourceUpdated: true, no stale edit prompt.
+    std::fs::write(dir.join("rc_src.txt"), b"before\n").unwrap();
+    let _ = std::fs::remove_file(dir.join("mv_ok.txt"));
+    let recheck_hooks = TestHooks {
+        before_move_recheck: Some(Box::new(|_, src, _| {
+            std::fs::write(src, b"raced\n").unwrap();
+        })),
+        ..Default::default()
+    };
+    let recheck_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: mv_ok.txt\n",
+        "+ok\n",
+        "*** Update File: rc_src.txt\n",
+        "*** Move to: rc_dst.txt\n",
+        "@@\n",
+        "-before\n",
+        "+after\n",
+        "*** End Patch"
+    );
+    let rc_err = patch_for_test(recheck_patch, &launch, Some(&recheck_hooks))
+        .run(|o| o.result)
+        .unwrap_err();
+    assert_eq!(rc_err.receipt.applied, 1);
+    assert_eq!(rc_err.receipt.section, Some(2));
+    assert_eq!(rc_err.receipt.line, Some(4));
+    assert!(rc_err.receipt.source_updated);
+    let rc_formatted = super::files::format_patch_error(&rc_err);
+    assert!(
+        rc_formatted.contains("1 section applied; failed at section 2, line 4; source file was updated before move failed"),
+        "{rc_formatted}"
+    );
+    assert!(
+        !rc_formatted.contains("read it again and retry the edit"),
+        "{rc_formatted}"
+    );
+
+    // 4. Long Windows backup recovery path survives patch_for_test + format_patch_error intact.
+    let long_dir = format!("C:/Users/Administrator/{}/workspace", "nested/".repeat(26));
+    let backup = format!("{long_dir}\\.fastexec-save-0123456789abcdef0123456789abcdef");
+    let raw_recovery = format!(
+        "could not replace {long_dir}/doc.txt (Access is denied. (os error 5)) or restore it (Access is denied. (os error 5)); the original file is preserved at {backup}"
+    );
+    std::fs::write(dir.join("rec_src.txt"), b"before\n").unwrap();
+    let rec_hooks = TestHooks {
+        rename_override: Some(Box::new(move |_, _, _| {
+            Some(Err(std::io::Error::other(raw_recovery.clone())))
+        })),
+        ..Default::default()
+    };
+    let rec_err = patch_for_test(
+        "*** Begin Patch\n*** Update File: rec_src.txt\n*** Move to: rec_dst.txt\n@@\n-before\n+after\n*** End Patch",
+        &launch,
+        Some(&rec_hooks),
+    )
+    .run(|o| o.result)
+    .unwrap_err();
+    let rec_formatted = super::files::format_patch_error(&rec_err);
+    assert!(rec_formatted.contains(&backup), "{rec_formatted}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

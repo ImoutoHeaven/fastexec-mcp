@@ -107,16 +107,21 @@ pub(super) fn ends_in_directory(path: &Path) -> bool {
 /// Rejects Windows NTFS alternate data stream syntax (`file:stream`, `C:/dir:ads/file`, etc.).
 #[cfg(any(windows, test))]
 pub(super) fn is_windows_ads_path(path: &str) -> bool {
-    let rest = path
-        .strip_prefix("\\\\?\\")
-        .or_else(|| path.strip_prefix("//?/"))
-        .unwrap_or(path);
-    let bytes = rest.as_bytes();
-    let tail = if bytes.first().is_some_and(u8::is_ascii_alphabetic)
-        && bytes.get(1) == Some(&b':')
-        && bytes.get(2).is_some_and(|&b| b == b'/' || b == b'\\')
+    let is_sep = |b: u8| b == b'/' || b == b'\\';
+    let bytes = path.as_bytes();
+    let rest = if bytes.len() >= 4
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && bytes[2] == b'?'
+        && is_sep(bytes[3])
     {
-        &rest[3..]
+        &path[4..]
+    } else {
+        path
+    };
+    let rbytes = rest.as_bytes();
+    let tail = if rbytes.len() >= 2 && rbytes[0].is_ascii_alphabetic() && rbytes[1] == b':' {
+        &rest[2..]
     } else {
         rest
     };
@@ -207,16 +212,16 @@ pub(crate) fn validate_patch_path_syntax(path: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        if is_windows_ads_path(path) {
-            let hint = bounded_path_hint(path);
-            return Err(format!(
-                "Patch path {hint} must not contain a Windows alternate data stream."
-            ));
-        }
         if is_windows_root_or_share_only(path) {
             let hint = bounded_path_hint(path);
             return Err(format!(
                 "Patch path {hint} must name a file, not a root or share directory."
+            ));
+        }
+        if is_windows_ads_path(path) {
+            let hint = bounded_path_hint(path);
+            return Err(format!(
+                "Patch path {hint} must not contain a Windows alternate data stream."
             ));
         }
     }
@@ -629,7 +634,8 @@ pub(super) fn canonical_target(
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW, SECURITY_ANONYMOUS,
+        SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS,
     };
     let input_bytes = native_path_bytes(path).ok_or_else(|| target_memory_error(pool))?;
     let _input_lease = pool
@@ -638,6 +644,7 @@ pub(super) fn canonical_target(
     // Match std::fs::canonicalize: reopen the current name, with normalized DOS output.
     let file = OpenOptions::new()
         .access_mode(0)
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     // SAFETY: a zero-length call queries the required UTF-16 units, including NUL.

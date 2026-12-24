@@ -1569,21 +1569,51 @@ fn edit_patch_grammar_byte_table_and_partial_commits_over_stdio() {
         "*** End Patch"
     );
     let (text, err) = server.file("edit", json!({"patch": grammar_patch}));
-    assert!(!err, "{text}");
-    assert_eq!(
-        text,
-        "Applied 3 patch sections (1 added, 0 updated, 1 deleted, 1 moved)."
-    );
-    assert_eq!(
-        std::fs::read(dir.join("docs/tip.txt")).unwrap(),
-        b"Use the short name.\n"
-    );
-    assert_eq!(
-        std::fs::read(dir.join("src/new.rs")).unwrap(),
-        b"fn value() {\n    2\n}\n"
-    );
-    assert!(!dir.join("src/old.rs").exists());
-    assert!(!dir.join("docs/obsolete.txt").exists());
+    if crate::support::supports_exclusive_rename(&dir) {
+        assert!(!err, "{text}");
+        assert_eq!(
+            text,
+            "Applied 3 patch sections (1 added, 0 updated, 1 deleted, 1 moved)."
+        );
+        assert_eq!(
+            std::fs::read(dir.join("docs/tip.txt")).unwrap(),
+            b"Use the short name.\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("src/new.rs")).unwrap(),
+            b"fn value() {\n    2\n}\n"
+        );
+        assert!(!dir.join("src/old.rs").exists());
+        assert!(!dir.join("docs/obsolete.txt").exists());
+    } else {
+        assert!(err, "{text}");
+        assert!(
+            text.contains(
+                "1 section applied; failed at section 2, line 4; source file was updated before move failed"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("docs/tip.txt")).unwrap(),
+            b"Use the short name.\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("src/old.rs")).unwrap(),
+            b"fn value() {\n    2\n}\n"
+        );
+        assert!(!dir.join("src/new.rs").exists());
+        assert!(dir.join("docs/obsolete.txt").exists());
+        let (del_text, del_err) = server.file(
+            "edit",
+            json!({"patch": "*** Begin Patch\n*** Delete File: docs/obsolete.txt\n*** End Patch"}),
+        );
+        assert!(!del_err, "{del_text}");
+        assert_eq!(
+            del_text,
+            "Applied 1 patch section (0 added, 0 updated, 1 deleted, 0 moved)."
+        );
+        assert!(!dir.join("docs/obsolete.txt").exists());
+    }
 
     // 2. Byte table & edge cases: BOM, mixed endings, no final newline, empty file, deleting
     // last/all lines, adding empty last line, CR+empty-LF boundary, literal markers.

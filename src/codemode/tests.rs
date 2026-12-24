@@ -4976,6 +4976,116 @@ fn encode_patch_program_formats_success_error_and_cancellation() {
         parsed["result"],
         json!({"applied": 1, "sourceUpdated": false})
     );
+
+    // Real patch_for_test move failures (rename_override & before_move_recheck) + long Windows recovery path.
+    let dir = std::env::temp_dir().join(format!("fx-cm-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch_launch = Arc::new(LaunchContext::new(
+        dir.clone(),
+        vec![(crate::env::PATCH.into(), "on".into())],
+    ));
+
+    let long_dir = format!("C:/Users/Administrator/{}/workspace", "nested/".repeat(26));
+    let backup = format!("{long_dir}\\.fastexec-save-0123456789abcdef0123456789abcdef");
+    let raw_recovery = format!(
+        "could not replace {long_dir}/doc.txt (Access is denied. (os error 5)) or restore it (Access is denied. (os error 5)); the original file is preserved at {backup}"
+    );
+
+    std::fs::write(dir.join("mv_src.txt"), b"before\n").unwrap();
+    let rename_hooks = crate::files::patch::fs::TestHooks {
+        rename_override: Some(Box::new(move |_, _, _| {
+            Some(Err(std::io::Error::other(raw_recovery.clone())))
+        })),
+        ..Default::default()
+    };
+    let move_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: sec1.txt\n",
+        "+ok\n",
+        "*** Update File: mv_src.txt\n",
+        "*** Move to: mv_dst.txt\n",
+        "@@\n",
+        "-before\n",
+        "+after\n",
+        "*** End Patch"
+    );
+    let rename_out =
+        crate::files::patch::patch_for_test(move_patch, &patch_launch, Some(&rename_hooks));
+    script.test_pending_result(4, 0, 8192);
+    let delivery4 = ProgramDelivery {
+        script: &script,
+        pending_id: 4,
+        is_control: false,
+    };
+    let rename_encoded =
+        rename_out.run(|res| encode_patch_program(res, &patch_launch, &delivery4, &cancel));
+    let Outcome::Value(rename_val) = rename_encoded.outcome else {
+        panic!("expected Outcome::Value for rename_override");
+    };
+    let rename_json: serde_json::Value = serde_json::from_str(&rename_val.value).unwrap();
+    assert_eq!(rename_json["ok"], false);
+    assert_eq!(rename_json["code"], "IO");
+    let rename_err = rename_json["error"].as_str().unwrap();
+    assert!(
+        rename_err.contains("1 section applied; source file was updated before move failed"),
+        "{rename_err}"
+    );
+    assert!(rename_err.contains(&backup), "{rename_err}");
+    assert_eq!(
+        rename_json["result"],
+        json!({"applied": 1, "section": 2, "line": 4, "sourceUpdated": true})
+    );
+
+    let _ = std::fs::remove_file(dir.join("sec1.txt"));
+    std::fs::write(dir.join("rc_src.txt"), b"before\n").unwrap();
+    let recheck_hooks = crate::files::patch::fs::TestHooks {
+        before_move_recheck: Some(Box::new(|_, src, _| {
+            std::fs::write(src, b"raced\n").unwrap();
+        })),
+        ..Default::default()
+    };
+    let recheck_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: sec1.txt\n",
+        "+ok\n",
+        "*** Update File: rc_src.txt\n",
+        "*** Move to: rc_dst.txt\n",
+        "@@\n",
+        "-before\n",
+        "+after\n",
+        "*** End Patch"
+    );
+    let recheck_out =
+        crate::files::patch::patch_for_test(recheck_patch, &patch_launch, Some(&recheck_hooks));
+    script.test_pending_result(5, 0, 8192);
+    let delivery5 = ProgramDelivery {
+        script: &script,
+        pending_id: 5,
+        is_control: false,
+    };
+    let recheck_encoded =
+        recheck_out.run(|res| encode_patch_program(res, &patch_launch, &delivery5, &cancel));
+    let Outcome::Value(recheck_val) = recheck_encoded.outcome else {
+        panic!("expected Outcome::Value for before_move_recheck");
+    };
+    let recheck_json: serde_json::Value = serde_json::from_str(&recheck_val.value).unwrap();
+    assert_eq!(recheck_json["ok"], false);
+    assert_eq!(recheck_json["code"], "IO");
+    let recheck_err = recheck_json["error"].as_str().unwrap();
+    assert!(
+        recheck_err.contains("1 section applied; source file was updated before move failed"),
+        "{recheck_err}"
+    );
+    assert!(
+        !recheck_err.contains("read it again and retry the edit"),
+        "{recheck_err}"
+    );
+    assert_eq!(
+        recheck_json["result"],
+        json!({"applied": 1, "section": 2, "line": 4, "sourceUpdated": true})
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -5134,43 +5244,101 @@ async fn nested_edit_patch_python_e2e_errors_and_tight_pool_receipts() {
     }
 
     // 2. Python keyword `tools.edit(patch=...)` and positional dict `tools.edit({"patch": ...})`.
-    let ((task_py_ok, _, _), _) = spawn_script(
-        &fixture.tasks,
-        ScriptSpawnArgs {
-            code: r#"
+    let can_move = crate::files::patch::fs::supports_exclusive_rename(&fixture.dir);
+    if can_move {
+        let ((task_py_ok, _, _), _) = spawn_script(
+            &fixture.tasks,
+            ScriptSpawnArgs {
+                code: r#"
 r1 = await tools.edit(patch="*** Begin Patch\n*** Add File: py_kw.txt\n+hi\n*** End Patch")
 r2 = await tools.edit({"patch": "*** Begin Patch\n*** Update File: py_kw.txt\n*** Move to: py_moved.txt\n@@\n-hi\n+hello\n*** Add File: py_del.txt\n+x\n*** Delete File: py_del.txt\n*** End Patch"})
 text({"r1": r1, "r2": r2})
 "#
-            .into(),
-            language: crate::codemode::control::Language::Python,
-            session_id: None,
-            launch: Arc::clone(&launch_on),
-            kill_after_ms: Some(5000),
-            transfer: false,
-            call_id: None,
-            service: Arc::clone(&fixture.service),
-            input_owner: Default::default(),
-        },
-        &fixture.session,
-        "pyok".into(),
-    )
-    .unwrap();
-    complete(&task_py_ok).await;
-    let py_ok_out = std::fs::read_to_string(&task_py_ok.log_path).unwrap();
-    let py_ok_json: serde_json::Value = serde_json::from_str(py_ok_out.trim())
-        .unwrap_or_else(|e| panic!("invalid json ({e}): {py_ok_out}"));
-    assert_eq!(
-        py_ok_json,
-        json!({
-            "r1": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
-            "r2": {"applied": 3, "added": 1, "updated": 0, "deleted": 1, "moved": 1}
-        })
-    );
-    assert_eq!(
-        std::fs::read_to_string(fixture.dir.join("py_moved.txt")).unwrap(),
-        "hello\n"
-    );
+                .into(),
+                language: crate::codemode::control::Language::Python,
+                session_id: None,
+                launch: Arc::clone(&launch_on),
+                kill_after_ms: Some(5000),
+                transfer: false,
+                call_id: None,
+                service: Arc::clone(&fixture.service),
+                input_owner: Default::default(),
+            },
+            &fixture.session,
+            "pyok".into(),
+        )
+        .unwrap();
+        complete(&task_py_ok).await;
+        let py_ok_out = std::fs::read_to_string(&task_py_ok.log_path).unwrap();
+        let py_ok_json: serde_json::Value = serde_json::from_str(py_ok_out.trim())
+            .unwrap_or_else(|e| panic!("invalid json ({e}): {py_ok_out}"));
+        assert_eq!(
+            py_ok_json,
+            json!({
+                "r1": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
+                "r2": {"applied": 3, "added": 1, "updated": 0, "deleted": 1, "moved": 1}
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.dir.join("py_moved.txt")).unwrap(),
+            "hello\n"
+        );
+    } else {
+        let ((task_py_legacy, _, _), _) = spawn_script(
+            &fixture.tasks,
+            ScriptSpawnArgs {
+                code: r#"
+r1 = await tools.edit(patch="*** Begin Patch\n*** Add File: py_kw.txt\n+hi\n*** End Patch")
+err_msg = ""
+try:
+    await tools.edit({"patch": "*** Begin Patch\n*** Update File: py_kw.txt\n*** Move to: py_moved.txt\n@@\n-hi\n+hello\n*** Add File: py_del.txt\n+x\n*** Delete File: py_del.txt\n*** End Patch"})
+except RuntimeError as e:
+    err_msg = str(e)
+r3 = await tools.edit({"patch": "*** Begin Patch\n*** Add File: py_del.txt\n+x\n*** Delete File: py_del.txt\n*** End Patch"})
+text({"r1": r1, "err_msg": err_msg, "r3": r3})
+"#
+                .into(),
+                language: crate::codemode::control::Language::Python,
+                session_id: None,
+                launch: Arc::clone(&launch_on),
+                kill_after_ms: Some(5000),
+                transfer: false,
+                call_id: None,
+                service: Arc::clone(&fixture.service),
+                input_owner: Default::default(),
+            },
+            &fixture.session,
+            "pyok".into(),
+        )
+        .unwrap();
+        complete(&task_py_legacy).await;
+        let py_out = std::fs::read_to_string(&task_py_legacy.log_path).unwrap();
+        let py_json: serde_json::Value = serde_json::from_str(py_out.trim())
+            .unwrap_or_else(|e| panic!("invalid json ({e}): {py_out}"));
+        assert_eq!(
+            py_json["r1"],
+            json!({"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0})
+        );
+        assert_eq!(
+            py_json["r3"],
+            json!({"applied": 2, "added": 1, "updated": 0, "deleted": 1, "moved": 0})
+        );
+        let err_lines: Vec<&str> = py_json["err_msg"].as_str().unwrap().lines().collect();
+        assert!(err_lines[0].starts_with("ToolError[IO] edit:"), "{py_out}");
+        assert!(
+            err_lines[0].contains("source file was updated before move failed"),
+            "{py_out}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(err_lines[1]).unwrap(),
+            json!({"applied": 0, "section": 1, "line": 2, "sourceUpdated": true})
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.dir.join("py_kw.txt")).unwrap(),
+            "hello\n"
+        );
+        assert!(!fixture.dir.join("py_moved.txt").exists());
+    }
 
     // 3. Real failing multi-section patch in Python & JS: section 1 succeeds, section 2 context miss.
     std::fs::write(fixture.dir.join("b.txt"), "actual\n").unwrap();
