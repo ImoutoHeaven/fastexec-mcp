@@ -466,6 +466,22 @@ where
     }
 }
 
+// A shared daemon sweeps on its own tick. Local stdio must also release expired
+// path leases when no further transfer reaches the table.
+pub(super) async fn sweep_local_transfers(
+    table: Arc<transfer::Transfers>,
+    stop: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                table.sweep(tokio::time::Instant::now().into_std());
+            }
+        }
+    }
+}
+
 #[tokio::main]
 pub(crate) async fn serve() {
     let tools = match Tools::from_env() {
@@ -581,6 +597,7 @@ pub(crate) async fn serve() {
                 };
                 let table = Arc::new(transfer::Transfers::new());
                 let stop = CancellationToken::new();
+                tokio::spawn(sweep_local_transfers(Arc::clone(&table), stop.clone()));
                 tokio::spawn(http_wire::serve_transfers(
                     listener,
                     Arc::clone(&table),
