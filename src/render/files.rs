@@ -384,13 +384,13 @@ pub(crate) fn transfer_error(message: String) -> CallToolResult {
 }
 
 pub(crate) fn mint_transfer(
-    path: std::path::PathBuf,
+    path: crate::lease::Owned<std::path::PathBuf>,
     shown_path: String,
     bytes: Option<u64>,
     table: &Arc<Transfers>,
     base: &str,
 ) -> CallToolResult {
-    let id = match table.create(path) {
+    let id = match table.publish(path) {
         Ok(id) => id,
         Err(message) => return transfer_error(message),
     };
