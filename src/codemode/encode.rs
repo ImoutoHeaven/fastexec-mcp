@@ -719,7 +719,7 @@ fn encode_window(
     }
     if prepared.view.max_bytes < prepared.requested_max_bytes {
         warnings.push(
-            "kill output window narrowed to fit the 8 MiB control reserve; poll taskId or read logPath for remaining output"
+            "kill output window narrowed to fit the 8 MiB control reserve. For omitted output, read the log or poll the bare task ID from the beginning"
                 .into(),
         );
     }

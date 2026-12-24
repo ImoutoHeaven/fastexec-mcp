@@ -744,7 +744,7 @@ impl Server {
             |meta| match meta {
                 Some(m) => overload_task_message(limit, m),
                 None => format!(
-                    "Server active memory budget ({limit} bytes) is full; retry once in-flight transfers complete.",
+                    "Server active memory budget ({limit} bytes) is full while delivering the result. The call may have run. Inspect any affected files before retrying.",
                 ),
             },
         )

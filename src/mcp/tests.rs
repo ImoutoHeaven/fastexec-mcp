@@ -980,6 +980,77 @@ mod event_notification_tests {
     }
 
     #[tokio::test]
+    async fn stdio_patch_delivery_overload_does_not_replay_an_append() {
+        use super::super::leases::RequestLeases;
+        use rmcp::model::{CallToolResponse, RequestId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "fastexec-patch-reply-{}",
+            id::random_chars(10).unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("changes.txt");
+        std::fs::write(&path, b"base\n").unwrap();
+
+        // The input owner charges four copies of the ID. Leave enough for the
+        // file operation but less than one more ID for the outbound success.
+        const ID_BYTES: usize = 1 << 20;
+        let pool = lease::BytePool::new(4 * ID_BYTES + ID_BYTES / 2);
+        let control = lease::BytePool::new(2 * ID_BYTES);
+        let launch = Arc::new(
+            LaunchContext::new(dir.clone(), vec![(crate::env::PATCH.into(), "on".into())])
+                .with_memory(Arc::clone(&pool))
+                .with_control_memory(Arc::clone(&control)),
+        );
+        let leases = Arc::new(RequestLeases::default());
+        let tasks = Tasks::new(Limits::OFF).unwrap();
+        let server = Server::new(
+            Backend::Local {
+                service: Arc::new(Service::new(Arc::clone(&tasks), false)),
+                session: Arc::new(OnceLock::new()),
+                launch: Arc::clone(&launch),
+                daemon: false,
+            },
+            &launch,
+            None,
+            Tools {
+                patch: true,
+                ..Default::default()
+            },
+            None,
+            InstructionsToolMode::Off,
+        )
+        .with_stdio_leases(Arc::clone(&leases));
+        let (tx, _rx) = mpsc::channel(1);
+        let mut peer = rmcp::service::serve_directly(TestServer, PausedTransport(tx), None);
+        let id = RequestId::String("r".repeat(ID_BYTES).into());
+        let ctx = RequestContext::new(id.clone(), peer.peer().clone());
+        let call = serde_json::from_value(serde_json::json!({
+            "name": "edit",
+            "arguments": {"patch": "*** Begin Patch\n*** Update File: changes.txt\n+once\n*** End Patch"}
+        })).unwrap();
+        let CallToolResponse::Complete(reply) = server.call_tool(call, ctx).await.unwrap() else {
+            panic!("expected a terminal patch reply");
+        };
+        assert_eq!(reply.is_error, Some(true));
+        let text = &reply.content[0].as_text().unwrap().text;
+        assert!(text.contains("while delivering the result"), "{text}");
+        assert!(
+            text.contains("Inspect any affected files before retrying"),
+            "{text}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"base\nonce\n");
+        assert_eq!(pool.used(), 0);
+        assert!(control.used() >= ID_BYTES);
+        drop(reply);
+        drop(leases.take(&id).unwrap());
+        assert_eq!(control.used(), 0);
+        peer.close().await.unwrap();
+        tasks.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn stdio_metadata_stays_charged_through_encoding() {
         use super::super::leases::RequestLeases;
         use crate::cli::stdio::StdioTransport;

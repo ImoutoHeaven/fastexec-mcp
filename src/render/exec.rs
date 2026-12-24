@@ -325,19 +325,12 @@ async fn render_window_agent(
         .and_then(ProbeWarning::message);
     let (pty_warning, next_seen_pty_risk) =
         reader_pty_warning(snapshot.pty_input_risk, read.input_state(), input_receipt);
-    let mut extra_kill_warnings: Vec<String> = Vec::new();
-    if view.max_bytes < requested_max_bytes {
-        extra_kill_warnings.push(
-            "kill output window narrowed to fit the 8 MiB control reserve; poll taskId or read logPath for remaining output".into(),
-        );
-    }
     let io_ok = task_io_ok(snapshot);
     let wait = read
         .wait_end()
         .map(|ended| wait_note(ended, view.conditions));
     let build_candidate = |window_ref: &Window,
                            bundle_ref: &AttachmentBundle,
-                           extra_warns: &[String],
                            footer: &str,
                            max_bytes: usize,
                            content_blocks: Vec<ContentBlock>|
@@ -382,7 +375,11 @@ async fn render_window_agent(
             }
         }
         warnings_list.extend(bundle_ref.tail_warnings.iter().cloned());
-        warnings_list.extend(extra_warns.iter().cloned());
+        if max_bytes < requested_max_bytes {
+            warnings_list.push(
+                "kill output window narrowed to fit the 8 MiB control reserve. For omitted output, read the log or poll the bare task ID from the beginning".into(),
+            );
+        }
         if let Some(warning) = delivered_warning {
             warnings_list.push(warning.to_owned());
         }
@@ -420,14 +417,7 @@ async fn render_window_agent(
         outbound_limit
     };
     let mut bundle = AttachmentBundle::default();
-    let pre_check = build_candidate(
-        &window_val,
-        &bundle,
-        &extra_kill_warnings,
-        "",
-        active_max_bytes,
-        Vec::new(),
-    );
+    let pre_check = build_candidate(&window_val, &bundle, "", active_max_bytes, Vec::new());
     let pre_check_len = measure_outbound_len(delivery, &pre_check)?;
     drop(pre_check);
 
@@ -464,9 +454,6 @@ async fn render_window_agent(
                 task_reader.handle(&task.id), meta.log_path,
             ), Some(meta))
         })?;
-        extra_kill_warnings.push(
-            "kill output window narrowed to fit the 8 MiB control reserve; poll taskId or read logPath for remaining output".into(),
-        );
         active_max_bytes = narrow_budget;
     }
 
@@ -474,14 +461,8 @@ async fn render_window_agent(
     let total_unseen = unseen.len();
     let require_progress = action != Action::Kill && !had_new_text;
     if total_unseen > 0 {
-        let base_candidate = build_candidate(
-            &window_val,
-            &bundle,
-            &extra_kill_warnings,
-            "",
-            active_max_bytes,
-            Vec::new(),
-        );
+        let base_candidate =
+            build_candidate(&window_val, &bundle, "", active_max_bytes, Vec::new());
         let base_payload = result_payload_capacity(&base_candidate);
         let (raw_base_wire, local_base_wire) = frame_lengths(delivery, &base_candidate)?;
         drop(base_candidate);
@@ -712,7 +693,6 @@ async fn render_window_agent(
     let mut candidate = build_candidate(
         &window_val,
         &bundle,
-        &extra_kill_warnings,
         &footer,
         active_max_bytes,
         packed_blocks,
@@ -777,14 +757,7 @@ async fn render_window_agent(
             update_queued_warning(&mut bundle, KILL_DEFERRED);
             let blocks = candidate.content.split_off(1);
             drop(candidate);
-            candidate = build_candidate(
-                &window_val,
-                &bundle,
-                &extra_kill_warnings,
-                &footer,
-                active_max_bytes,
-                blocks,
-            );
+            candidate = build_candidate(&window_val, &bundle, &footer, active_max_bytes, blocks);
             if matches!(bundle.steps.as_slice(), [(PackStep::Degraded { .. }, _)]) {
                 break;
             }
@@ -810,14 +783,7 @@ async fn render_window_agent(
             );
             let blocks = candidate.content.split_off(1);
             drop(candidate);
-            candidate = build_candidate(
-                &window_val,
-                &bundle,
-                &extra_kill_warnings,
-                &footer,
-                active_max_bytes,
-                blocks,
-            );
+            candidate = build_candidate(&window_val, &bundle, &footer, active_max_bytes, blocks);
             admit_mcp_frame(ctx, delivery, action, &task, &candidate, &mut None)?
         }
         Err(err) => return Err(err),

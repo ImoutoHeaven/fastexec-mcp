@@ -1175,15 +1175,15 @@ async fn kill_narrow_window_reread_preserves_auto_detected_encoding() {
     while payload.len() < 110 * 1024 {
         payload.extend_from_slice(&gbk_bytes);
     }
-    let (task, _, _) = tasks.test_auto_encoding_task(&session, &payload);
+    let (task, _, reader) = tasks.test_auto_encoding_task(&session, &payload);
 
-    // Kill using bare taskId (fresh reader from start of log) with maxBytes > outbound_limit
+    // Kill using the original reader with maxBytes > outbound_limit
     // so render_window_agent triggers the kill narrow-window re-read path.
     let killed = exec_agent_json(
         &service,
         json!({
             "action": "kill",
-            "taskId": task.id,
+            "taskId": reader.handle(&task.id),
             "maxBytes": 200_000
         }),
         script_ctx(&session),
@@ -1197,10 +1197,15 @@ async fn kill_narrow_window_reread_preserves_auto_detected_encoding() {
         text_of(&killed.result)
     );
     let killed_text = text_of(&killed.result);
+    assert_eq!(
+        killed_text.matches("kill output window narrowed").count(),
+        1
+    );
     assert!(
-        killed_text.contains("kill output window narrowed to fit the 8 MiB control reserve"),
+        killed_text.contains("read the log or poll the bare task ID"),
         "{killed_text}"
     );
+    assert_eq!(reader.read_gate().lock().await.cursor, payload.len() as u64);
     assert!(
         killed_text.contains("output auto-decoded as GBK; pass encoding to override"),
         "{killed_text}"

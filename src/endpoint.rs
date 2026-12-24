@@ -1205,10 +1205,10 @@ fn settled(outcome: &Identity) -> Result<&(runtime::Identity, runtime::Paths), S
 const READER_RECOVERY: &str = " The reader may have advanced. Use action list to check. If the original daemon still holds the log, poll the bare task ID without input, with waitMs 0 and a smaller maxBytes, to read from the start of the retained log. Check the log file for omitted output.";
 
 pub(crate) fn response_overload(limit: usize, stage: &str, tool: &str) -> String {
-    let recovery = if matches!(tool, "exec" | "codemode") {
-        READER_RECOVERY
-    } else {
-        ""
+    let recovery = match tool {
+        "exec" | "codemode" => READER_RECOVERY,
+        "edit" | "write" => " Inspect the affected files before retrying.",
+        _ => "",
     };
     format!(
         "Endpoint active memory budget ({limit} bytes) is full while {stage}. The call may have run. Do not resend it blindly.{recovery}"

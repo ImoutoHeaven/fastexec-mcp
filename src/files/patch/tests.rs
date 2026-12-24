@@ -2256,18 +2256,27 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
 
     // 3. Dropped waiter after start still lets the blocking patch finish and return permit/lease.
     let permit2 = Arc::clone(&sem).acquire_owned().await.unwrap();
-    let fut = patch_core(
-        PatchRequest {
-            patch: "*** Begin Patch\n*** Add File: detached.txt\n+done\n*** End Patch".into(),
-        },
-        Arc::clone(&launch),
-        Some(permit2),
-        None,
-        Owner::default(),
-    );
-    let task = tokio::spawn(fut);
-    tokio::task::yield_now().await;
-    drop(task);
+    {
+        // A single poll submits the worker. Hold the lock until the awaiting future
+        // itself is gone, so even the fastest worker cannot publish before the drop.
+        let _guard = super::super::lock();
+        let patch = "*** Begin Patch\n*** Update File: shared.txt\n+done\n*** End Patch";
+        let input = launch.memory().try_acquire(patch.len()).unwrap();
+        let mut waiter = Box::pin(patch_core(
+            PatchRequest {
+                patch: patch.into(),
+            },
+            Arc::clone(&launch),
+            Some(permit2),
+            None,
+            Owner::new(input),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        drop(waiter);
+        assert_eq!(sem.available_permits(), 0);
+        assert!(launch.memory().used() >= patch.len());
+    }
 
     // Wait briefly for the detached blocking job to complete and release the semaphore permit.
     let _reacquired = tokio::time::timeout(
@@ -2278,8 +2287,8 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
     .expect("detached patch must release semaphore permit")
     .unwrap();
     assert_eq!(
-        std::fs::read(scratch.0.join("detached.txt")).unwrap(),
-        b"done\n"
+        std::fs::read(scratch.0.join("shared.txt")).unwrap(),
+        b"base\ndone\n"
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while launch.memory().used() != 0 && std::time::Instant::now() < deadline {
