@@ -713,8 +713,7 @@ async fn the_connection_runs_at_most_32_calls_and_refuses_a_duplicate_id() {
 
 #[tokio::test]
 async fn a_kill_or_list_or_overload_receipt_uses_reserved_when_main_memory_is_full() {
-    // Leave room for the admitted text workspace; each pressure step below
-    // still fills the whole pool (or leaves only the stated 64 bytes).
+    // A normal poll needs room for the text workspace once pressure lifts.
     let pool = BytePool::new(1 << 20);
     let fixture = fixture_with_config(Config {
         memory: Some(Arc::clone(&pool)),
@@ -735,28 +734,33 @@ async fn a_kill_or_list_or_overload_receipt_uses_reserved_when_main_memory_is_fu
         "data:image/png;base64,{}",
         crate::media::encode_base64(&png)
     );
-    client
-        .send(&ToDaemon::Call {
-            id: 1,
-            tool: "codemode".into(),
-            request_id: "1".into(),
-            arguments: json!({
-                "code": format!("attach({data_url:?}); await sleep(30000);"),
-                "waitMs": 50
-            }),
-        })
-        .await;
-    let started = client.result(1).await;
-    let handle = task_handle_of(&started);
-    let bare = handle.split_once('.').unwrap().0.to_owned();
-    // Wait until the attachment is stored on the task.
-    let task = daemon.tasks.find(&bare).unwrap();
-    until(|| task.unseen_attachment_count(0) > 0).await;
-
-    // Occupy 100% of the main active-byte pool.
-    let held = pool
-        .try_acquire(pool.limit() - pool.used())
-        .expect("remaining main capacity");
+    // Keep the script's input, attach and sleep leases out of the daemon pool.
+    // Otherwise ending the script frees space before kill renders its receipt.
+    let session = Arc::clone(&lock(&daemon.sessions)["sess88"].session);
+    let launch = session
+        .launch
+        .for_session()
+        .with_memory(BytePool::new(pool.limit()));
+    let ((task, _, _), _) = crate::codemode::spawn_script(
+        &daemon.tasks,
+        crate::codemode::ScriptSpawnArgs {
+            code: format!("attach({data_url:?}); await sleep(30000);"),
+            language: crate::codemode::control::Language::Js,
+            session_id: None,
+            launch: Arc::new(launch),
+            kill_after_ms: None,
+            transfer: false,
+            call_id: Some(1),
+            service: daemon.service(),
+            input_owner: Default::default(),
+        },
+        &session,
+        "abcd".into(),
+    )
+    .unwrap();
+    until(|| task.unseen_attachment_count(0) > 0 && pool.used() == 0).await;
+    assert!(task.is_running());
+    let held = pool.try_acquire(pool.limit()).expect("full main capacity");
 
     // 1. Ordinary call fails fast without deadlocking and delivers its overload receipt via RESERVED.
     client
@@ -778,9 +782,10 @@ async fn a_kill_or_list_or_overload_receipt_uses_reserved_when_main_memory_is_fu
     // 3. `kill` on a fresh reader with an unseen attachment terminates the script, defers
     //    the attachment so it stays unread, and returns its short receipt via RESERVED.
     client
-        .send(&call(4, json!({"action": "kill", "taskId": bare})))
+        .send(&call(4, json!({"action": "kill", "taskId": task.id})))
         .await;
     let killed = client.result(4).await;
+    assert_eq!(pool.available(), 0, "kill must leave the main pool full");
     assert_eq!(killed.is_error, Some(false), "{killed:?}");
     let killed_text = text_of(&killed);
     assert!(killed_text.contains("[killed]"), "{killed_text}");

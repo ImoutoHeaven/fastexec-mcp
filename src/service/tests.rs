@@ -1,11 +1,13 @@
 use super::core::*;
 use super::schema::*;
 use super::*;
+use crate::env::LaunchContext;
+use crate::tasks::script::ScriptControl;
+use crate::tasks::session::Session;
 use crate::tasks::session::TaskEntry;
-use crate::tasks::state::Snapshot;
-use crate::term::output::{Window, WindowBuilder, WindowSpec};
 use serde_json::json;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -80,121 +82,6 @@ async fn list_fixture() -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntr
     (service, tasks, session, entry)
 }
 
-#[test]
-fn poll_key_buffer_covers_reencoding_and_the_queued_copy() {
-    let names = vec!["a".to_owned(); 128];
-    let needed = 2 * names.len() * keys::MAX_ENCODED_BYTES;
-    let short = BytePool::new(needed - 1);
-    assert!(matches!(
-        poll_buffer(b"prefix", names.len(), false, &short, &Owner::default()),
-        Err(tasks::TaskError::Overload(_))
-    ));
-    assert_eq!(short.used(), 0);
-
-    let pool = BytePool::new(needed + 1);
-    let input = Owner::new(pool.try_acquire(1).unwrap());
-    let mut burst = poll_buffer(b"prefix", names.len(), false, &pool, &input).unwrap();
-    drop(input);
-    let allocation = burst.value.as_ptr();
-    encode_keys(&mut burst.value, &names, keys::Modes::default(), false).unwrap();
-    assert_eq!(burst.value.len(), 6 + names.len());
-    burst.value.truncate(6);
-    let modes = keys::Modes {
-        kitty: 2 | 8, // EVENT_TYPES | ALL_KEYS
-        ..Default::default()
-    };
-    encode_keys(&mut burst.value, &names, modes, false).unwrap();
-    assert_eq!(burst.value.len(), 6 + 14 * names.len());
-    assert!(burst.value.starts_with(b"prefix"));
-    assert_eq!(burst.value.as_ptr(), allocation);
-
-    let queued = burst.owner.clone();
-    drop(burst);
-    assert_eq!(pool.used(), needed + 1);
-    drop(queued);
-    assert_eq!(pool.used(), 0);
-}
-
-#[test]
-fn console_wire_keeps_text_keys_and_replies_distinct() {
-    let text = b"\x1b[1;5R\0";
-    let names = ["C-F3".into(), "Escape".into(), "x".into(), "M-x".into()];
-    let charge = 2 * (5 + 7 * names.len());
-    let pool = BytePool::new(charge);
-    let mut burst = poll_buffer(text, names.len(), true, &pool, &Owner::default()).unwrap();
-    let allocation = burst.value.as_ptr();
-    encode_keys(&mut burst.value, &names, keys::Modes::default(), true).unwrap();
-    assert_eq!(allocation, burst.value.as_ptr());
-    assert_eq!(burst.value[..5], [1, 7, 0, 0, 0]);
-    assert_eq!(&burst.value[5..12], text);
-    assert_eq!(
-        &burst.value[12..],
-        &[
-            2, 0x72, 4, 0, 0, 0, 0, 2, 27, 0, 27, 0, 0, 0, 2, b'X', 0, b'x', 0, 0, 0, 2, b'X', 2,
-            b'x', 0, 0, 0,
-        ]
-    );
-    assert_eq!(keys::console_header(text.len(), true), [3, 7, 0, 0, 0]);
-    let queued = burst.owner.clone();
-    drop(burst);
-    assert_eq!(pool.used(), charge);
-    drop(queued);
-    assert_eq!(pool.used(), 0);
-}
-
-#[test]
-fn console_limit_counts_logical_bytes_and_charges_wire_bytes() {
-    let names = vec!["x".to_owned(); MAX_INPUT_BYTES + 1];
-    let charge = 2 * 7 * MAX_INPUT_BYTES;
-    let short = BytePool::new(charge - 1);
-    assert!(poll_buffer(&[], names.len(), true, &short, &Owner::default()).is_err());
-    let pool = BytePool::new(charge);
-    let mut burst = poll_buffer(&[], names.len(), true, &pool, &Owner::default()).unwrap();
-    let allocation = burst.value.as_ptr();
-    encode_keys(
-        &mut burst.value,
-        &names[..MAX_INPUT_BYTES],
-        keys::Modes::default(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(burst.value.len(), 7 * MAX_INPUT_BYTES);
-    burst.value.clear();
-    let err = encode_keys(&mut burst.value, &names, keys::Modes::default(), true).unwrap_err();
-    assert!(err.message().contains("16 KiB"));
-    assert_eq!(allocation, burst.value.as_ptr());
-    drop(burst);
-    let input = vec![b'x'; MAX_INPUT_BYTES - 1];
-    let mut burst = poll_buffer(&input, 1, true, &pool, &Owner::default()).unwrap();
-    let err = encode_keys(
-        &mut burst.value,
-        &["Up".into()],
-        keys::Modes::default(),
-        true,
-    )
-    .unwrap_err();
-    assert!(err.message().contains("16 KiB"));
-    assert_eq!(burst.value.len(), 5 + input.len());
-}
-
-#[test]
-fn poll_key_limit_stops_growth_and_preserves_mode_errors() {
-    let input = vec![b'x'; MAX_INPUT_BYTES - 1];
-    let pool = BytePool::new(2);
-    let mut burst = poll_buffer(&input, 3, false, &pool, &Owner::default()).unwrap();
-    let names = ["a".to_owned(), "b".to_owned(), "C-Enter".to_owned()];
-    let error = encode_keys(&mut burst.value, &names, keys::Modes::default(), false).unwrap_err();
-    assert!(error.message().contains("C-Enter"));
-    assert_eq!(burst.value.capacity(), MAX_INPUT_BYTES);
-    burst.value.truncate(input.len());
-    let error =
-        encode_keys(&mut burst.value, &names[..2], keys::Modes::default(), false).unwrap_err();
-    assert!(error.message().contains("16 KiB"));
-    assert_eq!(burst.value.capacity(), MAX_INPUT_BYTES);
-    let plain = poll_buffer(&input, 0, false, &pool, &Owner::default()).unwrap();
-    assert_eq!(plain.value, input);
-}
-
 #[tokio::test]
 async fn consumer_cancellation_is_independent_of_output_policy() {
     for (consumer, policy) in [
@@ -265,7 +152,7 @@ async fn consumer_reporting_is_independent_of_output_policy() {
                 panic!("expected a window");
             };
             assert_eq!(
-                prepared.mark_session_entry,
+                prepared.report.entry.is_some(),
                 consumer == Consumer::Agent || owned,
                 "{consumer:?}, owned: {owned}"
             );
@@ -341,7 +228,7 @@ async fn response_snapshot_owns_its_workspace_and_uses_control_only_for_kill() {
 
 #[tokio::test]
 async fn preparation_errors_release_workspace_before_waking_the_next_reader() {
-    for failure in ["log", "transcript", "report"] {
+    for failure in ["permit", "cancel", "log", "transcript", "report"] {
         let (service, tasks, session) = script_fixture();
         let ((task, entry, _), _) = crate::codemode::spawn_script(
             &tasks,
@@ -377,7 +264,12 @@ async fn preparation_errors_release_workspace_before_waking_the_next_reader() {
         } else if failure == "log" {
             std::fs::remove_file(&task.log_path).unwrap();
         }
-        let memory = crate::lease::BytePool::new(required);
+        let matched = "retained".to_owned();
+        let memory = crate::lease::BytePool::new(if failure == "transcript" {
+            required
+        } else {
+            required + matched.capacity()
+        });
         let launch = Arc::new(
             session
                 .launch
@@ -415,30 +307,35 @@ async fn preparation_errors_release_workspace_before_waking_the_next_reader() {
             state: gate,
         };
         let result = if failure == "transcript" {
-            service
-                .prepare_transcript(&ctx, None, target, view, Consumer::Program)
+            read::prepare_transcript(service.tasks(), &ctx, None, target, view, Consumer::Program)
                 .await
         } else {
-            service
-                .prepare_window_or_screen(
-                    &ctx,
-                    None,
+            let lease = memory.try_acquire(matched.capacity()).unwrap();
+            let busy = Arc::new(Semaphore::new(0));
+            let slot = RenderSlot::new(&busy);
+            let kill = (failure == "permit").then(|| reader.register_kill());
+            let prepare = read::prepare_window_or_screen(
+                service.tasks(),
+                &ctx,
+                kill.as_ref().map(|_| &slot),
+                OutputRead {
                     target,
-                    OutputRead {
-                        action: Action::Poll,
-                        view,
-                        ended: None,
-                        startup_warning: None,
-                        input_receipt: None,
-                    },
-                    Consumer::Program,
-                )
-                .await
+                    action: Action::Poll,
+                    view,
+                    ended: Some(wait::WaitEnd::OutputContains(matched, lease)),
+                    startup_warning: None,
+                    input_receipt: None,
+                },
+                Consumer::Program,
+            );
+            if failure == "cancel" {
+                ctx.cancel.cancel();
+                read_result(&ctx.cancel, prepare).await
+            } else {
+                prepare.await
+            }
         };
-        assert!(
-            result.is_err(),
-            "{failure} must fail after the blocking read"
-        );
+        assert!(result.is_err(), "{failure} must fail");
         assert!(observed.woken.load(Ordering::Acquire));
         assert_eq!(
             observed.used.load(Ordering::Relaxed),
@@ -453,131 +350,6 @@ async fn preparation_errors_release_workspace_before_waking_the_next_reader() {
         drop(state);
         tasks.shutdown();
     }
-}
-
-#[tokio::test]
-async fn cancellation_during_blocking_render_keeps_reader_fresh_and_gate_pinned() {
-    let entry = Arc::new(TaskEntry::default());
-    let reader = entry.reader(None).unwrap();
-    fn read_payload(state: &mut ReadState) -> Window {
-        let bytes = b"prefix\n\x1b[";
-        let mut builder = WindowBuilder::new(
-            WindowSpec {
-                truncate: Truncate::Head,
-                budget: 1024,
-                raw: false,
-                clean: true,
-                keep_nul: false,
-                include_markers: true,
-                encoding: encoding_rs::UTF_8,
-                source: "log",
-            },
-            &mut state.cleaner,
-            state.lines_before + 1,
-            u64::MAX,
-        );
-        builder.push(&bytes[state.cursor as usize..]);
-        let window = builder.finish();
-        state.cursor = bytes.len() as u64;
-        state.lines_before += window.newlines;
-        window
-    }
-
-    let rendering = Arc::clone(&reader);
-    let reporting = Arc::clone(&entry);
-    let mut state = reader.read_gate().lock_owned().await;
-    state.shown = (7, 2);
-    let initial_cleaner = format!("{:?}", state.cleaner);
-    let cancel = CancellationToken::new();
-    let cancelled = cancel.clone();
-    let (entered, started) = tokio::sync::oneshot::channel();
-    let (release, blocked) = std::sync::mpsc::channel();
-    let call = tokio::spawn(async move {
-        read_result(&cancelled, async move {
-            let read = tokio::task::spawn_blocking(move || {
-                let mut read = StagedRead::new(state);
-                let window = read_payload(&mut read.state);
-                assert_eq!(window.text, "prefix");
-                read.state.shown = (77, 7);
-                read.state.attachments_seen = 9;
-                entered.send(()).unwrap();
-                blocked.recv().unwrap();
-                read
-            })
-            .await
-            .unwrap();
-            let state = read.commit();
-            rendering.mark_delivered();
-            let snapshot = Snapshot {
-                state: "exited",
-                exit_code: Some(0),
-                forced_end: false,
-                elapsed: Duration::ZERO,
-                lines: 0,
-                dropped: 0,
-                evicted: false,
-                output_open: false,
-                stdin_open: false,
-                expired: false,
-                log_error: None,
-                capture_error: None,
-                input_warning: None,
-                pty_input_risk: None,
-                input_error: None,
-                leftovers: Vec::new(),
-                kept: false,
-                tree_ended: true,
-                held: Vec::new(),
-                held_known: true,
-                kill_error: None,
-            };
-            rendering.mark_reported(&snapshot);
-            reporting.mark_reported(&snapshot);
-            drop(state);
-            Ok(())
-        })
-        .await
-    });
-    started.await.unwrap();
-    cancel.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(5), call)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(result.unwrap_err().contains("Cancelled"));
-    assert!(reader.is_fresh());
-    assert!(!reader.is_reported() && !entry.is_reported() && !entry.tree_end_reported());
-    assert!(reader.read.try_lock().is_err());
-    release.send(()).unwrap();
-    let state = tokio::time::timeout(Duration::from_secs(5), reader.read_gate().lock_owned())
-        .await
-        .unwrap();
-    assert_eq!(state.cursor, 0);
-    assert_eq!(state.lines_before, 0);
-    assert_eq!(state.shown, (7, 2));
-    assert_eq!(state.attachments_seen, 0);
-    assert_eq!(format!("{:?}", state.cleaner), initial_cleaner);
-    assert!(reader.is_fresh());
-    assert!(!reader.is_reported() && !entry.is_reported());
-    let mut read = StagedRead::new(state);
-    let output = read_payload(&mut read.state).text;
-    assert_eq!(
-        output, "prefix",
-        "the retry must read and clean the whole original payload"
-    );
-    read_result(&CancellationToken::new(), async {
-        let state = read.commit();
-        reader.mark_delivered();
-        drop(state);
-        Ok(output)
-    })
-    .await
-    .unwrap();
-    let state = reader.read_gate().lock_owned().await;
-    assert_eq!(state.cursor, b"prefix\n\x1b[".len() as u64);
-    assert_eq!(state.lines_before, 1);
-    assert_eq!(state.shown, (7, 2));
-    assert!(!reader.is_fresh());
 }
 
 #[tokio::test]
@@ -783,7 +555,7 @@ async fn kill_requests_cleanup_even_when_all_readers_are_busy() {
         .expect("a bare task ID needs a free reader");
     assert!(task.is_kill_requested() && task.script().unwrap().is_stopped());
     assert!(matches!(&error, ServiceError::Overload(_, Some(meta))
-        if meta.bare_task_id == task.id && meta.log_path == files::path::display_path(&task.log_path)));
+        if meta.bare_task_id == task.id && meta.log_path == crate::files::path::display_path(&task.log_path)));
     for part in [
         "Cleanup was requested",
         "output was not read",
@@ -855,7 +627,9 @@ async fn kill_shares_its_deadline_with_an_unbounded_poll_on_the_same_reader() {
     };
     assert_eq!(result.window.text, "last output");
     assert_eq!(result.window.newlines, 1);
-    drop(result.read.commit());
+    result
+        .read
+        .commit(result.report, ReadDelivery::Program, None, || {});
     assert_eq!(
         reader.read.try_lock().unwrap().cursor,
         b"last output\n".len() as u64

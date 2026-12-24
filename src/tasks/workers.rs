@@ -1,9 +1,8 @@
 //! Background output, input, wait, and process-tree cleanup workers.
 
 use super::quota::lock;
-use super::state::{
-    DRAIN_CAP, Final, Input, TASK_LOG_LIMIT, Task, WriterDone, WriterDoneGuard, answer_program,
-};
+use super::state::write::answer_program;
+use super::state::{DRAIN_CAP, Final, Input, TASK_LOG_LIMIT, Task, WriterDone, WriterDoneGuard};
 use super::store::Tasks;
 use crate::platform::members::Member;
 use crate::platform::process;

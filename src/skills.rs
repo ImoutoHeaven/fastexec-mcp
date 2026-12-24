@@ -147,7 +147,17 @@ impl SkillCatalog {
             .ok_or_else(|| SkillReadError::NotFound(format!("skill resource not found: {uri}")))?;
         let expected_size = usize::try_from(entry.size)
             .map_err(|_| SkillReadError::Integrity(format!("invalid size for {uri}")))?;
-        let lease = memory.try_acquire(expected_size).ok_or_else(|| {
+        // The worker owns a catalog entry, its borrowed path slices and a fresh digest.
+        let peak = expected_size
+            .saturating_add(file_metadata_bytes(entry))
+            .saturating_add(
+                entry
+                    .segments
+                    .len()
+                    .saturating_mul(std::mem::size_of::<&str>()),
+            )
+            .saturating_add(entry.digest.len());
+        let lease = memory.try_acquire(peak).ok_or_else(|| {
             SkillReadError::MemoryFull(format!(
                 "Server active memory budget ({} bytes) is full while reading skill resource {uri}",
                 memory.limit()
@@ -167,7 +177,9 @@ impl SkillCatalog {
 
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            read_verified_file(&root, &target, lease)
+            let mut read = read_verified_file(&root, lease, target, expected_size)?;
+            read.lease.shrink_to(expected_size + read.uri.capacity());
+            Ok(read)
         });
 
         handle
@@ -856,8 +868,9 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
 
 fn read_verified_file(
     root: &DirFd,
-    entry: &SkillFileEntry,
     lease: Lease,
+    entry: SkillFileEntry,
+    expected_size: usize,
 ) -> Result<ReadSkillResource, SkillReadError> {
     let seg_refs: Vec<&str> = entry.segments.iter().map(String::as_str).collect();
     let (file, opened_size) = root.open_file(&seg_refs).map_err(|err| {
@@ -872,7 +885,7 @@ fn read_verified_file(
             entry.uri, entry.size
         )));
     }
-    let bytes = read_resource_bytes(file, lease.bytes(), &entry.uri)?;
+    let bytes = read_resource_bytes(file, expected_size, &entry.uri)?;
     let actual_digest = sha256_digest(&bytes);
     if actual_digest != entry.digest {
         return Err(SkillReadError::Integrity(format!(
@@ -892,7 +905,7 @@ fn read_verified_file(
         SkillContent::Blob(bytes)
     };
     Ok(ReadSkillResource {
-        uri: entry.uri.clone(),
+        uri: entry.uri,
         mime_type: entry.mime_type,
         content,
         lease,
@@ -1100,6 +1113,39 @@ mod tests {
         );
         let appended_empty = read_resource_bytes(&b"x"[..], 0, uri).unwrap_err();
         assert!(matches!(appended_empty, SkillReadError::Integrity(_)));
+    }
+
+    #[tokio::test]
+    async fn empty_skill_resource_keeps_its_uri_charged_after_verification() {
+        let base = TempDir::new("empty");
+        let root = base.0.join("demo");
+        write_file(
+            &root.join("SKILL.md"),
+            valid_skill_md("demo", "Example").as_bytes(),
+        );
+        let name = format!("{}.txt", "guide".repeat(16));
+        write_file(&root.join(&name), b"");
+        let catalog = load(&root, &BytePool::new(1 << 20)).unwrap();
+        let uri = format!("skill://demo/{name}");
+        let cancel = CancellationToken::new();
+        for limit in [0, uri.len() - 1] {
+            let pool = BytePool::new(limit);
+            let err = catalog
+                .read_resource(&uri, &pool, &cancel)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SkillReadError::MemoryFull(_)));
+            assert_eq!(pool.used(), 0);
+        }
+
+        let pool = BytePool::new(4096);
+        let read = catalog.read_resource(&uri, &pool, &cancel).await.unwrap();
+        assert_eq!(read.uri, uri);
+        assert!(matches!(&read.content, SkillContent::Text(text) if text.is_empty()));
+        assert_eq!(read.lease.bytes(), read.uri.capacity());
+        assert_eq!(pool.used(), read.uri.capacity());
+        drop(read);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]
@@ -1559,7 +1605,10 @@ mod tests {
             .unwrap();
         assert_eq!(read_a.uri, "skill://dash-skill/SKILL.md");
         assert_eq!(read_a.mime_type, "text/markdown");
-        assert_eq!(read_a.lease.bytes(), crlf_dash.len());
+        assert_eq!(
+            read_a.lease.bytes(),
+            crlf_dash.len() + read_a.uri.capacity()
+        );
         match read_a.content {
             SkillContent::Text(text) => assert_eq!(text.as_bytes(), crlf_dash),
             SkillContent::Blob(_) => panic!("expected text content"),
@@ -1580,6 +1629,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_bin.mime_type, "application/wasm");
+        assert_eq!(read_bin.lease.bytes(), wasm.len() + read_bin.uri.capacity());
         match read_bin.content {
             SkillContent::Blob(ref bytes) => assert_eq!(bytes, wasm),
             SkillContent::Text(_) => panic!("expected blob content"),

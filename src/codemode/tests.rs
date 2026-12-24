@@ -400,6 +400,45 @@ fn bridge_host(
 }
 
 #[tokio::test]
+async fn settled_calls_retain_only_valid_task_handles_for_recovery() {
+    let fixture = Fixture::new();
+    let memory = BytePool::new(4 << 20);
+    let control = BytePool::new(4096);
+    let (_control, script, _worker) = prepare_worker().unwrap();
+    let mut host = bridge_host(&fixture, &script, &memory, &control);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    script.set_async_settled_tx(Some(tx));
+    let huge = "x".repeat(256 << 10);
+    for (action, handle, expected) in [
+        ("list", huge.as_str(), None),
+        ("list", "aaaaaaaa-1.bad", None),
+        ("poll", "aaaaaaaa-1", Some("aaaaaaaa-1")),
+        ("poll", "aaaaaaaa-1.abcd", Some("aaaaaaaa-1.abcd")),
+    ] {
+        let args = json!({"action":action, "taskId":handle}).to_string();
+        let id = unwrap_sync_ok(host.call("exec", &args));
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, id);
+        let Outcome::Value(payload) = reply.outcome else {
+            panic!("expected a tool error");
+        };
+        if action == "list" {
+            let error: serde_json::Value = serde_json::from_str(&payload.value).unwrap();
+            assert_eq!(error["code"], "VALIDATION");
+        }
+        drop(payload);
+        assert_eq!(memory.used(), 0);
+        let report = lock(&script.0.report);
+        let info = &report.pending[&id].info;
+        assert_eq!(info.action.as_deref(), Some(action));
+        assert!(info.task_id.as_deref() == expected);
+    }
+}
+
+#[tokio::test]
 async fn text_buffer_bridge_control_classification_preserves_main_admission() {
     let fixture = Fixture::new();
     let memory = BytePool::new(4096);
@@ -2791,6 +2830,13 @@ async fn program_tool_error_codes_partial_results_and_edit_matches() {
             "IO partial result: " + ioErr?.code + " " + JSON.stringify(ioErr?.result)
         );
 
+        // A delivered partial snapshot consumes its output just like any other admitted read.
+        let retry = null;
+        try {{
+            await tools.exec({{ action: "poll", taskId: ioErr.result.taskId, waitMs: 0 }});
+        }} catch (e) {{ retry = e; }}
+        check(retry?.code === "IO" && retry.result.output === "", "partial output was replayed");
+
         return "all-codes-ok";
         "#
     );
@@ -2970,11 +3016,17 @@ mod exec_program_tests {
     }
 
     async fn list_fixture() -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntry>) {
+        finished_script("return undefined;").await
+    }
+
+    async fn finished_script(
+        code: &str,
+    ) -> (Arc<Service>, Arc<Tasks>, Arc<Session>, Arc<TaskEntry>) {
         let (service, tasks, session) = script_fixture();
         let ((task, entry, _), _) = spawn_script(
             &tasks,
             ScriptSpawnArgs {
-                code: "return undefined;".into(),
+                code: code.into(),
                 language: crate::codemode::control::Language::Js,
                 session_id: None,
                 launch: Arc::clone(&session.launch),
@@ -2997,6 +3049,73 @@ mod exec_program_tests {
     }
 
     #[tokio::test]
+    async fn each_presenters_display_budget_leaves_the_other_wire_bytes_unchanged() {
+        let (service, tasks, session, entry) = finished_script("text('x'.repeat(1024));").await;
+        let task = tasks.all().pop().unwrap();
+        let agent = entry.reader(Some("abcd")).unwrap();
+        let program = entry.reader(Some("efgh")).unwrap();
+        // Both readers have already been announced before the comparisons.
+        program.mark_delivered();
+        let mut pairs = Vec::new();
+        // Replay the same completed log with the original keys and decoder state.
+        let a = agent.read_gate().lock_owned().await.clone();
+        let p = program.read_gate().lock_owned().await.clone();
+        for (agent_bytes, program_bytes) in [(2048, 2048), (128, 2048), (2048, 128), (2048, 2048)] {
+            *agent.read_gate().lock_owned().await = a.clone();
+            *program.read_gate().lock_owned().await = p.clone();
+            let poll = |handle: String, max_bytes: usize| -> Request {
+                serde_json::from_value(json!({
+                    "action":"poll", "taskId":handle, "waitMs":0, "maxBytes":max_bytes
+                }))
+                .unwrap()
+            };
+            let result = crate::render::exec_agent(
+                &service,
+                poll(agent.handle(&task.id), agent_bytes),
+                script_ctx(&session),
+                AgentDelivery::default(),
+            )
+            .await;
+            assert_ne!(result.result.is_error, Some(true));
+            let (_control, script, worker) = prepare_worker().unwrap();
+            script.test_pending_result(1, 0, 16 << 10);
+            let encoded = exec_program(
+                &service,
+                poll(program.handle(&task.id), program_bytes),
+                script_ctx(&session),
+                ProgramDelivery {
+                    script: &script,
+                    pending_id: 1,
+                    is_control: false,
+                },
+            )
+            .await;
+            let Outcome::Value(payload) = encoded.outcome else {
+                panic!("missing program result")
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload.value).unwrap()["ok"],
+                true
+            );
+            pairs.push((
+                serde_json::to_vec(&result.result).unwrap(),
+                payload.value.as_bytes().to_vec(),
+            ));
+            drop(worker);
+        }
+        let [baseline, short_agent, short_program, after_program] = &pairs[..] else {
+            unreachable!()
+        };
+        assert!(baseline.0.len() > short_agent.0.len());
+        assert_eq!(baseline.1, short_agent.1);
+        assert!(baseline.1.len() > short_program.1.len());
+        assert_eq!(baseline.0, short_program.0);
+        // Observe Agent again after the shorter Program response was delivered.
+        assert_eq!(baseline, after_program);
+        tasks.shutdown();
+    }
+
+    #[tokio::test]
     async fn program_result_shrinks_workspace_before_waking_the_next_reader() {
         let (service, tasks, session, entry) = list_fixture().await;
         let task = tasks.all().pop().unwrap();
@@ -3014,21 +3133,21 @@ mod exec_program_tests {
             "action": "poll", "taskId": reader.handle(&task.id), "waitMs": 0, "maxBytes": 100
         }))
         .unwrap();
-        let PreparedExec::Window(mut prepared) = service
+        let slots = Arc::new(Semaphore::new(1));
+        let PreparedExec::Window(prepared) = service
             .exec_core(
                 request,
                 ExecPolicy::PROGRAM,
                 Consumer::Program,
                 &mut ctx,
-                None,
+                Some(&crate::service::core::RenderSlot::new(&slots)),
             )
             .await
             .unwrap()
         else {
             panic!("expected a window");
         };
-        let slots = Arc::new(Semaphore::new(1));
-        prepared.permit = Some(Arc::new(Arc::clone(&slots).try_acquire_owned().unwrap()));
+        assert_eq!(slots.available_permits(), 0);
         let observed = Arc::new(ReadWake {
             memory: Arc::clone(&memory),
             slots,
@@ -3510,9 +3629,11 @@ mod exec_program_tests {
         let (_service, tasks, session, entry) = list_fixture().await;
         let task = tasks.all().pop().unwrap();
         let reader = entry.reader(Some("tr01")).unwrap();
-        let gate = reader.read_gate().lock_owned().await;
-        let mut read = StagedRead::new(gate);
-        read.state.shown = (128, 12);
+        let mut gate = reader.read_gate().lock_owned().await;
+        let risk = Some((crate::tasks::input::PtyInputRisk::Canonical, 1));
+        gate.cursor = 23;
+        gate.attachments_seen = 5;
+        gate.pending_pty_risk = risk;
 
         let mut cleaner = crate::term::output::Cleaner::default();
         let mut builder = WindowBuilder::new(
@@ -3537,10 +3658,11 @@ mod exec_program_tests {
         let metadata = PreparedSnapshot::new(&task, &session.launch, Action::Transcript)
             .await
             .unwrap();
+        let (read, report) =
+            StagedRead::test_transcript(gate, (128, 12), metadata, Arc::clone(&reader));
         let prepared = PreparedExec::Transcript(Box::new(PreparedTranscript {
             workspace: crate::lease::Lease::empty(session.launch.memory()),
-            permit: None,
-            metadata,
+            report,
             window,
             transcript_path: "/tmp/test.transcript".into(),
             transcript_lines: 12,
@@ -3550,8 +3672,6 @@ mod exec_program_tests {
             transcript_error: Some("spool truncated".into()),
             transcript_warnings: vec!["transcript incomplete".into()],
             task: Arc::clone(&task),
-            entry: Arc::clone(&entry),
-            reader: Arc::clone(&reader),
             view: View {
                 truncate: Truncate::Tail,
                 max_bytes: 16,
@@ -3562,7 +3682,6 @@ mod exec_program_tests {
                 inline_markers: false,
                 keep_nul: true,
             },
-            mark_session_entry: false,
             read,
         }));
 
@@ -3596,6 +3715,14 @@ mod exec_program_tests {
         assert!(v["omittedLines"].as_u64().unwrap() >= 1);
         assert!(v["omittedRange"].is_array());
         assert!(!v["output"].as_str().unwrap().contains("omitted"));
+        let state = reader.read.try_lock().unwrap();
+        assert_eq!(state.shown, (128, 12));
+        assert_eq!(state.cursor, 23);
+        assert_eq!(state.attachments_seen, 5);
+        assert_eq!(state.pending_pty_risk, risk);
+        assert!(reader.is_reported() && !reader.is_fresh());
+        assert!(!entry.is_reported());
+        drop(state);
         drop(payload);
         drop(worker);
         tasks.shutdown();

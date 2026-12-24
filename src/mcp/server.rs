@@ -603,7 +603,7 @@ impl Server {
     pub(super) async fn instructions(
         &self,
         Parameters(arguments): Parameters<serde_json::Map<String, serde_json::Value>>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         if !arguments.is_empty() {
             return Err(rmcp::ErrorData::invalid_params(
@@ -613,10 +613,9 @@ impl Server {
         }
         match &self.tool_instructions {
             Some(text) => {
-                let _response_workspace = reserve_response_content(self.pools().0, text.len())?;
-                Ok(CallToolResult::success(vec![ContentBlock::text(
-                    text.as_ref(),
-                )]))
+                let workspace = reserve_response_content(self.pools().0, text.len())?;
+                let result = CallToolResult::success(vec![ContentBlock::text(text.as_ref())]);
+                self.deliver_metadata(&context, workspace, result)
             }
             None => Err(rmcp::ErrorData::invalid_params(
                 "instructions tool is disabled",
@@ -627,6 +626,33 @@ impl Server {
 }
 
 impl Server {
+    /// Keep the application copy until stdio encodes it. rmcp can still adjust
+    /// the response, so the transport reserves the final line at encode time.
+    pub(super) fn deliver_metadata<T>(
+        &self,
+        context: &RequestContext<RoleServer>,
+        workspace: lease::Lease,
+        result: T,
+    ) -> Result<T, rmcp::ErrorData> {
+        if let Some(stdio) = self.stdio_leases.as_deref()
+            && let Err(held) = stdio.register_response(
+                context.id.clone(),
+                &context.ct,
+                workspace,
+                lease::Lease::empty(self.pools().0),
+                Default::default(),
+            )
+        {
+            drop(result);
+            drop(held);
+            return Err(rmcp::ErrorData::internal_error(
+                "Cancelled before the response was queued.",
+                None,
+            ));
+        }
+        Ok(result)
+    }
+
     fn claim_local_response(
         &self,
         context: &RequestContext<RoleServer>,

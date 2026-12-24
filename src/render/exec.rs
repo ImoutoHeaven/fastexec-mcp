@@ -1,9 +1,9 @@
 //! Agent `exec` entrypoints and window/transcript/screen rendering.
 
 use super::budget::{
-    AttachmentBundle, PackStep, PlannedAttachment, admit_mcp_frame, held_members_text,
-    local_wire_len, measure_outbound_len, members, result_payload_capacity, retain_text_result,
-    success, wait_note, warning_text,
+    AttachmentBundle, PackStep, PlannedAttachment, admit_mcp_frame, content_payload_capacity,
+    frame_lengths, held_members_text, measure_outbound_len, members, result_payload_capacity,
+    retain_text_result, success, wait_note, warning_text,
 };
 use super::list::render_list_agent;
 use super::types::{AgentDelivery, TrackedResult, error_result, media_content_block, schema_error};
@@ -12,20 +12,19 @@ use crate::lease::Lease;
 use crate::media;
 use crate::service::core::{
     PollInputReceipt, PreparedSnapshot, ScriptReport, ServiceError, TaskMeta, encoding_warning,
-    kill_pending_note, metadata_members, metadata_workspace_bytes, output_incomplete,
-    overload_task_message, resize_metadata_workspace, task_io_ok, task_warnings_for_agent,
-    window_read_error,
+    metadata_members_with, metadata_workspace_bytes, output_incomplete, overload_task_message,
+    resize_metadata_workspace, task_io_ok, task_warnings_for_agent, window_read_error,
 };
 use crate::service::schema::{Action, ExecPolicy, Request};
 use crate::service::{
     Consumer, ExecContext, PreparedExec, PreparedScreen, PreparedTranscript, PreparedWindow,
-    Service, StagedRead,
+    ReadDelivery, Service,
 };
 use crate::tasks;
 use crate::tasks::input::{PtyInputRisk, resolve_pty_warning};
-use crate::tasks::session::{OutsideClaim, Reader, Session, TaskEntry};
+use crate::tasks::session::{OutsideClaim, Reader, Session};
 use crate::tasks::state::{ReadState, Snapshot, Task};
-use crate::term::output::{self, Window, WindowSpec};
+use crate::term::output::{self, Window};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
 use std::fs::File;
@@ -116,15 +115,20 @@ pub(super) struct Background<'a> {
     pub(super) claim: OutsideClaim<'a>,
 }
 
-fn commit_agent_report(
-    session: &Session,
-    entry: &TaskEntry,
-    reader: &Reader,
-    shown: &Snapshot,
-    mut background: Background<'_>,
-) {
-    reader.mark_reported(shown);
-    entry.mark_reported(shown);
+impl Background<'_> {
+    fn reports_completion(&self, session: &Session) -> bool {
+        self.value.as_ref().is_some_and(|(_, shown)| {
+            shown.iter().any(|(task, snapshot)| {
+                snapshot.state != "running"
+                    && session.existing(task).is_some_and(|entry| {
+                        !entry.is_reported() || (snapshot.tree_ended && !entry.tree_end_reported())
+                    })
+            })
+        })
+    }
+}
+
+fn commit_background(session: &Session, mut background: Background<'_>) {
     for (task, shown) in background
         .value
         .take()
@@ -186,8 +190,27 @@ pub(super) fn background<'a>(
     task: &Task,
     action: Action,
 ) -> Result<Background<'a>, ServiceError> {
+    background_with_reclaim(service, ctx, task, action, || false)
+}
+
+fn background_with_reclaim<'a>(
+    service: &Service,
+    ctx: &ExecContext<'a>,
+    task: &Task,
+    action: Action,
+    reclaim: impl FnMut() -> bool,
+) -> Result<Background<'a>, ServiceError> {
     let launch = ctx.launch();
     let workspace = std::cell::RefCell::new(Lease::empty(launch.memory()));
+    let reclaim = std::cell::RefCell::new(reclaim);
+    let resize = |held: &mut Lease, target| {
+        while let Err(error) = resize_metadata_workspace(held, target, launch, action) {
+            if !reclaim.borrow_mut()() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    };
     let (mut value, claim) = service
         .tasks()
         .background(
@@ -197,9 +220,9 @@ pub(super) fn background<'a>(
             &mut |bytes| {
                 let mut held = workspace.borrow_mut();
                 let target = held.bytes().saturating_add(metadata_workspace_bytes(bytes));
-                resize_metadata_workspace(&mut held, target, launch, action)
+                resize(&mut held, target)
             },
-            &mut |tree| metadata_members(tree, &mut workspace.borrow_mut(), launch, action),
+            &mut |tree| metadata_members_with(tree, &mut workspace.borrow_mut(), resize),
         )
         .map_err(|_| PreparedSnapshot::overload(launch, task))?;
     let external_room =
@@ -210,6 +233,7 @@ pub(super) fn background<'a>(
         .event_bus()
         .peek_external_background_summary(&ctx.session.id, external_room, |bytes| {
             let target = task_bytes.saturating_add(metadata_workspace_bytes(bytes));
+            // Optional event summaries may fall back to a shorter form or wait.
             resize_metadata_workspace(&mut workspace, target, launch, action).is_ok()
         }) {
         match &mut value {
@@ -247,6 +271,10 @@ pub(super) fn reader_pty_warning(
     resolve_pty_warning(risk, state.seen_pty_risk, sent)
 }
 
+fn attachment_summary(index: usize, mime: &str, bytes: u64) -> String {
+    format!("#{index} ({mime}, {bytes} B)")
+}
+
 async fn render_window_agent(
     service: &Service,
     prepared: PreparedWindow,
@@ -261,43 +289,42 @@ async fn render_window_agent(
     ),
     ServiceError,
 > {
-    // Declare `read` first so reverse-order local drops always release `workspace` and `permit`
-    // before unlocking `read_gate`.
+    // Declare `read` first so the workspace drops before the reader unlocks.
     let mut read;
-    let mut permit;
     let mut workspace;
+    // Drop the report before dropping a completed job that still holds the read guard.
+    let mut narrowing;
+    let mut packing;
     let PreparedWindow {
         workspace: w,
-        permit: p,
-        metadata,
+        mut report,
         script,
         unseen,
         window: mut window_val,
         had_new_text,
+        kill_note,
         initial_seen,
         action,
         task,
-        entry,
-        reader: task_reader,
         view,
         requested_max_bytes,
-        ended,
-        mut startup_warning,
         input_receipt,
-        mark_session_entry: _,
         read: r,
     } = prepared;
     read = r;
-    permit = p;
     workspace = w;
 
     let launch = ctx.launch();
     let pool = Arc::clone(launch.memory());
     let outbound_limit = launch.outbound_limit();
-    let snapshot = &metadata.value;
-    let delivered_warning = startup_warning.as_mut().and_then(ProbeWarning::message);
+    let snapshot = &report.metadata.value;
+    let task_reader = &report.reader;
+    let delivered_warning = report
+        .startup_warning
+        .as_mut()
+        .and_then(ProbeWarning::message);
     let (pty_warning, next_seen_pty_risk) =
-        reader_pty_warning(snapshot.pty_input_risk, &read.state, input_receipt);
+        reader_pty_warning(snapshot.pty_input_risk, read.input_state(), input_receipt);
     let mut extra_kill_warnings: Vec<String> = Vec::new();
     if view.max_bytes < requested_max_bytes {
         extra_kill_warnings.push(
@@ -305,6 +332,9 @@ async fn render_window_agent(
         );
     }
     let io_ok = task_io_ok(snapshot);
+    let wait = read
+        .wait_end()
+        .map(|ended| wait_note(ended, view.conditions));
     let build_candidate = |window_ref: &Window,
                            bundle_ref: &AttachmentBundle,
                            extra_warns: &[String],
@@ -315,7 +345,7 @@ async fn render_window_agent(
         let mut status_with_log = status_line(
             &task,
             snapshot,
-            &task_reader,
+            task_reader,
             true,
             script.as_ref(),
             input_receipt,
@@ -323,7 +353,7 @@ async fn render_window_agent(
         let mut status_no_log = status_line(
             &task,
             snapshot,
-            &task_reader,
+            task_reader,
             false,
             script.as_ref(),
             input_receipt,
@@ -332,20 +362,19 @@ async fn render_window_agent(
         if let Some(warning) = pty_warning {
             warnings_list.push(warning.to_owned());
         }
-        if let Some(ended) = &ended {
-            let note = wait_note(ended, view.conditions);
-            status_with_log.push_str(&note);
-            status_no_log.push_str(&note);
-        } else if let Some(note) = kill_pending_note(&task, snapshot) {
+        if let Some(note) = &wait {
+            status_with_log.push_str(note);
+            status_no_log.push_str(note);
+        } else if let Some(note) = kill_note {
             warnings_list.push(note.to_owned());
         }
         let mut attached_summary = Vec::new();
-        for step in &bundle_ref.steps {
+        for (step, _) in &bundle_ref.steps {
             match step {
                 PackStep::Delivered {
                     index, mime, bytes, ..
                 } => {
-                    attached_summary.push(format!("#{index} ({mime}, {bytes} B)"));
+                    attached_summary.push(attachment_summary(*index, mime, *bytes));
                 }
                 PackStep::Degraded { warning, .. } => {
                     warnings_list.push(warning.clone());
@@ -366,7 +395,7 @@ async fn render_window_agent(
             suffix.push_str(&attached_summary.join(", "));
         }
         suffix.push_str(&warning_text(&warnings_list));
-        let text = layout(
+        let mut text = layout(
             window_ref,
             StatusLines {
                 with_log: status_with_log,
@@ -378,6 +407,7 @@ async fn render_window_agent(
             max_bytes,
             "(no new output)",
         );
+        text.reserve_exact(suffix.len());
         let mut res = success(text, io_ok, &suffix);
         res.content.extend(content_blocks);
         res
@@ -402,49 +432,38 @@ async fn render_window_agent(
     drop(pre_check);
 
     if action == Action::Kill && pre_check_len.saturating_add(516) > effective_cap {
-        let state_guard = read.into_guard();
         let reader_narrow = Arc::clone(&task);
         let narrow_budget = view.max_bytes.min(64 * 1024);
-        let explicit_encoding = view.encoding.or(task.encoding);
-        let spec = WindowSpec {
-            truncate: view.truncate,
-            budget: narrow_budget,
-            raw: view.raw,
-            clean: !task.is_script(),
-            keep_nul: view.keep_nul,
-            include_markers: view.inline_markers,
-            encoding: explicit_encoding.unwrap_or(encoding_rs::UTF_8),
-            source: "log",
-        };
-        let narrow_win;
         let control = Arc::clone(launch.control_memory());
-        (narrow_win, workspace, permit, read) = tokio::task::spawn_blocking(move || {
-            let mut staged = StagedRead::new(state_guard);
-            let mut win = reader_narrow.read_window_with_markers(
-                &mut staged.state,
-                spec,
-                explicit_encoding,
-                None,
-                &mut workspace,
+        let held = (workspace, read);
+        narrowing = tokio::task::spawn_blocking(move || {
+            let mut held = held;
+            let window = held.1.narrow(
+                &reader_narrow,
+                window_val,
+                narrow_budget,
+                &mut held.0,
+                &control,
             );
-            if win
-                .as_ref()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
-            {
-                let mut line_workspace = Lease::empty(&control);
-                win = reader_narrow.read_window_with_markers(
-                    &mut staged.state,
-                    spec,
-                    explicit_encoding,
-                    None,
-                    &mut line_workspace,
-                );
+            (window, held)
+        });
+        let (narrowed, resources) = (&mut narrowing)
+            .await
+            .map_err(|error| format!("Internal failure while narrowing kill output: {error}."))?;
+        (workspace, read) = resources;
+        window_val = narrowed.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::OutOfMemory {
+                return window_read_error(error, launch, &task);
             }
-            (win, workspace, permit, staged)
-        })
-        .await
-        .map_err(|error| format!("Internal failure while narrowing kill output: {error}."))?;
-        window_val = narrow_win.map_err(|error| window_read_error(error, launch, &task))?;
+            let meta = TaskMeta {
+                bare_task_id: task.id.clone(),
+                log_path: crate::files::path::display_path(&task.log_path),
+            };
+            ServiceError::Overload(format!(
+                "Cannot reproduce the captured kill output: {error}. Poll the same task for output only.\ntaskId: {}\nlogPath: {}",
+                task_reader.handle(&task.id), meta.log_path,
+            ), Some(meta))
+        })?;
         extra_kill_warnings.push(
             "kill output window narrowed to fit the 8 MiB control reserve; poll taskId or read logPath for remaining output".into(),
         );
@@ -453,6 +472,7 @@ async fn render_window_agent(
 
     let mut packed_blocks = Vec::new();
     let total_unseen = unseen.len();
+    let require_progress = action != Action::Kill && !had_new_text;
     if total_unseen > 0 {
         let base_candidate = build_candidate(
             &window_val,
@@ -463,83 +483,95 @@ async fn render_window_agent(
             Vec::new(),
         );
         let base_payload = result_payload_capacity(&base_candidate);
-        let raw_base_wire = measure_outbound_len(delivery, &base_candidate)?;
-        let local_base_wire = local_wire_len(delivery, &base_candidate)?;
+        let (raw_base_wire, local_base_wire) = frame_lengths(delivery, &base_candidate)?;
         drop(base_candidate);
         let min_envelope_wire = if had_new_text {
             512usize.saturating_add(delivery.rpc_id_bytes)
         } else {
             raw_base_wire
         };
-        let base_wire = raw_base_wire.saturating_add(516);
-        let mut running_wire = base_wire;
-        let mut total_b64 = 0usize;
-        let mut max_raw = 0usize;
+        let mut running_wire = raw_base_wire;
+        let mut payload = 0usize;
         let mut pack_lease = Lease::empty(&pool);
-        let mut planned: Vec<PlannedAttachment> = Vec::new();
+        let mut planned = Vec::new();
         let mut stopped_on_memory = false;
+        let mut first_media = true;
 
         for att in unseen {
             let meta = att.meta();
-            let shown_path = crate::files::path::display_path(&meta.path);
-            let item_wire_delta = meta
-                .base64_len
-                .saturating_add(shown_path.len().saturating_mul(3))
-                .saturating_add(256);
-            let solo_wire = min_envelope_wire.saturating_add(item_wire_delta);
+            // Base64 needs no JSON escaping. Measure only the empty block so file
+            // URIs and MIME capacities follow the same rules as the real payload.
+            let block = media_content_block(meta.kind, &meta.mime, String::new(), &meta.path);
+            let summary = attachment_summary(meta.index, &meta.mime, meta.size);
+            let receipt = summary.len() + if first_media { "\nAttached: ".len() } else { 2 };
+            let wire_delta = crate::lease::json_len(&block)
+                .map_err(|err| format!("Cannot measure attachment JSON: {err}."))?
+                .saturating_add(meta.base64_len)
+                .saturating_add(receipt + 1 + usize::from(first_media)); // comma, escaped newline
+            let solo_wire = min_envelope_wire.saturating_add(wire_delta);
+            let measure_first = require_progress && planned.is_empty();
 
-            let at_queue_head = planned
-                .iter()
-                .all(|p| matches!(p, PlannedAttachment::Degraded { .. }));
-            if action != Action::Kill && at_queue_head && solo_wire > outbound_limit {
-                let msg = format!(
+            let (step, wire_delta, payload_delta, read_delta) = if action != Action::Kill
+                && first_media
+                && solo_wire > outbound_limit
+            {
+                let shown_path = crate::files::path::display_path(&meta.path);
+                let warning = format!(
                     "attachment #{} [{}] ({} B, {} base64 B) exceeds the {} B outbound frame limit and was skipped; inspect or transfer {shown_path}",
                     meta.index, meta.mime, meta.size, meta.base64_len, outbound_limit
                 );
-                let warn_delta = msg.len().saturating_add(64);
-                if running_wire.saturating_add(warn_delta) > effective_cap {
-                    break;
-                }
-                running_wire += warn_delta;
-                planned.push(PlannedAttachment::Degraded {
-                    index: meta.index,
-                    warning: msg,
-                });
-                continue;
-            }
-
-            if running_wire.saturating_add(item_wire_delta) > effective_cap {
+                let delta = warning.len().saturating_add(64);
+                (
+                    PlannedAttachment::Degraded {
+                        index: meta.index,
+                        warning,
+                    },
+                    delta,
+                    delta,
+                    0,
+                )
+            } else {
+                let bytes = content_payload_capacity(std::slice::from_ref(&block))
+                    .saturating_add(meta.base64_len)
+                    .saturating_add(receipt);
+                let raw = usize::try_from(meta.size).unwrap_or(usize::MAX);
+                let read = raw.saturating_add(meta.base64_len);
+                (PlannedAttachment::Select(att), wire_delta, bytes, read)
+            };
+            let next_wire = running_wire.saturating_add(wire_delta);
+            if !measure_first && next_wire.saturating_add(516) > effective_cap {
                 break;
             }
 
-            let raw_len = usize::try_from(meta.size).unwrap_or(usize::MAX);
-            let next_b64 = total_b64.checked_add(meta.base64_len);
-            let next_max_raw = max_raw.max(raw_len);
-            let next_wire = running_wire.saturating_add(item_wire_delta);
-            let needed_peak = next_b64.and_then(|b64| {
-                let read_peak = b64.checked_add(next_max_raw)?;
-                let local_wire =
-                    local_base_wire.checked_add(next_wire.saturating_sub(raw_base_wire))?;
-                let wire_peak =
-                    local_wire.checked_mul(if delivery.http_response { 0 } else { 1 })?;
-                let out_peak = base_payload
-                    .checked_add(b64)?
-                    .checked_add(wire_peak)?
-                    .checked_add(1024)?;
-                Some(read_peak.max(out_peak))
-            });
-            if needed_peak.is_some_and(|target| pack_lease.try_resize(target)) {
-                total_b64 = next_b64.unwrap();
-                max_raw = next_max_raw;
+            let next_payload = payload.saturating_add(payload_delta);
+            let wire = if delivery.http_response {
+                0
+            } else {
+                local_base_wire.saturating_add(next_wire.saturating_sub(raw_base_wire))
+            };
+            // Only earlier blocks coexist with this file's raw and encoded bytes.
+            let read_peak = payload.saturating_add(read_delta);
+            let output_peak = base_payload
+                .saturating_add(next_payload)
+                .saturating_add(wire);
+            // Leave room for the footer and queue notice. At EOF give a single
+            // item a chance to pass final admission without that padding.
+            let output_peak = output_peak.saturating_add(1024);
+            let peak = read_peak.max(output_peak);
+            if pack_lease.try_resize(peak.max(pack_lease.bytes()))
+                || (measure_first && pack_lease.try_resize(read_peak.max(next_payload)))
+            {
+                first_media &= matches!(step, PlannedAttachment::Degraded { .. });
+                payload = next_payload;
                 running_wire = next_wire;
-                planned.push(PlannedAttachment::Select(att));
+                planned.push((step, output_peak));
             } else {
                 stopped_on_memory = true;
                 break;
             }
         }
 
-        if planned.is_empty() && stopped_on_memory && action != Action::Kill && !had_new_text {
+        if planned.is_empty() && stopped_on_memory && require_progress {
             let m = TaskMeta {
                 bare_task_id: task.id.clone(),
                 log_path: crate::files::path::display_path(&task.log_path),
@@ -552,99 +584,131 @@ async fn render_window_agent(
 
         if !planned.is_empty() {
             let task_for_pack = Arc::clone(&task);
-            let (encoded_steps, blocks, evicted_mid_pack, held) = tokio::select! {
+            packing = tokio::task::spawn_blocking(move || {
+                let held = (pack_lease, workspace, read);
+                let mut out = Vec::with_capacity(planned.len());
+                let mut blocks = Vec::with_capacity(planned.len());
+                for (entry, output_peak) in planned {
+                    match entry {
+                        PlannedAttachment::Degraded { index, warning } => {
+                            out.push((PackStep::Degraded { index, warning }, output_peak));
+                        }
+                        PlannedAttachment::Select(att) => {
+                            let meta = att.meta();
+                            let shown = crate::files::path::display_path(&meta.path);
+                            let mut data = vec![0; meta.size as usize];
+                            let read_res = File::open(&meta.path).and_then(|mut file| {
+                                file.read_exact(&mut data)?;
+                                file.read(&mut [0; 1])
+                            });
+                            match read_res {
+                                Ok(0) => {
+                                    let encoded = media::encode_base64(&data);
+                                    drop(data);
+                                    let block = media_content_block(
+                                        meta.kind, &meta.mime, encoded, &meta.path,
+                                    );
+                                    out.push((
+                                        PackStep::Delivered {
+                                            index: meta.index,
+                                            mime: meta.mime.clone(),
+                                            bytes: meta.size,
+                                            base64_len: meta.base64_len,
+                                            shown_path: shown,
+                                        },
+                                        output_peak,
+                                    ));
+                                    blocks.push(block);
+                                }
+                                Ok(_) => {
+                                    return (
+                                        Err(format!(
+                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
+                                        )),
+                                        held,
+                                    );
+                                }
+                                Err(_) if task_for_pack.evicted() => break,
+                                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                                    return (
+                                        Err(format!(
+                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
+                                        )),
+                                        held,
+                                    );
+                                }
+                                Err(error) => {
+                                    return (
+                                        Err(format!(
+                                            "Cannot read stored attachment {shown}: {error}."
+                                        )),
+                                        held,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                (Ok((out, blocks)), held)
+            });
+            let (packed, held) = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
                     return Err(ServiceError::Cancelled(
                         "Cancelled before output was committed; the task keeps running.".into(),
                     ));
                 }
-                packed = tokio::task::spawn_blocking(move || {
-                    let held = (pack_lease, workspace, permit, read);
-                    let mut out = Vec::with_capacity(planned.len());
-                    let mut blocks = Vec::with_capacity(planned.len());
-                    let mut saw_eviction = false;
-                    for entry in planned {
-                        match entry {
-                            PlannedAttachment::Degraded { index, warning } => {
-                                out.push(PackStep::Degraded { index, warning });
-                            }
-                            PlannedAttachment::Select(att) => {
-                                let meta = att.meta();
-                                let shown = crate::files::path::display_path(&meta.path);
-                                let mut data = vec![0; meta.size as usize];
-                                let read_res = File::open(&meta.path).and_then(|mut file| {
-                                    file.read_exact(&mut data)?;
-                                    file.read(&mut [0; 1])
-                                });
-                                match read_res {
-                                    Ok(0) => {
-                                        let encoded = media::encode_base64(&data);
-                                        drop(data);
-                                        let block = media_content_block(
-                                            meta.kind, &meta.mime, encoded, &meta.path,
-                                        );
-                                        out.push(PackStep::Delivered {
-                                            index: meta.index,
-                                            mime: meta.mime.clone(),
-                                            bytes: meta.size,
-                                            base64_len: meta.base64_len,
-                                            shown_path: shown,
-                                        });
-                                        blocks.push(block);
-                                    }
-                                    Ok(_) => {
-                                        return Err(format!(
-                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
-                                        ));
-                                    }
-                                    Err(_) if task_for_pack.evicted() => {
-                                        saw_eviction = true;
-                                        break;
-                                    }
-                                    Err(error)
-                                        if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-                                    {
-                                        return Err(format!(
-                                            "Cannot read stored attachment {shown}: attachment size changed; read its path directly."
-                                        ));
-                                    }
-                                    Err(error) => {
-                                        return Err(format!(
-                                            "Cannot read stored attachment {shown}: {error}."
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok::<_, String>((out, blocks, saw_eviction, held))
-                }) => packed.map_err(|error| {
+                packed = &mut packing => packed.map_err(|error| {
                     format!("Internal failure while encoding attachments: {error}.")
-                })??,
+                })?,
             };
-            let (pack_lease, packed_workspace, packed_permit, packed_read) = held;
+            let (pack_lease, packed_workspace, packed_read) = held;
             read = packed_read;
-            permit = packed_permit;
             workspace = packed_workspace;
-            bundle.steps = encoded_steps;
-            packed_blocks = blocks;
-            if evicted_mid_pack {
-                bundle.tail_warnings.push(
-                    "log evicted under the 4 GiB total limit; remaining stored attachments are unavailable".into(),
-                );
-            }
+            (bundle.steps, packed_blocks) = packed?;
             if pack_lease.bytes() > 0 {
                 bundle.lease = Some(pack_lease);
             }
         }
     }
 
-    let background = background(service, ctx, &task, action)?;
-    let footer = background
-        .value
+    let mut background = match background_with_reclaim(service, ctx, &task, action, || {
+        bundle.reclaim(&mut packed_blocks, require_progress)
+    }) {
+        Ok(background) => Some(background),
+        // When the first item and the notice workspace cannot coexist, leave all
+        // notices pending. The item must still pass normal frame admission.
+        Err(ServiceError::Overload(..)) if require_progress && bundle.steps.len() == 1 => None,
+        Err(error) => return Err(error),
+    };
+    let mut footer = background
         .as_ref()
+        .and_then(|bg| bg.value.as_ref())
         .map_or(String::new(), |(line, _)| format!("\n{line}"));
+    // Pinned files can still be read after eviction. Only the unhandled tail is lost.
+    let evicted_after_read = total_unseen > 0 && !snapshot.evicted && task.evicted();
+    const KILL_DEFERRED: &str = "unseen attachment(s) deferred to fit the 8 MiB control reserve or active memory budget; poll taskId without input to retrieve them";
+    let update_queued_warning = |bundle: &mut AttachmentBundle, kill_warning: &str| {
+        bundle.tail_warnings.clear();
+        let remaining = total_unseen.saturating_sub(bundle.steps.len());
+        if remaining == 0 || snapshot.evicted {
+            return;
+        }
+        let seen_now = bundle
+            .steps
+            .last()
+            .map_or(initial_seen, |(step, _)| step.index());
+        bundle.tail_warnings.push(if evicted_after_read {
+            "log evicted under the 4 GiB total limit; remaining stored attachments are unavailable".into()
+        } else if action == Action::Kill {
+            kill_warning.into()
+        } else if seen_now > initial_seen {
+            format!("{remaining} attachment(s) remain queued after #{seen_now}; poll taskId without input to retrieve the next batch")
+        } else {
+            format!("{remaining} attachment(s) remain queued; poll taskId without input to retrieve them")
+        });
+    };
+    update_queued_warning(&mut bundle, KILL_DEFERRED);
     let mut candidate = build_candidate(
         &window_val,
         &bundle,
@@ -655,76 +719,62 @@ async fn render_window_agent(
     );
 
     if total_unseen > 0 {
-        let update_queued_warning = |steps: &[PackStep], tail: &mut Vec<String>, evicted: bool| {
-            tail.retain(|w| w.contains("evicted under the 4 GiB"));
-            if evicted {
-                return;
+        while !bundle.steps.is_empty() {
+            let (frame, wire) = frame_lengths(delivery, &candidate)?;
+            let available = pool
+                .available()
+                .saturating_add(bundle.lease.as_ref().map_or(0, Lease::bytes));
+            if frame <= effective_cap
+                && (action == Action::Kill
+                    || result_payload_capacity(&candidate).saturating_add(wire) <= available)
+            {
+                break;
             }
-            let remaining = total_unseen.saturating_sub(steps.len());
-            if remaining > 0 {
-                if action == Action::Kill {
-                    tail.push(
-                            "unseen attachment(s) deferred to fit the 8 MiB control reserve or active memory budget; poll taskId without input to retrieve them".into(),
-                        );
-                } else {
-                    let seen_now = steps.last().map_or(initial_seen, PackStep::index);
-                    if seen_now > initial_seen {
-                        tail.push(format!(
-                                "{remaining} attachment(s) remain queued after #{seen_now}; poll taskId without input to retrieve the next batch"
-                            ));
-                    } else {
-                        tail.push(format!(
-                                "{remaining} attachment(s) remain queued; poll taskId without input to retrieve them"
-                            ));
-                    }
+            let last_required = bundle.steps.len() == 1 && require_progress;
+            if last_required
+                && !footer.is_empty()
+                && !background
+                    .as_ref()
+                    .is_some_and(|bg| bg.reports_completion(ctx.session))
+            {
+                // A running task can appear on every poll. Leave its notice pending
+                // instead of starving the first attachment or skipping it permanently.
+                footer = String::new();
+                drop(background.take());
+            } else if last_required && footer.is_empty() {
+                if frame <= effective_cap {
+                    // Memory pressure alone must never turn a queued item into a skip.
+                    break;
                 }
-            }
-        };
-
-        let evicted_now = snapshot.evicted || task.evicted();
-        update_queued_warning(&bundle.steps, &mut bundle.tail_warnings, evicted_now);
-        let blocks = candidate.content.split_off(1);
-        drop(candidate);
-        candidate = build_candidate(
-            &window_val,
-            &bundle,
-            &extra_kill_warnings,
-            &footer,
-            active_max_bytes,
-            blocks,
-        );
-        while !bundle.steps.is_empty()
-            && measure_outbound_len(delivery, &candidate)? > effective_cap
-        {
-            if bundle.steps.len() == 1
-                && !had_new_text
-                && action != Action::Kill
-                && let PackStep::Delivered {
+                let PackStep::Delivered {
                     index,
                     mime,
                     bytes,
                     base64_len,
                     shown_path,
-                } = &bundle.steps[0]
-            {
+                } = &bundle.steps[0].0
+                else {
+                    // Admission must reject an oversized skip notice without advancing.
+                    break;
+                };
                 let msg = format!(
                     "attachment #{index} [{mime}] ({bytes} B, {base64_len} base64 B) exceeds the {outbound_limit} B outbound frame limit and was skipped; inspect or transfer {shown_path}"
                 );
-                bundle.steps[0] = PackStep::Degraded {
+                bundle.steps[0].0 = PackStep::Degraded {
                     index: *index,
                     warning: msg,
                 };
                 candidate.content.truncate(1);
                 bundle.lease = None;
             } else {
-                if matches!(bundle.steps.pop(), Some(PackStep::Delivered { .. })) {
+                if matches!(bundle.steps.pop(), Some((PackStep::Delivered { .. }, _))) {
                     candidate.content.pop();
                 }
                 if bundle.steps.is_empty() {
                     bundle.lease = None;
                 }
             }
-            update_queued_warning(&bundle.steps, &mut bundle.tail_warnings, evicted_now);
+            update_queued_warning(&mut bundle, KILL_DEFERRED);
             let blocks = candidate.content.split_off(1);
             drop(candidate);
             candidate = build_candidate(
@@ -735,7 +785,7 @@ async fn render_window_agent(
                 active_max_bytes,
                 blocks,
             );
-            if matches!(bundle.steps.as_slice(), [PackStep::Degraded { .. }]) {
+            if matches!(bundle.steps.as_slice(), [(PackStep::Degraded { .. }, _)]) {
                 break;
             }
         }
@@ -754,9 +804,10 @@ async fn render_window_agent(
             candidate.content.truncate(1);
             bundle.steps.clear();
             bundle.lease = None;
-            bundle.tail_warnings = vec![
-                "unseen attachment(s) deferred because active media memory is full; poll taskId without input to retrieve them".into(),
-            ];
+            update_queued_warning(
+                &mut bundle,
+                "unseen attachment(s) deferred because active media memory is full; poll taskId without input to retrieve them",
+            );
             let blocks = candidate.content.split_off(1);
             drop(candidate);
             candidate = build_candidate(
@@ -772,20 +823,20 @@ async fn render_window_agent(
         Err(err) => return Err(err),
     };
     drop(window_val);
+    drop(script);
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, action)?;
     let (candidate, payload_owner) = result;
-    if let Some(warning) = startup_warning {
-        warning.commit();
-    }
-    let _permit = permit;
-    read.state.attachments_seen = bundle.steps.last().map_or(initial_seen, PackStep::index);
-    read.state.pending_pty_risk = None;
-    read.state.seen_pty_risk = next_seen_pty_risk;
-    let state = read.commit();
-    task_reader.mark_delivered();
-    commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
-    drop(state);
+    read.commit(
+        report,
+        ReadDelivery::Agent(next_seen_pty_risk),
+        bundle.steps.last().map(|(step, _)| step.index()),
+        || {
+            if let Some(background) = background {
+                commit_background(ctx.session, background);
+            }
+        },
+    );
     let meta = TaskMeta {
         bare_task_id: task.id.clone(),
         log_path: crate::files::path::display_path(&task.log_path),
@@ -807,13 +858,11 @@ async fn render_transcript_agent(
     ),
     ServiceError,
 > {
-    let mut read;
-    let _permit;
+    let read;
     let workspace;
     let PreparedTranscript {
         workspace: w,
-        permit: p,
-        metadata,
+        report,
         window,
         transcript_path,
         transcript_lines,
@@ -823,27 +872,24 @@ async fn render_transcript_agent(
         transcript_error: _,
         transcript_warnings,
         task,
-        entry,
-        reader: task_reader,
         view,
-        mark_session_entry: _,
         read: r,
     } = prepared;
     read = r;
-    _permit = p;
     workspace = w;
 
     let launch = ctx.launch();
-    let snapshot = &metadata.value;
+    let snapshot = &report.metadata.value;
+    let task_reader = &report.reader;
     let transcript_note = format!(
         " · transcript {transcript_lines} lines, final through {final_lines}; this read starts at line {first_line} · {transcript_path}",
     );
-    let mut status_with_log = status_line(&task, snapshot, &task_reader, true, None, None);
+    let mut status_with_log = status_line(&task, snapshot, task_reader, true, None, None);
     status_with_log.push_str(&transcript_note);
-    let mut status_no_log = status_line(&task, snapshot, &task_reader, false, None, None);
+    let mut status_no_log = status_line(&task, snapshot, task_reader, false, None, None);
     status_no_log.push_str(&transcript_note);
     let (pty_warning, next_seen_pty_risk) =
-        reader_pty_warning(snapshot.pty_input_risk, &read.state, None);
+        reader_pty_warning(snapshot.pty_input_risk, read.input_state(), None);
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {
         warnings_list.push(warning.to_owned());
@@ -883,12 +929,12 @@ async fn render_transcript_agent(
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, Action::Transcript)?;
     let (candidate, payload_owner) = result;
-    read.state.pending_pty_risk = None;
-    read.state.seen_pty_risk = next_seen_pty_risk;
-    let state = read.commit();
-    task_reader.mark_delivered();
-    commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
-    drop(state);
+    read.commit(
+        report,
+        ReadDelivery::Agent(next_seen_pty_risk),
+        None,
+        || commit_background(ctx.session, background),
+    );
     let meta = TaskMeta {
         bare_task_id: task.id.clone(),
         log_path: crate::files::path::display_path(&task.log_path),
@@ -910,13 +956,11 @@ async fn render_screen_agent(
     ),
     ServiceError,
 > {
-    let mut read;
-    let _permit;
+    let read;
     let workspace;
     let PreparedScreen {
         workspace: w,
-        permit: p,
-        metadata,
+        mut report,
         screen_rows,
         cols,
         rows_count,
@@ -924,28 +968,27 @@ async fn render_screen_agent(
         window,
         action,
         task,
-        entry,
-        reader: task_reader,
         view,
-        ended,
-        mut startup_warning,
         input_receipt,
-        mark_session_entry: _,
         read: r,
     } = prepared;
     read = r;
-    _permit = p;
     workspace = w;
 
     let launch = ctx.launch();
-    let snapshot = &metadata.value;
+    let snapshot = &report.metadata.value;
+    let task_reader = &report.reader;
     let (pty_warning, next_seen_pty_risk) =
-        reader_pty_warning(snapshot.pty_input_risk, &read.state, input_receipt);
+        reader_pty_warning(snapshot.pty_input_risk, read.input_state(), input_receipt);
     let mut warnings_list = task_warnings_for_agent(snapshot);
     if let Some(warning) = pty_warning {
         warnings_list.push(warning.to_owned());
     }
-    if let Some(warning) = startup_warning.as_mut().and_then(ProbeWarning::message) {
+    if let Some(warning) = report
+        .startup_warning
+        .as_mut()
+        .and_then(ProbeWarning::message)
+    {
         warnings_list.push(warning.to_owned());
     }
     if let Some(enc_warn) = encoding_warning(&window) {
@@ -960,13 +1003,13 @@ async fn render_screen_agent(
     let (row, col) = (cursor.0 + 1, cursor.1 + 1);
     let screen_note = format!(
         "{} · screen {cols}x{rows_count}, cursor row {row} col {col}",
-        wait_note(&ended, view.conditions),
+        wait_note(read.screen_wait(), view.conditions),
     );
     let room = view.max_bytes;
     let full_len =
         screen_rows.iter().map(String::len).sum::<usize>() + screen_rows.len().saturating_sub(1);
     let need_log = needs_log_in_status(snapshot, 0, None) || full_len > room;
-    let mut status = status_line(&task, snapshot, &task_reader, need_log, None, input_receipt);
+    let mut status = status_line(&task, snapshot, task_reader, need_log, None, input_receipt);
     status.push_str(&screen_note);
     if task_reader.is_fresh() {
         status.push_str(NEW_READER_NOTE);
@@ -986,15 +1029,12 @@ async fn render_screen_agent(
     let result = retain_text_result(candidate, workspace, &mut lease, launch, &task)?;
     delivery.before_commit(ctx, action)?;
     let (candidate, payload_owner) = result;
-    if let Some(warning) = startup_warning {
-        warning.commit();
-    }
-    read.state.pending_pty_risk = None;
-    read.state.seen_pty_risk = next_seen_pty_risk;
-    let state = read.commit();
-    task_reader.mark_delivered();
-    commit_agent_report(ctx.session, &entry, &task_reader, snapshot, background);
-    drop(state);
+    read.commit(
+        report,
+        ReadDelivery::Agent(next_seen_pty_risk),
+        None,
+        || commit_background(ctx.session, background),
+    );
     let meta = TaskMeta {
         bare_task_id: task.id.clone(),
         log_path: crate::files::path::display_path(&task.log_path),
@@ -1044,7 +1084,12 @@ fn layout(
     } else {
         window.text.as_str()
     };
-    format!("{body}\n\n{status}{footer}")
+    let mut text = String::with_capacity(body.len() + status.len() + footer.len() + 2);
+    text.push_str(body);
+    text.push_str("\n\n");
+    text.push_str(&status);
+    text.push_str(footer);
+    text
 }
 
 pub(super) fn status_line(

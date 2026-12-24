@@ -283,13 +283,10 @@ struct StdioFrame {
 
 impl StdioSendPayload {
     fn encode(mut self) -> std::io::Result<StdioFrame> {
-        if self.outbound.is_none() {
-            let size = lease::json_len(&self.item)?.saturating_add(1);
-            self.outbound = self.pool.try_acquire(size).or_else(|| {
-                (size <= 64 * 1024)
-                    .then(|| self.control.try_acquire(size))
-                    .flatten()
-            });
+        // An event error can carry a queued payload owner without a prepaid line.
+        if self.outbound.as_ref().is_none_or(|wire| wire.bytes() == 0) {
+            self.outbound =
+                RequestLeases::reserve_stdio_frame(&self.item, &self.pool, &self.control)?;
             if self.outbound.is_none() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::OutOfMemory,

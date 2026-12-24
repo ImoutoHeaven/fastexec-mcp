@@ -1,6 +1,7 @@
 //! Task runtime state, terminal snapshots, transcript spool, and attachment leases.
 
 pub(super) mod resize;
+pub(super) mod write;
 
 use super::input::{PtyInputRisk, copy_pty_warning};
 pub(super) use super::quota::lock;
@@ -65,7 +66,6 @@ pub(crate) const TASK_LOG_LIMIT: u64 = 64 << 20;
 pub const EVICTED_TRANSCRIPT: &str =
     "The files of this task were evicted under the 4 GiB total limit; its transcript is gone.";
 pub(super) const INPUT_QUEUE_LIMIT: usize = 1 << 20;
-pub(super) const INPUT_WRITE_LIMIT: Duration = Duration::from_secs(5);
 /// How long output may stay open after the root exits and its tree is killed.
 pub const DRAIN_CAP: Duration = Duration::from_secs(2);
 
@@ -94,6 +94,57 @@ pub struct ReadState {
     pub seen_pty_risk: Option<(PtyInputRisk, u64)>,
     /// The writer's risk survives cancellation until a direct read commits or a new write supersedes it.
     pub pending_pty_risk: Option<(PtyInputRisk, u64)>,
+}
+
+/// The original range and display settings survive a tighter wire budget.
+pub(crate) struct WindowSource {
+    written: u64,
+    closed: bool,
+    max_lines: u64,
+    spec: WindowSpec,
+    auto_detected: bool,
+}
+
+impl WindowSource {
+    pub(crate) fn project(
+        &self,
+        task: &Task,
+        before: &ReadState,
+        end: u64,
+        budget: usize,
+        workspace: &mut Lease,
+    ) -> std::io::Result<Window> {
+        if task.evicted() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let spec = WindowSpec {
+            budget,
+            ..self.spec
+        };
+        let _lines = WindowBuilder::reserve_lines(spec, self.max_lines, workspace)?;
+        // The first decoder already chose the suffix and encoding, including automatic detection.
+        let mut projection = read_log_window(
+            LogRead {
+                log_path: &task.log_path,
+                start: before.cursor,
+                written: self.written,
+                closed: self.closed,
+                until: Some(end),
+                spec,
+                base_cleaner: &before.cleaner,
+                first_line: before.lines_before + 1,
+                max_lines: self.max_lines,
+            },
+            Some(spec.encoding),
+            before.detected_encoding,
+            |_| Ok(end),
+        )?;
+        if projection.end != end || task.evicted() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        projection.window.auto_detected = self.auto_detected;
+        Ok(projection.window)
+    }
 }
 
 pub(super) struct WriterDone(Mutex<bool>, Condvar);
@@ -132,23 +183,6 @@ pub(super) struct WriterDoneGuard(pub(super) Arc<WriterDone>);
 impl Drop for WriterDoneGuard {
     fn drop(&mut self) {
         self.0.finish();
-    }
-}
-
-/// Sends the terminal emulator's replies to the program. Replies share the input limit; past
-/// it they are dropped, never queued unbounded.
-pub(super) fn answer_program(task: &Task, answer: &mpsc::Sender<Input>, reply: Vec<u8>) {
-    if !reply.is_empty()
-        && task.admit(reply.len())
-        && let Err(error) = answer.send(Input {
-            bytes: reply,
-            eof: false,
-            initial: false,
-            done: None,
-            _input_owner: Default::default(),
-        })
-    {
-        task.queued.fetch_sub(error.0.bytes.len(), Ordering::SeqCst);
     }
 }
 
@@ -641,8 +675,6 @@ impl Spool {
     }
 }
 
-type InputDone = oneshot::Receiver<Result<(), String>>;
-
 impl Task {
     /// Counts `bytes` written to a task's transcript file; returns `false` without refunding when
     /// the task was concurrently evicted so the caller closes the handle and runs `reclaim_file`.
@@ -1051,15 +1083,6 @@ impl Task {
         Ok(snapshot)
     }
 
-    /// Reserves room in the input queue for `size` bytes.
-    pub(super) fn admit(&self, size: usize) -> bool {
-        if self.queued.fetch_add(size, Ordering::SeqCst) + size > INPUT_QUEUE_LIMIT {
-            self.queued.fetch_sub(size, Ordering::SeqCst);
-            return false;
-        }
-        true
-    }
-
     /// The keyboard modes of a PTY task's program.
     pub fn modes(&self) -> Result<crate::term::keys::Modes, String> {
         let terminal = self
@@ -1082,17 +1105,6 @@ impl Task {
     /// The terminal's size, columns first.
     pub fn size(&self) -> (u16, u16) {
         *lock(&self.size)
-    }
-
-    /// Sends the terminal's replies to the program, as capture sends the replies of the output
-    /// it reads. The input slot says when that is possible: it is cleared at EOF, at a write
-    /// failure, and when the tree ends, and it is the only sender the writer thread's receiver
-    /// outlives.
-    pub fn answer(&self, replies: Vec<u8>) {
-        let sender = lock(&self.input).clone();
-        if let Some(sender) = sender {
-            answer_program(self, &sender, replies);
-        }
     }
 
     /// Keep the control alive while changing the emulator and the native viewport.
@@ -1247,116 +1259,6 @@ impl Task {
         })
     }
 
-    /// Queues one write and confirms its result; returns `true` iff `eof` closed an open pipe.
-    pub async fn send(
-        &self,
-        input: Option<&[u8]>,
-        eof: bool,
-        cancel: &CancellationToken,
-        input_owner: crate::lease::Owner,
-    ) -> Result<bool, TaskError> {
-        let Some((done, eof_sent)) = self.queue_input(input, eof, cancel, input_owner)? else {
-            return Ok(false);
-        };
-        let uncertain = tokio::select! {
-            biased;
-            result = done => {
-                let result = result.unwrap_or_else(|_| Err(
-                    "INPUT_DELIVERY_UNCONFIRMED: the input writer stopped before confirming delivery; input may have been partially delivered. Do not blindly retry.".into()
-                ));
-                if let Err(error) = &result {
-                    *lock(&self.input_error) = Some(error.clone());
-                }
-                return result.map(|()| eof_sent).map_err(TaskError::Io);
-            },
-            _ = cancel.cancelled() => "the call was cancelled",
-            _ = tokio::time::sleep(INPUT_WRITE_LIMIT) => "the input writer did not finish within 5 s",
-        };
-        let error = format!(
-            "INPUT_DELIVERY_UNCONFIRMED: {uncertain}; input may be partially delivered or still queued, and may take effect later. Do not blindly retry."
-        );
-        *lock(&self.input_error) = Some(error.clone());
-        Err(TaskError::Io(error))
-    }
-
-    fn queue_input(
-        &self,
-        input: Option<&[u8]>,
-        eof: bool,
-        cancel: &CancellationToken,
-        input_owner: crate::lease::Owner,
-    ) -> Result<Option<(InputDone, bool)>, TaskError> {
-        // A pipe write, including an explicit empty string, requires writable stdin.
-        let data = input.filter(|bytes| !self.pty || !bytes.is_empty());
-        if eof && self.pty {
-            return Err("EOF_UNSUPPORTED_IN_PTY: a PTY has no stdin half-close. Press Ctrl-D with keys: [\"C-d\"], or kill the task.".into());
-        }
-        if data.is_none() && !eof {
-            return Ok(None);
-        }
-        let bytes = data.unwrap_or_default();
-        // Sample before enqueueing so the child cannot consume the write and toggle `stty` first.
-        let canonical = if self.pty && !bytes.is_empty() {
-            lock(&self.pty_control)
-                .as_ref()
-                .and_then(|control| control.canonical_input().ok().flatten())
-        } else {
-            None
-        };
-        let mut sender = lock(&self.input);
-        let Some(tx) = sender.as_ref() else {
-            return match data {
-                None => Ok(None), // closing a closed stdin is a no-op
-                Some(_) if self.is_running() => Err(
-                    "stdin is closed (pipe tasks default to /dev/null and close stdin after start input; start with eof: false to keep stdin open for poll input); the input was not delivered.".into(),
-                ),
-                Some(_) => Err(
-                    "The task has exited and stdin is closed (start pipe tasks with eof: false to keep stdin open while running); the input was not delivered.".into(),
-                ),
-            };
-        };
-        if bytes.is_empty() && !eof {
-            return Ok(None);
-        }
-        if cancel.is_cancelled() {
-            return Err(TaskError::Cancelled(
-                "Cancelled before this write was queued. The task keeps running.".into(),
-            ));
-        }
-        if !self.admit(bytes.len()) {
-            return Err(TaskError::Overload("INPUT_BACKPRESSURE: 1 MiB of earlier input is still waiting for the program to read it. Poll for output, then retry.".into()));
-        }
-        let (done, result) = oneshot::channel();
-        if tx
-            .send(Input {
-                bytes: bytes.to_vec(),
-                eof,
-                initial: false,
-                done: Some(done),
-                _input_owner: input_owner,
-            })
-            .is_err()
-        {
-            self.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
-            *sender = None;
-            return Err("stdin is closed (start pipe tasks with eof: false to keep stdin open for poll input); the input was not delivered.".into());
-        }
-        if eof {
-            *sender = None;
-        }
-        drop(sender);
-        if self.pty && !bytes.is_empty() {
-            let mut slot = lock(&self.pty_input_risk);
-            *slot = PtyInputRisk::from_canonical(canonical).map(|risk| {
-                if slot.is_none() {
-                    self.risk_epoch.fetch_add(1, Ordering::SeqCst);
-                }
-                (risk, self.risk_epoch.load(Ordering::SeqCst))
-            });
-        }
-        Ok(Some((result, eof)))
-    }
-
     /// Terminates the task's tree. A running task is marked killed, and the waiter thread records
     /// the exit; a finished task keeps its result while its kept processes end.
     pub fn kill(&self) -> std::io::Result<()> {
@@ -1412,15 +1314,27 @@ impl Task {
         until: Option<u64>,
         workspace: &mut Lease,
     ) -> std::io::Result<Window> {
+        self.capture_window(state, spec, explicit_encoding, until, workspace)
+            .map(|(window, _)| window)
+    }
+
+    pub(crate) fn capture_window(
+        &self,
+        state: &mut ReadState,
+        spec: WindowSpec,
+        explicit_encoding: Option<&'static Encoding>,
+        until: Option<u64>,
+        workspace: &mut Lease,
+    ) -> std::io::Result<(Window, Option<WindowSource>)> {
         if lock(&self.out).evicted {
-            return Ok(self.read_evicted(state, spec, until));
+            return Ok((self.read_evicted(state, spec, until), None));
         }
         match self.read_stored(state, spec, explicit_encoding, until, workspace) {
             Ok(window) => Ok(window),
             Err(_) if lock(&self.out).evicted => {
                 // Eviction deleted the log between the flags above and the read. The window is
                 // empty either way, so the half-read state is simply not committed.
-                Ok(self.read_evicted(state, spec, until))
+                Ok((self.read_evicted(state, spec, until), None))
             }
             Err(error) => Err(error),
         }
@@ -1446,7 +1360,7 @@ impl Task {
         explicit_encoding: Option<&'static Encoding>,
         until: Option<u64>,
         workspace: &mut Lease,
-    ) -> std::io::Result<Window> {
+    ) -> std::io::Result<(Window, Option<WindowSource>)> {
         let (readable, written, closed, lines) = {
             let out = lock(&self.out);
             (out.readable, out.written, out.closed, out.lines)
@@ -1490,6 +1404,16 @@ impl Task {
         state.lines_before += window.newlines;
         state.cleaner = cleaner;
         state.detected_encoding = detected_encoding;
-        Ok(window)
+        let source = WindowSource {
+            written,
+            closed,
+            max_lines,
+            spec: WindowSpec {
+                encoding: window.encoding,
+                ..spec
+            },
+            auto_detected: window.auto_detected,
+        };
+        Ok((window, Some(source)))
     }
 }

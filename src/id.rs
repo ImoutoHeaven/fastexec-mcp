@@ -49,15 +49,26 @@ pub fn parse_handle_for<'a>(
     handle: &'a str,
     field: &str,
 ) -> Result<(&'a str, Option<&'a str>), String> {
+    split_handle(handle).ok_or_else(|| {
+        format!(
+            "Unknown {field} {handle:?}. Use a bare task ID or <taskId>.<reader>, with 4 Crockford base32 reader characters."
+        )
+    })
+}
+
+/// Check both parts without allocating a diagnostic for an invalid handle.
+pub(crate) fn is_valid_task_handle(handle: &str) -> bool {
+    split_handle(handle).is_some_and(|(id, _)| is_valid_task_id(id))
+}
+
+fn split_handle(handle: &str) -> Option<(&str, Option<&str>)> {
     let Some((id, key)) = handle.split_once('.') else {
-        return Ok((handle, None));
+        return Some((handle, None));
     };
     if id.is_empty() || key.len() != 4 || !key.bytes().all(|byte| ALPHABET.contains(&byte)) {
-        return Err(format!(
-            "Unknown {field} {handle:?}. Use a bare task ID or <taskId>.<reader>, with 4 Crockford base32 reader characters."
-        ));
+        return None;
     }
-    Ok((id, Some(key)))
+    Some((id, Some(key)))
 }
 
 #[cfg(test)]

@@ -56,14 +56,12 @@ public:
         int extendedStart(const Frame &previous) const;
         void advance(Frame &previous, bool resized);
         void render(Terminal &output, const Frame &previous, bool resized) const;
-    private:
-        bool compatible(const Frame &other) const;
-        bool canShift(const Frame &previous) const;
-        bool historyChanged(const Frame &previous) const;
-        int findViewport(const Frame &previous) const;
-        bool hasMotion(const Frame &previous, int y) const;
-        int scrollFrom(const Frame &previous) const;
-        bool stableResize(const Frame &previous) const;
+
+        struct Change {
+            bool reuse;
+            int scroll;
+        };
+        void emit(Terminal &output, const Frame &previous, bool resized, Change change) const;
     };
 
 private:

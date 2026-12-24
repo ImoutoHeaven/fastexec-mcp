@@ -31,6 +31,8 @@ Daemon IPC shares two ordinary render slots. Once task output is ready, a start,
 
 The process that owns a reader advances output cursors, attachment watermarks, reported-task flags and session event cursors only after it has reserved memory for the response and prepared it for delivery. Cancellation or admission failure before that commit preserves unread output and pending notices. If a start or input write already ran, use the task handle and log path in the error when available.
 
+When a direct MCP kill result exceeds its wire budget, the presenter can shorten the displayed window. It uses the first successful read's byte range, encoding and incomplete-character boundary. The reader advances through that original range on admission. Output appended during formatting stays available for the next poll while the log is retained. If eviction prevents reproduction, the reader stays at its previous position and cleanup continues.
+
 A daemon can commit before the endpoint runs out of memory receiving or forwarding its reply. In that case the reader may have advanced. Use `list` to find the bare task ID. While the original daemon retains the log, poll that ID without input, with `waitMs: 0` and a smaller `maxBytes`, to read from the beginning. Check the log for omitted output. Repeating the command or input can run it twice.
 
 Two allocation boundaries are explicitly WONT FIX and sit outside `fastexec`'s byte pools:

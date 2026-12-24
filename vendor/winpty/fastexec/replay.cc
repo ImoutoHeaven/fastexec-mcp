@@ -1,6 +1,6 @@
 // Link the agent's snapshot comparison and VT encoder with an in-memory pipe.
 #include "../src/agent/NamedPipe.h"
-#include "../src/agent/Scraper.h"
+#include "../src/agent/FrameComparison.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -353,6 +353,37 @@ static Frame shortSample(Frame f, int first) {
     return f;
 }
 
+static void motionAndRetention(NamedPipe &pipe) {
+    auto initial = frame(7, {L"P", L"Q", L"X", L"X", L"X", L"X", L"X",
+                             L"X", L"X", L"X", L"X", L"X"});
+    initial.buffer.Y = 13;
+    for (bool forceScroll : {false, true}) {
+        Terminal out(pipe);
+        auto old = initial;
+        old.render(out, {}, false);
+        auto repeated = shortSample(old, old.top - 1);
+        CHECK(repeated.extendedStart(old) == 6);
+        auto change = FrameComparison::compare(repeated, old, false);
+        CHECK(change.reuse && change.scroll == 0);
+        if (forceScroll) change.scroll = 1;
+        bytes.clear();
+        repeated.emit(out, old, false, change);
+        CHECK(bytes == (forceScroll ? "\r\n\x1b[0;37;40mX\x1b[0m" : ""));
+        repeated.advance(old, false);
+        CHECK(old.first == 0 && old.cells.size() == initial.cells.size());
+        CHECK(FrameComparison::sameRow(old.row(0), initial.row(0), old.width * 12));
+
+        auto next = frame(8, {L"Q", L"X", L"X", L"X", L"X", L"X", L"X",
+                              L"X", L"X", L"X", L"X", L"B", L"C"});
+        auto brief = shortSample(next, next.top - next.height);
+        CHECK(brief.extendedStart(old) == 0);
+        CHECK(FrameComparison::compare(next, old, false).scroll == 2);
+        bytes.clear();
+        next.render(out, old, false);
+        CHECK(bytes == "\r\n\x1b[0;37;40mB\x1b[0m\r\n\x1b[0;37;40mC\x1b[0m");
+    }
+}
+
 static void repeatedHistory(NamedPipe &pipe) {
     for (bool moved : {false, true}) {
         Terminal out(pipe);
@@ -666,6 +697,7 @@ int main() {
     Terminal idle(pipe), widened(pipe);
     idleHistory(idle, false);
     idleHistory(idle, true);
+    motionAndRetention(pipe);
     repeatedHistory(pipe);
     repeatedBeforeBottom(pipe);
     idleBeforeBottom(idle, false);
