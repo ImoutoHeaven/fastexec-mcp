@@ -938,40 +938,176 @@ mod event_notification_tests {
         runtime.block_on(verify_instance_pool_isolation());
     }
 
-    async fn verify_instance_pool_isolation() {
-        assert_eq!(lease::process_pool().used(), 0);
-        assert_eq!(lease::control_pool().used(), 0);
+    fn metadata_server(
+        main_limit: usize,
+        control_limit: usize,
+        extra: &str,
+    ) -> (Server, Arc<lease::BytePool>, Arc<lease::BytePool>) {
+        let pool = lease::BytePool::new(main_limit);
+        let control = lease::BytePool::new(control_limit);
+        let launch = Arc::new(
+            LaunchContext::new(std::env::temp_dir(), Vec::new())
+                .with_memory(Arc::clone(&pool))
+                .with_control_memory(Arc::clone(&control)),
+        );
+        let tasks = Tasks::new(Limits::OFF).unwrap();
+        let server = Server::new(
+            Backend::Local {
+                service: Arc::new(Service::new(tasks, false)),
+                session: Arc::new(OnceLock::new()),
+                launch: Arc::clone(&launch),
+                daemon: false,
+            },
+            &launch,
+            None,
+            Tools::default(),
+            Some(extra),
+            InstructionsToolMode::Copy,
+        );
+        (server, pool, control)
+    }
 
-        let init_params: InitializeRequestParams = serde_json::from_value(serde_json::json!({
+    fn metadata_init() -> InitializeRequestParams {
+        serde_json::from_value(serde_json::json!({
             "protocolVersion": "2025-03-26",
             "capabilities": {},
             "clientInfo": { "name": "pool-isolation", "version": "1.0" }
         }))
-        .unwrap();
+        .unwrap()
+    }
 
-        let make_server = |main_limit: usize, control_limit: usize| {
-            let pool = lease::BytePool::new(main_limit);
-            let control = lease::BytePool::new(control_limit);
-            let launch = Arc::new(
-                LaunchContext::new(std::env::temp_dir(), Vec::new())
-                    .with_memory(Arc::clone(&pool))
-                    .with_control_memory(Arc::clone(&control)),
+    #[tokio::test]
+    async fn stdio_metadata_stays_charged_through_encoding() {
+        use super::super::leases::RequestLeases;
+        use crate::cli::stdio::StdioTransport;
+        use rmcp::model::{RequestId, ServerResult};
+
+        async fn reply(
+            server: &Server,
+            method: &str,
+            ctx: RequestContext<RoleServer>,
+        ) -> Result<ServerResult, rmcp::ErrorData> {
+            Ok(match method {
+                "initialize" => {
+                    ServerResult::InitializeResult(server.initialize(metadata_init(), ctx).await?)
+                }
+                "server/discover" => ServerResult::DiscoverResult(server.discover(ctx).await?),
+                "tools/list" => ServerResult::ListToolsResult(server.list_tools(None, ctx).await?),
+                "instructions" => ServerResult::CallToolResult(
+                    server
+                        .instructions(Parameters(serde_json::Map::new()), ctx)
+                        .await?,
+                ),
+                _ => unreachable!(),
+            })
+        }
+
+        let extra = "x".repeat(8 << 10);
+        for control_only in [false, true] {
+            // Use one pool at a time to make the exact peak observable.
+            let (main, reserve) = if control_only {
+                (0, 128 << 10)
+            } else {
+                (128 << 10, 0)
+            };
+            let (server, pool, control) = metadata_server(main, reserve, &extra);
+            let leases = Arc::new(RequestLeases::default());
+            let server = server.with_stdio_leases(Arc::clone(&leases));
+            let active = if control_only { &control } else { &pool };
+            let (tx, _rx) = mpsc::channel(1);
+            let mut peer = rmcp::service::serve_directly(TestServer, PausedTransport(tx), None);
+            let (mut reader, writer) = tokio::io::duplex(64);
+            let mut transport = StdioTransport::with_pools(
+                tokio::io::empty(),
+                writer,
+                Arc::clone(&leases),
+                Arc::clone(&pool),
+                Arc::clone(&control),
             );
-            let tasks = Tasks::new(Limits::OFF).unwrap();
-            let server = Server::new(
-                Backend::Local {
-                    service: Arc::new(Service::new(tasks, false)),
-                    session: Arc::new(OnceLock::new()),
-                    launch: Arc::clone(&launch),
-                    daemon: false,
-                },
-                &launch,
-                None,
-                Tools::default(),
-                Some("extra directive"),
-                InstructionsToolMode::Copy,
-            );
-            (server, pool, control)
+
+            for method in [
+                "initialize",
+                "server/discover",
+                "tools/list",
+                "instructions",
+            ] {
+                let id = RequestId::String(method.into());
+                let context = || RequestContext::new(id.clone(), peer.peer().clone());
+                let result = reply(&server, method, context()).await;
+                if control_only && matches!(method, "initialize" | "instructions") {
+                    assert!(result.unwrap_err().message.contains("memory budget"));
+                    assert!(leases.take(&id).is_none());
+                    assert_eq!(active.used(), 0);
+                    continue;
+                }
+                let message = ServerJsonRpcMessage::response(result.unwrap(), id.clone());
+                let wire = lease::json_len(&message).unwrap() + 1;
+                let workspace = active.used();
+                assert!(
+                    workspace >= extra.len(),
+                    "queued {method} lost its workspace"
+                );
+                assert!(!leases.on_cancel(&id));
+
+                // No prepaid line. Leave exactly one final frame beside the response.
+                let held = active.try_acquire(active.available() - wire).unwrap();
+                let mut sending = Box::pin(transport.send(message));
+                assert!(leases.take(&id).is_none());
+                assert_eq!(active.used() - held.bytes(), workspace);
+                tokio::select! {
+                    biased;
+                    _ = &mut sending => panic!("the frame must wait for the reader"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                assert_eq!(active.used() - held.bytes(), wire);
+                let mut frame = vec![0; wire];
+                tokio::try_join!(
+                    sending,
+                    tokio::io::AsyncReadExt::read_exact(&mut reader, &mut frame)
+                )
+                .unwrap();
+                assert_eq!(frame.last(), Some(&b'\n'));
+                drop(held);
+                assert_eq!(active.used(), 0);
+
+                let cancelled = context();
+                cancelled.ct.cancel();
+                assert!(reply(&server, method, cancelled).await.is_err());
+                assert!(leases.take(&id).is_none());
+                assert_eq!(active.used(), 0);
+
+                // Cancelling an unpolled transport send drops its payload and lease together.
+                let result = reply(&server, method, context()).await.unwrap();
+                let sending = transport.send(ServerJsonRpcMessage::response(result, id.clone()));
+                assert_eq!(active.used(), workspace);
+                drop(sending);
+                assert_eq!(active.used(), 0);
+
+                // A one-byte shortage must refuse encoding and release the source.
+                let result = reply(&server, method, context()).await.unwrap();
+                let message = ServerJsonRpcMessage::response(result, id.clone());
+                let held = active.try_acquire(active.available() - (wire - 1)).unwrap();
+                let err = tokio::select! {
+                    biased;
+                    sent = transport.send(message) => sent.unwrap_err(),
+                    _ = std::future::ready(()) => panic!("an unadmitted frame reached the writer"),
+                };
+                assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+                assert!(leases.take(&id).is_none());
+                drop(held);
+                assert_eq!(active.used(), 0);
+            }
+            peer.close().await.unwrap();
+        }
+    }
+
+    async fn verify_instance_pool_isolation() {
+        assert_eq!(lease::process_pool().used(), 0);
+        assert_eq!(lease::control_pool().used(), 0);
+
+        let init_params = metadata_init();
+        let make_server = |main_limit, control_limit| {
+            metadata_server(main_limit, control_limit, "extra directive")
         };
 
         // 1. Both isolated pools saturated (0 bytes): all 6 paths refuse/drop without touching globals.

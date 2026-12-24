@@ -22,7 +22,7 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, rmcp::ErrorData> {
         self.legacy_session.store(true, Ordering::Release);
-        let _response_workspace =
+        let workspace =
             reserve_response_content(self.pools().0, self.instructions.len().saturating_add(512))?;
         let mut result = self
             .negotiate_initialize(&request)?
@@ -51,7 +51,7 @@ impl ServerHandler for Server {
                 .as_ref()
                 .map_err(|message| rmcp::ErrorData::internal_error(message.clone(), None))?;
         }
-        Ok(result)
+        self.deliver_metadata(&context, workspace, result)
     }
 
     async fn discover(
@@ -59,7 +59,7 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::DiscoverResult, rmcp::ErrorData> {
         let (pool, control) = self.pools();
-        let _response_workspace = reserve_control_response_content(
+        let workspace = reserve_control_response_content(
             pool,
             control,
             self.instructions.len().saturating_add(512),
@@ -77,10 +77,11 @@ impl ServerHandler for Server {
         } else {
             info.capabilities = ServerCapabilities::builder().enable_tools().build();
         }
-        Ok(rmcp::model::DiscoverResult::from_server_info(
+        let result = rmcp::model::DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             info.with_instructions(self.instructions.as_ref()),
-        ))
+        );
+        self.deliver_metadata(&context, workspace, result)
     }
 
     async fn on_custom_request(
@@ -127,17 +128,18 @@ impl ServerHandler for Server {
             bytes.saturating_add(tool_metadata_copy_bytes(&route.attr))
         });
         let (pool, control) = self.pools();
-        let _response_workspace = reserve_control_response_content(pool, control, bytes)?;
+        let workspace = reserve_control_response_content(pool, control, bytes)?;
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
-        Ok(rmcp::model::ListToolsResult {
+        let result = rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
             tools: self.router.list_all(),
             ttl_ms: supports_cache_hints.then_some(0),
             cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
             ..Default::default()
-        })
+        };
+        self.deliver_metadata(&context, workspace, result)
     }
 
     async fn list_skills(
