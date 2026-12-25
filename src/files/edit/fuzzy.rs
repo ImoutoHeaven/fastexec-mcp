@@ -71,7 +71,7 @@ pub(in crate::files) fn mapped(text: &str) -> String {
     text.chars().map(mapped_character).collect()
 }
 
-pub(super) fn mapped_character(character: char) -> char {
+pub(in crate::files) fn mapped_character(character: char) -> char {
     match character {
         '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' => '\'',
         '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' => '"',

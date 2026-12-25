@@ -1,11 +1,13 @@
 mod fuzzy;
 
 pub(crate) use self::fuzzy::normalize_to_lf;
-pub(super) use self::fuzzy::{detect_line_ending, normalize_for_fuzzy_match, restore_line_endings};
+pub(super) use self::fuzzy::{
+    detect_line_ending, mapped_character, normalize_for_fuzzy_match, restore_line_endings,
+};
 #[cfg(test)]
 pub(super) use self::fuzzy::{mapped, nfkc, trimmed_form, units_of};
 
-use self::fuzzy::{FuzzyMap, LfText, is_js_whitespace, mapped_character};
+use self::fuzzy::{FuzzyMap, LfText, is_js_whitespace};
 use super::path::{display_path, reserve_target_workspace, resolve, with_path_workspace};
 use super::read::TEXT_BLOCK;
 use super::write::EditSource;
