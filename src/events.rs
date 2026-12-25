@@ -539,7 +539,7 @@ impl From<StreamEvent> for Value {
 }
 
 struct BusState {
-    ring: VecDeque<Arc<EventRecord>>,
+    ring: VecDeque<EventRecord>,
     next_seq: u64,
     ring_bytes: usize,
     dedup: HashMap<(String, String), u64>,
@@ -567,11 +567,15 @@ impl BusState {
         self.ring.front().map(|entry| entry.seq)
     }
 
+    fn has_evicted(&self, after_seq: u64) -> bool {
+        self.oldest_seq()
+            .map_or(after_seq < self.latest_seq(), |o| {
+                after_seq.saturating_add(1) < o
+            })
+    }
+
     fn reclaimable_bytes(&self) -> usize {
-        self.ring
-            .iter()
-            .filter(|r| Arc::strong_count(r) == 1)
-            .fold(0usize, |sum, r| sum.saturating_add(r.lease.bytes()))
+        self.ring_bytes
     }
 
     fn evict_oldest(&mut self) -> bool {
@@ -604,7 +608,7 @@ pub struct EventBus {
     record_pool: Arc<BytePool>,
     output_pool: Arc<BytePool>,
     state: Mutex<BusState>,
-    tx: broadcast::Sender<Arc<EventRecord>>,
+    tx: broadcast::Sender<u64>,
 }
 
 /// RAII guard tracking an active `events/stream` across HTTP, stdio, and daemon IPC.
@@ -702,6 +706,10 @@ impl EventBus {
                 max: self.output_pool.limit(),
                 message: "process byte budget is full while preparing event output".to_owned(),
             })
+    }
+
+    fn cursor_lease(&self) -> Result<Lease, EventError> {
+        self.output_lease(OUTPUT_FIXED_BYTES + self.boot_epoch.len() + 21)
     }
 
     pub fn list_event_types(&self) -> Result<Owned<EventsListResult>, EventError> {
@@ -912,22 +920,20 @@ impl EventBus {
                 ),
             });
         }
-
-        if self.record_pool.available() < entry_bytes
-            && self
-                .record_pool
-                .available()
-                .saturating_add(state.reclaimable_bytes())
-                < entry_bytes
+        let pool_full = || EventError::ResourceExhausted {
+            limit: "process_memory",
+            max: self.record_pool.limit(),
+            message: "process byte budget is full; event was not enqueued".to_owned(),
+        };
+        if self
+            .record_pool
+            .available()
+            .saturating_add(state.reclaimable_bytes())
+            < entry_bytes
         {
-            return Err(EventError::ResourceExhausted {
-                limit: "process_memory",
-                max: self.record_pool.limit(),
-                message: "process byte budget is full; event was not enqueued".to_owned(),
-            });
+            return Err(pool_full());
         }
 
-        // Subscribers keep evicted records charged until their final reference is dropped.
         while state.ring.len() >= self.max_events
             || state.ring_bytes.saturating_add(entry_bytes) > self.max_bytes
         {
@@ -936,33 +942,24 @@ impl EventBus {
             }
         }
 
-        let lease = match self.record_pool.try_acquire(entry_bytes) {
-            Some(lease) => lease,
-            None => loop {
-                if self
-                    .record_pool
-                    .available()
-                    .saturating_add(state.reclaimable_bytes())
-                    < entry_bytes
-                    || !state.evict_oldest()
-                {
-                    return Err(EventError::ResourceExhausted {
-                        limit: "process_memory",
-                        max: self.record_pool.limit(),
-                        message: "process byte budget is full; event was not enqueued".to_owned(),
-                    });
-                }
-                if let Some(lease) = self.record_pool.try_acquire(entry_bytes) {
-                    break lease;
-                }
-            },
+        let lease = loop {
+            if let Some(lease) = self.record_pool.try_acquire(entry_bytes) {
+                break lease;
+            }
+            let avail = self
+                .record_pool
+                .available()
+                .saturating_add(state.reclaimable_bytes());
+            if avail < entry_bytes || !state.evict_oldest() {
+                return Err(pool_full());
+            }
         };
 
         let seq = state.next_seq;
         state.next_seq = seq.saturating_add(1);
         let event_id = format_event_id(&self.boot_epoch, seq);
         let cursor = format_cursor(&self.boot_epoch, seq);
-        let record = Arc::new(EventRecord {
+        let record = EventRecord {
             seq,
             event_id: event_id.clone(),
             name,
@@ -972,15 +969,15 @@ impl EventBus {
             data_bytes,
             meta,
             lease,
-        });
+        };
 
         state.ring_bytes = state.ring_bytes.saturating_add(record.lease.bytes());
-        state.ring.push_back(Arc::clone(&record));
+        state.ring.push_back(record);
         if let Some(key) = dedup_key {
             state.dedup.insert(key, seq);
         }
         // Publish under the sequence lock so concurrent writers cannot reorder delivery.
-        let _ = self.tx.send(record);
+        let _ = self.tx.send(seq);
         drop(state);
         Ok(PublishResult {
             event_id,
@@ -1016,19 +1013,22 @@ impl EventBus {
 
         let state = lock(&self.state);
         let latest_seq = state.latest_seq();
-        let mut held = self.output_lease(OUTPUT_FIXED_BYTES + self.boot_epoch.len() + 21)?;
-        let Some(raw_cursor) = request.cursor.as_deref() else {
-            return Ok(Owned::new(
+        let mut held = self.cursor_lease()?;
+        let empty_poll = |truncated, held| {
+            Ok(Owned::new(
                 PollResponse {
                     result_type: Cow::Borrowed("complete"),
                     events: Vec::new(),
                     cursor: format_cursor(&self.boot_epoch, latest_seq),
-                    truncated: false,
+                    truncated,
                     has_more: false,
                     next_poll_ms: POLL_NEXT_IDLE_MS,
                 },
                 Owner::new(held),
-            ));
+            ))
+        };
+        let Some(raw_cursor) = request.cursor.as_deref() else {
+            return empty_poll(false, held);
         };
 
         let Some((cursor_epoch, cursor_seq)) = parse_cursor(raw_cursor) else {
@@ -1038,23 +1038,10 @@ impl EventBus {
         };
 
         if cursor_epoch != self.boot_epoch || cursor_seq > latest_seq {
-            return Ok(Owned::new(
-                PollResponse {
-                    result_type: Cow::Borrowed("complete"),
-                    events: Vec::new(),
-                    cursor: format_cursor(&self.boot_epoch, latest_seq),
-                    truncated: true,
-                    has_more: false,
-                    next_poll_ms: POLL_NEXT_IDLE_MS,
-                },
-                Owner::new(held),
-            ));
+            return empty_poll(true, held);
         }
 
-        let mut truncated = match state.oldest_seq() {
-            Some(oldest) => cursor_seq.saturating_add(1) < oldest,
-            None => cursor_seq < latest_seq,
-        };
+        let mut truncated = state.has_evicted(cursor_seq);
 
         let cutoff_ms = request.max_age_ms.map(|age| now_ms.saturating_sub(age));
 
@@ -1137,56 +1124,49 @@ impl EventBus {
             .clamp(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS);
 
         let state = lock(&self.state);
-        // Subscribe while holding the lock so no event is missed between backlog and live stream.
+        // Subscribe while holding the lock so no event is missed between replay and live stream.
         let rx = self.tx.subscribe();
         let latest_seq = state.latest_seq();
 
-        let (initial_cursor_seq, truncated, backlog) = match request.cursor.as_deref() {
-            None => (latest_seq, false, VecDeque::new()),
-            Some(raw_cursor) => {
-                let Some((cursor_epoch, cursor_seq)) = parse_cursor(raw_cursor) else {
-                    return Err(EventError::InvalidParams(format!(
-                        "invalid cursor {raw_cursor:?}"
-                    )));
-                };
-                if cursor_epoch != self.boot_epoch || cursor_seq > latest_seq {
-                    (latest_seq, true, VecDeque::new())
-                } else {
-                    let mut truncated = match state.oldest_seq() {
-                        Some(oldest) => cursor_seq.saturating_add(1) < oldest,
-                        None => cursor_seq < latest_seq,
-                    };
-                    let cutoff_ms = request.max_age_ms.map(|age| now_ms.saturating_sub(age));
-                    let mut backlog = VecDeque::new();
-                    for rec in &state.ring {
-                        if rec.seq <= cursor_seq || !filter.matches(rec) {
-                            continue;
-                        }
-                        if let Some(cutoff) = cutoff_ms
-                            && rec.emitted_ms < cutoff
-                        {
-                            truncated = true;
-                            continue;
-                        }
-                        backlog.push_back(Arc::clone(rec));
+        let (mut initial_seq, mut initial_truncated, mut replay_cutoff_ms) =
+            (latest_seq, false, None);
+        if let Some(raw_cursor) = request.cursor.as_deref() {
+            let Some((cursor_epoch, cursor_seq)) = parse_cursor(raw_cursor) else {
+                return Err(EventError::InvalidParams(format!(
+                    "invalid cursor {raw_cursor:?}"
+                )));
+            };
+            if cursor_epoch != self.boot_epoch || cursor_seq > latest_seq {
+                initial_truncated = true;
+            } else {
+                initial_truncated = state.has_evicted(cursor_seq);
+                let cutoff_ms = request.max_age_ms.map(|age| now_ms.saturating_sub(age));
+                let first = state.ring.partition_point(|rec| rec.seq <= cursor_seq);
+                let mut first_match = None;
+                for rec in state.ring.range(first..).filter(|r| filter.matches(r)) {
+                    if cutoff_ms.is_some_and(|cutoff| rec.emitted_ms < cutoff) {
+                        initial_truncated = true;
+                    } else if first_match.is_none() {
+                        first_match = Some(rec.seq);
                     }
-                    let start_seq = backlog
-                        .front()
-                        .map_or(latest_seq, |record| record.seq.saturating_sub(1));
-                    (start_seq, truncated, backlog)
+                }
+                if let Some(seq) = first_match {
+                    initial_seq = seq.saturating_sub(1);
+                    replay_cutoff_ms = cutoff_ms;
                 }
             }
-        };
+        }
 
         Ok(EventSubscription {
             bus: Arc::clone(self),
             filter,
             heartbeat_ms,
-            initial_seq: initial_cursor_seq,
-            initial_truncated: truncated,
-            backlog,
+            initial_seq,
+            initial_truncated,
+            replay_until: latest_seq,
+            replay_cutoff_ms,
             rx,
-            last_sent_seq: initial_cursor_seq,
+            last_sent_seq: initial_seq,
             pending_active: None,
         })
     }
@@ -1303,17 +1283,16 @@ pub struct EventSubscription {
     heartbeat_ms: u64,
     initial_seq: u64,
     initial_truncated: bool,
-    backlog: VecDeque<Arc<EventRecord>>,
-    rx: broadcast::Receiver<Arc<EventRecord>>,
+    replay_until: u64,
+    replay_cutoff_ms: Option<u64>,
+    rx: broadcast::Receiver<u64>,
     last_sent_seq: u64,
     pending_active: Option<u64>,
 }
 
 impl EventSubscription {
     fn active_notice(&self, seq: u64, truncated: bool) -> Result<Owned<ActiveNotice>, EventError> {
-        let lease = self
-            .bus
-            .output_lease(OUTPUT_FIXED_BYTES + self.bus.boot_epoch.len() + 21)?;
+        let lease = self.bus.cursor_lease()?;
         Ok(Owned::new(
             ActiveNotice {
                 cursor: format_cursor(self.bus.boot_epoch(), seq),
@@ -1333,13 +1312,52 @@ impl EventSubscription {
     }
 
     pub fn current_cursor(&self) -> Result<Owned<String>, EventError> {
-        let lease = self
-            .bus
-            .output_lease(OUTPUT_FIXED_BYTES + self.bus.boot_epoch.len() + 21)?;
+        let lease = self.bus.cursor_lease()?;
         Ok(Owned::new(
             format_cursor(self.bus.boot_epoch(), self.last_sent_seq),
             Owner::new(lease),
         ))
+    }
+
+    fn reset_truncated(&mut self) {
+        // Resubscribe under lock so stale buffered frames cannot trigger a second lag.
+        let (latest, fresh_rx) = {
+            let state = lock(&self.bus.state);
+            (state.latest_seq(), self.bus.tx.subscribe())
+        };
+        self.rx = fresh_rx;
+        self.replay_until = latest;
+        self.replay_cutoff_ms = None;
+        self.pending_active = Some(latest);
+    }
+
+    fn next_from_ring(&mut self) -> Result<Option<Owned<StreamEvent>>, EventError> {
+        let state = lock(&self.bus.state);
+        if state.has_evicted(self.last_sent_seq) {
+            drop(state);
+            self.reset_truncated();
+            return Ok(None);
+        }
+        let first = state.ring.partition_point(|r| r.seq <= self.last_sent_seq);
+        for rec in state.ring.range(first..) {
+            if rec.seq > self.replay_until {
+                break;
+            }
+            let expired = self.replay_cutoff_ms.is_some_and(|c| rec.emitted_ms < c);
+            if !self.filter.matches(rec) || expired {
+                self.last_sent_seq = rec.seq;
+                continue;
+            }
+            let event = rec.to_stream(&self.bus)?;
+            self.last_sent_seq = rec.seq;
+            if self.last_sent_seq >= self.replay_until {
+                self.replay_cutoff_ms = None;
+            }
+            return Ok(Some(event));
+        }
+        self.last_sent_seq = self.replay_until;
+        self.replay_cutoff_ms = None;
+        Ok(None)
     }
 
     pub async fn next(&mut self) -> Result<Option<Owned<StreamItem>>, EventError> {
@@ -1350,33 +1368,17 @@ impl EventSubscription {
                 self.last_sent_seq = seq;
                 return Ok(Some(active.map(StreamItem::Active)));
             }
-            if let Some(rec) = self.backlog.front() {
-                let event = rec.to_stream(&self.bus)?;
-                self.last_sent_seq = self.last_sent_seq.max(rec.seq);
-                self.backlog.pop_front();
-                return Ok(Some(event.map(StreamItem::Event)));
+            if self.last_sent_seq < self.replay_until {
+                if let Some(event) = self.next_from_ring()? {
+                    return Ok(Some(event.map(StreamItem::Event)));
+                }
+                continue;
             }
 
             match self.rx.recv().await {
-                Ok(rec) => {
-                    if rec.seq <= self.last_sent_seq {
-                        continue;
-                    }
-                    if self.filter.matches(&rec) {
-                        self.backlog.push_back(rec);
-                    } else {
-                        self.last_sent_seq = rec.seq;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Resubscribe under lock so stale buffered frames cannot trigger a second lag.
-                    let (latest_seq, fresh_rx) = {
-                        let state = lock(&self.bus.state);
-                        (state.latest_seq(), self.bus.tx.subscribe())
-                    };
-                    self.rx = fresh_rx;
-                    self.pending_active = Some(latest_seq);
-                }
+                Ok(seq) if seq > self.last_sent_seq => self.replay_until = seq,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => self.reset_truncated(),
                 Err(broadcast::error::RecvError::Closed) => return Ok(None),
             }
         }
@@ -1775,9 +1777,14 @@ mod tests {
             let current = bus.current_cursor();
             let full_records = records.try_acquire(records.available()).unwrap();
             assert_eq!(
-                bus.publish_external(ext_input("docs", "later", "ready", json!({})))
-                    .unwrap_err()
-                    .code(),
+                bus.publish_external(ext_input(
+                    "docs-longer",
+                    "collection-larger",
+                    "ready",
+                    data.clone(),
+                ))
+                .unwrap_err()
+                .code(),
                 -32025
             );
             assert_eq!(bus.current_cursor(), current);
@@ -1938,7 +1945,7 @@ mod tests {
             }
         });
         for seq in 1..=count as u64 {
-            assert_eq!(rx.try_recv().unwrap().seq, seq);
+            assert_eq!(rx.try_recv().unwrap(), seq);
         }
         assert!(matches!(
             rx.try_recv(),
@@ -1946,8 +1953,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn evicted_events_remain_charged_until_subscribers_release_them() {
+    #[tokio::test]
+    async fn evicted_events_release_leases_immediately_even_with_paused_subscribers() {
         for replay in [false, true] {
             let (bus, pool) = test_bus(1, 1 << 20, 8, 2 << 20);
             let cursor = bus.current_cursor();
@@ -1955,7 +1962,7 @@ mod tests {
                 bus.publish_external(ext_input("src", "e1", "ready", json!({})))
                     .unwrap();
             }
-            let sub = bus
+            let mut sub = bus
                 .subscribe(
                     SubscribeRequest {
                         name: EVENT_EXTERNAL.to_owned(),
@@ -1973,7 +1980,14 @@ mod tests {
             bus.publish_external(ext_input("src", "e2", "ready", json!({})))
                 .unwrap();
             assert_eq!(bus.ring_len(), 1);
-            assert_eq!(pool.used(), charge * 2, "replay={replay}");
+            assert_eq!(pool.used(), charge, "replay={replay}");
+            let item = sub.next().await.unwrap().unwrap();
+            let StreamItem::Active(notice) = &item.value else {
+                panic!("expected truncated active notice, got {:?}", item.value);
+            };
+            assert!(notice.truncated, "replay={replay}");
+            assert_eq!(notice.cursor, "ep000001:2", "replay={replay}");
+            drop(item);
             drop(sub);
             assert_eq!(pool.used(), charge, "replay={replay}");
             drop(bus);
@@ -2766,12 +2780,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(polled.value.events.len(), 2);
+    }
 
-        // 2. Active stream subscriber holds `Arc<EventRecord>` references (`strong_count > 1`)
-        //    on a full ring (`max_events = 2`), so ring eviction would reclaim 0 bytes and must
-        //    not kick `sub-1` out of `ring` or `dedup`.
-        let (sub_bus, sub_pool) = test_bus(2, 1 << 20, 8, 4096);
-        let _sub = sub_bus
+    #[tokio::test]
+    async fn paused_subscriber_does_not_wedge_default_event_bus_on_byte_eviction() {
+        let bus = Arc::new(EventBus::new().unwrap());
+        let mut sub = bus
             .subscribe(
                 SubscribeRequest {
                     name: EVENT_EXTERNAL.to_owned(),
@@ -2780,25 +2794,102 @@ mod tests {
                 None,
             )
             .unwrap();
-        let sub_first = sub_bus
-            .publish_external_at(ext_input("gh", "sub-1", "push", json!({})), 2000)
-            .unwrap();
-        sub_bus
-            .publish_external_at(ext_input("gh", "sub-2", "push", json!({})), 2001)
-            .unwrap();
-        let _pinned_sub = sub_pool.try_acquire(sub_pool.available()).unwrap();
 
-        let err = sub_bus
-            .publish_external_at(ext_input("gh", "sub-3", "push", json!({})), 2002)
-            .unwrap_err();
-        assert_eq!(err.code(), -32025);
-        assert_eq!(sub_bus.ring_len(), 2);
-        assert_eq!(sub_bus.dedup_len(), 2);
+        let payload = json!({"blob": "x".repeat(60 * 1024)});
+        let total = 200u64;
+        assert!((total as usize) < DEFAULT_BROADCAST_CAPACITY);
+        for i in 1..=total {
+            bus.publish_external(ext_input("ci", &format!("big-{i}"), "log", payload.clone()))
+                .unwrap_or_else(|e| panic!("publish {i} failed under paused subscriber: {e}"));
+        }
+        assert!(bus.ring_bytes() <= DEFAULT_MAX_BYTES);
+        assert_eq!(bus.record_pool.used(), bus.ring_bytes());
+        assert!(bus.ring_len() < total as usize);
 
-        let sub_dup = sub_bus
-            .publish_external_at(ext_input("gh", "sub-1", "push", json!({})), 2003)
+        let item = sub.next().await.unwrap().unwrap();
+        let StreamItem::Active(notice) = &item.value else {
+            panic!("expected truncated active notice, got {:?}", item.value);
+        };
+        assert!(notice.truncated);
+        assert_eq!(notice.cursor, format_cursor(bus.boot_epoch(), total));
+
+        let live = bus
+            .publish_external(ext_input(
+                "ci",
+                "after-eviction",
+                "log",
+                json!({"ok": true}),
+            ))
             .unwrap();
-        assert!(sub_dup.deduplicated);
-        assert_eq!(sub_dup.cursor, sub_first.cursor);
+        let next = sub.next().await.unwrap().unwrap();
+        let StreamItem::Event(event) = &next.value else {
+            panic!("expected live event after recovery, got {:?}", next.value);
+        };
+        assert_eq!(event.cursor, live.cursor);
+        assert_eq!(event.data["eventId"], "after-eviction");
+    }
+
+    #[tokio::test]
+    async fn cursor_reconnect_on_full_ring_allows_eviction_and_recovers_truncated_replay() {
+        let (probe, probe_pool) = test_bus(16, 1 << 20, 16, 1 << 20);
+        let payload = json!({"blob": "y".repeat(4096)});
+        probe
+            .publish_external_at(ext_input("ci", "p0", "log", payload.clone()), 1000)
+            .unwrap();
+        let one = probe_pool.used();
+        drop(probe);
+
+        let record_pool = BytePool::new(one * 2);
+        let output_pool = BytePool::new(64 << 10);
+        let bus = Arc::new(EventBus::with_config(
+            "ep000001".to_owned(),
+            16,
+            record_pool.limit(),
+            16,
+            Arc::clone(&record_pool),
+            Arc::clone(&output_pool),
+        ));
+        bus.publish_external_at(ext_input("ci", "r1", "log", payload.clone()), 1001)
+            .unwrap();
+        bus.publish_external_at(ext_input("ci", "r2", "log", payload.clone()), 1002)
+            .unwrap();
+        assert_eq!(bus.ring_len(), 2);
+        assert_eq!(record_pool.used(), one * 2);
+
+        let mut sub = bus
+            .subscribe(
+                SubscribeRequest {
+                    name: EVENT_EXTERNAL.to_owned(),
+                    cursor: Some("ep000001:0".to_owned()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(sub.initial_active().unwrap().value.cursor, "ep000001:0");
+
+        bus.publish_external_at(ext_input("ci", "r3", "log", payload.clone()), 1003)
+            .unwrap();
+        assert_eq!(bus.ring_len(), 2);
+        assert_eq!(record_pool.used(), one * 2);
+
+        let item = sub.next().await.unwrap().unwrap();
+        let StreamItem::Active(notice) = &item.value else {
+            panic!("expected truncated active notice, got {:?}", item.value);
+        };
+        assert!(notice.truncated);
+        assert_eq!(notice.cursor, "ep000001:3");
+
+        bus.publish_external_at(ext_input("ci", "r4", "log", json!({"ok": 4})), 1004)
+            .unwrap();
+        let next = sub.next().await.unwrap().unwrap();
+        let StreamItem::Event(event) = &next.value else {
+            panic!(
+                "expected live event after replay truncation, got {:?}",
+                next.value
+            );
+        };
+        assert_eq!(event.cursor, "ep000001:4");
+        assert_eq!(event.data["eventId"], "r4");
     }
 }
