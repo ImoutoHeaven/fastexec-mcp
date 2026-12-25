@@ -274,7 +274,9 @@ fn is_block_terminator(text: &str) -> bool {
     is_section_boundary(text)
         || text == END_OF_FILE
         || text == HUNK_BARE
-        || text.starts_with(HUNK_NAMED_PREFIX)
+        || text
+            .strip_prefix(HUNK_NAMED_PREFIX)
+            .is_some_and(|rest| !rest.is_empty())
 }
 
 fn parse_header_path<'a>(
@@ -611,6 +613,13 @@ fn parse_update_body<'a>(
                         Some(section),
                         Some(body_rec.line),
                         "'*** Move to: ' is only allowed immediately after '*** Update File: '.",
+                    ));
+                }
+                _ if text == HUNK_NAMED_PREFIX => {
+                    return Err(ParseError::validation(
+                        Some(section),
+                        Some(body_rec.line),
+                        "Named '@@ ' anchor must not be empty.",
                     ));
                 }
                 _ if text.starts_with(HUNK_BARE) => {

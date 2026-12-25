@@ -768,6 +768,13 @@ fn parser_reports_exact_line_diagnostics_in_update_blocks() {
             Some("@@foo"),
         ),
         (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n@@ \n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            "Named '@@ ' anchor must not be empty",
+            None,
+        ),
+        (
             "*** Begin Patch\n*** Update File: a\n@@\n\n*** End Patch",
             Some(1),
             Some(3),
@@ -1619,11 +1626,11 @@ fn apply_tiered_fuzzy_matching_kmp_and_context_preservation() {
 
     // TrimEndPunct matches curly quotes, dashes, and NBSP while preserving original context Unicode.
     let trim_end_punct = apply_test(
-        "// don\u{2019}t \u{2014} touch\nlet s = \u{201c}hi\u{201d};\n// a\u{00a0}b\n",
+        "// don\u{2019}t \u{2013} or \u{2014} touch\nlet s = \u{201c}hi\u{201d};\n// a\u{00a0}b\n",
         concat!(
             "*** Begin Patch\n",
             "*** Update File: t\n",
-            " // don't - touch\n",
+            " // don't - or - touch\n",
             "-let s = \"hi\";\n",
             "+let s = \"bye\";\n",
             " // a b\n",
@@ -1636,7 +1643,7 @@ fn apply_tiered_fuzzy_matching_kmp_and_context_preservation() {
     .expect("TrimEndPunct match preserves original Unicode context");
     assert_eq!(
         trim_end_punct,
-        "// don\u{2019}t \u{2014} touch\nlet s = \"bye\";\n// a\u{00a0}b\n"
+        "// don\u{2019}t \u{2013} or \u{2014} touch\nlet s = \"bye\";\n// a\u{00a0}b\n"
     );
 
     // Exact match beats fuzzy match; ambiguous exact and ambiguous fuzzy both reject.
@@ -1654,7 +1661,7 @@ fn apply_tiered_fuzzy_matching_kmp_and_context_preservation() {
         "foo\nfoo\nfoo   \n",
         "*** Begin Patch\n*** Update File: t\n-foo\n+bar\n*** End Patch",
         false,
-        DEFAULT_WORK_LIMIT,
+        15,
         DEFAULT_WORK_LIMIT,
     )
     .expect_err("ambiguous exact does not fall through");

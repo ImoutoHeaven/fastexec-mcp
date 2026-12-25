@@ -320,6 +320,16 @@ enum TrimLevel {
     Trim,
 }
 
+impl TrimLevel {
+    fn trim(self, s: &str) -> &str {
+        match self {
+            Self::Raw => s,
+            Self::TrimEnd => s.trim_end(),
+            Self::Trim => s.trim(),
+        }
+    }
+}
+
 fn trim_level(mode: MatchMode) -> TrimLevel {
     match mode {
         MatchMode::Exact => TrimLevel::Raw,
@@ -329,10 +339,14 @@ fn trim_level(mode: MatchMode) -> TrimLevel {
 }
 
 fn trim_for_mode(s: &str, mode: MatchMode) -> &str {
-    match mode {
-        MatchMode::Exact => s,
-        MatchMode::TrimEnd | MatchMode::TrimEndPunct => s.trim_end(),
-        MatchMode::Trim | MatchMode::TrimPunct => s.trim(),
+    trim_level(mode).trim(s)
+}
+
+fn fill_old_lines<'a>(dst: &mut Vec<&'a str>, block: &UpdateBlock<'a>, mode: MatchMode) {
+    for line in &block.lines {
+        if let PatchLine::Context(text) | PatchLine::Remove(text) = *line {
+            dst.push(trim_for_mode(text, mode));
+        }
     }
 }
 
@@ -378,14 +392,7 @@ impl<'a> BlockScratch<'a> {
                     block.line,
                     budget.memory_limit,
                 )?;
-                for line in &block.lines {
-                    match *line {
-                        PatchLine::Context(text) | PatchLine::Remove(text) => {
-                            old_lines.push(trim_for_mode(text, mode));
-                        }
-                        PatchLine::Add(_) => {}
-                    }
-                }
+                fill_old_lines(&mut old_lines, block, mode);
                 self.retained = new_retained;
                 self.old_lines = Some(old_lines);
                 self.old_lines_trim = want;
@@ -395,20 +402,13 @@ impl<'a> BlockScratch<'a> {
                     (TrimLevel::Raw, TrimLevel::TrimEnd | TrimLevel::Trim)
                     | (TrimLevel::TrimEnd, TrimLevel::Trim) => {
                         for line in lines.iter_mut() {
-                            *line = trim_for_mode(line, mode);
+                            *line = want.trim(line);
                         }
                     }
                     _ => {
                         // Refill from original patch slices when Phase 2 returns to Exact.
                         lines.clear();
-                        for line in &block.lines {
-                            match *line {
-                                PatchLine::Context(text) | PatchLine::Remove(text) => {
-                                    lines.push(trim_for_mode(text, mode));
-                                }
-                                PatchLine::Add(_) => {}
-                            }
-                        }
+                        fill_old_lines(lines, block, mode);
                     }
                 }
                 self.old_lines_trim = want;
@@ -443,8 +443,35 @@ enum FirstAnchor {
     Fuzzy,
 }
 
+#[derive(Clone, Copy)]
+enum BodyMissKind {
+    EofBeforeEnd,
+    EofMismatch,
+    NotFound,
+}
+
+impl BodyMissKind {
+    fn into_error(self, line: usize, shown_path: &str, indent_hint: bool) -> ApplyError {
+        let suffix = if indent_hint {
+            " (matched when ignoring leading indentation; check indentation)."
+        } else {
+            "."
+        };
+        let message = match self {
+            Self::EofBeforeEnd => {
+                format!("Patch context not found before end of file in {shown_path}{suffix}")
+            }
+            Self::EofMismatch => {
+                format!("Patch context did not match at end of file in {shown_path}{suffix}")
+            }
+            Self::NotFound => format!("Patch context not found in {shown_path}{suffix}"),
+        };
+        ApplyError::edit_failed(line, message)
+    }
+}
+
 struct BodyMiss {
-    err: ApplyError,
+    kind: BodyMissKind,
     probe_cursor: usize,
     can_probe: bool,
 }
@@ -573,10 +600,7 @@ fn find_unique_pattern<'a>(
             .filter(|&s| s >= cursor)
         else {
             return Err(BlockResolveError::BodyNotFound(BodyMiss {
-                err: ApplyError::edit_failed(
-                    block_line,
-                    format!("Patch context not found before end of file in {shown_path}."),
-                ),
+                kind: BodyMissKind::EofBeforeEnd,
                 probe_cursor: cursor,
                 can_probe: false,
             }));
@@ -598,10 +622,7 @@ fn find_unique_pattern<'a>(
             }
         }
         return Err(BlockResolveError::BodyNotFound(BodyMiss {
-            err: ApplyError::edit_failed(
-                block_line,
-                format!("Patch context did not match at end of file in {shown_path}."),
-            ),
+            kind: BodyMissKind::EofMismatch,
             probe_cursor: cursor,
             can_probe: true,
         }));
@@ -609,10 +630,7 @@ fn find_unique_pattern<'a>(
 
     if old_count > ctx.lines.len().saturating_sub(cursor) {
         return Err(BlockResolveError::BodyNotFound(BodyMiss {
-            err: ApplyError::edit_failed(
-                block_line,
-                format!("Patch context not found in {shown_path}."),
-            ),
+            kind: BodyMissKind::NotFound,
             probe_cursor: cursor,
             can_probe: false,
         }));
@@ -645,10 +663,7 @@ fn find_unique_pattern<'a>(
     }
 
     Err(BlockResolveError::BodyNotFound(BodyMiss {
-        err: ApplyError::edit_failed(
-            block_line,
-            format!("Patch context not found in {shown_path}."),
-        ),
+        kind: BodyMissKind::NotFound,
         probe_cursor: cursor,
         can_probe: true,
     }))
@@ -734,16 +749,9 @@ fn maybe_probe_indentation<'a>(
     scratch: &mut BlockScratch<'a>,
 ) -> ApplyError {
     if !miss.can_probe {
-        return miss.err;
+        return miss.kind.into_error(block.line, ctx.shown_path, false);
     }
-    scratch
-        .prepare_old_lines(block, MatchMode::TrimPunct, budget)
-        .expect("old_lines already leased for probe");
-    let old_lines = scratch
-        .old_lines
-        .as_deref()
-        .expect("old_lines initialized for probe");
-    let eof_start = block.is_eof.then(|| ctx.lines.len() - old_lines.len());
+    let eof_start = block.is_eof.then(|| ctx.lines.len() - scratch.old_count);
     let scan_bytes = match eof_start {
         Some(start) => {
             debug_assert!(start >= miss.probe_cursor);
@@ -753,9 +761,16 @@ fn maybe_probe_indentation<'a>(
     };
     // An optional diagnostic hint must never turn EDIT_FAILED into LIMIT.
     if scan_bytes > budget.work_limit.saturating_sub(*budget.work_used) {
-        return miss.err;
+        return miss.kind.into_error(block.line, ctx.shown_path, false);
     }
     *budget.work_used += scan_bytes;
+    scratch
+        .prepare_old_lines(block, MatchMode::TrimPunct, budget)
+        .expect("old_lines already leased for probe");
+    let old_lines = scratch
+        .old_lines
+        .as_deref()
+        .expect("old_lines initialized for probe");
     let hit = match eof_start {
         Some(start) => ctx.lines[start..]
             .iter()
@@ -783,20 +798,7 @@ fn maybe_probe_indentation<'a>(
             count >= 1
         }
     };
-    if hit {
-        let shown_path = ctx.shown_path;
-        let message = if block.is_eof {
-            format!(
-                "Patch context did not match at end of file in {shown_path} (matched when ignoring leading indentation; check indentation)."
-            )
-        } else {
-            format!(
-                "Patch context not found in {shown_path} (matched when ignoring leading indentation; check indentation)."
-            )
-        };
-        return ApplyError::edit_failed(block.line, message);
-    }
-    miss.err
+    miss.kind.into_error(block.line, ctx.shown_path, hit)
 }
 
 fn sort_and_check_overlaps(
