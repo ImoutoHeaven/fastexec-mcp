@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 pub const EVENT_TASK_EXITED: &str = "task.exited";
 pub const EVENT_EXTERNAL: &str = "external.event";
@@ -811,20 +812,16 @@ impl EventBus {
                 "external emitters may only publish {EVENT_EXTERNAL:?}, not {event_type:?}"
             )));
         }
-        if input.source.trim().is_empty() {
-            return Err(EventError::InvalidParams(
-                "external event requires non-empty `source`".to_owned(),
-            ));
-        }
-        if input.name.trim().is_empty() {
-            return Err(EventError::InvalidParams(
-                "external event requires non-empty `name`".to_owned(),
-            ));
-        }
-        if input.event_id.trim().is_empty() {
-            return Err(EventError::InvalidParams(
-                "external event requires non-empty `eventId`".to_owned(),
-            ));
+        for (field, value) in [
+            ("source", &input.source),
+            ("name", &input.name),
+            ("eventId", &input.event_id),
+        ] {
+            if value.trim().is_empty() {
+                return Err(EventError::InvalidParams(format!(
+                    "external event requires non-empty `{field}`"
+                )));
+            }
         }
         if let Some(ts) = input.timestamp.as_deref()
             && ts.trim().is_empty()
@@ -1353,12 +1350,9 @@ impl EventSubscription {
             self.scanned_seq = self.replay_until;
             self.last_sent_seq = self.replay_until;
         }
-        if self
+        self.replay_cutoff = self
             .replay_cutoff
-            .is_some_and(|(until, _)| self.scanned_seq >= until)
-        {
-            self.replay_cutoff = None;
-        }
+            .filter(|&(until, _)| self.scanned_seq < until);
         Ok(out)
     }
 
@@ -1377,11 +1371,28 @@ impl EventSubscription {
                 continue;
             }
 
+            // Sync idle heartbeat cursor past lookahead-scanned unrelated events.
+            self.last_sent_seq = self.last_sent_seq.max(self.scanned_seq);
             match self.rx.recv().await {
                 Ok(seq) if seq > self.scanned_seq => self.replay_until = seq,
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => self.reset_truncated(),
-                Err(broadcast::error::RecvError::Closed) => return Ok(None),
+                Err(RecvError::Lagged(_)) => loop {
+                    match self.rx.try_recv() {
+                        Ok(seq) if seq <= self.scanned_seq.saturating_add(1) => {
+                            if seq > self.scanned_seq {
+                                self.replay_until = seq;
+                            }
+                            break;
+                        }
+                        Err(TryRecvError::Lagged(_)) => continue,
+                        Err(TryRecvError::Closed) => return Ok(None),
+                        Ok(_) | Err(TryRecvError::Empty) => {
+                            self.reset_truncated();
+                            break;
+                        }
+                    }
+                },
+                Err(RecvError::Closed) => return Ok(None),
             }
         }
     }
@@ -1484,33 +1495,21 @@ fn sanitize_label_part(raw: &str) -> String {
         if out.chars().count() >= MAX_SUMMARY_LABEL_CHARS {
             break;
         }
-        if ch.is_control() || ch == '\u{007f}' {
-            if !last_space && !out.is_empty() {
-                out.push(' ');
-                last_space = true;
-            }
-            continue;
-        }
-        let cleaned = match ch {
-            '/' | ',' | '(' | ')' => '_',
-            other => other,
-        };
-        if cleaned.is_whitespace() {
+        if ch.is_control() || ch == '\u{007f}' || ch.is_whitespace() {
             if !last_space && !out.is_empty() {
                 out.push(' ');
                 last_space = true;
             }
         } else {
-            out.push(cleaned);
+            out.push(match ch {
+                '/' | ',' | '(' | ')' => '_',
+                other => other,
+            });
             last_space = false;
         }
     }
     let trimmed = out.trim();
-    if trimmed.is_empty() {
-        "?".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    if trimmed.is_empty() { "?" } else { trimmed }.to_owned()
 }
 
 fn format_sanitized_label(source: &str, topic: Option<&str>, name: &str) -> String {
@@ -3014,6 +3013,138 @@ mod tests {
                 panic!("expected event {expected}, got {:?}", item.value);
             };
             assert_eq!(ev.data["eventId"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_lag_dropping_only_scanned_notifications_delivers_surviving_match() {
+        for publish_pair in [false, true] {
+            let (bus, _) = test_bus(16, 1 << 20, 2, 1 << 20);
+            bus.publish_external(ext_input("target", "m1", "ev", json!({})))
+                .unwrap();
+            let mut sub = bus
+                .subscribe(
+                    SubscribeRequest {
+                        name: EVENT_EXTERNAL.to_owned(),
+                        arguments: Some(json!({ "source": "target" })),
+                        cursor: Some("ep000001:0".to_owned()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            bus.publish_external(ext_input("noise", "n2", "ev", json!({})))
+                .unwrap();
+            bus.publish_external(ext_input("noise", "n3", "ev", json!({})))
+                .unwrap();
+
+            let first = sub.next().await.unwrap().unwrap();
+            let StreamItem::Event(ev) = &first.value else {
+                panic!(
+                    "publish_pair={publish_pair}: expected m1, got {:?}",
+                    first.value
+                );
+            };
+            assert_eq!(ev.data["eventId"], "m1");
+
+            bus.publish_external(ext_input("target", "m4", "ev", json!({})))
+                .unwrap();
+            if publish_pair {
+                bus.publish_external(ext_input("target", "m5", "ev", json!({})))
+                    .unwrap();
+            }
+
+            for expected in if publish_pair {
+                &["m4", "m5"][..]
+            } else {
+                &["m4"][..]
+            } {
+                let item = sub.next().await.unwrap().unwrap();
+                let StreamItem::Event(ev) = &item.value else {
+                    panic!(
+                        "publish_pair={publish_pair}: expected surviving {expected}, got {:?}",
+                        item.value
+                    );
+                };
+                assert_eq!(ev.data["eventId"], *expected);
+            }
+
+            // Genuine broadcast lag past broadcast_capacity=2 still reports truncation.
+            let last_seq = if publish_pair { 8 } else { 7 };
+            for i in (last_seq - 2)..=last_seq {
+                bus.publish_external(ext_input("target", &format!("lag-{i}"), "ev", json!({})))
+                    .unwrap();
+            }
+            let notice = sub.next().await.unwrap().unwrap();
+            let StreamItem::Active(active) = &notice.value else {
+                panic!(
+                    "publish_pair={publish_pair}: expected truncated active, got {:?}",
+                    notice.value
+                );
+            };
+            assert!(active.truncated);
+            assert_eq!(active.cursor, format!("ep000001:{last_seq}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_current_cursor_advances_past_lookahead_unrelated_events() {
+        let filter_args = Some(json!({ "source": "target" }));
+        for replay in [false, true] {
+            let (bus, _) = test_bus(2, 1 << 20, 8, 1 << 20);
+            let make_sub = |cursor| {
+                bus.subscribe(
+                    SubscribeRequest {
+                        name: EVENT_EXTERNAL.to_owned(),
+                        arguments: filter_args.clone(),
+                        cursor,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+            };
+            let mut live_sub = (!replay).then(|| make_sub(None));
+            bus.publish_external(ext_input("target", "m1", "ev", json!({})))
+                .unwrap();
+            bus.publish_external(ext_input("noise", "n2", "ev", json!({})))
+                .unwrap();
+            let mut sub = if replay {
+                make_sub(Some("ep000001:0".to_owned()))
+            } else {
+                live_sub.take().unwrap()
+            };
+
+            let first = sub.next().await.unwrap().unwrap();
+            let StreamItem::Event(ev) = &first.value else {
+                panic!("replay={replay}: expected m1, got {:?}", first.value);
+            };
+            assert_eq!(ev.data["eventId"], "m1");
+            assert_eq!(sub.current_cursor().unwrap().value, "ep000001:1");
+
+            let idle = tokio::time::timeout(std::time::Duration::from_millis(20), sub.next()).await;
+            assert!(idle.is_err(), "replay={replay}: expected idle timeout");
+            let heartbeat_cursor = sub.current_cursor().unwrap().value;
+            assert_eq!(
+                heartbeat_cursor, "ep000001:2",
+                "replay={replay}: idle heartbeat cursor must advance past scanned unrelated event"
+            );
+
+            // Evicting events 1 and 2 must not falsely truncate a reconnect from the heartbeat cursor.
+            bus.publish_external(ext_input("target", "m3", "ev", json!({})))
+                .unwrap();
+            bus.publish_external(ext_input("noise", "n4", "ev", json!({})))
+                .unwrap();
+            let mut reconnected = make_sub(Some(heartbeat_cursor));
+            assert!(!reconnected.initial_active().unwrap().value.truncated);
+            let resumed = reconnected.next().await.unwrap().unwrap();
+            let StreamItem::Event(ev) = &resumed.value else {
+                panic!(
+                    "replay={replay}: expected m3 on reconnect, got {:?}",
+                    resumed.value
+                );
+            };
+            assert_eq!(ev.data["eventId"], "m3");
         }
     }
 }
