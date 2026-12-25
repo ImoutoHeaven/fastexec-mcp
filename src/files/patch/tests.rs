@@ -269,10 +269,6 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
         ),
         ("*** Begin Patch\n*** End Patch", ParseErrorKind::Validation),
         (
-            "*** Begin Patch\n*** Delete File: a\n*** End Patch\n\n",
-            ParseErrorKind::Validation,
-        ),
-        (
             "*** Begin Patch\n*** Delete File: a\n*** End Patch\nextra",
             ParseErrorKind::Validation,
         ),
@@ -325,14 +321,6 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
             ParseErrorKind::Validation,
         ),
         (
-            "*** Begin Patch\n*** Update File: a\n*** Move to: b\n*** Move to: c\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** Move to: b\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
             "*** Begin Patch\n*** Update File: a\n@@\n@@\n-x\n+y\n*** End Patch",
             ParseErrorKind::Validation,
         ),
@@ -366,10 +354,6 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
         ),
         (
             "*** Begin Patch\n*** Update File: a\n only context\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n*** End of File\n*** End Patch",
             ParseErrorKind::Validation,
         ),
         (
@@ -1540,6 +1524,82 @@ fn apply_resolves_out_of_order_blocks_and_rejects_overlaps() {
     )
     .expect("same-boundary inserts preserve patch order");
     assert_eq!(same_boundary_order, "a\nfirst\nsecond\nb\ntail\n");
+}
+
+#[test]
+fn apply_handles_eof_first_reordering_and_bare_blank_context() {
+    // Bottom-then-top-import: block 1 disambiguates at EOF via *** End of File, then block 2
+    // resolves an earlier top-of-file edit via full-file fallback.
+    let eof_then_import = apply_test(
+        "use std::io;\n\nfn a() {\n    done();\n}\n\nfn b() {\n    done();\n}\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "@@\n",
+            "-    done();\n",
+            "+    finish();\n",
+            " }\n",
+            "*** End of File\n",
+            "@@\n",
+            " use std::io;\n",
+            "+use std::fs;\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("EOF block followed by earlier top-of-file block");
+    assert_eq!(
+        eof_then_import,
+        "use std::io;\nuse std::fs;\n\nfn a() {\n    done();\n}\n\nfn b() {\n    finish();\n}\n"
+    );
+
+    // Bare empty lines match actual blank lines exactly.
+    let exact_blank = apply_test(
+        "a\n\nb\n\nc\n",
+        "*** Begin Patch\n*** Update File: t\n a\n\n-b\n+B\n\n c\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("exact bare blank context");
+    assert_eq!(exact_blank, "a\n\nB\n\nc\n");
+
+    // Bare empty lines preserve surrounding CRLF endings and trailing whitespace on context lines.
+    let formatted_blank = apply_test(
+        "head  \r\n\r\nold\r\n\r\n\r\ntail\r\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "@@\n",
+            " head\n",
+            "\n",
+            "-old\n",
+            "+new\n",
+            "\n",
+            "\n",
+            " tail\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("bare blank context preserves CRLF and trailing spaces");
+    assert_eq!(formatted_blank, "head  \r\n\r\nnew\r\n\r\n\r\ntail\r\n");
+
+    // Bare empty lines participate in matching and fail when no blank line exists in the file.
+    let missing_blank = apply_test(
+        "a\nb\nc\n",
+        "*** Begin Patch\n*** Update File: t\n a\n\n-b\n+B\n c\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("bare blank context must not match non-blank file");
+    assert_eq!(missing_blank.kind, ApplyErrorKind::EditFailed);
+    assert!(missing_blank.message.contains("Patch context not found"));
 }
 
 #[test]

@@ -1864,3 +1864,176 @@ fn edit_patch_safety_limits_and_refusals_over_stdio() {
     assert!(fail65.contains("0 sections applied"), "{fail65}");
     assert!(!dir.join("s65_0.txt").exists());
 }
+
+#[test]
+fn edit_patch_ergonomics_over_stdio() {
+    let dir = Scratch::new("patch-e2e-ergonomics");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_PATCH", "on");
+    });
+
+    // 1. Bare empty lines act as blank context; an unprefixed body line fails at its exact line without echoing payload bytes.
+    std::fs::write(dir.join("blank.txt"), b"alpha\n\nold\n\nomega\n").unwrap();
+    let blank_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: blank.txt\n",
+        "@@\n",
+        " alpha\n",
+        "\n",
+        "-old\n",
+        "+new\n",
+        "\n",
+        " omega\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": blank_patch}));
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Applied 1 patch section (0 added, 1 updated, 0 deleted, 0 moved)."
+    );
+    assert_eq!(
+        std::fs::read(dir.join("blank.txt")).unwrap(),
+        b"alpha\n\nnew\n\nomega\n"
+    );
+
+    let unprefixed_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: blank.txt\n",
+        "@@\n",
+        " alpha\n",
+        "secret_unprefixed_body\n",
+        "-new\n",
+        "+never\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": unprefixed_patch}));
+    assert!(err, "{text}");
+    assert!(
+        text.contains("Unexpected line in update change block")
+            && text.contains("0 sections applied; failed at section 1, line 5"),
+        "{text}"
+    );
+    assert!(!text.contains("secret_unprefixed_body"), "{text}");
+    assert_eq!(
+        std::fs::read(dir.join("blank.txt")).unwrap(),
+        b"alpha\n\nnew\n\nomega\n"
+    );
+
+    // 2. Out-of-order blocks (*** End of File first, top edit second) apply; overlaps reject with 0 applied.
+    let reordered_orig =
+        b"use std::io;\n\nfn first() {\n    done();\n}\n\nfn last() {\n    done();\n}\n";
+    std::fs::write(dir.join("reordered.rs"), reordered_orig).unwrap();
+    let reordered_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: reordered.rs\n",
+        "@@\n",
+        "-    done();\n",
+        "+    finish();\n",
+        " }\n",
+        "*** End of File\n",
+        "@@\n",
+        " use std::io;\n",
+        "+use std::fs;\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": reordered_patch}));
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Applied 1 patch section (0 added, 1 updated, 0 deleted, 0 moved)."
+    );
+    let reordered_after =
+        b"use std::io;\nuse std::fs;\n\nfn first() {\n    done();\n}\n\nfn last() {\n    finish();\n}\n";
+    assert_eq!(
+        std::fs::read(dir.join("reordered.rs")).unwrap(),
+        reordered_after
+    );
+
+    let overlap_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: reordered.rs\n",
+        "@@\n",
+        " fn first() {\n",
+        "-    done();\n",
+        "+    step1();\n",
+        "@@\n",
+        " use std::fs;\n",
+        "\n",
+        "-fn first() {\n",
+        "+fn renamed() {\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": overlap_patch}));
+    assert!(err, "{text}");
+    assert!(
+        text.contains("Patch blocks overlap")
+            && text.contains("0 sections applied; failed at section 1, line 7"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("reordered.rs")).unwrap(),
+        reordered_after
+    );
+
+    // 3. Indented @@ anchor + fuzzy body match preserve context bytes; body indentation mismatch returns a read-only hint.
+    let fuzzy_orig = concat!(
+        "## Section\n",
+        "    ### Nested heading\n",
+        "Keep break  \n",
+        "// don\u{2019}t \u{2014} alter\n",
+        "let label = \u{201c}old\u{201d};\n",
+        "Keep nbsp\u{00a0}here  \n"
+    );
+    std::fs::write(dir.join("fuzzy.md"), fuzzy_orig.as_bytes()).unwrap();
+    let fuzzy_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: fuzzy.md\n",
+        "@@ ### Nested heading\n",
+        " Keep break\n",
+        " // don't - alter\n",
+        "-let label = \"old\";\n",
+        "+let label = \"new\";\n",
+        " Keep nbsp here\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": fuzzy_patch}));
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Applied 1 patch section (0 added, 1 updated, 0 deleted, 0 moved)."
+    );
+    let fuzzy_after = concat!(
+        "## Section\n",
+        "    ### Nested heading\n",
+        "Keep break  \n",
+        "// don\u{2019}t \u{2014} alter\n",
+        "let label = \"new\";\n",
+        "Keep nbsp\u{00a0}here  \n"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("fuzzy.md")).unwrap(),
+        fuzzy_after.as_bytes()
+    );
+
+    let indent_mismatch_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: fuzzy.md\n",
+        "@@\n",
+        "-### Nested heading\n",
+        "+### Changed heading\n",
+        "*** End Patch"
+    );
+    let (text, err) = server.file("edit", json!({"patch": indent_mismatch_patch}));
+    assert!(err, "{text}");
+    assert!(
+        text.contains("matched when ignoring leading indentation; check indentation")
+            && text.contains("0 sections applied; failed at section 1, line 3"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("fuzzy.md")).unwrap(),
+        fuzzy_after.as_bytes()
+    );
+}
