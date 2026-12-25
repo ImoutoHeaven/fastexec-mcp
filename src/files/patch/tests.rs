@@ -3,7 +3,7 @@ use super::super::write::{EditSource, write_core};
 use super::super::{EditInput, PatchRequest, WriteRequest, decode_edit_input};
 use super::apply::{ApplyBudget, ApplyErrorKind, apply_update_blocks};
 use super::fs::{TestHooks, execute_patch_for_test, sanitize_cause, supports_exclusive_rename};
-use super::parse::{ParseErrorKind, PatchOp, parse_patch};
+use super::parse::{ParseErrorKind, PatchLine, PatchOp, parse_patch};
 use super::{DEFAULT_WORK_LIMIT, MAX_SECTIONS, PatchData, PatchError, PatchReceipt, patch_core};
 use crate::env::{LaunchContext, PATCH};
 use crate::files::FileError;
@@ -234,6 +234,8 @@ fn parser_reports_the_known_body_section_and_only_a_bounded_path_hint() {
         ("Add", " private", 4),
         ("Update", "@@\n-private\rpayload", 5),
         ("Update", "@@\n private", 4),
+        ("Update", "@@\n ctx\nprivate\n-x\n+y", 6),
+        ("Update", "@@\n ctx\n\tprivate\n-x\n+y", 6),
         ("Delete", "+private", 4),
         ("Delete", "+private\0payload", 4),
     ] {
@@ -364,14 +366,6 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
         ),
         (
             "*** Begin Patch\n*** Update File: a\n only context\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n@@\n-z\n+w\n*** End Patch",
             ParseErrorKind::Validation,
         ),
         (
@@ -621,6 +615,249 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
     assert_eq!(doubling_err.section, Some(1));
     assert_eq!(doubling_err.line, Some(7));
     assert_eq!(doubling_lease.bytes(), 0);
+}
+
+#[test]
+fn parser_accepts_bare_blank_context_and_per_block_eof() {
+    let pool = BytePool::new(DEFAULT_WORK_LIMIT);
+    let mut lease = Lease::empty(&pool);
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: implicit.txt\n",
+        "\n",
+        "-a\n",
+        "\n",
+        "\n",
+        "+b\n",
+        "\n",
+        "*** Update File: explicit.txt\n",
+        "@@\n",
+        "\n",
+        " top\n",
+        "\n",
+        "\n",
+        "-old\n",
+        "+new\n",
+        "\n",
+        " bot\n",
+        "\n",
+        "*** Update File: eof_first.txt\n",
+        "@@\n",
+        "-tail\n",
+        "+TAIL\n",
+        "*** End of File\n",
+        "@@\n",
+        "-head\n",
+        "+HEAD\n",
+        "*** End Patch"
+    );
+    let parsed = parse_patch(patch, &mut lease, DEFAULT_WORK_LIMIT).expect("valid patch");
+    assert_eq!(parsed.sections.len(), 3);
+
+    match &parsed.sections[0].op {
+        PatchOp::Update { path, blocks, .. } => {
+            assert_eq!(*path, "implicit.txt");
+            assert_eq!(blocks.len(), 1);
+            assert!(blocks[0].anchors.is_empty());
+            assert!(!blocks[0].is_eof);
+            assert_eq!(
+                blocks[0].lines,
+                vec![
+                    PatchLine::Context(""),
+                    PatchLine::Remove("a"),
+                    PatchLine::Context(""),
+                    PatchLine::Context(""),
+                    PatchLine::Add("b"),
+                    PatchLine::Context(""),
+                ]
+            );
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    match &parsed.sections[1].op {
+        PatchOp::Update { path, blocks, .. } => {
+            assert_eq!(*path, "explicit.txt");
+            assert_eq!(blocks.len(), 1);
+            assert!(!blocks[0].is_eof);
+            assert_eq!(
+                blocks[0].lines,
+                vec![
+                    PatchLine::Context(""),
+                    PatchLine::Context("top"),
+                    PatchLine::Context(""),
+                    PatchLine::Context(""),
+                    PatchLine::Remove("old"),
+                    PatchLine::Add("new"),
+                    PatchLine::Context(""),
+                    PatchLine::Context("bot"),
+                    PatchLine::Context(""),
+                ]
+            );
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    match &parsed.sections[2].op {
+        PatchOp::Update { path, blocks, .. } => {
+            assert_eq!(*path, "eof_first.txt");
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks[0].is_eof);
+            assert!(!blocks[1].is_eof);
+            assert_eq!(
+                blocks[0].lines,
+                vec![PatchLine::Remove("tail"), PatchLine::Add("TAIL")]
+            );
+            assert_eq!(
+                blocks[1].lines,
+                vec![PatchLine::Remove("head"), PatchLine::Add("HEAD")]
+            );
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+}
+
+#[test]
+fn parser_reports_exact_line_diagnostics_in_update_blocks() {
+    let pool = BytePool::new(DEFAULT_WORK_LIMIT);
+    let mut lease = Lease::empty(&pool);
+    let move_err = "'*** Move to: ' is only allowed immediately after '*** Update File: '";
+    let unexpected_err = "Unexpected line in update change block; lines must start with ' ', '-', or '+' (or be empty for blank context)";
+
+    let cases = [
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\nsecret_plain\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            unexpected_err,
+            Some("secret_plain"),
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n\tsecret_tab\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            unexpected_err,
+            Some("secret_tab"),
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n*** Move to: b\n*** Move to: c\n*** End Patch",
+            Some(1),
+            Some(4),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n*** Move to: b\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(4),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n*** Move to: b\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** Move to: b\n*** End Patch",
+            Some(1),
+            Some(6),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n*** Move to: b\n*** End Patch",
+            Some(1),
+            Some(7),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n@@foo\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            "Invalid '@@' marker; expected '@@' or '@@ <anchor>'",
+            Some("@@foo"),
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n\n*** End Patch",
+            Some(1),
+            Some(3),
+            "Update change block must contain at least one '+' or '-' line",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Add File: a\n+ok\n\n*** End Patch",
+            Some(1),
+            Some(4),
+            "Add file section lines must start with '+'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Delete File: a\n\n*** End Patch",
+            Some(1),
+            Some(3),
+            "Delete file section must not contain body lines",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n*** Move to: b\n\n*** End Patch",
+            Some(1),
+            Some(4),
+            "Update change block must contain at least one '+' or '-' line",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n\n*** End Patch",
+            Some(1),
+            Some(7),
+            "Expected '@@', a section header, or '*** End Patch'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Delete File: a\n*** End Patch\n\n",
+            None,
+            Some(4),
+            "Unexpected content after '*** End Patch'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n*** End of File\n*** End Patch",
+            Some(1),
+            Some(7),
+            "Expected '@@', a section header, or '*** End Patch'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n*** End of File\n*** End Patch",
+            Some(1),
+            Some(3),
+            "Update change block must contain prefixed (' ', '-', '+') lines",
+            None,
+        ),
+    ];
+
+    for (patch, section, line, expected_msg, forbidden_echo) in cases {
+        let err = parse_patch(patch, &mut lease, DEFAULT_WORK_LIMIT)
+            .expect_err(&format!("expected failure for:\n{patch}"));
+        assert_eq!(err.kind, ParseErrorKind::Validation, "patch:\n{patch}");
+        assert_eq!((err.section, err.line), (section, line), "patch:\n{patch}");
+        assert!(
+            err.message.contains(expected_msg),
+            "patch:\n{patch}\nactual: {}",
+            err.message
+        );
+        if let Some(secret) = forbidden_echo {
+            assert!(
+                !err.message.contains(secret),
+                "message echoed payload {secret:?}: {}",
+                err.message
+            );
+        }
+        assert_eq!(lease.bytes(), 0, "patch:\n{patch}");
+    }
 }
 
 #[test]
