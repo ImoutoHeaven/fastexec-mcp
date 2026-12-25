@@ -65,9 +65,12 @@ impl ParseError {
             // A lexical error leaves pos at the start of the bad record. Lookahead
             // can reach the next header or end marker while parsing this body.
             let record = &scanner.src[scanner.pos..];
-            if record.starts_with("***")
-                && !record.starts_with(MOVE_TO_PREFIX)
-                && !record.starts_with(END_OF_FILE)
+            if record.starts_with(ADD_FILE_PREFIX)
+                || record.starts_with(DELETE_FILE_PREFIX)
+                || record.starts_with(UPDATE_FILE_PREFIX)
+                || record.strip_prefix(END_PATCH).is_some_and(|rest| {
+                    rest.is_empty() || matches!(rest.as_bytes()[0], b'\0' | b'\r' | b'\n')
+                })
             {
                 return self;
             }

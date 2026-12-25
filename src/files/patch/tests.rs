@@ -236,6 +236,8 @@ fn parser_reports_the_known_body_section_and_only_a_bounded_path_hint() {
         ("Update", "@@\n private", 4),
         ("Update", "@@\n ctx\nprivate\n-x\n+y", 6),
         ("Update", "@@\n ctx\n\tprivate\n-x\n+y", 6),
+        ("Update", "@@\n ctx\n***private\0bar\n-x\n+y", 6),
+        ("Update", "@@\n ctx\n***private\r-x\n+y", 6),
         ("Delete", "+private", 4),
         ("Delete", "+private\0payload", 4),
     ] {
