@@ -3,7 +3,7 @@ use super::super::write::{EditSource, write_core};
 use super::super::{EditInput, PatchRequest, WriteRequest, decode_edit_input};
 use super::apply::{ApplyBudget, ApplyErrorKind, apply_update_blocks};
 use super::fs::{TestHooks, execute_patch_for_test, sanitize_cause, supports_exclusive_rename};
-use super::parse::{ParseErrorKind, PatchOp, parse_patch};
+use super::parse::{ParseErrorKind, PatchLine, PatchOp, parse_patch};
 use super::{DEFAULT_WORK_LIMIT, MAX_SECTIONS, PatchData, PatchError, PatchReceipt, patch_core};
 use crate::env::{LaunchContext, PATCH};
 use crate::files::FileError;
@@ -234,6 +234,10 @@ fn parser_reports_the_known_body_section_and_only_a_bounded_path_hint() {
         ("Add", " private", 4),
         ("Update", "@@\n-private\rpayload", 5),
         ("Update", "@@\n private", 4),
+        ("Update", "@@\n ctx\nprivate\n-x\n+y", 6),
+        ("Update", "@@\n ctx\n\tprivate\n-x\n+y", 6),
+        ("Update", "@@\n ctx\n***private\0bar\n-x\n+y", 6),
+        ("Update", "@@\n ctx\n***private\r-x\n+y", 6),
         ("Delete", "+private", 4),
         ("Delete", "+private\0payload", 4),
     ] {
@@ -266,10 +270,6 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
             ParseErrorKind::Validation,
         ),
         ("*** Begin Patch\n*** End Patch", ParseErrorKind::Validation),
-        (
-            "*** Begin Patch\n*** Delete File: a\n*** End Patch\n\n",
-            ParseErrorKind::Validation,
-        ),
         (
             "*** Begin Patch\n*** Delete File: a\n*** End Patch\nextra",
             ParseErrorKind::Validation,
@@ -323,14 +323,6 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
             ParseErrorKind::Validation,
         ),
         (
-            "*** Begin Patch\n*** Update File: a\n*** Move to: b\n*** Move to: c\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** Move to: b\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
             "*** Begin Patch\n*** Update File: a\n@@\n@@\n-x\n+y\n*** End Patch",
             ParseErrorKind::Validation,
         ),
@@ -364,18 +356,6 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
         ),
         (
             "*** Begin Patch\n*** Update File: a\n only context\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n@@\n-z\n+w\n*** End Patch",
-            ParseErrorKind::Validation,
-        ),
-        (
-            "*** Begin Patch\n*** Update File: a\n*** End of File\n*** End Patch",
             ParseErrorKind::Validation,
         ),
         (
@@ -624,6 +604,256 @@ fn parser_rejects_malformed_grammar_paths_and_section_limit() {
 }
 
 #[test]
+fn parser_accepts_bare_blank_context_and_per_block_eof() {
+    let pool = BytePool::new(DEFAULT_WORK_LIMIT);
+    let mut lease = Lease::empty(&pool);
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: implicit.txt\n",
+        "\n",
+        "-a\n",
+        "\n",
+        "\n",
+        "+b\n",
+        "\n",
+        "*** Update File: explicit.txt\n",
+        "@@\n",
+        "\n",
+        " top\n",
+        "\n",
+        "\n",
+        "-old\n",
+        "+new\n",
+        "\n",
+        " bot\n",
+        "\n",
+        "*** Update File: eof_first.txt\n",
+        "@@\n",
+        "-tail\n",
+        "+TAIL\n",
+        "*** End of File\n",
+        "@@\n",
+        "-head\n",
+        "+HEAD\n",
+        "*** End Patch"
+    );
+    let parsed = parse_patch(patch, &mut lease, DEFAULT_WORK_LIMIT).expect("valid patch");
+    assert_eq!(parsed.sections.len(), 3);
+
+    match &parsed.sections[0].op {
+        PatchOp::Update { path, blocks, .. } => {
+            assert_eq!(*path, "implicit.txt");
+            assert_eq!(blocks.len(), 1);
+            assert!(blocks[0].anchors.is_empty());
+            assert!(!blocks[0].is_eof);
+            assert_eq!(
+                blocks[0].lines,
+                vec![
+                    PatchLine::Context(""),
+                    PatchLine::Remove("a"),
+                    PatchLine::Context(""),
+                    PatchLine::Context(""),
+                    PatchLine::Add("b"),
+                    PatchLine::Context(""),
+                ]
+            );
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    match &parsed.sections[1].op {
+        PatchOp::Update { path, blocks, .. } => {
+            assert_eq!(*path, "explicit.txt");
+            assert_eq!(blocks.len(), 1);
+            assert!(!blocks[0].is_eof);
+            assert_eq!(
+                blocks[0].lines,
+                vec![
+                    PatchLine::Context(""),
+                    PatchLine::Context("top"),
+                    PatchLine::Context(""),
+                    PatchLine::Context(""),
+                    PatchLine::Remove("old"),
+                    PatchLine::Add("new"),
+                    PatchLine::Context(""),
+                    PatchLine::Context("bot"),
+                    PatchLine::Context(""),
+                ]
+            );
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    match &parsed.sections[2].op {
+        PatchOp::Update { path, blocks, .. } => {
+            assert_eq!(*path, "eof_first.txt");
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks[0].is_eof);
+            assert!(!blocks[1].is_eof);
+            assert_eq!(
+                blocks[0].lines,
+                vec![PatchLine::Remove("tail"), PatchLine::Add("TAIL")]
+            );
+            assert_eq!(
+                blocks[1].lines,
+                vec![PatchLine::Remove("head"), PatchLine::Add("HEAD")]
+            );
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+}
+
+#[test]
+fn parser_reports_exact_line_diagnostics_in_update_blocks() {
+    let pool = BytePool::new(DEFAULT_WORK_LIMIT);
+    let mut lease = Lease::empty(&pool);
+    let move_err = "'*** Move to: ' is only allowed immediately after '*** Update File: '";
+    let unexpected_err = "Unexpected line in update change block; lines must start with ' ', '-', or '+' (or be empty for blank context)";
+
+    let cases = [
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\nsecret_plain\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            unexpected_err,
+            Some("secret_plain"),
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n\tsecret_tab\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            unexpected_err,
+            Some("secret_tab"),
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n*** Move to: b\n*** Move to: c\n*** End Patch",
+            Some(1),
+            Some(4),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n*** Move to: b\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(4),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n*** Move to: b\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** Move to: b\n*** End Patch",
+            Some(1),
+            Some(6),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n*** Move to: b\n*** End Patch",
+            Some(1),
+            Some(7),
+            move_err,
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n@@foo\n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            "Invalid '@@' marker; expected '@@' or '@@ <anchor>'",
+            Some("@@foo"),
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n ctx\n@@ \n-x\n+y\n*** End Patch",
+            Some(1),
+            Some(5),
+            "Named '@@ ' anchor must not be empty",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n\n*** End Patch",
+            Some(1),
+            Some(3),
+            "Update change block must contain at least one '+' or '-' line",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Add File: a\n+ok\n\n*** End Patch",
+            Some(1),
+            Some(4),
+            "Add file section lines must start with '+'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Delete File: a\n\n*** End Patch",
+            Some(1),
+            Some(3),
+            "Delete file section must not contain body lines",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n*** Move to: b\n\n*** End Patch",
+            Some(1),
+            Some(4),
+            "Update change block must contain at least one '+' or '-' line",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n\n*** End Patch",
+            Some(1),
+            Some(7),
+            "Expected '@@', a section header, or '*** End Patch'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Delete File: a\n*** End Patch\n\n",
+            None,
+            Some(4),
+            "Unexpected content after '*** End Patch'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End of File\n*** End of File\n*** End Patch",
+            Some(1),
+            Some(7),
+            "Expected '@@', a section header, or '*** End Patch'",
+            None,
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a\n*** End of File\n*** End Patch",
+            Some(1),
+            Some(3),
+            "Update change block must contain prefixed (' ', '-', '+') lines",
+            None,
+        ),
+    ];
+
+    for (patch, section, line, expected_msg, forbidden_echo) in cases {
+        let err = parse_patch(patch, &mut lease, DEFAULT_WORK_LIMIT)
+            .expect_err(&format!("expected failure for:\n{patch}"));
+        assert_eq!(err.kind, ParseErrorKind::Validation, "patch:\n{patch}");
+        assert_eq!((err.section, err.line), (section, line), "patch:\n{patch}");
+        assert!(
+            err.message.contains(expected_msg),
+            "patch:\n{patch}\nactual: {}",
+            err.message
+        );
+        if let Some(secret) = forbidden_echo {
+            assert!(
+                !err.message.contains(secret),
+                "message echoed payload {secret:?}: {}",
+                err.message
+            );
+        }
+        assert_eq!(lease.bytes(), 0, "patch:\n{patch}");
+    }
+}
+
+#[test]
 fn apply_matches_spec_byte_table_and_preservation_rules() {
     // All 6 rows of Spec §3 byte reconstruction table.
     let cases = [
@@ -807,7 +1037,7 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
     .expect_err("overlapping 2-line match ambiguous");
     assert_eq!(overlap_two.kind, ApplyErrorKind::EditFailed);
 
-    // Out-of-order blocks: second block earlier in file fails not found.
+    // Out-of-order blocks resolve via full-file fallback and apply cleanly.
     let out_of_order = apply_test(
         "first\nsecond\n",
         "*** Begin Patch\n*** Update File: t\n-second\n+SECOND\n@@\n-first\n+FIRST\n*** End Patch",
@@ -815,8 +1045,8 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
         DEFAULT_WORK_LIMIT,
         DEFAULT_WORK_LIMIT,
     )
-    .expect_err("out-of-order blocks fail");
-    assert_eq!(out_of_order.kind, ApplyErrorKind::EditFailed);
+    .expect("out-of-order blocks succeed");
+    assert_eq!(out_of_order, "FIRST\nSECOND\n");
 
     // Ambiguous anchor fails.
     let ambig_anchor = apply_test(
@@ -1021,6 +1251,735 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
     assert_eq!(
         shared_budget.lease.bytes(),
         parse_baseline + shared_ok.capacity()
+    );
+}
+
+#[test]
+fn apply_resolves_out_of_order_blocks_and_rejects_overlaps() {
+    // Out-of-order anchored blocks resolve via full-file fallback.
+    let anchored_ooo = apply_test(
+        "sec1\na\nsec2\nb\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "@@ sec2\n",
+            "-b\n",
+            "+B\n",
+            "@@ sec1\n",
+            "-a\n",
+            "+A\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("out-of-order anchored blocks");
+    assert_eq!(anchored_ooo, "sec1\nA\nsec2\nB\n");
+
+    // Forward disambiguation stays preferred over earlier matches, including via TrimEnd.
+    let forward_trim = apply_test(
+        "dup\nend\nmid\ndup   \nend\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-mid\n",
+            "+MID\n",
+            "@@\n",
+            " dup\n",
+            "-end\n",
+            "+END\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("forward TrimEnd disambiguation");
+    assert_eq!(forward_trim, "dup\nend\nMID\ndup   \nEND\n");
+
+    // Full-file fallback rejects duplicate candidates before cursor as ambiguous.
+    let fallback_ambig = apply_test(
+        "dup\na\ndup\nmid\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+MID\n@@\n-dup\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("fallback ambiguous body");
+    assert_eq!(fallback_ambig.kind, ApplyErrorKind::EditFailed);
+    assert!(
+        fallback_ambig
+            .message
+            .contains("matched multiple locations"),
+        "got: {}",
+        fallback_ambig.message
+    );
+
+    let fallback_anchor_ambig = apply_test(
+        "dup\na\ndup\nmid\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+MID\n@@ dup\n-a\n+A\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("fallback ambiguous anchor");
+    assert_eq!(fallback_anchor_ambig.kind, ApplyErrorKind::EditFailed);
+    assert!(
+        fallback_anchor_ambig
+            .message
+            .contains("Anchor matched multiple lines"),
+        "got: {}",
+        fallback_anchor_ambig.message
+    );
+
+    // Cross-cursor match (spanning cursor-1..cursor+1) is caught by overlap detection.
+    let cross_cursor = apply_test(
+        "a\nb\nc\nd\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            " a\n",
+            "-b\n",
+            "+B\n",
+            "@@\n",
+            " b\n",
+            "-c\n",
+            "+C\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("cross-cursor overlap");
+    assert_eq!(cross_cursor.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(cross_cursor.line, Some(6));
+    assert!(cross_cursor.message.contains("Patch blocks overlap"));
+
+    // Overlap errors report prev_line.max(block.line) even when blocks sort in reverse order.
+    let reverse_overlap = apply_test(
+        "a\nb\nc\nd\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            " b\n",
+            "-c\n",
+            "+C\n",
+            "@@\n",
+            " a\n",
+            "-b\n",
+            "+B\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("reverse-order overlap");
+    assert_eq!(reverse_overlap.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(reverse_overlap.line, Some(6));
+    assert!(reverse_overlap.message.contains("Patch blocks overlap"));
+
+    // Insert strictly inside Replace fails with overlap.
+    let insert_inside = apply_test(
+        "a\nb\nc\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-a\n",
+            "-b\n",
+            "-c\n",
+            "+X\n",
+            "@@ a\n",
+            "+ins\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("insert strictly inside replace");
+    assert_eq!(insert_inside.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(insert_inside.line, Some(7));
+    assert!(insert_inside.message.contains("Patch blocks overlap"));
+
+    // Anchored Insert whose anchor is the last consumed line of Replace fails with overlap.
+    let anchored_at_replace_end = apply_test(
+        "a\nb\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-a\n",
+            "-b\n",
+            "+X\n",
+            "@@ b\n",
+            "+ins\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("anchored insert at replace end");
+    assert_eq!(anchored_at_replace_end.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(anchored_at_replace_end.line, Some(6));
+    assert!(
+        anchored_at_replace_end
+            .message
+            .contains("Patch blocks overlap")
+    );
+
+    // 3-block sequence: [Replace [0, N), unanchored EOF Insert(N), anchored Insert(N) (anchor N-1)].
+    // The intervening unanchored EOF Insert must not clear last_replace.
+    let three_block_overlap = apply_test(
+        "a\nb\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-a\n",
+            "-b\n",
+            "+X\n",
+            "@@\n",
+            "+eof_append\n",
+            "@@ b\n",
+            "+anchored_on_b\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("three-block overlap across unanchored EOF insert");
+    assert_eq!(three_block_overlap.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(three_block_overlap.line, Some(8));
+    assert!(three_block_overlap.message.contains("Patch blocks overlap"));
+
+    // Non-conflicting boundaries: Insert at Replace.start, Insert after Replace.end,
+    // unanchored EOF append alongside EOF Replace, and same-boundary inserts in patch order.
+    let at_start = apply_test(
+        "a\nb\nc\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-b\n",
+            "+B\n",
+            "@@ a\n",
+            "+before_b\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("insert at Replace.start");
+    assert_eq!(at_start, "a\nbefore_b\nB\nc\n");
+
+    let after_end = apply_test(
+        "a\nb\nc\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-a\n",
+            "+A\n",
+            "@@ b\n",
+            "+after_b\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("insert after Replace.end with external anchor");
+    assert_eq!(after_end, "A\nb\nafter_b\nc\n");
+
+    let eof_replace_and_append = apply_test(
+        "a\nb\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "@@\n",
+            "+tail\n",
+            "@@\n",
+            "-a\n",
+            "-b\n",
+            "+A\n",
+            "+B\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("unanchored EOF append alongside EOF Replace");
+    assert_eq!(eof_replace_and_append, "A\nB\ntail\n");
+
+    let same_boundary_order = apply_test(
+        "a\nb\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "@@ b\n",
+            "+tail\n",
+            "@@ a\n",
+            "+first\n",
+            "@@ a\n",
+            "+second\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("same-boundary inserts preserve patch order");
+    assert_eq!(same_boundary_order, "a\nfirst\nsecond\nb\ntail\n");
+}
+
+#[test]
+fn apply_handles_eof_first_reordering_and_bare_blank_context() {
+    // Bottom-then-top-import: block 1 disambiguates at EOF via *** End of File, then block 2
+    // resolves an earlier top-of-file edit via full-file fallback.
+    let eof_then_import = apply_test(
+        "use std::io;\n\nfn a() {\n    done();\n}\n\nfn b() {\n    done();\n}\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "@@\n",
+            "-    done();\n",
+            "+    finish();\n",
+            " }\n",
+            "*** End of File\n",
+            "@@\n",
+            " use std::io;\n",
+            "+use std::fs;\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("EOF block followed by earlier top-of-file block");
+    assert_eq!(
+        eof_then_import,
+        "use std::io;\nuse std::fs;\n\nfn a() {\n    done();\n}\n\nfn b() {\n    finish();\n}\n"
+    );
+
+    // Bare empty lines match actual blank lines exactly.
+    let exact_blank = apply_test(
+        "a\n\nb\n\nc\n",
+        "*** Begin Patch\n*** Update File: t\n a\n\n-b\n+B\n\n c\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("exact bare blank context");
+    assert_eq!(exact_blank, "a\n\nB\n\nc\n");
+
+    // Bare empty lines preserve surrounding CRLF endings and trailing whitespace on context lines.
+    let formatted_blank = apply_test(
+        "head  \r\n\r\nold\r\n\r\n\r\ntail\r\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "@@\n",
+            " head\n",
+            "\n",
+            "-old\n",
+            "+new\n",
+            "\n",
+            "\n",
+            " tail\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("bare blank context preserves CRLF and trailing spaces");
+    assert_eq!(formatted_blank, "head  \r\n\r\nnew\r\n\r\n\r\ntail\r\n");
+
+    // Bare empty lines participate in matching and fail when no blank line exists in the file.
+    let missing_blank = apply_test(
+        "a\nb\nc\n",
+        "*** Begin Patch\n*** Update File: t\n a\n\n-b\n+B\n c\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("bare blank context must not match non-blank file");
+    assert_eq!(missing_blank.kind, ApplyErrorKind::EditFailed);
+    assert!(missing_blank.message.contains("Patch context not found"));
+}
+
+#[test]
+fn apply_tiered_fuzzy_matching_kmp_and_context_preservation() {
+    // TrimEnd matches legacy trailing whitespace and preserves Markdown "  \n" context bytes.
+    let trim_end = apply_test(
+        "line1  \nold\t \nline3  \n",
+        "*** Begin Patch\n*** Update File: t\n line1\n-old\n+new\n line3\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("TrimEnd match preserves context bytes");
+    assert_eq!(trim_end, "line1  \nnew\nline3  \n");
+
+    // TrimEndPunct matches curly quotes, dashes, and NBSP while preserving original context Unicode.
+    let trim_end_punct = apply_test(
+        "// don\u{2019}t \u{2013} or \u{2014} touch\nlet s = \u{201c}hi\u{201d};\n// a\u{00a0}b\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            " // don't - or - touch\n",
+            "-let s = \"hi\";\n",
+            "+let s = \"bye\";\n",
+            " // a b\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("TrimEndPunct match preserves original Unicode context");
+    assert_eq!(
+        trim_end_punct,
+        "// don\u{2019}t \u{2013} or \u{2014} touch\nlet s = \"bye\";\n// a\u{00a0}b\n"
+    );
+
+    // Exact match beats fuzzy match; ambiguous exact and ambiguous fuzzy both reject.
+    let exact_wins = apply_test(
+        "foo   \nx\nfoo\nx\n",
+        "*** Begin Patch\n*** Update File: t\n foo\n-x\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("exact beats fuzzy");
+    assert_eq!(exact_wins, "foo   \nx\nfoo\nX\n");
+
+    let ambig_exact = apply_test(
+        "foo\nfoo\nfoo   \n",
+        "*** Begin Patch\n*** Update File: t\n-foo\n+bar\n*** End Patch",
+        false,
+        15,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("ambiguous exact does not fall through");
+    assert_eq!(ambig_exact.kind, ApplyErrorKind::EditFailed);
+    assert!(ambig_exact.message.contains("matched multiple locations"));
+
+    let ambig_fuzzy = apply_test(
+        "foo \nfoo\t\n",
+        "*** Begin Patch\n*** Update File: t\n-foo\n+bar\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("ambiguous fuzzy rejects");
+    assert_eq!(ambig_fuzzy.kind, ApplyErrorKind::EditFailed);
+    assert!(ambig_fuzzy.message.contains("matched multiple locations"));
+
+    // KMP must recompute LPS under TrimEnd so overlapping matches at 0 and 2 are both seen.
+    let kmp_lps_recompute = apply_test(
+        "a\nb\na\nb\na\n",
+        "*** Begin Patch\n*** Update File: t\n a \n b\n-a\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("overlapping TrimEnd match must reject as ambiguous");
+    assert_eq!(kmp_lps_recompute.kind, ApplyErrorKind::EditFailed);
+    assert!(
+        kmp_lps_recompute
+            .message
+            .contains("matched multiple locations")
+    );
+
+    // NFKC semantic equivalents do not falsely match.
+    for (orig, pat) in [("x\u{00b2}\n", "x2"), ("\u{fb01}le\n", "file")] {
+        let patch = format!("*** Begin Patch\n*** Update File: t\n-{pat}\n+y\n*** End Patch");
+        let err = apply_test(orig, &patch, false, DEFAULT_WORK_LIMIT, DEFAULT_WORK_LIMIT)
+            .expect_err("NFKC character must not match");
+        assert_eq!(err.kind, ApplyErrorKind::EditFailed);
+        assert!(err.message.contains("Patch context not found"));
+    }
+
+    // Anchors match indented declarations via Trim and TrimPunct, reject ambiguity, and prefer Exact.
+    let indented_trim = apply_test(
+        "impl Foo {\n    fn bar() {\n        old();\n    }\n}\n",
+        "*** Begin Patch\n*** Update File: t\n@@ fn bar() {\n-        old();\n+        new();\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("indented Trim anchor");
+    assert_eq!(
+        indented_trim,
+        "impl Foo {\n    fn bar() {\n        new();\n    }\n}\n"
+    );
+
+    let indented_trim_punct = apply_test(
+        "    // don\u{2019}t\n    old();\n",
+        "*** Begin Patch\n*** Update File: t\n@@ // don't\n-    old();\n+    new();\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("indented TrimPunct anchor");
+    assert_eq!(indented_trim_punct, "    // don\u{2019}t\n    new();\n");
+
+    let ambig_indented = apply_test(
+        "    fn dup()\n    a\n\tfn dup()\n    b\n",
+        "*** Begin Patch\n*** Update File: t\n@@ fn dup()\n-    a\n+    A\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("ambiguous indented anchor");
+    assert_eq!(ambig_indented.kind, ApplyErrorKind::EditFailed);
+    assert!(
+        ambig_indented
+            .message
+            .contains("Anchor matched multiple lines")
+    );
+
+    let exact_anchor_wins = apply_test(
+        "    fn item()\n    wrong\nfn item()\n    right\n",
+        "*** Begin Patch\n*** Update File: t\n@@ fn item()\n-    right\n+    DONE\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("Exact anchor beats Trim anchor");
+    assert_eq!(
+        exact_anchor_wins,
+        "    fn item()\n    wrong\nfn item()\n    DONE\n"
+    );
+}
+
+#[test]
+fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
+    // Forward-disambiguated exact anchor (with earlier duplicate before cursor) + body indentation
+    // mismatch returns body NotFound with indentation hint, not AnchorAmbiguous.
+    let fwd_exact_indent = apply_test(
+        "fn dup()\n    a\nmid\nfn dup()\n    target\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-mid\n",
+            "+MID\n",
+            "@@ fn dup()\n",
+            "-target\n",
+            "+TARGET\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("forward exact anchor + body indent mismatch");
+    assert_eq!(fwd_exact_indent.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(fwd_exact_indent.line, Some(5));
+    assert_eq!(
+        fwd_exact_indent.message,
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+    );
+
+    // Fuzzy Phase-1 anchor (Trim after cursor) + body NotFound falls back to an earlier Exact anchor.
+    let fuzzy_p1_to_exact_p2 = apply_test(
+        "fn item()\nreal\nmid\n    fn item()\nother\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-mid\n",
+            "+MID\n",
+            "@@ fn item()\n",
+            "-real\n",
+            "+REAL\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("fuzzy Phase-1 anchor falls back to earlier Exact anchor");
+    assert_eq!(
+        fuzzy_p1_to_exact_p2,
+        "fn item()\nREAL\nMID\n    fn item()\nother\n"
+    );
+
+    // Fuzzy Phase-1 anchor + body indent mismatch when Phase 2 resolves the same p1_cursor
+    // preserves Phase 1's body NotFound + indentation hint without double-scanning the body.
+    // Exact budget: 34 (block 1) + 4*25 (P1 anchor) + 3*11 (P1 body) + 4*34 (P2 anchor) + 11 (probe) = 314.
+    let same_cursor_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: t\n",
+        "-mid\n",
+        "+MID\n",
+        "@@ fn item()\n",
+        "-target\n",
+        "+TARGET\n",
+        "*** End Patch"
+    );
+    let same_cursor_err = apply_test(
+        "head\nmid\n    fn item()\n    target\n",
+        same_cursor_patch,
+        false,
+        314,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("same p1_cursor skips body rescan and emits indentation hint");
+    assert_eq!(same_cursor_err.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        same_cursor_err.message,
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+    );
+
+    // Fuzzy Phase-1 anchor + body indent mismatch when Phase 2 hits AnchorAmbiguous preserves
+    // Phase 1's body NotFound + indentation hint.
+    let fuzzy_p1_p2_ambig = apply_test(
+        "    fn item()\nother\nmid\n    fn item()\n    target\n",
+        same_cursor_patch,
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("Phase 2 AnchorAmbiguous preserves Phase 1 body indent hint");
+    assert_eq!(fuzzy_p1_p2_ambig.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        fuzzy_p1_p2_ambig.message,
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+    );
+
+    // Fuzzy Phase-1 anchors[0] + AnchorNotFound on anchors[1] when Phase 2 hits AnchorAmbiguous
+    // preserves Phase 1's AnchorNotFound on anchors[1].
+    let fuzzy_p1_anchor_miss = apply_test(
+        "    sec\na\nmid\n    sec\nb\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-mid\n",
+            "+MID\n",
+            "@@ sec\n",
+            "@@ missing\n",
+            "-b\n",
+            "+B\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("Phase 2 AnchorAmbiguous preserves Phase 1 second-anchor NotFound");
+    assert_eq!(fuzzy_p1_anchor_miss.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(fuzzy_p1_anchor_miss.line, Some(6));
+    assert_eq!(
+        fuzzy_p1_anchor_miss.message,
+        "Anchor not found in test.txt."
+    );
+
+    // Non-EOF and EOF body indentation mismatches do not apply and emit the indentation hint
+    // (including combined indentation + typographic punctuation).
+    let indent_punct = apply_test(
+        "    // don\u{2019}t\n",
+        "*** Begin Patch\n*** Update File: t\n-// don't\n+x\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("non-EOF indentation + punctuation mismatch");
+    assert_eq!(indent_punct.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        indent_punct.message,
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+    );
+
+    let eof_indent = apply_test(
+        "a\n    tail\n",
+        "*** Begin Patch\n*** Update File: t\n@@\n-tail\n+TAIL\n*** End of File\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("EOF indentation mismatch");
+    assert_eq!(eof_indent.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        eof_indent.message,
+        "Patch context did not match at end of file in test.txt (matched when ignoring leading indentation; check indentation)."
+    );
+
+    // EOF impossible ranges (lines.len() < old_lines.len() and start < probe_cursor) return plain
+    // "Patch context not found before end of file" with no panic and no indentation hint.
+    let eof_too_short = apply_test(
+        "    a\n",
+        "*** Begin Patch\n*** Update File: t\n@@\n a\n-b\n+c\n*** End of File\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("EOF shorter than pattern");
+    assert_eq!(eof_too_short.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        eof_too_short.message,
+        "Patch context not found before end of file in test.txt."
+    );
+
+    let eof_start_before_cursor = apply_test(
+        "a\n    b\n    c\n",
+        "*** Begin Patch\n*** Update File: t\n@@ b\n b\n-c\n+C\n*** End of File\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("EOF suffix starts before anchor cursor");
+    assert_eq!(eof_start_before_cursor.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        eof_start_before_cursor.message,
+        "Patch context not found before end of file in test.txt."
+    );
+
+    // Probe budget guard: remaining work_limit < scan_bytes returns plain NotFound, never Limit.
+    // "    target\n" is 11 bytes: 3 body tiers charge 33 bytes; probe needs 11 more (44 total).
+    let probe_patch = "*** Begin Patch\n*** Update File: t\n-target\n+TARGET\n*** End Patch";
+    let guarded = apply_test("    target\n", probe_patch, false, 43, DEFAULT_WORK_LIMIT)
+        .expect_err("probe skips when remaining work budget is short");
+    assert_eq!(guarded.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(guarded.message, "Patch context not found in test.txt.");
+
+    let unguarded = apply_test("    target\n", probe_patch, false, 44, DEFAULT_WORK_LIMIT)
+        .expect_err("probe runs when remaining work budget matches scan_bytes");
+    assert_eq!(unguarded.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        unguarded.message,
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+    );
+
+    // Phase 2 must restore Raw old_lines for Exact after Phase 1 ran TrimEnd/TrimEndPunct,
+    // uniquely selecting line 1 ("foo  ") instead of touching line 0 ("foo") or failing Ambiguous.
+    let phase2_raw_restore = apply_test(
+        "foo\nfoo  \nmid\nother\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+MID\n@@\n-foo  \n+FOO\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("Phase 2 Exact restores Raw old_lines after Phase 1 TrimEnd");
+    assert_eq!(phase2_raw_restore, "foo\nFOO\nMID\nother\n");
+
+    // Indentation probe trims cached TrimEnd old_lines to Trim in place when the patch line
+    // carries both leading and trailing whitespace.
+    let probe_in_place_trim = apply_test(
+        "  target  \n",
+        "*** Begin Patch\n*** Update File: t\n-    target   \n+TARGET\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("probe trims leading whitespace on cached TrimEnd old_lines");
+    assert_eq!(probe_in_place_trim.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        probe_in_place_trim.message,
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 }
 

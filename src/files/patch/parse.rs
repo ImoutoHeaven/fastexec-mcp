@@ -65,9 +65,12 @@ impl ParseError {
             // A lexical error leaves pos at the start of the bad record. Lookahead
             // can reach the next header or end marker while parsing this body.
             let record = &scanner.src[scanner.pos..];
-            if record.starts_with("***")
-                && !record.starts_with(MOVE_TO_PREFIX)
-                && !record.starts_with(END_OF_FILE)
+            if record.starts_with(ADD_FILE_PREFIX)
+                || record.starts_with(DELETE_FILE_PREFIX)
+                || record.starts_with(UPDATE_FILE_PREFIX)
+                || record.strip_prefix(END_PATCH).is_some_and(|rest| {
+                    rest.is_empty() || matches!(rest.as_bytes()[0], b'\0' | b'\r' | b'\n')
+                })
             {
                 return self;
             }
@@ -265,6 +268,15 @@ fn is_section_boundary(text: &str) -> bool {
         || text.starts_with(ADD_FILE_PREFIX)
         || text.starts_with(DELETE_FILE_PREFIX)
         || text.starts_with(UPDATE_FILE_PREFIX)
+}
+
+fn is_block_terminator(text: &str) -> bool {
+    is_section_boundary(text)
+        || text == END_OF_FILE
+        || text == HUNK_BARE
+        || text
+            .strip_prefix(HUNK_NAMED_PREFIX)
+            .is_some_and(|rest| !rest.is_empty())
 }
 
 fn parse_header_path<'a>(
@@ -465,16 +477,15 @@ fn parse_update_body<'a>(
     };
 
     let mut blocks: Vec<UpdateBlock<'a>> = Vec::new();
-    let mut saw_eof = false;
     while let Some(rec) = scanner.peek()? {
         if is_section_boundary(rec.text) {
             break;
         }
-        if saw_eof {
+        if rec.text.starts_with(MOVE_TO_PREFIX) {
             return Err(ParseError::validation(
                 Some(section),
                 Some(rec.line),
-                "'*** End of File' may only end the last block of an update section.",
+                "'*** Move to: ' is only allowed immediately after '*** Update File: '.",
             ));
         }
 
@@ -584,17 +595,47 @@ fn parse_update_body<'a>(
         let mut lines = Vec::new();
         let mut has_change = false;
         while let Some(body_rec) = scanner.peek()? {
-            let line_op = match body_rec.text.as_bytes().first().copied() {
-                Some(b' ') => PatchLine::Context(&body_rec.text[1..]),
+            let text = body_rec.text;
+            let line_op = match text.as_bytes().first().copied() {
+                Some(b' ') => PatchLine::Context(&text[1..]),
+                None => PatchLine::Context(""),
                 Some(b'-') => {
                     has_change = true;
-                    PatchLine::Remove(&body_rec.text[1..])
+                    PatchLine::Remove(&text[1..])
                 }
                 Some(b'+') => {
                     has_change = true;
-                    PatchLine::Add(&body_rec.text[1..])
+                    PatchLine::Add(&text[1..])
                 }
-                _ => break,
+                _ if is_block_terminator(text) => break,
+                _ if text.starts_with(MOVE_TO_PREFIX) => {
+                    return Err(ParseError::validation(
+                        Some(section),
+                        Some(body_rec.line),
+                        "'*** Move to: ' is only allowed immediately after '*** Update File: '.",
+                    ));
+                }
+                _ if text == HUNK_NAMED_PREFIX => {
+                    return Err(ParseError::validation(
+                        Some(section),
+                        Some(body_rec.line),
+                        "Named '@@ ' anchor must not be empty.",
+                    ));
+                }
+                _ if text.starts_with(HUNK_BARE) => {
+                    return Err(ParseError::validation(
+                        Some(section),
+                        Some(body_rec.line),
+                        "Invalid '@@' marker; expected '@@' or '@@ <anchor>'.",
+                    ));
+                }
+                _ => {
+                    return Err(ParseError::validation(
+                        Some(section),
+                        Some(body_rec.line),
+                        "Unexpected line in update change block; lines must start with ' ', '-', or '+' (or be empty for blank context).",
+                    ));
+                }
             };
             let body_rec = scanner.next_record()?.expect("peeked body record");
             lease_push(&mut lines, line_op, lease, retained).map_err(|()| {
@@ -622,7 +663,6 @@ fn parse_update_body<'a>(
             && eof_rec.text == END_OF_FILE
         {
             scanner.next_record()?;
-            saw_eof = true;
             true
         } else {
             false
