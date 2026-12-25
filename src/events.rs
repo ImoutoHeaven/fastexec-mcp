@@ -339,17 +339,10 @@ impl EventFilter {
                     session_id: rec_session,
                 },
             ) => {
-                if let Some(want) = task_id
-                    && want != rec_task_id
-                {
-                    return false;
-                }
-                if let Some(want_session) = scope_session
-                    && rec_session.as_deref() != Some(want_session.as_str())
-                {
-                    return false;
-                }
-                true
+                task_id.as_deref().is_none_or(|want| want == rec_task_id)
+                    && scope_session
+                        .as_deref()
+                        .is_none_or(|want| rec_session.as_deref() == Some(want))
             }
             (
                 Self::External {
@@ -364,22 +357,11 @@ impl EventFilter {
                     ..
                 },
             ) => {
-                if let Some(want) = source
-                    && want != rec_source
-                {
-                    return false;
-                }
-                if let Some(want) = topic
-                    && rec_topic.as_deref() != Some(want.as_str())
-                {
-                    return false;
-                }
-                if let Some(want) = name
-                    && want != rec_name
-                {
-                    return false;
-                }
-                true
+                source.as_deref().is_none_or(|want| want == rec_source)
+                    && topic
+                        .as_deref()
+                        .is_none_or(|want| rec_topic.as_deref() == Some(want))
+                    && name.as_deref().is_none_or(|want| want == rec_name)
             }
             _ => false,
         }
@@ -539,7 +521,7 @@ impl From<StreamEvent> for Value {
 }
 
 struct BusState {
-    ring: VecDeque<EventRecord>,
+    ring: VecDeque<Box<EventRecord>>,
     next_seq: u64,
     ring_bytes: usize,
     dedup: HashMap<(String, String), u64>,
@@ -690,12 +672,6 @@ impl EventBus {
                 Err(actual) => current = actual,
             }
         }
-    }
-
-    #[cfg(test)]
-    pub fn current_cursor(&self) -> String {
-        let state = lock(&self.state);
-        format_cursor(&self.boot_epoch, state.latest_seq())
     }
 
     fn output_lease(&self, bytes: usize) -> Result<Lease, EventError> {
@@ -959,7 +935,7 @@ impl EventBus {
         state.next_seq = seq.saturating_add(1);
         let event_id = format_event_id(&self.boot_epoch, seq);
         let cursor = format_cursor(&self.boot_epoch, seq);
-        let record = EventRecord {
+        let record = Box::new(EventRecord {
             seq,
             event_id: event_id.clone(),
             name,
@@ -969,7 +945,7 @@ impl EventBus {
             data_bytes,
             meta,
             lease,
-        };
+        });
 
         state.ring_bytes = state.ring_bytes.saturating_add(record.lease.bytes());
         state.ring.push_back(record);
@@ -1128,8 +1104,7 @@ impl EventBus {
         let rx = self.tx.subscribe();
         let latest_seq = state.latest_seq();
 
-        let (mut initial_seq, mut initial_truncated, mut replay_cutoff_ms) =
-            (latest_seq, false, None);
+        let (mut initial_seq, mut initial_truncated, mut replay_cutoff) = (latest_seq, false, None);
         if let Some(raw_cursor) = request.cursor.as_deref() {
             let Some((cursor_epoch, cursor_seq)) = parse_cursor(raw_cursor) else {
                 return Err(EventError::InvalidParams(format!(
@@ -1152,7 +1127,7 @@ impl EventBus {
                 }
                 if let Some(seq) = first_match {
                     initial_seq = seq.saturating_sub(1);
-                    replay_cutoff_ms = cutoff_ms;
+                    replay_cutoff = cutoff_ms.map(|c| (latest_seq, c));
                 }
             }
         }
@@ -1164,9 +1139,10 @@ impl EventBus {
             initial_seq,
             initial_truncated,
             replay_until: latest_seq,
-            replay_cutoff_ms,
+            replay_cutoff,
             rx,
             last_sent_seq: initial_seq,
+            scanned_seq: initial_seq,
             pending_active: None,
         })
     }
@@ -1252,26 +1228,30 @@ impl EventBus {
     pub fn remove_session(&self, session_id: &str) {
         lock(&self.state).session_cursors.remove(session_id);
     }
+}
+
+#[cfg(test)]
+impl EventBus {
+    pub fn current_cursor(&self) -> String {
+        let state = lock(&self.state);
+        format_cursor(&self.boot_epoch, state.latest_seq())
+    }
 
     /// Convenience wrapper that reads and immediately commits the session's external-event summary.
-    #[cfg(test)]
     pub fn external_background_summary(&self, session_id: &str) -> Option<String> {
         let (summary, seq) = self.peek_external_background_summary(session_id, 512, |_| true)?;
         self.commit_external_background_cursor(session_id, seq);
         Some(summary)
     }
 
-    #[cfg(test)]
     fn ring_len(&self) -> usize {
         lock(&self.state).ring.len()
     }
 
-    #[cfg(test)]
     fn ring_bytes(&self) -> usize {
         lock(&self.state).ring_bytes
     }
 
-    #[cfg(test)]
     fn dedup_len(&self) -> usize {
         lock(&self.state).dedup.len()
     }
@@ -1284,13 +1264,19 @@ pub struct EventSubscription {
     initial_seq: u64,
     initial_truncated: bool,
     replay_until: u64,
-    replay_cutoff_ms: Option<u64>,
+    replay_cutoff: Option<(u64, u64)>,
     rx: broadcast::Receiver<u64>,
     last_sent_seq: u64,
+    scanned_seq: u64,
     pending_active: Option<u64>,
 }
 
 impl EventSubscription {
+    fn is_expired(&self, rec: &EventRecord) -> bool {
+        self.replay_cutoff
+            .is_some_and(|(until, cutoff)| rec.seq <= until && rec.emitted_ms < cutoff)
+    }
+
     fn active_notice(&self, seq: u64, truncated: bool) -> Result<Owned<ActiveNotice>, EventError> {
         let lease = self.bus.cursor_lease()?;
         Ok(Owned::new(
@@ -1326,38 +1312,54 @@ impl EventSubscription {
             (state.latest_seq(), self.bus.tx.subscribe())
         };
         self.rx = fresh_rx;
+        self.scanned_seq = latest;
         self.replay_until = latest;
-        self.replay_cutoff_ms = None;
+        self.replay_cutoff = None;
         self.pending_active = Some(latest);
     }
 
     fn next_from_ring(&mut self) -> Result<Option<Owned<StreamEvent>>, EventError> {
         let state = lock(&self.bus.state);
-        if state.has_evicted(self.last_sent_seq) {
+        if state.has_evicted(self.scanned_seq) {
             drop(state);
             self.reset_truncated();
             return Ok(None);
         }
-        let first = state.ring.partition_point(|r| r.seq <= self.last_sent_seq);
-        for rec in state.ring.range(first..) {
+        let first = state.ring.partition_point(|r| r.seq <= self.scanned_seq);
+        let mut iter = state.ring.range(first..);
+        let mut out = None;
+        while let Some(rec) = iter.next() {
             if rec.seq > self.replay_until {
                 break;
             }
-            let expired = self.replay_cutoff_ms.is_some_and(|c| rec.emitted_ms < c);
-            if !self.filter.matches(rec) || expired {
-                self.last_sent_seq = rec.seq;
+            if !self.filter.matches(rec) || self.is_expired(rec) {
+                self.scanned_seq = rec.seq;
                 continue;
             }
             let event = rec.to_stream(&self.bus)?;
             self.last_sent_seq = rec.seq;
-            if self.last_sent_seq >= self.replay_until {
-                self.replay_cutoff_ms = None;
+            self.scanned_seq = rec.seq;
+            for ahead in iter {
+                if self.filter.matches(ahead) && !self.is_expired(ahead) {
+                    break;
+                }
+                self.scanned_seq = ahead.seq;
+                self.replay_until = self.replay_until.max(ahead.seq);
             }
-            return Ok(Some(event));
+            out = Some(event);
+            break;
         }
-        self.last_sent_seq = self.replay_until;
-        self.replay_cutoff_ms = None;
-        Ok(None)
+        if out.is_none() {
+            self.scanned_seq = self.replay_until;
+            self.last_sent_seq = self.replay_until;
+        }
+        if self
+            .replay_cutoff
+            .is_some_and(|(until, _)| self.scanned_seq >= until)
+        {
+            self.replay_cutoff = None;
+        }
+        Ok(out)
     }
 
     pub async fn next(&mut self) -> Result<Option<Owned<StreamItem>>, EventError> {
@@ -1368,7 +1370,7 @@ impl EventSubscription {
                 self.last_sent_seq = seq;
                 return Ok(Some(active.map(StreamItem::Active)));
             }
-            if self.last_sent_seq < self.replay_until {
+            if self.scanned_seq < self.replay_until {
                 if let Some(event) = self.next_from_ring()? {
                     return Ok(Some(event.map(StreamItem::Event)));
                 }
@@ -1376,7 +1378,7 @@ impl EventSubscription {
             }
 
             match self.rx.recv().await {
-                Ok(seq) if seq > self.last_sent_seq => self.replay_until = seq,
+                Ok(seq) if seq > self.scanned_seq => self.replay_until = seq,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => self.reset_truncated(),
                 Err(broadcast::error::RecvError::Closed) => return Ok(None),
@@ -2891,5 +2893,127 @@ mod tests {
         };
         assert_eq!(event.cursor, "ep000001:4");
         assert_eq!(event.data["eventId"], "r4");
+    }
+
+    #[tokio::test]
+    async fn evicting_unrelated_events_delivers_surviving_match_and_keeps_ring_slots_boxed() {
+        fn ring_slot_size<T>(_: &VecDeque<T>) -> usize {
+            std::mem::size_of::<T>()
+        }
+
+        let payload = json!({"blob": "x".repeat(60 * 1024)});
+        let filter_args = Some(json!({ "source": "target" }));
+
+        for replay in [true, false] {
+            let bus = Arc::new(EventBus::new().unwrap());
+            assert_eq!(
+                ring_slot_size(&lock(&bus.state).ring),
+                std::mem::size_of::<usize>(),
+                "ring slots must stay pointer-sized"
+            );
+            let epoch = bus.boot_epoch().to_owned();
+            let make_sub = |cursor| {
+                bus.subscribe(
+                    SubscribeRequest {
+                        name: EVENT_EXTERNAL.to_owned(),
+                        arguments: filter_args.clone(),
+                        cursor,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+            };
+
+            let mut pair = (!replay).then(|| (make_sub(None), make_sub(None)));
+            for i in 1..=132u64 {
+                let source = if i == 1 || i == 3 { "target" } else { "noise" };
+                bus.publish_external(ext_input(source, &format!("e-{i}"), "ev", payload.clone()))
+                    .unwrap();
+            }
+            assert_eq!(lock(&bus.state).oldest_seq(), Some(1));
+
+            let (mut sub, mut sub_evict) = if replay {
+                let start = Some(format_cursor(&epoch, 0));
+                (make_sub(start.clone()), make_sub(start))
+            } else {
+                pair.take().unwrap()
+            };
+
+            for s in [&mut sub, &mut sub_evict] {
+                let item = s.next().await.unwrap().unwrap();
+                let StreamItem::Event(ev) = &item.value else {
+                    panic!("replay={replay}: expected event 1, got {:?}", item.value);
+                };
+                assert_eq!(ev.data["eventId"], "e-1");
+                assert_eq!(s.current_cursor().unwrap().value, format_cursor(&epoch, 1));
+            }
+
+            // Evict seq 1 and seq 2 while leaving matching seq 3 in the ring.
+            for i in 133..=134u64 {
+                bus.publish_external(ext_input("noise", &format!("e-{i}"), "ev", payload.clone()))
+                    .unwrap();
+            }
+            assert_eq!(lock(&bus.state).oldest_seq(), Some(3));
+
+            let item = sub.next().await.unwrap().unwrap();
+            let StreamItem::Event(ev) = &item.value else {
+                panic!(
+                    "replay={replay}: expected surviving event 3, got {:?}",
+                    item.value
+                );
+            };
+            assert_eq!(ev.data["eventId"], "e-3");
+            assert_eq!(
+                sub.current_cursor().unwrap().value,
+                format_cursor(&epoch, 3)
+            );
+
+            // Evicting seq 3 itself must still report truncation to a lagging subscriber.
+            bus.publish_external(ext_input("noise", "e-135", "ev", payload.clone()))
+                .unwrap();
+            assert!(lock(&bus.state).oldest_seq().unwrap() > 3);
+            let notice = sub_evict.next().await.unwrap().unwrap();
+            let StreamItem::Active(active) = &notice.value else {
+                panic!(
+                    "replay={replay}: expected truncated active after evicting seq 3, got {:?}",
+                    notice.value
+                );
+            };
+            assert!(active.truncated);
+            assert_eq!(active.cursor, format_cursor(&epoch, 135));
+        }
+
+        // Lookahead bumping replay_until must not apply replay max_age_ms to live events.
+        let (bus, _) = test_bus(16, 1 << 20, 16, 1 << 20);
+        bus.publish_external_at(ext_input("target", "r1", "ev", json!({})), 5_000)
+            .unwrap();
+        bus.publish_external_at(ext_input("noise", "r2", "ev", json!({})), 5_000)
+            .unwrap();
+        let mut sub = bus
+            .subscribe_at(
+                SubscribeRequest {
+                    name: EVENT_EXTERNAL.to_owned(),
+                    arguments: filter_args,
+                    cursor: Some("ep000001:0".to_owned()),
+                    max_age_ms: Some(1_000),
+                    ..Default::default()
+                },
+                None,
+                5_500,
+            )
+            .unwrap();
+        bus.publish_external_at(ext_input("noise", "live-noise", "ev", json!({})), 1_000)
+            .unwrap();
+        bus.publish_external_at(ext_input("target", "live-old-ts", "ev", json!({})), 1_000)
+            .unwrap();
+
+        for expected in ["r1", "live-old-ts"] {
+            let item = sub.next().await.unwrap().unwrap();
+            let StreamItem::Event(ev) = &item.value else {
+                panic!("expected event {expected}, got {:?}", item.value);
+            };
+            assert_eq!(ev.data["eventId"], expected);
+        }
     }
 }
