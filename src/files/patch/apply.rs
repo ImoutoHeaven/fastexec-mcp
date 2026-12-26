@@ -342,14 +342,6 @@ fn trim_for_mode(s: &str, mode: MatchMode) -> &str {
     trim_level(mode).trim(s)
 }
 
-fn fill_old_lines<'a>(dst: &mut Vec<&'a str>, block: &UpdateBlock<'a>, mode: MatchMode) {
-    for line in &block.lines {
-        if let PatchLine::Context(text) | PatchLine::Remove(text) = *line {
-            dst.push(trim_for_mode(text, mode));
-        }
-    }
-}
-
 fn trimmed_equal(a: &str, b: &str, mode: MatchMode) -> bool {
     match mode {
         MatchMode::Exact | MatchMode::TrimEnd | MatchMode::Trim => a == b,
@@ -392,24 +384,26 @@ impl<'a> BlockScratch<'a> {
                     block.line,
                     budget.memory_limit,
                 )?;
-                fill_old_lines(&mut old_lines, block, mode);
+                for line in &block.lines {
+                    if let PatchLine::Context(text) | PatchLine::Remove(text) = *line {
+                        old_lines.push(trim_for_mode(text, mode));
+                    }
+                }
                 self.retained = new_retained;
                 self.old_lines = Some(old_lines);
                 self.old_lines_trim = want;
             }
             Some(lines) if self.old_lines_trim != want => {
-                match (self.old_lines_trim, want) {
-                    (TrimLevel::Raw, TrimLevel::TrimEnd | TrimLevel::Trim)
-                    | (TrimLevel::TrimEnd, TrimLevel::Trim) => {
-                        for line in lines.iter_mut() {
-                            *line = want.trim(line);
-                        }
-                    }
-                    _ => {
-                        // Refill from original patch slices when Phase 2 returns to Exact.
-                        lines.clear();
-                        fill_old_lines(lines, block, mode);
-                    }
+                debug_assert!(
+                    matches!(
+                        (self.old_lines_trim, want),
+                        (TrimLevel::Raw, TrimLevel::TrimEnd | TrimLevel::Trim)
+                            | (TrimLevel::TrimEnd, TrimLevel::Trim)
+                    ),
+                    "BlockScratch trim level must only widen monotonically"
+                );
+                for line in lines.iter_mut() {
+                    *line = want.trim(line);
                 }
                 self.old_lines_trim = want;
             }
@@ -434,13 +428,6 @@ impl<'a> BlockScratch<'a> {
         self.lps = Some(lps);
         Ok(())
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FirstAnchor {
-    Unmatched,
-    Exact,
-    Fuzzy,
 }
 
 #[derive(Clone, Copy)]
@@ -470,76 +457,85 @@ impl BodyMissKind {
     }
 }
 
-struct BodyMiss {
-    kind: BodyMissKind,
-    probe_cursor: usize,
-    can_probe: bool,
+fn range_bytes(ctx: MatchContext<'_, '_>, start: usize, end: usize) -> usize {
+    if start >= end {
+        return 0;
+    }
+    let end_byte = if end >= ctx.lines.len() {
+        ctx.body_len
+    } else {
+        ctx.lines[end].start_byte
+    };
+    end_byte - ctx.lines[start].start_byte
 }
 
-enum BlockResolveError {
-    AnchorNotFound(ApplyError),
-    BodyNotFound(BodyMiss),
-    AnchorAmbiguous(ApplyError),
-    SkippedSameCursor,
-    Hard(ApplyError),
+fn scan_anchor_range(
+    ctx: MatchContext<'_, '_>,
+    start: usize,
+    end: usize,
+    anchor: Anchor<'_>,
+    mode: MatchMode,
+    budget: &mut ApplyBudget<'_>,
+) -> Result<Option<usize>, ApplyError> {
+    if start >= end {
+        return Ok(None);
+    }
+    charge_work(
+        budget,
+        range_bytes(ctx, start, end),
+        anchor.line,
+        ctx.shown_path,
+    )?;
+    let needle = trim_for_mode(anchor.text, mode);
+    let mut found = None;
+    let mut count = 0usize;
+    for (offset, orig) in ctx.lines[start..end].iter().enumerate() {
+        if trimmed_equal(trim_for_mode(orig.text, mode), needle, mode) {
+            if found.is_none() {
+                found = Some(start + offset);
+            }
+            count += 1;
+            if count >= 2 {
+                return Err(ApplyError::edit_failed(
+                    anchor.line,
+                    format!("Anchor matched multiple lines in {}.", ctx.shown_path),
+                ));
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn find_unique_anchor(
     ctx: MatchContext<'_, '_>,
     cursor: usize,
     anchor: Anchor<'_>,
+    allow_prefix: bool,
     budget: &mut ApplyBudget<'_>,
-) -> Result<(usize, MatchMode), BlockResolveError> {
-    let shown_path = ctx.shown_path;
-    if cursor >= ctx.lines.len() {
-        return Err(BlockResolveError::AnchorNotFound(ApplyError::edit_failed(
+) -> Result<usize, ApplyError> {
+    let len = ctx.lines.len();
+    if len == 0 || (!allow_prefix && cursor >= len) {
+        return Err(ApplyError::edit_failed(
             anchor.line,
-            format!("Anchor not found in {shown_path}."),
-        )));
+            format!("Anchor not found in {}.", ctx.shown_path),
+        ));
     }
-    let scan_bytes = ctx.body_len - ctx.lines[cursor].start_byte;
+    let prefix_end = if allow_prefix { cursor.min(len) } else { 0 };
     for &mode in ANCHOR_MODES {
-        charge_work(budget, scan_bytes, anchor.line, shown_path)
-            .map_err(BlockResolveError::Hard)?;
-        let needle = trim_for_mode(anchor.text, mode);
-        let mut found = None;
-        let mut count = 0usize;
-        for (offset, orig) in ctx.lines[cursor..].iter().enumerate() {
-            if trimmed_equal(trim_for_mode(orig.text, mode), needle, mode) {
-                if found.is_none() {
-                    found = Some(cursor + offset);
-                }
-                count += 1;
-                if count >= 2 {
-                    break;
-                }
-            }
+        if let Some(pos) = scan_anchor_range(ctx, cursor, len, anchor, mode, budget)? {
+            return Ok(pos);
         }
-        match count {
-            0 => continue,
-            1 => return Ok((found.expect("single anchor"), mode)),
-            _ => {
-                return Err(BlockResolveError::AnchorAmbiguous(ApplyError::edit_failed(
-                    anchor.line,
-                    format!("Anchor matched multiple lines in {shown_path}."),
-                )));
-            }
+        if let Some(pos) = scan_anchor_range(ctx, 0, prefix_end, anchor, mode, budget)? {
+            return Ok(pos);
         }
     }
-    Err(BlockResolveError::AnchorNotFound(ApplyError::edit_failed(
+    Err(ApplyError::edit_failed(
         anchor.line,
-        format!("Anchor not found in {shown_path}."),
-    )))
+        format!("Anchor not found in {}.", ctx.shown_path),
+    ))
 }
 
-fn kmp_search(
-    lines: &[OrigLine<'_>],
-    cursor: usize,
-    old_lines: &[&str],
-    lps: &mut [usize],
-    mode: MatchMode,
-    stop_at: usize,
-) -> (Option<usize>, usize) {
+fn build_lps(old_lines: &[&str], lps: &mut [usize], mode: MatchMode) {
     debug_assert_eq!(lps.len(), old_lines.len());
     debug_assert!(!old_lines.is_empty());
 
@@ -555,11 +551,21 @@ fn kmp_search(
         }
         lps[i] = matched;
     }
+}
 
-    matched = 0;
+fn kmp_search(
+    lines: &[OrigLine<'_>],
+    start: usize,
+    end: usize,
+    old_lines: &[&str],
+    lps: &[usize],
+    mode: MatchMode,
+    stop_at: usize,
+) -> (Option<usize>, usize) {
+    let mut matched = 0usize;
     let mut first_match = None;
     let mut match_count = 0usize;
-    for (rel_idx, orig_line) in lines[cursor..].iter().enumerate() {
+    for (rel_idx, orig_line) in lines[start..end].iter().enumerate() {
         let cur = trim_for_mode(orig_line.text, mode);
         while matched > 0 && !trimmed_equal(cur, old_lines[matched], mode) {
             matched = lps[matched - 1];
@@ -568,7 +574,7 @@ fn kmp_search(
             matched += 1;
         }
         if matched == old_lines.len() {
-            let cand_start = cursor + rel_idx + 1 - old_lines.len();
+            let cand_start = start + rel_idx + 1 - old_lines.len();
             if first_match.is_none() {
                 first_match = Some(cand_start);
             }
@@ -585,33 +591,24 @@ fn kmp_search(
 fn find_unique_pattern<'a>(
     ctx: MatchContext<'a, '_>,
     cursor: usize,
+    allow_prefix: bool,
     block: &UpdateBlock<'a>,
     budget: &mut ApplyBudget<'_>,
     scratch: &mut BlockScratch<'a>,
-) -> Result<usize, BlockResolveError> {
+) -> Result<usize, ApplyError> {
     let shown_path = ctx.shown_path;
     let block_line = block.line;
     let old_count = scratch.old_count;
+    let len = ctx.lines.len();
+    let min_cursor = if allow_prefix { 0 } else { cursor };
     if block.is_eof {
-        let Some(start) = ctx
-            .lines
-            .len()
-            .checked_sub(old_count)
-            .filter(|&s| s >= cursor)
-        else {
-            return Err(BlockResolveError::BodyNotFound(BodyMiss {
-                kind: BodyMissKind::EofBeforeEnd,
-                probe_cursor: cursor,
-                can_probe: false,
-            }));
+        let Some(start) = len.checked_sub(old_count).filter(|&s| s >= min_cursor) else {
+            return Err(BodyMissKind::EofBeforeEnd.into_error(block_line, shown_path, false));
         };
-        let scan_bytes = ctx.body_len - ctx.lines[start].start_byte;
+        let scan_bytes = range_bytes(ctx, start, len);
         for &mode in BODY_MODES {
-            charge_work(budget, scan_bytes, block_line, shown_path)
-                .map_err(BlockResolveError::Hard)?;
-            scratch
-                .prepare_old_lines(block, mode, budget)
-                .map_err(BlockResolveError::Hard)?;
+            charge_work(budget, scan_bytes, block_line, shown_path)?;
+            scratch.prepare_old_lines(block, mode, budget)?;
             let old_lines = scratch.old_lines.as_deref().expect("old_lines initialized");
             if ctx.lines[start..]
                 .iter()
@@ -621,90 +618,99 @@ fn find_unique_pattern<'a>(
                 return Ok(start);
             }
         }
-        return Err(BlockResolveError::BodyNotFound(BodyMiss {
-            kind: BodyMissKind::EofMismatch,
-            probe_cursor: cursor,
-            can_probe: true,
-        }));
+        return Err(maybe_probe_indentation(
+            ctx,
+            block,
+            BodyMissKind::EofMismatch,
+            start,
+            budget,
+            scratch,
+        ));
     }
 
-    if old_count > ctx.lines.len().saturating_sub(cursor) {
-        return Err(BlockResolveError::BodyNotFound(BodyMiss {
-            kind: BodyMissKind::NotFound,
-            probe_cursor: cursor,
-            can_probe: false,
-        }));
+    if old_count > len.saturating_sub(min_cursor) {
+        return Err(BodyMissKind::NotFound.into_error(block_line, shown_path, false));
     }
 
-    let scan_bytes = ctx.body_len - ctx.lines[cursor].start_byte;
+    let has_forward = old_count <= len.saturating_sub(cursor);
+    let prefix_end = if allow_prefix && cursor > 0 {
+        cursor.saturating_add(old_count - 1).min(len)
+    } else {
+        0
+    };
+    let has_prefix = prefix_end >= old_count;
+    debug_assert!(has_forward || has_prefix);
+
     for &mode in BODY_MODES {
-        charge_work(budget, scan_bytes, block_line, shown_path).map_err(BlockResolveError::Hard)?;
-        scratch
-            .prepare_old_lines(block, mode, budget)
-            .map_err(BlockResolveError::Hard)?;
-        scratch
-            .ensure_lps(block_line, budget)
-            .map_err(BlockResolveError::Hard)?;
-        let old_lines = scratch.old_lines.as_deref().expect("old_lines initialized");
-        let lps = scratch.lps.as_deref_mut().expect("lps initialized");
-        let (first_match, match_count) = kmp_search(ctx.lines, cursor, old_lines, lps, mode, 2);
-        match match_count {
-            0 => continue,
-            1 => return Ok(first_match.expect("single match")),
-            _ => {
-                return Err(BlockResolveError::Hard(ApplyError::edit_failed(
-                    block_line,
-                    format!(
-                        "Patch context matched multiple locations in {shown_path}; add more context."
-                    ),
-                )));
+        let mut prepared = false;
+        for (start, end) in [
+            (cursor, if has_forward { len } else { cursor }),
+            (0, if has_prefix { prefix_end } else { 0 }),
+        ] {
+            if start >= end {
+                continue;
+            }
+            charge_work(budget, range_bytes(ctx, start, end), block_line, shown_path)?;
+            if !prepared {
+                scratch.prepare_old_lines(block, mode, budget)?;
+                scratch.ensure_lps(block_line, budget)?;
+                let old_lines = scratch.old_lines.as_deref().expect("old_lines initialized");
+                let lps = scratch.lps.as_deref_mut().expect("lps initialized");
+                build_lps(old_lines, lps, mode);
+                prepared = true;
+            }
+            let old_lines = scratch.old_lines.as_deref().expect("old_lines initialized");
+            let lps = scratch.lps.as_deref().expect("lps initialized");
+            let (first_match, match_count) =
+                kmp_search(ctx.lines, start, end, old_lines, lps, mode, 2);
+            match match_count {
+                0 => {}
+                1 => return Ok(first_match.expect("single match")),
+                _ => {
+                    return Err(ApplyError::edit_failed(
+                        block_line,
+                        format!(
+                            "Patch context matched multiple locations in {shown_path}; add more context."
+                        ),
+                    ));
+                }
             }
         }
     }
 
-    Err(BlockResolveError::BodyNotFound(BodyMiss {
-        kind: BodyMissKind::NotFound,
-        probe_cursor: cursor,
-        can_probe: true,
-    }))
+    Err(maybe_probe_indentation(
+        ctx,
+        block,
+        BodyMissKind::NotFound,
+        min_cursor,
+        budget,
+        scratch,
+    ))
 }
 
 fn resolve_block<'a, 'b>(
     ctx: MatchContext<'a, '_>,
-    start_cursor: usize,
+    cursor: usize,
     block: &'b UpdateBlock<'a>,
-    skip_body_at_cursor: Option<usize>,
     budget: &mut ApplyBudget<'_>,
     scratch: &mut BlockScratch<'a>,
-) -> Result<(ApplyOp<'a, 'b>, usize), (BlockResolveError, FirstAnchor)> {
-    let mut local_cursor = start_cursor;
-    let mut first_anchor = FirstAnchor::Unmatched;
+) -> Result<(ApplyOp<'a, 'b>, usize), ApplyError> {
+    let mut local_cursor = cursor;
 
     for (idx, &anchor) in block.anchors.iter().enumerate() {
-        let (pos, mode) = find_unique_anchor(ctx, local_cursor, anchor, budget)
-            .map_err(|err| (err, first_anchor))?;
-        if idx == 0 {
-            first_anchor = if mode == MatchMode::Exact {
-                FirstAnchor::Exact
-            } else {
-                FirstAnchor::Fuzzy
-            };
-        }
+        let pos = find_unique_anchor(ctx, local_cursor, anchor, idx == 0, budget)?;
         local_cursor = pos + 1;
     }
 
     if scratch.old_count == 0 {
         return if !block.anchors.is_empty() {
             if block.is_eof && local_cursor != ctx.lines.len() {
-                return Err((
-                    BlockResolveError::Hard(ApplyError::edit_failed(
-                        block.line,
-                        format!(
-                            "EOF insertion anchor is not at end of file in {}.",
-                            ctx.shown_path
-                        ),
-                    )),
-                    first_anchor,
+                return Err(ApplyError::edit_failed(
+                    block.line,
+                    format!(
+                        "EOF insertion anchor is not at end of file in {}.",
+                        ctx.shown_path
+                    ),
                 ));
             }
             Ok((
@@ -725,12 +731,14 @@ fn resolve_block<'a, 'b>(
         };
     }
 
-    if skip_body_at_cursor == Some(local_cursor) {
-        return Err((BlockResolveError::SkippedSameCursor, first_anchor));
-    }
-
-    let match_start = find_unique_pattern(ctx, local_cursor, block, budget, scratch)
-        .map_err(|err| (err, first_anchor))?;
+    let match_start = find_unique_pattern(
+        ctx,
+        local_cursor,
+        block.anchors.is_empty(),
+        block,
+        budget,
+        scratch,
+    )?;
     Ok((
         ApplyOp::Replace {
             start: match_start,
@@ -744,24 +752,22 @@ fn resolve_block<'a, 'b>(
 fn maybe_probe_indentation<'a>(
     ctx: MatchContext<'a, '_>,
     block: &UpdateBlock<'a>,
-    miss: BodyMiss,
+    kind: BodyMissKind,
+    probe_cursor: usize,
     budget: &mut ApplyBudget<'_>,
     scratch: &mut BlockScratch<'a>,
 ) -> ApplyError {
-    if !miss.can_probe {
-        return miss.kind.into_error(block.line, ctx.shown_path, false);
-    }
     let eof_start = block.is_eof.then(|| ctx.lines.len() - scratch.old_count);
     let scan_bytes = match eof_start {
         Some(start) => {
-            debug_assert!(start >= miss.probe_cursor);
-            ctx.body_len - ctx.lines[start].start_byte
+            debug_assert_eq!(start, probe_cursor);
+            range_bytes(ctx, start, ctx.lines.len())
         }
-        None => ctx.body_len - ctx.lines[miss.probe_cursor].start_byte,
+        None => range_bytes(ctx, probe_cursor, ctx.lines.len()),
     };
     // An optional diagnostic hint must never turn EDIT_FAILED into LIMIT.
     if scan_bytes > budget.work_limit.saturating_sub(*budget.work_used) {
-        return miss.kind.into_error(block.line, ctx.shown_path, false);
+        return kind.into_error(block.line, ctx.shown_path, false);
     }
     *budget.work_used += scan_bytes;
     scratch
@@ -787,9 +793,11 @@ fn maybe_probe_indentation<'a>(
                 .lps
                 .as_deref_mut()
                 .expect("lps initialized for probe");
+            build_lps(old_lines, lps, MatchMode::TrimPunct);
             let (_, count) = kmp_search(
                 ctx.lines,
-                miss.probe_cursor,
+                probe_cursor,
+                ctx.lines.len(),
                 old_lines,
                 lps,
                 MatchMode::TrimPunct,
@@ -798,7 +806,7 @@ fn maybe_probe_indentation<'a>(
             count >= 1
         }
     };
-    miss.kind.into_error(block.line, ctx.shown_path, hit)
+    kind.into_error(block.line, ctx.shown_path, hit)
 }
 
 fn sort_and_check_overlaps(
@@ -883,82 +891,7 @@ fn match_all_blocks<'a, 'b>(
             retained: *retained,
         };
 
-        let resolved = match resolve_block(ctx, cursor, block, None, budget, &mut scratch) {
-            Ok(ok) => Ok(ok),
-            Err((BlockResolveError::AnchorAmbiguous(err) | BlockResolveError::Hard(err), _)) => {
-                Err(err)
-            }
-            Err((BlockResolveError::SkippedSameCursor, _)) => {
-                unreachable!("Phase 1 passes skip_body_at_cursor = None")
-            }
-            Err((BlockResolveError::AnchorNotFound(err), first_anchor)) => {
-                if cursor == 0 || first_anchor == FirstAnchor::Exact {
-                    Err(err)
-                } else {
-                    match resolve_block(ctx, 0, block, None, budget, &mut scratch) {
-                        Ok(ok) => Ok(ok),
-                        Err((BlockResolveError::BodyNotFound(miss), _)) => Err(
-                            maybe_probe_indentation(ctx, block, miss, budget, &mut scratch),
-                        ),
-                        Err((
-                            BlockResolveError::AnchorAmbiguous(p2_err)
-                            | BlockResolveError::AnchorNotFound(p2_err),
-                            _,
-                        )) => {
-                            if first_anchor == FirstAnchor::Fuzzy {
-                                Err(err)
-                            } else {
-                                Err(p2_err)
-                            }
-                        }
-                        Err((BlockResolveError::Hard(p2_err), _)) => Err(p2_err),
-                        Err((BlockResolveError::SkippedSameCursor, _)) => {
-                            unreachable!(
-                                "AnchorNotFound fallback passes skip_body_at_cursor = None"
-                            )
-                        }
-                    }
-                }
-            }
-            Err((BlockResolveError::BodyNotFound(p1_miss), first_anchor)) => {
-                let skip_phase2 = cursor == 0
-                    || first_anchor == FirstAnchor::Exact
-                    || (block.anchors.is_empty()
-                        && block.is_eof
-                        && (lines.len() < old_count || lines.len() - old_count >= cursor));
-                if skip_phase2 {
-                    Err(maybe_probe_indentation(
-                        ctx,
-                        block,
-                        p1_miss,
-                        budget,
-                        &mut scratch,
-                    ))
-                } else {
-                    let skip_body = (!block.anchors.is_empty()).then_some(p1_miss.probe_cursor);
-                    match resolve_block(ctx, 0, block, skip_body, budget, &mut scratch) {
-                        Ok(ok) => Ok(ok),
-                        Err((
-                            BlockResolveError::SkippedSameCursor
-                            | BlockResolveError::AnchorAmbiguous(_)
-                            | BlockResolveError::AnchorNotFound(_),
-                            _,
-                        )) => Err(maybe_probe_indentation(
-                            ctx,
-                            block,
-                            p1_miss,
-                            budget,
-                            &mut scratch,
-                        )),
-                        Err((BlockResolveError::BodyNotFound(p2_miss), _)) => Err(
-                            maybe_probe_indentation(ctx, block, p2_miss, budget, &mut scratch),
-                        ),
-                        Err((BlockResolveError::Hard(p2_err), _)) => Err(p2_err),
-                    }
-                }
-            }
-        };
-
+        let resolved = resolve_block(ctx, cursor, block, budget, &mut scratch);
         drop(scratch);
         budget.lease.shrink_to(*retained);
 
