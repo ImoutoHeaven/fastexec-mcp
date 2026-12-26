@@ -1860,7 +1860,7 @@ fn apply_tier_priority_prevents_forward_fuzzy_preempting_earlier_tighter_match()
 }
 
 #[test]
-fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
+fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     // Forward-disambiguated exact anchor (with earlier duplicate before cursor) + body indentation
     // mismatch returns body NotFound with indentation hint, not AnchorAmbiguous.
     let fwd_exact_indent = apply_test(
@@ -1913,7 +1913,7 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
     // Forward Trim anchor + body indent mismatch charges each anchor tier once across the file
     // and emits the indentation hint without a second-phase anchor/body rescan.
     // Exact budget: 34 (block 1) + 3*34 + 25 (anchor: 3 misses + Trim forward hit) + 3*11 (body) + 11 (probe) = 205.
-    let same_cursor_patch = concat!(
+    let trim_anchor_indent_patch = concat!(
         "*** Begin Patch\n",
         "*** Update File: t\n",
         "-mid\n",
@@ -1923,38 +1923,38 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         "+TARGET\n",
         "*** End Patch"
     );
-    let same_cursor_err = apply_test(
+    let trim_anchor_exact_budget = apply_test(
         "head\nmid\n    fn item()\n    target\n",
-        same_cursor_patch,
+        trim_anchor_indent_patch,
         false,
         205,
         DEFAULT_WORK_LIMIT,
     )
     .expect_err("tier-major anchor resolves once and emits indentation hint at exact budget");
-    assert_eq!(same_cursor_err.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(trim_anchor_exact_budget.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
-        same_cursor_err.message,
+        trim_anchor_exact_budget.message,
         "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 
     // Forward Trim anchor disambiguates over an earlier duplicate Trim anchor and emits the body indent hint.
-    let fuzzy_p1_p2_ambig = apply_test(
+    let fwd_trim_anchor_indent = apply_test(
         "    fn item()\nother\nmid\n    fn item()\n    target\n",
-        same_cursor_patch,
+        trim_anchor_indent_patch,
         false,
         DEFAULT_WORK_LIMIT,
         DEFAULT_WORK_LIMIT,
     )
     .expect_err("forward Trim anchor disambiguation preserves body indent hint");
-    assert_eq!(fuzzy_p1_p2_ambig.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(fwd_trim_anchor_indent.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
-        fuzzy_p1_p2_ambig.message,
+        fwd_trim_anchor_indent.message,
         "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 
     // Forward Trim anchors[0] disambiguates over an earlier duplicate Trim anchor; missing anchors[1]
     // still reports AnchorNotFound at anchors[1].
-    let fuzzy_p1_anchor_miss = apply_test(
+    let fwd_trim_second_anchor_miss = apply_test(
         "    sec\na\nmid\n    sec\nb\n",
         concat!(
             "*** Begin Patch\n",
@@ -1971,11 +1971,11 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         DEFAULT_WORK_LIMIT,
         DEFAULT_WORK_LIMIT,
     )
-    .expect_err("Phase 2 AnchorAmbiguous preserves Phase 1 second-anchor NotFound");
-    assert_eq!(fuzzy_p1_anchor_miss.kind, ApplyErrorKind::EditFailed);
-    assert_eq!(fuzzy_p1_anchor_miss.line, Some(6));
+    .expect_err("forward Trim anchors[0] reports AnchorNotFound on missing anchors[1]");
+    assert_eq!(fwd_trim_second_anchor_miss.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(fwd_trim_second_anchor_miss.line, Some(6));
     assert_eq!(
-        fuzzy_p1_anchor_miss.message,
+        fwd_trim_second_anchor_miss.message,
         "Anchor not found in test.txt."
     );
 
@@ -2057,7 +2057,7 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
 
     // Exact prefix scan runs with Raw old_lines before TrimEnd, uniquely selecting line 1 ("foo  ")
     // instead of touching line 0 ("foo") or failing Ambiguous.
-    let phase2_raw_restore = apply_test(
+    let exact_prefix_raw = apply_test(
         "foo\nfoo  \nmid\nother\n",
         "*** Begin Patch\n*** Update File: t\n-mid\n+MID\n@@\n-foo  \n+FOO\n*** End Patch",
         false,
@@ -2065,7 +2065,7 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         DEFAULT_WORK_LIMIT,
     )
     .expect("Exact prefix scan keeps Raw old_lines before TrimEnd");
-    assert_eq!(phase2_raw_restore, "foo\nFOO\nMID\nother\n");
+    assert_eq!(exact_prefix_raw, "foo\nFOO\nMID\nother\n");
 
     // Indentation probe trims cached TrimEnd old_lines to Trim in place when the patch line
     // carries both leading and trailing whitespace.
