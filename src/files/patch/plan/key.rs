@@ -21,7 +21,7 @@ pub(super) fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) fn fold_virtual_key(path: &Path) -> OsString {
+pub(crate) fn fold_virtual_key(path: &Path) -> OsString {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Globalization::{
         LCMAP_UPPERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT,
@@ -111,7 +111,7 @@ fn macos_dir_is_case_sensitive(canonical_dir: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn fold_macos_one_to_one(path: &Path) -> OsString {
+pub(crate) fn fold_macos_one_to_one(path: &Path) -> OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let bytes = path.as_os_str().as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
