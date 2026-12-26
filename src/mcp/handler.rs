@@ -65,9 +65,10 @@ impl ServerHandler for Server {
             self.instructions.len().saturating_add(512),
         )?;
         let mut info = self.get_info();
-        if context
-            .protocol_version()
-            .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28)
+        if !self.legacy_session.load(Ordering::Acquire)
+            && context
+                .protocol_version()
+                .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28)
         {
             let mut extensions = info.capabilities.extensions.take().unwrap_or_default();
             let mut events_cap = serde_json::Map::new();
@@ -90,9 +91,10 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CustomResult, rmcp::ErrorData> {
         // Version isolation: events/* is only available on MCP 2026-07-28+.
-        let supports_events = context
-            .protocol_version()
-            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let supports_events = !self.legacy_session.load(Ordering::Acquire)
+            && context
+                .protocol_version()
+                .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         if !supports_events {
             return Err(rmcp::ErrorData::new(
                 rmcp::model::ErrorCode::METHOD_NOT_FOUND,
@@ -129,11 +131,12 @@ impl ServerHandler for Server {
         });
         let (pool, control) = self.pools();
         let workspace = reserve_control_response_content(pool, control, bytes)?;
-        let supports_cache_hints = context
-            .protocol_version()
-            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let supports_cache_hints = !self.legacy_session.load(Ordering::Acquire)
+            && context
+                .protocol_version()
+                .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         let result = rmcp::model::ListToolsResult {
-            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            result_type: supports_cache_hints.then_some(rmcp::model::ResultType::COMPLETE),
             tools: self.router.list_all(),
             ttl_ms: supports_cache_hints.then_some(0),
             cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),

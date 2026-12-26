@@ -56,7 +56,7 @@ pub(super) type LogTruncateHook = Arc<dyn Fn(&File, u64) -> std::io::Result<()> 
 
 /// Narrow eviction callback invoked when `LogQuota::reserve` needs space under `log_limit`.
 pub(super) trait LogEvictor: Send + Sync {
-    fn evict_oldest_logs(&self);
+    fn evict_one_oldest_log(&self) -> bool;
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -183,21 +183,51 @@ impl LogQuota {
         }
     }
 
+    fn try_add(&self, bytes: u64) -> bool {
+        if bytes > self.log_limit {
+            return false;
+        }
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.log_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.log_limit {
+                return false;
+            }
+            match self.log_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Reserves log space under the total limit, evicting the oldest finished logs if needed.
     /// A tree whose completion is pending or unconfirmed may still write to its log.
     pub(super) fn reserve(&self, bytes: u64, evictor: &dyn LogEvictor) -> bool {
-        if self.log_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes <= self.log_limit {
+        if bytes > self.log_limit {
+            return false;
+        }
+        if self.try_add(bytes) {
             return true;
         }
         self.retry_pending_deletes();
-        if self.log_bytes.load(Ordering::SeqCst) <= self.log_limit {
+        if self.try_add(bytes) {
             return true;
         }
-        evictor.evict_oldest_logs();
-        if self.log_bytes.load(Ordering::SeqCst) <= self.log_limit {
-            return true;
+        while evictor.evict_one_oldest_log() {
+            if self.try_add(bytes) {
+                return true;
+            }
         }
-        self.log_bytes.fetch_sub(bytes, Ordering::SeqCst);
         false
     }
 }

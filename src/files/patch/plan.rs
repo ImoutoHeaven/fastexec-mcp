@@ -3,6 +3,10 @@
 mod key;
 
 pub(super) use self::key::VirtualKey;
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use self::key::fold_macos_one_to_one;
+#[cfg(all(test, windows))]
+pub(super) use self::key::fold_virtual_key;
 use self::key::{is_windows_reparse_point, virtual_key_under};
 use super::super::FileError;
 use super::super::encoding::{
@@ -11,7 +15,8 @@ use super::super::encoding::{
 };
 use super::super::path::{
     FileId, append_path, bounded_path_hint, canonical_target, dir_identity, display_path,
-    ends_in_directory, native_path_bytes, path_workspace_bytes, resolve, target_workspace_bytes,
+    ends_in_directory, native_path_bytes, path_workspace_bytes, resolve, target_memory_error,
+    target_workspace_bytes,
 };
 use super::super::write::{EditSource, file_identity, single_link};
 use super::apply::{ApplyBudget, ApplyError, ApplyErrorKind, apply_update_blocks};
@@ -468,16 +473,22 @@ pub(super) fn build_plan(
     }
     for step in &steps {
         match step {
-            PlannedStep::Add { resolved, .. }
-            | PlannedStep::Update { resolved, .. }
-            | PlannedStep::Delete { resolved, .. } => account_path(resolved)?,
+            PlannedStep::Add { key, resolved, .. } => {
+                account_path(resolved)?;
+                account_path(Path::new(&key.0))?;
+            }
+            PlannedStep::Update { resolved, .. } | PlannedStep::Delete { resolved, .. } => {
+                account_path(resolved)?;
+            }
             PlannedStep::Move {
                 src_resolved,
+                dest_key,
                 dest_resolved,
                 ..
             } => {
                 account_path(src_resolved)?;
                 account_path(dest_resolved)?;
+                account_path(Path::new(&dest_key.0))?;
             }
         }
     }
@@ -499,9 +510,38 @@ pub(super) fn build_plan(
     Ok(CommitPlan { origins, steps })
 }
 
-fn path_hint(path: &Path) -> String {
+pub(super) fn path_hint(path: &Path) -> String {
     let shown = display_path(path);
     bounded_path_hint(&shown).into_owned()
+}
+
+pub(super) fn acquire_extra_path_lease(
+    cap: usize,
+    owner: &Owner,
+    pool: &Arc<BytePool>,
+) -> io::Result<Option<Lease>> {
+    let covered = owner.get::<Lease>().map_or(0, Lease::bytes);
+    if cap > covered {
+        let extra = pool
+            .try_acquire(cap - covered)
+            .ok_or_else(|| target_memory_error(pool))?;
+        Ok(Some(extra))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn with_path_lease(
+    path: PathBuf,
+    owner: Owner,
+    pool: &Arc<BytePool>,
+) -> io::Result<Owned<PathBuf>> {
+    let extra = acquire_extra_path_lease(path.capacity(), &owner, pool)?;
+    let owner = match extra {
+        Some(extra) => Owner::new((owner, extra)),
+        None => owner,
+    };
+    Ok(Owned::new(path, owner))
 }
 
 fn plan_add(
@@ -842,8 +882,9 @@ fn resolve_virtual_path(
     canonical_path = append_path(&canonical_path, Path::new(leaf));
     let key = virtual_key_under(&canonical_path, &verified_anc.value);
     let parent_exists_on_disk = missing_tail.is_empty();
-    let verified_target =
-        parent_exists_on_disk.then(|| Owned::new(canonical_path, verified_anc.owner));
+    let verified_target = parent_exists_on_disk
+        .then(|| with_path_lease(canonical_path, verified_anc.owner, pool))
+        .transpose()?;
 
     Ok(VirtualTarget {
         key,
@@ -1089,14 +1130,7 @@ fn resolve_all_sections(
 fn bound_resolve_cause(cause: &str, raw: &str, hint: &str) -> String {
     const MAX_CAUSE_BYTES: usize = 256;
     let replaced = cause.replace(raw, hint);
-    if replaced.len() <= MAX_CAUSE_BYTES {
-        return replaced;
-    }
-    let mut end = MAX_CAUSE_BYTES - 3;
-    while !replaced.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &replaced[..end])
+    bound_utf8(&replaced, MAX_CAUSE_BYTES).into_owned()
 }
 
 fn resolve_one(
@@ -1184,16 +1218,11 @@ pub(super) fn open_no_follow(path: &Path) -> io::Result<File> {
             "symbolic links are not allowed",
         ));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "reparse points are not allowed",
-            ));
-        }
+    if is_windows_reparse_point(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reparse points are not allowed",
+        ));
     }
     if meta.is_dir() {
         return Err(io::Error::new(

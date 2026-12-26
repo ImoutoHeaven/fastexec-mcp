@@ -4354,3 +4354,191 @@ fn patch_two_phase_precheck_and_virtual_fs_edge_cases() {
         assert_eq!(std::fs::read(alt_dir.join("a.txt")).unwrap(), b"alt\n");
     }
 }
+
+#[test]
+fn delete_then_add_same_path_replaces_file_cleanly() {
+    let scratch = Scratch::new("del-add-same");
+    let launch = patch_launch(&scratch.0, None);
+    scratch.file("a.txt", b"old\n");
+
+    let del_add = concat!(
+        "*** Begin Patch\n",
+        "*** Delete File: a.txt\n",
+        "*** Add File: a.txt\n",
+        "+new\n",
+        "*** End Patch"
+    );
+    let ok = run_fs_patch(del_add, &launch, DEFAULT_WORK_LIMIT, None).expect("delete then add");
+    assert_eq!(
+        ok,
+        PatchData {
+            applied: 2,
+            added: 1,
+            updated: 0,
+            deleted: 1,
+            moved: 0,
+        }
+    );
+    assert_eq!(std::fs::read(scratch.0.join("a.txt")).unwrap(), b"new\n");
+
+    let del_add_upd = concat!(
+        "*** Begin Patch\n",
+        "*** Delete File: a.txt\n",
+        "*** Add File: a.txt\n",
+        "+first\n",
+        "*** Update File: a.txt\n",
+        "@@\n",
+        "-first\n",
+        "+second\n",
+        "*** End Patch"
+    );
+    let ok2 = run_fs_patch(del_add_upd, &launch, DEFAULT_WORK_LIMIT, None)
+        .expect("delete then add then update");
+    assert_eq!(
+        ok2,
+        PatchData {
+            applied: 3,
+            added: 1,
+            updated: 1,
+            deleted: 1,
+            moved: 0,
+        }
+    );
+    assert_eq!(std::fs::read(scratch.0.join("a.txt")).unwrap(), b"second\n");
+}
+
+#[test]
+fn gb18030_added_line_expansion_past_utf8_length_is_leased_and_exact() {
+    let scratch = Scratch::new("gb18030-expand");
+    let launch = patch_launch(&scratch.0, None);
+
+    // U+0080 is 2 bytes in UTF-8 (0xC2 0x80) and 4 bytes in GB18030 (0x81 0x30 0x81 0x30).
+    let added = "\u{0080}".repeat(256);
+    assert_eq!(added.len(), 512);
+    let (expected_added, _, unmappable) = encoding_rs::GB18030.encode(&added);
+    assert!(!unmappable);
+    assert_eq!(expected_added.len(), 1024);
+
+    scratch.file("upd.gb18030", b"head\nold\ntail\n");
+    let patch = format!(
+        "*** Begin Patch\n\
+         *** Add File: add.gb18030\n\
+         +{added}\n\
+         *** Update File: upd.gb18030\n\
+         @@\n \
+         head\n\
+         -old\n\
+         +{added}\n \
+         tail\n\
+         *** End Patch"
+    );
+    let ok = run_fs_patch_with_encoding(&patch, Some("gb18030"), &launch, DEFAULT_WORK_LIMIT)
+        .expect("GB18030 2B->4B expansion succeeds");
+    assert_eq!(ok.applied, 2);
+
+    let mut add_expected = expected_added.as_ref().to_vec();
+    add_expected.push(b'\n');
+    assert_eq!(
+        std::fs::read(scratch.0.join("add.gb18030")).unwrap(),
+        add_expected
+    );
+
+    let mut upd_expected = b"head\n".to_vec();
+    upd_expected.extend_from_slice(expected_added.as_ref());
+    upd_expected.extend_from_slice(b"\ntail\n");
+    assert_eq!(
+        std::fs::read(scratch.0.join("upd.gb18030")).unwrap(),
+        upd_expected
+    );
+
+    // Tight apply pool that accommodates UTF-8 pre-estimate (512 + 12 = 524 bytes plus overhead)
+    // but rejects the 1024-byte GB18030 expansion cleanly with Overload and zero leaked lease.
+    let parse_pool = BytePool::new(DEFAULT_WORK_LIMIT);
+    let mut parse_lease = Lease::empty(&parse_pool);
+    let upd_only = format!(
+        "*** Begin Patch\n*** Update File: upd.gb18030\n@@\n head\n-old\n+{added}\n tail\n*** End Patch"
+    );
+    let parsed = parse_patch(&upd_only, &mut parse_lease, DEFAULT_WORK_LIMIT).unwrap();
+    let blocks = match &parsed.sections[0].op {
+        PatchOp::Update { blocks, .. } => blocks,
+        _ => panic!("expected update section"),
+    };
+    let tight_limit = 960;
+    let tight_pool = BytePool::new(tight_limit);
+    let mut apply_lease = Lease::empty(&tight_pool);
+    let mut work_used = 0usize;
+    let mut budget = ApplyBudget {
+        work_used: &mut work_used,
+        work_limit: DEFAULT_WORK_LIMIT,
+        lease: &mut apply_lease,
+        memory_limit: tight_limit,
+    };
+    let err = apply_update_blocks(
+        b"head\nold\ntail\n",
+        encoding_rs::GB18030,
+        blocks,
+        false,
+        parsed.sections[0].line,
+        "upd.gb18030",
+        &mut budget,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ApplyErrorKind::Overload);
+    assert_eq!(apply_lease.bytes(), 0);
+    assert_eq!(tight_pool.used(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_fold_virtual_key_and_collision_semantics() {
+    use super::plan::fold_virtual_key;
+
+    assert_eq!(
+        fold_virtual_key(Path::new(r"C:\Dir\FooBar.TXT")),
+        fold_virtual_key(Path::new(r"c:\dir\foobar.txt"))
+    );
+    // 1-to-1 invariant uppercase folds Latin accents (é -> É) while preserving 1-to-many (ß).
+    assert_eq!(
+        fold_virtual_key(Path::new(r"C:\Dir\café.txt")),
+        fold_virtual_key(Path::new(r"C:\Dir\CAFÉ.TXT"))
+    );
+    assert_ne!(
+        fold_virtual_key(Path::new(r"C:\Dir\straße.txt")),
+        fold_virtual_key(Path::new(r"C:\Dir\STRASSE.TXT"))
+    );
+
+    let scratch = Scratch::new("win-case-collision");
+    let launch = patch_launch(&scratch.0, None);
+    let dup_add = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: Same.txt\n",
+        "+one\n",
+        "*** Add File: SAME.TXT\n",
+        "+two\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(dup_add, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err.receipt.applied, 0);
+    assert_eq!(err.receipt.section, Some(2));
+    assert!(!scratch.0.join("Same.txt").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_fold_one_to_one_and_collision_semantics() {
+    use super::plan::fold_macos_one_to_one;
+
+    assert_eq!(
+        fold_macos_one_to_one(Path::new("/Dir/FooBar.TXT")),
+        fold_macos_one_to_one(Path::new("/dir/foobar.txt"))
+    );
+    // 1-to-1 folding uppercases single-scalar pairs (café -> CAFÉ) and leaves 1-to-many ß untouched.
+    assert_eq!(
+        fold_macos_one_to_one(Path::new("/Dir/café.txt")),
+        fold_macos_one_to_one(Path::new("/Dir/CAFÉ.TXT"))
+    );
+    assert_ne!(
+        fold_macos_one_to_one(Path::new("/Dir/straße.txt")),
+        fold_macos_one_to_one(Path::new("/Dir/STRASSE.TXT"))
+    );
+}

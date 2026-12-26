@@ -283,6 +283,20 @@ impl Endpoint {
     fn start_with_event_pause(
         fixture: &Fixture,
         configure: impl FnOnce(&mut Command),
+        pause: Option<Receiver<()>>,
+    ) -> Endpoint {
+        let mut endpoint = Self::spawn_with_event_pause(fixture, configure, pause);
+        endpoint.request(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+        );
+        endpoint.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        endpoint
+    }
+
+    fn spawn_with_event_pause(
+        fixture: &Fixture,
+        configure: impl FnOnce(&mut Command),
         mut pause: Option<Receiver<()>>,
     ) -> Endpoint {
         let mut command = fixture.command(&[]);
@@ -315,18 +329,12 @@ impl Endpoint {
             }
         });
         let stdin = child.stdin.take();
-        let mut endpoint = Endpoint {
+        Endpoint {
             child,
             stdin,
             lines,
             next_id: 0,
-        };
-        endpoint.request(
-            "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
-        );
-        endpoint.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        endpoint
+        }
     }
 
     fn send(&mut self, message: Value) {
@@ -3614,7 +3622,7 @@ fn event_stream_terminates_cleanly_on_endpoint_backpressure_and_ends_on_daemon_s
     const COUNT: usize = 350;
     let fixture = Fixture::new("events-backpressure");
     let (resume, pause) = channel();
-    let mut endpoint = Endpoint::start_with_event_pause(&fixture, |_| {}, Some(pause));
+    let mut endpoint = Endpoint::spawn_with_event_pause(&fixture, |_| {}, Some(pause));
     let meta = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": {"name": "events-test", "version": "1"},

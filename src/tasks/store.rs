@@ -59,13 +59,10 @@ pub(super) fn new_epoch() -> std::io::Result<String> {
 pub(crate) static ONE_TASKS: Mutex<()> = Mutex::new(());
 
 impl LogEvictor for Tasks {
-    fn evict_oldest_logs(&self) {
+    fn evict_one_oldest_log(&self) -> bool {
         // Compare finished tasks (`ended_at`) and idle REPL snapshots (`last_used`) on the same
         // `Instant` timeline and evict the globally oldest idle item first.
         loop {
-            if self.quota.log_bytes.load(Ordering::SeqCst) <= self.quota.log_limit {
-                break;
-            }
             let oldest_task = lock(&self.registry)
                 .tasks
                 .iter()
@@ -76,16 +73,24 @@ impl LogEvictor for Tasks {
             match (oldest_task, oldest_repl) {
                 (Some((task_at, task)), Some((repl_id, repl_at))) => {
                     if task_at <= repl_at {
-                        self.evict_log(&task);
-                    } else {
-                        self.repl.evict_idle(&repl_id, repl_at, &self.quota);
+                        if self.evict_log(&task) {
+                            return true;
+                        }
+                    } else if self.repl.evict_idle(&repl_id, repl_at, &self.quota) {
+                        return true;
                     }
                 }
-                (Some((_, task)), None) => self.evict_log(&task),
-                (None, Some((repl_id, repl_at))) => {
-                    self.repl.evict_idle(&repl_id, repl_at, &self.quota);
+                (Some((_, task)), None) => {
+                    if self.evict_log(&task) {
+                        return true;
+                    }
                 }
-                (None, None) => break,
+                (None, Some((repl_id, repl_at))) => {
+                    if self.repl.evict_idle(&repl_id, repl_at, &self.quota) {
+                        return true;
+                    }
+                }
+                (None, None) => return false,
             }
         }
     }
@@ -423,11 +428,11 @@ impl Tasks {
         lock(&self.registry).pending
     }
 
-    pub(crate) fn evict_log(&self, task: &Task) {
+    pub(crate) fn evict_log(&self, task: &Task) -> bool {
         let (written, transcript, attachments) = {
             let mut out = lock(&task.out);
             if out.evicted {
-                return;
+                return false;
             }
             out.evicted = true;
             let written = out.written + out.log_tail;
@@ -447,6 +452,7 @@ impl Tasks {
         for slot in attachments {
             slot.detach_from_task();
         }
+        true
     }
 }
 

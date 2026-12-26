@@ -1256,15 +1256,18 @@ fn apply_update_blocks_inner(
     let total_bytes =
         byte_len.ok_or_else(|| ApplyError::overload(header_line, budget.memory_limit))?;
 
-    // Release `lines` and temporary `decoded_storage` before allocating `result`.
+    // Release `ops`, `lines`, and temporary `decoded_storage` before allocating `result`.
+    let ops_bytes = ops.capacity() * std::mem::size_of::<ApplyOp<'_, '_>>();
+    let lines_bytes = lines.capacity() * std::mem::size_of::<OrigLine<'_, '_>>();
     drop(ops);
     drop(lines);
+    retained -= ops_bytes + lines_bytes;
     if let Some(decoded) = decoded_storage.take() {
         let cap = decoded.capacity();
         drop(decoded);
         retained -= cap;
-        budget.lease.shrink_to(retained);
     }
+    budget.lease.shrink_to(retained);
 
     let mut result = Vec::new();
     if total_bytes > 0 {

@@ -268,11 +268,16 @@ impl Server {
 
     /// Calls the exec tool and returns (text, isError), asserting no structuredContent.
     pub(super) fn call(&mut self, arguments: Value) -> (String, bool) {
-        let start = arguments["action"] == "start";
-        let message = self.request(
-            "tools/call",
-            json!({"name": "exec", "arguments": arguments}),
-        );
+        self.call_params(json!({"name": "exec", "arguments": arguments}))
+    }
+
+    pub(super) fn call_modern(&mut self, arguments: Value, meta: &Value) -> (String, bool) {
+        self.call_params(json!({"name": "exec", "arguments": arguments, "_meta": meta}))
+    }
+
+    fn call_params(&mut self, params: Value) -> (String, bool) {
+        let start = params["arguments"]["action"] == "start";
+        let message = self.request("tools/call", params);
         let result = &message["result"];
         assert!(result.is_object(), "protocol error: {message}");
         assert!(
@@ -310,6 +315,13 @@ impl Server {
 
     pub(super) fn ok(&mut self, arguments: Value) -> String {
         let (text, is_error) = self.call(arguments);
+        assert!(!is_error, "unexpected error: {text}");
+        text
+    }
+
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    pub(super) fn ok_modern(&mut self, arguments: Value, meta: &Value) -> String {
+        let (text, is_error) = self.call_modern(arguments, meta);
         assert!(!is_error, "unexpected error: {text}");
         text
     }

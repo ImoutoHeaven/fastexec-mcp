@@ -1,9 +1,7 @@
 //! Phase-2 ordered disk commit engine for pre-planned Codex patches.
 
 use super::super::FileError;
-use super::super::path::{
-    append_path, bounded_path_hint, canonical_target, dir_identity, display_path,
-};
+use super::super::path::{append_path, canonical_target, dir_identity};
 use super::super::write::{
     EditSource, ExpectedTarget, Staged, create_target_directories, file_identity,
     preserve_new_defaults, publish, rename_no_replace, revalidate_named_parent, save_target_id,
@@ -11,11 +9,11 @@ use super::super::write::{
 };
 use super::plan::{
     CommitPlan, LiveFile, PatchData, PatchError, PatchOutcome, PatchReceipt, PlannedStep,
-    SectionPos, build_plan, empty_receipt, map_commit_io_error, open_no_follow, prepare,
-    split_parent_and_leaf,
+    SectionPos, acquire_extra_path_lease, build_plan, empty_receipt, map_commit_io_error,
+    open_no_follow, path_hint, prepare, split_parent_and_leaf, with_path_lease,
 };
 use crate::env::LaunchContext;
-use crate::lease::{BytePool, Owned};
+use crate::lease::{BytePool, Owned, Owner};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
@@ -250,25 +248,12 @@ fn step_pos(step: &PlannedStep) -> SectionPos {
     }
 }
 
-fn has_later_consumer<K: PartialEq>(rest: &[PlannedStep], key: &K) -> bool
-where
-    PlannedStep: StepKeyEq<K>,
-{
-    rest.iter().any(|step| step.consumes(key))
-}
-
-trait StepKeyEq<K> {
-    fn consumes(&self, key: &K) -> bool;
-}
-
-impl StepKeyEq<super::plan::VirtualKey> for PlannedStep {
-    fn consumes(&self, key: &super::plan::VirtualKey) -> bool {
-        match self {
-            Self::Update { key: k, .. } | Self::Delete { key: k, .. } => k == key,
-            Self::Move { src_key, .. } => src_key == key,
-            Self::Add { .. } => false,
-        }
-    }
+fn has_later_consumer(rest: &[PlannedStep], key: &super::plan::VirtualKey) -> bool {
+    rest.iter().any(|step| match step {
+        PlannedStep::Update { key: k, .. } | PlannedStep::Delete { key: k, .. } => k == key,
+        PlannedStep::Move { src_key, .. } => src_key == key,
+        PlannedStep::Add { .. } => false,
+    })
 }
 
 struct CommitCtx<'a> {
@@ -286,11 +271,6 @@ struct MoveCommit {
     dest_resolved: std::path::PathBuf,
     updated_bytes: Option<Owned<Vec<u8>>>,
     keep_dest: bool,
-}
-
-fn path_hint(path: &Path) -> String {
-    let shown = display_path(path);
-    bounded_path_hint(&shown).into_owned()
 }
 
 fn commit_add(
@@ -327,7 +307,8 @@ fn commit_add(
     };
     let parent_id = dir_identity(&verified_parent.value).map_err(map_err)?;
     let target_path = append_path(&verified_parent.value, Path::new(leaf));
-    let verified_target = Owned::new(target_path, verified_parent.owner);
+    let verified_target =
+        with_path_lease(target_path, verified_parent.owner, pool).map_err(map_err)?;
 
     match std::fs::symlink_metadata(&verified_target.value) {
         Ok(_) => {
@@ -506,6 +487,16 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
     };
     let dest_parent_id = dir_identity(&verified_dest_parent.value).map_err(map_dest)?;
     let dest_target_path = append_path(&verified_dest_parent.value, Path::new(dest_leaf));
+    let dest_extra_lease = if keep_dest {
+        acquire_extra_path_lease(
+            dest_target_path.capacity(),
+            &verified_dest_parent.owner,
+            pool,
+        )
+        .map_err(map_dest)?
+    } else {
+        None
+    };
 
     {
         let src_entry = ctx.live.get(&src_key).expect("move source in live");
@@ -602,7 +593,11 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
     .map_err(map_post)?;
 
     if keep_dest {
-        let dest_target = Owned::new(dest_target_path, verified_dest_parent.owner);
+        let dest_owner = match dest_extra_lease {
+            Some(extra) => Owner::new((verified_dest_parent.owner, extra)),
+            None => verified_dest_parent.owner,
+        };
+        let dest_target = Owned::new(dest_target_path, dest_owner);
         ctx.live.insert(
             dest_key,
             LiveFile {

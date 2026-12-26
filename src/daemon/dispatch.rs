@@ -89,6 +89,7 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
         claim_response: None,
     };
     let transfer = session.launch.var("FASTEXEC_TRANSFER") == Some(std::ffi::OsStr::new("true"));
+    let codemode = session.launch.var("FASTEXEC_CODEMODE") == Some(std::ffi::OsStr::new("true"));
     let mut tracked = if cancelled_before_dispatch {
         TrackedResult::plain(error(
             "Cancelled before the operation started; nothing was executed.".into(),
@@ -96,20 +97,26 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
     } else if tool == "exec" {
         render::exec_agent_json(&daemon.service, arguments, ctx, delivery).await
     } else if tool == "codemode" {
-        match serde_json::from_value::<crate::codemode::control::Request>(arguments) {
-            Ok(request) => {
-                let mut ctx = ctx;
-                let outcome = crate::codemode::prepare_script(
-                    &daemon.service,
-                    request,
-                    &mut ctx,
-                    delivery.daemon_ipc.as_ref().map(|d| d.slot),
-                    transfer,
-                )
-                .await;
-                render::finish_exec_agent(&daemon.service, outcome, &ctx, &delivery).await
+        if !codemode {
+            TrackedResult::plain(error(
+                "codemode is disabled; set FASTEXEC_CODEMODE=true.".to_owned(),
+            ))
+        } else {
+            match serde_json::from_value::<crate::codemode::control::Request>(arguments) {
+                Ok(request) => {
+                    let mut ctx = ctx;
+                    let outcome = crate::codemode::prepare_script(
+                        &daemon.service,
+                        request,
+                        &mut ctx,
+                        delivery.daemon_ipc.as_ref().map(|d| d.slot),
+                        transfer,
+                    )
+                    .await;
+                    render::finish_exec_agent(&daemon.service, outcome, &ctx, &delivery).await
+                }
+                Err(problem) => TrackedResult::plain(error(problem.to_string())),
             }
-            Err(problem) => TrackedResult::plain(error(problem.to_string())),
         }
     } else if tool == "transfer" {
         if !transfer {

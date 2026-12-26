@@ -21,7 +21,7 @@ pub(super) fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn fold_virtual_key(path: &Path) -> OsString {
+pub(super) fn fold_virtual_key(path: &Path) -> OsString {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Globalization::{
         LCMAP_UPPERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT,
@@ -31,7 +31,9 @@ fn fold_virtual_key(path: &Path) -> OsString {
     if wide.is_empty() {
         return OsString::new();
     }
-    let len = i32::try_from(wide.len()).unwrap_or(i32::MAX);
+    let Ok(len) = i32::try_from(wide.len()) else {
+        return path.as_os_str().to_os_string();
+    };
     // SAFETY: `wide` owns `len` UTF-16 code units; query required output buffer size.
     let needed = unsafe {
         LCMapStringEx(
@@ -65,7 +67,7 @@ fn fold_virtual_key(path: &Path) -> OsString {
             0,
         )
     };
-    if written <= 0 {
+    if written <= 0 || written > needed {
         return path.as_os_str().to_os_string();
     }
     OsString::from_wide(&out[..written as usize])
@@ -98,7 +100,7 @@ fn macos_dir_is_case_sensitive(canonical_dir: &Path) -> bool {
             0,
         )
     };
-    if rc != 0 {
+    if rc != 0 || (buf.length as usize) < std::mem::size_of::<VolCapBuf>() {
         return true;
     }
     let valid =
@@ -109,7 +111,7 @@ fn macos_dir_is_case_sensitive(canonical_dir: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn fold_macos_one_to_one(path: &Path) -> OsString {
+pub(super) fn fold_macos_one_to_one(path: &Path) -> OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let bytes = path.as_os_str().as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

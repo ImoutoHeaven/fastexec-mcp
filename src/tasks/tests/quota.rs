@@ -334,3 +334,100 @@ fn self_evicting_chunk_records_dropped_bytes_last_output_and_reclaims_quota() {
     drop(out);
     tasks.shutdown();
 }
+
+#[test]
+fn reserve_above_log_limit_fails_without_evicting_existing_logs_or_repl_snapshots() {
+    let (runtime, mut tasks, session) = fixture(Limits::OFF);
+    Arc::get_mut(&mut tasks).unwrap().set_log_limit(1024);
+
+    // Populate a finished task attachment and an idle committed REPL snapshot.
+    let ((task, _, _), _) =
+        crate::codemode::spawn_script(&tasks, script_args(&tasks), &session, "ovr1".into())
+            .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), task.done().wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while task.is_running() || !task.output_closed() {
+        assert!(Instant::now() < deadline, "script capture never closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let att = tasks
+        .store_attachment(&task, MediaKind::Image, "image/png", &[b'a'; 128])
+        .unwrap();
+    let guard = tasks.reserve_repl_turn(None).unwrap();
+    let repl_id = tasks
+        .commit_repl_snapshot(&task, guard, &[b'r'; 128])
+        .unwrap();
+    let repl_path = tasks.dir.join("repl").join(format!("{repl_id}.monty"));
+    assert!(att.path.exists());
+    assert!(repl_path.exists());
+    let before = tasks.quota.log_bytes.load(Ordering::SeqCst);
+    assert!((256..=1024).contains(&before), "unexpected before={before}");
+
+    // Requesting > log_limit must immediately fail without evicting finished tasks or REPL snapshots.
+    assert!(!tasks.reserve(1025));
+    assert_eq!(tasks.quota.log_bytes.load(Ordering::SeqCst), before);
+    assert!(!task.evicted(), "finished task must not be evicted");
+    assert!(att.path.exists(), "attachment must remain on disk");
+    assert!(repl_path.exists(), "REPL snapshot must remain on disk");
+    tasks.shutdown();
+}
+
+#[test]
+fn failing_large_reserve_does_not_overshoot_or_block_concurrent_smaller_reserve() {
+    let mut quota = Arc::try_unwrap(LogQuota::new()).ok().unwrap();
+    quota.set_log_limit(100);
+    let quota = Arc::new(quota);
+
+    struct NoopEvictor;
+    impl LogEvictor for NoopEvictor {
+        fn evict_one_oldest_log(&self) -> bool {
+            false
+        }
+    }
+
+    struct ProbeEvictor {
+        quota: Arc<LogQuota>,
+        saw_overshoot: AtomicBool,
+        smaller_ok: AtomicBool,
+    }
+    impl LogEvictor for ProbeEvictor {
+        fn evict_one_oldest_log(&self) -> bool {
+            let observed = self.quota.log_bytes.load(Ordering::SeqCst);
+            if observed > self.quota.log_limit {
+                self.saw_overshoot.store(true, Ordering::SeqCst);
+            }
+            // Simulate a concurrent task reserving the actual free 40 bytes while the 80-byte
+            // request is running eviction checks.
+            if self.quota.reserve(20, &NoopEvictor) {
+                self.smaller_ok.store(true, Ordering::SeqCst);
+            }
+            false
+        }
+    }
+
+    // Seed 60 bytes (leaving 40 bytes free under the 100-byte limit).
+    assert!(quota.reserve(60, &NoopEvictor));
+    assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 60);
+
+    let probe = ProbeEvictor {
+        quota: Arc::clone(&quota),
+        saw_overshoot: AtomicBool::new(false),
+        smaller_ok: AtomicBool::new(false),
+    };
+    // 80 <= 100, but 60 + 80 > 100 and nothing can be evicted.
+    assert!(!quota.reserve(80, &probe));
+    assert!(
+        !probe.saw_overshoot.load(Ordering::SeqCst),
+        "log_bytes transiently exceeded log_limit"
+    );
+    assert!(
+        probe.smaller_ok.load(Ordering::SeqCst),
+        "failing large reserve must not block a concurrent 20-byte reserve"
+    );
+    assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 80);
+}
