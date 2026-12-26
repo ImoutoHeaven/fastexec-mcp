@@ -558,18 +558,20 @@ pub(crate) fn reserve_target_workspace(
     lease: &mut Lease,
     pool: &BytePool,
 ) -> io::Result<()> {
-    let bytes = path
-        .as_os_str()
-        .as_encoded_bytes()
-        .len()
-        .checked_add(64)
-        .and_then(|n| n.checked_mul(64))
-        .and_then(|n| n.checked_add(4096));
-    if bytes.is_some_and(|bytes| lease.try_grow(bytes)) {
+    if target_workspace_bytes(path).is_some_and(|bytes| lease.try_grow(bytes)) {
         Ok(())
     } else {
         Err(target_memory_error(pool))
     }
+}
+
+pub(crate) fn target_workspace_bytes(path: &Path) -> Option<usize> {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .len()
+        .checked_add(64)
+        .and_then(|n| n.checked_mul(64))
+        .and_then(|n| n.checked_add(4096))
 }
 
 #[cfg(unix)]

@@ -1,7 +1,7 @@
 //! Line-preserving raw-byte splice for targeted edits in non-UTF-8 encodings.
 
 use crate::files::encoding::{
-    EncodeError, Eol, encode_strict_into, extend_leased, split_lines_lockstep,
+    EncodeError, encode_strict_into, extend_leased, split_lines_lockstep,
 };
 use crate::lease::Lease;
 use encoding_rs::Encoding;
@@ -74,15 +74,6 @@ fn splice_into(
     let mut span_idx = 0usize;
 
     while let Some(first_line) = lines.next() {
-        debug_assert_eq!(
-            first_line.sep.map_or(0, Eol::len),
-            first_line.raw_full_end - first_line.raw_end
-        );
-        debug_assert_eq!(
-            first_line.utf8_full_end - first_line.utf8_end,
-            first_line.raw_full_end - first_line.raw_end
-        );
-
         if span_idx < spans.len() && spans[span_idx].at < first_line.utf8_full_end {
             let group_raw_start = first_line.raw_start;
             let mut group_raw_full_end = first_line.raw_full_end;

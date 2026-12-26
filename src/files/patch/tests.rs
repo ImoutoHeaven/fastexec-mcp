@@ -2,8 +2,9 @@ use super::super::path::{bounded_path_hint, is_windows_ads_path, is_windows_root
 use super::super::write::{EditSource, write_core};
 use super::super::{EditInput, PatchRequest, WriteRequest, decode_edit_input};
 use super::apply::{ApplyBudget, ApplyErrorKind, apply_update_blocks};
-use super::fs::{TestHooks, execute_patch_for_test, sanitize_cause, supports_exclusive_rename};
+use super::fs::{TestHooks, execute_patch_for_test, supports_exclusive_rename};
 use super::parse::{ParseErrorKind, PatchLine, PatchOp, parse_patch};
+use super::plan::sanitize_cause;
 use super::{DEFAULT_WORK_LIMIT, MAX_SECTIONS, PatchData, PatchError, PatchReceipt, patch_core};
 use crate::env::{LaunchContext, PATCH};
 use crate::files::FileError;
@@ -40,7 +41,8 @@ fn apply_test(
         memory_limit: apply_pool_limit,
     };
     let res = apply_update_blocks(
-        original,
+        original.as_bytes(),
+        encoding_rs::UTF_8,
         blocks,
         has_move,
         parsed.sections[0].line,
@@ -50,7 +52,7 @@ fn apply_test(
     if res.is_err() {
         assert_eq!(apply_lease.bytes(), 0);
     }
-    res
+    res.map(|bytes| String::from_utf8(bytes).expect("UTF-8 test result"))
 }
 
 #[test]
@@ -1278,7 +1280,8 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
         memory_limit: DEFAULT_WORK_LIMIT,
     };
     let shared_err = apply_update_blocks(
-        "alpha\nmissing\n",
+        b"alpha\nmissing\n",
+        encoding_rs::UTF_8,
         shared_blocks,
         false,
         parsed_shared.sections[0].line,
@@ -1290,7 +1293,8 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
     assert_eq!(shared_budget.lease.bytes(), parse_baseline);
 
     let shared_ok = apply_update_blocks(
-        "alpha\nbeta\ngamma\n",
+        b"alpha\nbeta\ngamma\n",
+        encoding_rs::UTF_8,
         shared_blocks,
         false,
         parsed_shared.sections[0].line,
@@ -1298,7 +1302,7 @@ fn apply_enforces_uniqueness_overlaps_anchors_eof_order_and_limits() {
         &mut shared_budget,
     )
     .expect("shared apply ok");
-    assert_eq!(shared_ok, "alpha\nBETA\ngamma\n");
+    assert_eq!(shared_ok, b"alpha\nBETA\ngamma\n");
     assert_eq!(
         shared_budget.lease.bytes(),
         parse_baseline + shared_ok.capacity()
@@ -1947,7 +1951,7 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     assert_eq!(fwd_exact_indent.line, Some(5));
     assert_eq!(
         fwd_exact_indent.message,
-        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation: line 5, file line 5 has 4 spaces, patch has no indent)."
     );
 
     // Earlier Exact anchor wins immediately over a forward indented Trim anchor.
@@ -1997,7 +2001,7 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     assert_eq!(trim_anchor_exact_budget.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
         trim_anchor_exact_budget.message,
-        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation: line 4, file line 4 has 4 spaces, patch has no indent)."
     );
 
     // Forward Trim anchor disambiguates over an earlier duplicate Trim anchor and emits the body indent hint.
@@ -2012,7 +2016,7 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     assert_eq!(fwd_trim_anchor_indent.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
         fwd_trim_anchor_indent.message,
-        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation: line 5, file line 5 has 4 spaces, patch has no indent)."
     );
 
     // Forward Trim anchors[0] disambiguates over an earlier duplicate Trim anchor; subsequent anchors[1]
@@ -2055,7 +2059,7 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     assert_eq!(indent_punct.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
         indent_punct.message,
-        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation: line 1, file line 1 has 4 spaces, patch has no indent)."
     );
 
     let eof_indent = apply_test(
@@ -2069,7 +2073,7 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     assert_eq!(eof_indent.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
         eof_indent.message,
-        "Patch context did not match at end of file in test.txt (matched when ignoring leading indentation; check indentation)."
+        "Patch context did not match at end of file in test.txt (matched when ignoring leading indentation; check indentation: line 2, file line 2 has 4 spaces, patch has no indent)."
     );
 
     // EOF impossible ranges (lines.len() < old_lines.len() and start < probe_cursor) return plain
@@ -2115,7 +2119,7 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     assert_eq!(unguarded.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
         unguarded.message,
-        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation: line 1, file line 1 has 4 spaces, patch has no indent)."
     );
 
     // Exact prefix scan runs with Raw old_lines before TrimEnd, uniquely selecting line 1 ("foo  ")
@@ -2143,7 +2147,7 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     assert_eq!(probe_in_place_trim.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
         probe_in_place_trim.message,
-        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
+        "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation: line 1, file line 1 has 2 spaces, patch has 4 spaces)."
     );
 }
 
@@ -2334,7 +2338,7 @@ fn run_fs_patch(
     hooks: Option<&TestHooks>,
 ) -> Result<PatchData, PatchError> {
     let pool = launch.memory();
-    let owned = execute_patch_for_test(patch, launch, None, work_limit, hooks);
+    let owned = execute_patch_for_test(patch, None, launch, None, work_limit, hooks);
     let result = owned.run(|o| o.result);
     assert_eq!(pool.used(), 0, "pool leases must return on drop");
     result
@@ -2665,7 +2669,7 @@ fn patch_fs_preserves_spec_byte_table_and_handles_early_vs_late_failures() {
     assert_eq!(move_res_err.receipt.section, Some(1));
     assert_eq!(move_res_err.receipt.line, Some(3));
 
-    // Earlier insertion cannot satisfy later match; section 1 commits, section 2 fails EDIT_FAILED.
+    // Earlier insertion cannot satisfy later match; Phase-1 failure on section 2 leaves zero mutations.
     scratch.file("existing.txt", b"alpha\nbeta\n");
     let partial = concat!(
         "*** Begin Patch\n",
@@ -2682,15 +2686,12 @@ fn patch_fs_preserves_spec_byte_table_and_handles_early_vs_late_failures() {
     );
     let err = run_fs_patch(partial, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
     assert_eq!(err.code(), "EDIT_FAILED");
-    assert_eq!(err.receipt.applied, 1);
+    assert_eq!(err.receipt.applied, 0);
     assert_eq!(err.receipt.section, Some(2));
     assert!(!err.receipt.source_updated);
     assert!(!err.message().contains("nothing was changed"));
     assert!(!err.message().contains("original file was not replaced"));
-    assert_eq!(
-        std::fs::read(scratch.0.join("committed_first.txt")).unwrap(),
-        b"ok\n"
-    );
+    assert!(!scratch.0.join("committed_first.txt").exists());
     assert_eq!(
         std::fs::read(scratch.0.join("existing.txt")).unwrap(),
         b"alpha\nbeta\n"
@@ -3288,7 +3289,7 @@ fn patch_enforces_section_limits_work_limits_and_byte_pool_budgets() {
     assert_eq!(err_add_stage.receipt.applied, 0);
     assert!(!scratch.0.join("never_dir").exists());
 
-    // Tight BytePool after section 1 -> section 1 commits, section 2 fails OVERLOAD (applied: 1).
+    // Tight BytePool on section 2 -> Phase 1 fails OVERLOAD (applied: 0) with zero mutations.
     scratch.file(
         "big.txt",
         format!("head\n{}\n", "x".repeat(250 * 1024)).as_bytes(),
@@ -3306,13 +3307,10 @@ fn patch_enforces_section_limits_work_limits_and_byte_pool_budgets() {
     );
     let err_mid = run_fs_patch(mid_patch, &mid_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
     assert_eq!(err_mid.code(), "OVERLOAD");
-    assert_eq!(err_mid.receipt.applied, 1);
+    assert_eq!(err_mid.receipt.applied, 0);
     assert_eq!(err_mid.receipt.section, Some(2));
     assert!(!err_mid.message().contains("nothing was changed"));
-    assert_eq!(
-        std::fs::read(scratch.0.join("mid_ok.txt")).unwrap(),
-        b"ok\n"
-    );
+    assert!(!scratch.0.join("mid_ok.txt").exists());
 }
 
 #[tokio::test]
@@ -3489,6 +3487,7 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
     );
     let mid_err = execute_patch_for_test(
         cancel_patch,
+        None,
         &launch,
         Some(&mid_cancel),
         DEFAULT_WORK_LIMIT,
@@ -3709,4 +3708,649 @@ fn patch_sanitize_cause_preserves_windows_recovery_path_and_strips_single_file_c
     .unwrap_err();
     assert!(err.receipt.source_updated);
     assert!(err.message().contains(&backup), "{}", err.message());
+}
+
+fn run_fs_patch_with_encoding(
+    patch: &str,
+    encoding: Option<&str>,
+    launch: &LaunchContext,
+    work_limit: usize,
+) -> Result<PatchData, PatchError> {
+    let pool = launch.memory();
+    let owned = execute_patch_for_test(patch, encoding, launch, None, work_limit, None);
+    let result = owned.run(|o| o.result);
+    assert_eq!(pool.used(), 0, "pool leases must return on drop");
+    result
+}
+
+#[test]
+fn patch_explicit_encoding_roundtrips_preserves_non_bijective_and_rejects_unmappable_and_malformed()
+{
+    let scratch = Scratch::new("patch-encoding");
+    let launch = patch_launch(&scratch.0, None);
+
+    // 1. Roundtrip across GBK, GB18030, Big5, Shift-JIS, Windows-1252, and explicit UTF-8 (BOM + CRLF + CR).
+    for (label, enc, orig, find, repl, expected_str) in [
+        (
+            "gbk",
+            encoding_rs::GBK,
+            "一\r\n二\n",
+            "二",
+            "三",
+            "一\r\n三\r\n",
+        ),
+        (
+            "gb18030",
+            encoding_rs::GB18030,
+            "甲\n𠀀\n",
+            "甲",
+            "乙",
+            "乙\n𠀀\n",
+        ),
+        (
+            "big5",
+            encoding_rs::BIG5,
+            "繁體\n舊\n",
+            "舊",
+            "新",
+            "繁體\n新\n",
+        ),
+        (
+            "shift_jis",
+            encoding_rs::SHIFT_JIS,
+            "東京\n前\n",
+            "前",
+            "後",
+            "東京\n後\n",
+        ),
+        (
+            "windows-1252",
+            encoding_rs::WINDOWS_1252,
+            "café\n€\n",
+            "café",
+            "naïve",
+            "naïve\n€\n",
+        ),
+        (
+            "utf-8",
+            encoding_rs::UTF_8,
+            "\u{feff}a\r\nb\rc",
+            "b",
+            "B",
+            "\u{feff}a\r\nB\r\nc",
+        ),
+    ] {
+        let fname = format!("enc_{label}.txt");
+        let (raw_orig, _, had_err) = enc.encode(orig);
+        assert!(!had_err, "{label}");
+        scratch.file(&fname, raw_orig.as_ref());
+
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {fname}\n@@\n-{find}\n+{repl}\n*** End Patch"
+        );
+        let ok = run_fs_patch_with_encoding(&patch, Some(label), &launch, DEFAULT_WORK_LIMIT)
+            .expect(label);
+        assert_eq!(ok.applied, 1);
+        let (expected_bytes, _, _) = enc.encode(expected_str);
+        assert_eq!(
+            std::fs::read(scratch.0.join(&fname)).unwrap(),
+            expected_bytes.as_ref(),
+            "{label}"
+        );
+    }
+
+    // 2. Non-bijective GBK 0xA2 0xE3 and Big5 0x88 0x62 preserved verbatim on untouched lines;
+    // no-op patch fails with EDIT_FAILED without mutating disk.
+    let mut gbk_raw = vec![0x80, b'\n', 0xA2, 0xE3, b'\n'];
+    gbk_raw.extend_from_slice(&encoding_rs::GBK.encode("旧行\n").0);
+    scratch.file("nonbij.gbk", &gbk_raw);
+    let gbk_patch = "*** Begin Patch\n*** Update File: nonbij.gbk\n@@\n-旧行\n+新行\n*** End Patch";
+    run_fs_patch_with_encoding(gbk_patch, Some("gbk"), &launch, DEFAULT_WORK_LIMIT)
+        .expect("gbk non-bijective preservation");
+    let mut gbk_expected = vec![0x80, b'\n', 0xA2, 0xE3, b'\n'];
+    gbk_expected.extend_from_slice(&encoding_rs::GBK.encode("新行\n").0);
+    assert_eq!(
+        std::fs::read(scratch.0.join("nonbij.gbk")).unwrap(),
+        gbk_expected
+    );
+
+    let mut big5_raw = vec![0x88, 0x62, b'\n'];
+    big5_raw.extend_from_slice(&encoding_rs::BIG5.encode("舊\n").0);
+    scratch.file("nonbij.big5", &big5_raw);
+    let big5_patch = "*** Begin Patch\n*** Update File: nonbij.big5\n@@\n-舊\n+新\n*** End Patch";
+    run_fs_patch_with_encoding(big5_patch, Some("big5"), &launch, DEFAULT_WORK_LIMIT)
+        .expect("big5 two-codepoint line preservation");
+    let mut big5_expected = vec![0x88, 0x62, b'\n'];
+    big5_expected.extend_from_slice(&encoding_rs::BIG5.encode("新\n").0);
+    assert_eq!(
+        std::fs::read(scratch.0.join("nonbij.big5")).unwrap(),
+        big5_expected
+    );
+
+    let noop_err = run_fs_patch_with_encoding(
+        "*** Begin Patch\n*** Update File: nonbij.big5\n@@\n \u{00ca}\u{0304}\n-新\n+新\n*** End Patch",
+        Some("big5"),
+        &launch,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert_eq!(noop_err.code(), "EDIT_FAILED");
+    assert_eq!(
+        std::fs::read(scratch.0.join("nonbij.big5")).unwrap(),
+        big5_expected
+    );
+
+    // 3. Unmappable characters in Add (reporting line) and Update (reporting block.line) fail VALIDATION,
+    // applied: 0, zero created dirs, zero `&#...;` fallback.
+    let add_unmappable = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: never_enc/bad.gbk\n",
+        "+正常\n",
+        "+🚀\n",
+        "*** End Patch"
+    );
+    let add_err =
+        run_fs_patch_with_encoding(add_unmappable, Some("gbk"), &launch, DEFAULT_WORK_LIMIT)
+            .unwrap_err();
+    assert_eq!(add_err.code(), "VALIDATION");
+    assert_eq!(add_err.receipt.applied, 0);
+    assert_eq!(add_err.receipt.section, Some(1));
+    assert_eq!(add_err.receipt.line, Some(4));
+    assert!(add_err.message().contains("U+1F680"), "{add_err}");
+    assert!(!scratch.0.join("never_enc").exists());
+
+    scratch.file("upd_unmap.gbk", &encoding_rs::GBK.encode("旧\n").0);
+    let upd_unmappable = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: never_add.gbk\n",
+        "+ok\n",
+        "*** Update File: upd_unmap.gbk\n",
+        "@@\n",
+        "-旧\n",
+        "+•\n",
+        "*** End Patch"
+    );
+    let upd_err =
+        run_fs_patch_with_encoding(upd_unmappable, Some("gbk"), &launch, DEFAULT_WORK_LIMIT)
+            .unwrap_err();
+    assert_eq!(upd_err.code(), "VALIDATION");
+    assert_eq!(upd_err.receipt.applied, 0);
+    assert_eq!(upd_err.receipt.section, Some(2));
+    assert_eq!(upd_err.receipt.line, Some(5));
+    assert!(upd_err.message().contains("U+2022"), "{upd_err}");
+    assert!(!scratch.0.join("never_add.gbk").exists());
+    assert_eq!(
+        std::fs::read(scratch.0.join("upd_unmap.gbk")).unwrap(),
+        encoding_rs::GBK.encode("旧\n").0.as_ref()
+    );
+
+    // 4. Unsupported/unknown/oversized labels fail VALIDATION before any file open or dir creation.
+    let huge_bad = "z".repeat(9000);
+    for bad in [
+        "unknown-enc",
+        "utf-16le",
+        "utf-16be",
+        "iso-2022-jp",
+        "x-user-defined",
+        &huge_bad,
+    ] {
+        let err = run_fs_patch_with_encoding(
+            "*** Begin Patch\n*** Add File: no_dir/a.txt\n+x\n*** End Patch",
+            Some(bad),
+            &launch,
+            DEFAULT_WORK_LIMIT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "VALIDATION", "{bad}");
+        assert_eq!(err.receipt.applied, 0);
+        assert_eq!(err.receipt.section, None);
+        assert_eq!(err.receipt.line, None);
+        assert!(err.message().len() < 512, "bounded diagnostic for {bad}");
+    }
+    assert!(!scratch.0.join("no_dir").exists());
+
+    // 5. Malformed non-UTF-8 bytes reject with IO (never auto-detected) on Update, Delete, Move-only.
+    scratch.file("malformed.gbk", b"ok\x81\n");
+    for patch in [
+        "*** Begin Patch\n*** Update File: malformed.gbk\n@@\n-ok\n+no\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: malformed.gbk\n*** End Patch",
+        "*** Begin Patch\n*** Update File: malformed.gbk\n*** Move to: moved_bad.gbk\n*** End Patch",
+    ] {
+        let err = run_fs_patch_with_encoding(patch, Some("gbk"), &launch, DEFAULT_WORK_LIMIT)
+            .unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert_eq!(err.receipt.applied, 0);
+        assert!(err.message().contains("not valid GBK"), "{err}");
+    }
+}
+
+#[test]
+fn patch_agent_native_diagnostics_cover_all_six_categories() {
+    // 1. Unified-diff hunk headers emit Codex hint on both empty/cursor-EOF and scan-miss paths,
+    // while genuine literal "-1,2 +1,2 @@" lines still match cleanly as anchors.
+    for orig in ["", "fn other() {}\n"] {
+        let err = apply_test(
+            orig,
+            "*** Begin Patch\n*** Update File: t\n@@ -162,7 +162,7 @@\n-a\n+b\n*** End Patch",
+            false,
+            DEFAULT_WORK_LIMIT,
+            DEFAULT_WORK_LIMIT,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ApplyErrorKind::EditFailed);
+        assert!(
+            err.message
+                .contains("looks like a unified-diff hunk header")
+                && err.message.contains("bare `@@`"),
+            "{}",
+            err.message
+        );
+    }
+    let literal_hunk_ok = apply_test(
+        "-1,2 +1,2 @@\nold\n",
+        "*** Begin Patch\n*** Update File: t\n@@ -1,2 +1,2 @@\n-old\n+new\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("literal unified-diff-like line still matches as anchor");
+    assert_eq!(literal_hunk_ok, "-1,2 +1,2 @@\nnew\n");
+
+    // 2. Indentation near-matches report exact line numbers and actual-vs-expected whitespace,
+    // skipping whitespace-only blank lines and handling Unicode whitespace.
+    for (orig, pat_line, expected_sub) in [
+        (
+            "\titem\n",
+            "    item",
+            "file line 1 has 1 tab, patch has 4 spaces",
+        ),
+        (
+            "\t\t   item\n",
+            "item",
+            "file line 1 has 2 tabs + 3 spaces, patch has no indent",
+        ),
+        (
+            " \titem\n",
+            "  item",
+            "file line 1 has mixed tabs/spaces, patch has 2 spaces",
+        ),
+        (
+            "\u{3000}item\n",
+            "  item",
+            "file line 1 has Unicode whitespace, patch has 2 spaces",
+        ),
+        (
+            "    \n\u{00a0}head\n    target\n",
+            " \n \u{00a0}head\n-target",
+            "line 1, file line 3 has 4 spaces, patch has no indent",
+        ),
+    ] {
+        let patch = if pat_line.contains('\n') {
+            format!("*** Begin Patch\n*** Update File: t\n@@\n{pat_line}\n+NEW\n*** End Patch")
+        } else {
+            format!("*** Begin Patch\n*** Update File: t\n@@\n-{pat_line}\n+NEW\n*** End Patch")
+        };
+        let err =
+            apply_test(orig, &patch, false, DEFAULT_WORK_LIMIT, DEFAULT_WORK_LIMIT).unwrap_err();
+        assert!(
+            err.message
+                .contains("matched when ignoring leading indentation; check indentation")
+                && err.message.contains(expected_sub),
+            "expected `{expected_sub}` in `{}`",
+            err.message
+        );
+    }
+
+    // 3. Ambiguous anchor & ambiguous context report bounded 1-based line lists (<=20 and >20).
+    let ambig_anchor_3 = apply_test(
+        "x\nfn dup()\ny\nfn dup()\nz\nfn dup()\n",
+        "*** Begin Patch\n*** Update File: t\n@@ fn dup()\n-y\n+Y\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        ambig_anchor_3.message.contains("(lines 2, 4, 6;"),
+        "{}",
+        ambig_anchor_3.message
+    );
+    let many_anchors = "fn dup()\n".repeat(25);
+    let ambig_anchor_25 = apply_test(
+        &many_anchors,
+        "*** Begin Patch\n*** Update File: t\n@@ fn dup()\n-x\n+y\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        ambig_anchor_25.message.contains("(and 5 more)"),
+        "{}",
+        ambig_anchor_25.message
+    );
+
+    let ambig_ctx_25 = apply_test(
+        &"dup_ctx\n".repeat(23),
+        "*** Begin Patch\n*** Update File: t\n@@\n-dup_ctx\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        ambig_ctx_25.message.contains(
+            "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 (and 3 more)"
+        ),
+        "{}",
+        ambig_ctx_25.message
+    );
+
+    // 4. Out-of-range anchored & EOF misses, plus tight BytePool probe skip (never turning EDIT_FAILED into OVERLOAD).
+    let before_anchor = apply_test(
+        "target\n@@marker\nafter\n",
+        "*** Begin Patch\n*** Update File: t\n@@ @@marker\n-target\n+TARGET\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        before_anchor.message.contains(
+            "found at line 1, at or before `@@` anchor at line 2; move or remove the `@@` anchor"
+        ),
+        "{}",
+        before_anchor.message
+    );
+
+    let short_tail_anchored = apply_test(
+        "ctx1\nctx2\nanchor_end\n",
+        "*** Begin Patch\n*** Update File: t\n@@ anchor_end\n ctx1\n-ctx2\n+NEW\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        short_tail_anchored
+            .message
+            .contains("found at line 1, at or before `@@` anchor at line 3"),
+        "{}",
+        short_tail_anchored.message
+    );
+
+    let eof_elsewhere = apply_test(
+        "tail_ctx\nmore\n",
+        "*** Begin Patch\n*** Update File: t\n@@\n-tail_ctx\n+X\n*** End of File\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        eof_elsewhere
+            .message
+            .contains("found at line 1, not at EOF; remove `*** End of File` or update context"),
+        "{}",
+        eof_elsewhere.message
+    );
+
+    let eof_before_end_anchor = apply_test(
+        "ctx1\nanchor\n",
+        "*** Begin Patch\n*** Update File: t\n@@ anchor\n-ctx1\n+X\n*** End of File\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        eof_before_end_anchor
+            .message
+            .contains("Patch context not found before end of file in test.txt (found at line 1, at or before `@@` anchor at line 2"),
+        "{}",
+        eof_before_end_anchor.message
+    );
+
+    // Tight apply pool where main match fits, out-of-range LPS allocation hits pool ceiling -> skips probe silently.
+    let tight_probe_err = apply_test(
+        "target\nanchor\n",
+        "*** Begin Patch\n*** Update File: t\n@@ anchor\n-target\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        128,
+    )
+    .unwrap_err();
+    assert_eq!(tight_probe_err.kind, ApplyErrorKind::EditFailed);
+
+    // 5. Overlap diagnostics: Replace-vs-Replace and anchored Insert-vs-Replace (including at == e == lines.len()).
+    let rep_overlap = apply_test(
+        "a\nb\nc\nd\n",
+        "*** Begin Patch\n*** Update File: t\n@@\n b\n-c\n+C\n@@\n-a\n+A\n b\n c\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        rep_overlap
+            .message
+            .contains("patch line 7 overlaps patch line 3 at file lines 2..=3"),
+        "{}",
+        rep_overlap.message
+    );
+
+    let ins_overlap_eof = apply_test(
+        "a\nb\nc\n",
+        "*** Begin Patch\n*** Update File: t\n@@\n a\n b\n-c\n+C\n@@ c\n+inserted\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .unwrap_err();
+    assert!(
+        ins_overlap_eof.message.contains(
+            "patch line 8 inserts at file line 3, inside patch line 3 covering file lines 1..=3"
+        ),
+        "{}",
+        ins_overlap_eof.message
+    );
+}
+
+#[test]
+fn patch_two_phase_precheck_and_virtual_fs_edge_cases() {
+    let scratch = Scratch::new("patch-precheck-vfs");
+    let launch = patch_launch(&scratch.0, None);
+
+    // 1. Section-2 failures leave ZERO mutations and ZERO created directories, and preserve for_move().
+    scratch.file("existing.txt", b"hello\n");
+    for (label, patch, code, is_move) in [
+        (
+            "not_found",
+            "*** Begin Patch\n*** Add File: d1/a.txt\n+x\n*** Delete File: missing.txt\n*** End Patch",
+            "NOT_FOUND",
+            false,
+        ),
+        (
+            "already_exists",
+            "*** Begin Patch\n*** Add File: d2/a.txt\n+x\n*** Add File: existing.txt\n+y\n*** End Patch",
+            "IO",
+            false,
+        ),
+        (
+            "dotdot_nonexistent_tail",
+            "*** Begin Patch\n*** Add File: d3/a.txt\n+x\n*** Add File: missing/../b.txt\n+y\n*** End Patch",
+            "IO",
+            false,
+        ),
+        (
+            "move_dest_exists",
+            "*** Begin Patch\n*** Add File: d4/a.txt\n+x\n*** Update File: existing.txt\n*** Move to: existing.txt\n*** End Patch",
+            "IO",
+            true,
+        ),
+    ] {
+        let err = run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(err.code(), code, "{label}: {err}");
+        assert_eq!(err.receipt.applied, 0, "{label}");
+        assert_eq!(err.move_failed, is_move, "{label}");
+    }
+    for d in ["d1", "d2", "d3", "d4", "missing"] {
+        assert!(!scratch.0.join(d).exists(), "{d} must not be created");
+    }
+
+    // 2. Delete file -> Add file/sub/child.txt (ENOTDIR walk across virtually-deleted file).
+    scratch.file("was_file", b"old\n");
+    let enotdir_walk = concat!(
+        "*** Begin Patch\n",
+        "*** Delete File: was_file\n",
+        "*** Add File: was_file/sub/child.txt\n",
+        "+nested\n",
+        "*** End Patch"
+    );
+    let ok = run_fs_patch(enotdir_walk, &launch, DEFAULT_WORK_LIMIT, None).expect("ENOTDIR walk");
+    assert_eq!(ok.applied, 2);
+    assert_eq!(
+        std::fs::read(scratch.0.join("was_file/sub/child.txt")).unwrap(),
+        b"nested\n"
+    );
+
+    // 3. Add a/b.txt -> Delete a/b.txt -> Add a blocked by created_dirs in Phase 1 (applied: 0).
+    let dir_block = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: vdir/b.txt\n",
+        "+hi\n",
+        "*** Delete File: vdir/b.txt\n",
+        "*** Add File: vdir\n",
+        "+file\n",
+        "*** End Patch"
+    );
+    let err_dir_block = run_fs_patch(dir_block, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err_dir_block.code(), "IO");
+    assert_eq!(err_dir_block.receipt.applied, 0);
+    assert!(!scratch.0.join("vdir").exists());
+
+    // 4. Symlink-to-file ancestor is refused even when target file was virtually deleted.
+    #[cfg(unix)]
+    {
+        let target_file = scratch.file("sym_del_target.txt", b"bye\n");
+        let sym_dir = scratch.0.join("sym_to_file");
+        assert!(make_file_symlink(&target_file, &sym_dir));
+        let sym_walk = concat!(
+            "*** Begin Patch\n",
+            "*** Delete File: sym_del_target.txt\n",
+            "*** Add File: sym_to_file/child.txt\n",
+            "+nope\n",
+            "*** End Patch"
+        );
+        let sym_err = run_fs_patch(sym_walk, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(sym_err.code(), "IO");
+        assert_eq!(sym_err.receipt.applied, 0);
+        assert!(scratch.0.join("sym_del_target.txt").exists());
+    }
+
+    // 5. Move-only, no-op-block Move, 3-way swap, and symlink parent alias chaining.
+    if supports_exclusive_rename(&scratch.0) {
+        scratch.file("noop_mv.txt", b"same\n");
+        let noop_mv_chain = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: noop_mv.txt\n",
+            "*** Move to: noop_mv_dst.txt\n",
+            "@@\n",
+            "-same\n",
+            "+same\n",
+            "*** Update File: noop_mv_dst.txt\n",
+            "@@\n",
+            "-same\n",
+            "+changed\n",
+            "*** End Patch"
+        );
+        let ok = run_fs_patch(noop_mv_chain, &launch, DEFAULT_WORK_LIMIT, None)
+            .expect("no-op move then update");
+        assert_eq!(ok.applied, 2);
+        assert!(!scratch.0.join("noop_mv.txt").exists());
+        assert_eq!(
+            std::fs::read(scratch.0.join("noop_mv_dst.txt")).unwrap(),
+            b"changed\n"
+        );
+
+        scratch.file("swap_a.txt", b"A\n");
+        scratch.file("swap_b.txt", b"B\n");
+        let swap_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: swap_a.txt\n",
+            "*** Move to: swap_tmp.txt\n",
+            "*** Update File: swap_b.txt\n",
+            "*** Move to: swap_a.txt\n",
+            "*** Update File: swap_tmp.txt\n",
+            "*** Move to: swap_b.txt\n",
+            "*** End Patch"
+        );
+        let swap_ok =
+            run_fs_patch(swap_patch, &launch, DEFAULT_WORK_LIMIT, None).expect("3-way swap");
+        assert_eq!(swap_ok.applied, 3);
+        assert_eq!(std::fs::read(scratch.0.join("swap_a.txt")).unwrap(), b"B\n");
+        assert_eq!(std::fs::read(scratch.0.join("swap_b.txt")).unwrap(), b"A\n");
+        assert!(!scratch.0.join("swap_tmp.txt").exists());
+    }
+
+    // 6. Symlink parent aliasing (`linkdir/a.txt` then `realdir/a.txt`) + Phase-2 external retarget.
+    let real_dir = scratch.0.join("real_alias");
+    let alt_dir = scratch.0.join("alt_alias");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    let link_alias = scratch.0.join("link_alias");
+    if make_dir_symlink(&real_dir, &link_alias) {
+        std::fs::write(real_dir.join("a.txt"), b"v0\n").unwrap();
+        std::fs::write(alt_dir.join("a.txt"), b"alt\n").unwrap();
+        let alias_chain = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: link_alias/a.txt\n",
+            "@@\n",
+            "-v0\n",
+            "+v1\n",
+            "*** Update File: real_alias/a.txt\n",
+            "@@\n",
+            "-v1\n",
+            "+v2\n",
+            "*** End Patch"
+        );
+        let ok = run_fs_patch(alias_chain, &launch, DEFAULT_WORK_LIMIT, None)
+            .expect("aliased parent sections compose");
+        assert_eq!(ok.applied, 2);
+        assert_eq!(std::fs::read(real_dir.join("a.txt")).unwrap(), b"v2\n");
+
+        let link_clone = link_alias.clone();
+        let alt_clone = alt_dir.clone();
+        let retarget_hook = TestHooks {
+            before_commit: Some(Box::new(move |sec, _p| {
+                if sec == 2 {
+                    #[cfg(unix)]
+                    std::fs::remove_file(&link_clone).unwrap();
+                    #[cfg(windows)]
+                    std::fs::remove_dir(&link_clone).unwrap();
+                    assert!(make_dir_symlink(&alt_clone, &link_clone));
+                }
+            })),
+            ..Default::default()
+        };
+        let rev_alias = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: real_alias/a.txt\n",
+            "@@\n",
+            "-v2\n",
+            "+v3\n",
+            "*** Update File: link_alias/a.txt\n",
+            "@@\n",
+            "-v3\n",
+            "+v4\n",
+            "*** End Patch"
+        );
+        let err =
+            run_fs_patch(rev_alias, &launch, DEFAULT_WORK_LIMIT, Some(&retarget_hook)).unwrap_err();
+        assert_eq!(err.code(), "IO");
+        assert_eq!(err.receipt.applied, 1);
+        assert_eq!(err.receipt.section, Some(2));
+        assert_eq!(std::fs::read(real_dir.join("a.txt")).unwrap(), b"v3\n");
+        assert_eq!(std::fs::read(alt_dir.join("a.txt")).unwrap(), b"alt\n");
+    }
 }

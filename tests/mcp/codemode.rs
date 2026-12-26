@@ -3553,11 +3553,11 @@ return "py-off-ok"
     );
     assert_eq!(
         js_errs_json["partialResult"],
-        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+        json!({"applied": 0, "section": 2, "line": 5, "sourceUpdated": false})
     );
     assert_eq!(js_errs_json["legOk"]["replacements"], json!(2));
     assert_eq!(js_errs_json["legFail"]["code"], json!("EDIT_FAILED"));
-    assert_eq!(std::fs::read(dir.join("js_sec1.txt")).unwrap(), b"ok\n");
+    assert!(!dir.join("js_sec1.txt").exists());
 
     // Python keyword + positional dict with `cwd` override, param errors, whitespace-only, partial failure.
     std::fs::write(dir.join("sub_py/py_partial.txt"), "actual\n").unwrap();
@@ -3627,16 +3627,13 @@ return {"r_kw": r_kw, "r_dict": r_dict, "ws_msg": ws_msg, "partial_msg": partial
     assert!(partial_lines[0].starts_with("ToolError[EDIT_FAILED] edit:"));
     assert_eq!(
         serde_json::from_str::<Value>(partial_lines[1]).unwrap(),
-        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+        json!({"applied": 0, "section": 2, "line": 5, "sourceUpdated": false})
     );
     assert_eq!(
         std::fs::read(dir.join("sub_py/py_a.txt")).unwrap(),
         b"two\n"
     );
-    assert_eq!(
-        std::fs::read(dir.join("sub_py/py_sec1.txt")).unwrap(),
-        b"kept\n"
-    );
+    assert!(!dir.join("sub_py/py_sec1.txt").exists());
 }
 
 #[test]
@@ -3717,4 +3714,91 @@ return {{"w": w, "e": e, "bad_io": bad_io, "text": r["text"]}}
         );
         assert_eq!(py_json["text"], "甲\n丙\n");
     }
+}
+
+#[test]
+fn codemode_patch_explicit_encoding_js_and_python() {
+    let dir = Scratch::new("cm-patch-enc");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir);
+        command.env("FASTEXEC_CODEMODE", "true");
+        command.env("FASTEXEC_PATCH", "on");
+    });
+
+    let mut js_nonbij = vec![0xA2, 0xE3, b'\n'];
+    js_nonbij.extend_from_slice(&encoding_rs::GBK.encode("旧\n").0);
+    std::fs::write(dir.join("js_patch.gbk"), &js_nonbij).unwrap();
+
+    let js = code_result(
+        &mut server,
+        json!({
+            "language": "js",
+            "code": r#"
+const ok = await tools.edit({
+    patch: "*** Begin Patch\n*** Update File: js_patch.gbk\n@@\n-旧\n+新\n*** End Patch",
+    encoding: "gbk"
+});
+let unmapErr = null;
+try {
+    await tools.edit({
+        patch: "*** Begin Patch\n*** Add File: js_never/bad.gbk\n+🚀\n*** End Patch",
+        encoding: "gbk"
+    });
+} catch (e) {
+    unmapErr = { code: e.code, message: e.message, result: e.result };
+}
+return { ok, unmapErr };
+"#
+        }),
+    );
+    let js_text = code_text(&js);
+    assert!(js_text.contains("[exited 0]"), "{js}");
+    let js_json: Value = serde_json::from_str(body_of(js_text)).unwrap();
+    assert_eq!(js_json["ok"]["applied"], 1);
+    assert_eq!(js_json["unmapErr"]["code"], "VALIDATION");
+    assert_eq!(js_json["unmapErr"]["result"]["applied"], 0);
+    assert!(!dir.join("js_never").exists());
+    let mut js_expected = vec![0xA2, 0xE3, b'\n'];
+    js_expected.extend_from_slice(&encoding_rs::GBK.encode("新\n").0);
+    assert_eq!(
+        std::fs::read(dir.join("js_patch.gbk")).unwrap(),
+        js_expected
+    );
+
+    std::fs::write(dir.join("py_bad.gbk"), b"hi\x81\n").unwrap();
+    std::fs::write(dir.join("py_ok.gbk"), &encoding_rs::GBK.encode("甲\n").0).unwrap();
+    let py = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": r#"
+ok = await tools.edit(
+    patch="*** Begin Patch\n*** Update File: py_ok.gbk\n@@\n-甲\n+乙\n*** End Patch",
+    encoding="gbk"
+)
+io_err = ""
+try:
+    await tools.edit(
+        patch="*** Begin Patch\n*** Update File: py_bad.gbk\n@@\n-hi\n+no\n*** End Patch",
+        encoding="gbk"
+    )
+except RuntimeError as e:
+    io_err = str(e)
+r = await tools.read(path="py_ok.gbk", encoding="gbk")
+return {"ok": ok, "io_err": io_err, "text": r["text"]}
+"#
+        }),
+    );
+    let py_text = code_text(&py);
+    assert!(py_text.contains("[exited 0]"), "{py}");
+    let py_json: Value = serde_json::from_str(body_of(py_text)).unwrap();
+    assert_eq!(py_json["ok"]["applied"], 1);
+    let io_lines: Vec<&str> = py_json["io_err"].as_str().unwrap().lines().collect();
+    assert!(io_lines[0].starts_with("ToolError[IO] edit:"), "{py_json}");
+    assert_eq!(
+        serde_json::from_str::<Value>(io_lines[1]).unwrap()["applied"],
+        0
+    );
+    assert_eq!(py_json["text"], "乙\n");
 }

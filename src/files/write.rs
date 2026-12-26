@@ -231,11 +231,6 @@ impl EditSource {
         let expected = self.expected()?;
         save_target(&self.target.value, bytes, Some(&expected), pool)
     }
-
-    pub(super) fn save_with_id(&self, bytes: &[u8], pool: &Arc<BytePool>) -> io::Result<FileId> {
-        let expected = self.expected()?;
-        save_target_id(&self.target.value, bytes, Some(&expected), pool)
-    }
 }
 
 /// A fully staged replacement, removed on every failure. Closing before removal also makes

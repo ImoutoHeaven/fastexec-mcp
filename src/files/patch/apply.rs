@@ -1,12 +1,19 @@
 //! Pure in-memory matching and exact byte reconstruction for patch updates.
 
 use super::super::edit::mapped_character;
+use super::super::encoding::{
+    DecodeError, EncodeError, Eol, decode_strict_leased, encode_strict_into, extend_leased,
+    split_lines_lockstep,
+};
 use super::super::path::bounded_path_hint;
+use super::diag::{self, MatchHits, OutOfRangeKind};
 use super::parse::{Anchor, PatchLine, UpdateBlock};
 use crate::lease::Lease;
+use encoding_rs::Encoding;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApplyErrorKind {
+    Validation,
     EditFailed,
     Limit,
     Overload,
@@ -21,6 +28,14 @@ pub(crate) struct ApplyError {
 }
 
 impl ApplyError {
+    fn validation(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            kind: ApplyErrorKind::Validation,
+            message: message.into(),
+            line: Some(line),
+        }
+    }
+
     fn edit_failed(line: usize, message: impl Into<String>) -> Self {
         Self {
             kind: ApplyErrorKind::EditFailed,
@@ -69,26 +84,10 @@ struct TargetInfo<'a> {
     shown_path: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Eol {
-    Lf,
-    CrLf,
-    Cr,
-}
-
-impl Eol {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Lf => "\n",
-            Self::CrLf => "\r\n",
-            Self::Cr => "\r",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
-struct OrigLine<'a> {
-    text: &'a str,
+struct OrigLine<'orig, 'text> {
+    text: &'text str,
+    raw: &'orig [u8],
     sep: Option<Eol>,
     start_byte: usize,
 }
@@ -106,9 +105,15 @@ enum ApplyOp<'a, 'b> {
 }
 
 #[derive(Clone, Copy)]
-struct OutLine<'a> {
-    text: &'a str,
-    copied_sep: Option<Eol>,
+enum OutLine<'orig, 'patch> {
+    Orig {
+        raw: &'orig [u8],
+        copied_sep: Option<Eol>,
+    },
+    Added {
+        text: &'patch str,
+        line: usize,
+    },
 }
 
 fn reserve_bytes(
@@ -176,21 +181,30 @@ fn charge_work(
     Ok(())
 }
 
-pub(crate) fn apply_update_blocks<'a>(
-    original: &'a str,
-    blocks: &[UpdateBlock<'a>],
+pub(crate) fn apply_update_blocks(
+    original_raw: &[u8],
+    encoding: &'static Encoding,
+    blocks: &[UpdateBlock<'_>],
     has_move: bool,
     header_line: usize,
     shown_path: &str,
     budget: &mut ApplyBudget<'_>,
-) -> Result<String, ApplyError> {
+) -> Result<Vec<u8>, ApplyError> {
     let baseline = budget.lease.bytes();
     let shown_hint = bounded_path_hint(shown_path);
     let target = TargetInfo {
         header_line,
         shown_path: &shown_hint,
     };
-    let res = apply_update_blocks_inner(original, blocks, has_move, target, budget, baseline);
+    let res = apply_update_blocks_inner(
+        original_raw,
+        encoding,
+        blocks,
+        has_move,
+        target,
+        budget,
+        baseline,
+    );
     match &res {
         Ok(output) => budget
             .lease
@@ -229,63 +243,37 @@ fn count_logical_lines(bytes: &[u8]) -> usize {
     count
 }
 
-fn index_original_lines<'a>(
-    body: &'a str,
+fn index_original_lines<'orig, 'text>(
+    raw_body: &'orig [u8],
+    utf8_body: &'text str,
     header_line: usize,
     lease: &mut Lease,
     retained: &mut usize,
     memory_limit: usize,
-) -> Result<(Vec<OrigLine<'a>>, bool, Eol), ApplyError> {
-    let bytes = body.as_bytes();
-    let line_count = count_logical_lines(bytes);
-    let (mut lines, new_retained) =
-        reserve_exact_vec::<OrigLine<'a>>(line_count, lease, *retained, header_line, memory_limit)?;
+) -> Result<(Vec<OrigLine<'orig, 'text>>, bool, Eol), ApplyError> {
+    let line_count = count_logical_lines(raw_body);
+    let (mut lines, new_retained) = reserve_exact_vec::<OrigLine<'orig, 'text>>(
+        line_count,
+        lease,
+        *retained,
+        header_line,
+        memory_limit,
+    )?;
     *retained = new_retained;
-    if bytes.is_empty() {
+    if raw_body.is_empty() {
         return Ok((lines, false, Eol::Lf));
     }
 
-    let mut i = 0usize;
-    let mut line_start = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                let sep = if bytes.get(i + 1) == Some(&b'\n') {
-                    Eol::CrLf
-                } else {
-                    Eol::Cr
-                };
-                lines.push(OrigLine {
-                    text: &body[line_start..i],
-                    sep: Some(sep),
-                    start_byte: line_start,
-                });
-                i += if sep == Eol::CrLf { 2 } else { 1 };
-                line_start = i;
-            }
-            b'\n' => {
-                lines.push(OrigLine {
-                    text: &body[line_start..i],
-                    sep: Some(Eol::Lf),
-                    start_byte: line_start,
-                });
-                i += 1;
-                line_start = i;
-            }
-            _ => i += 1,
-        }
+    for item in split_lines_lockstep(raw_body, utf8_body) {
+        lines.push(OrigLine {
+            text: &utf8_body[item.utf8_start..item.utf8_end],
+            raw: &raw_body[item.raw_start..item.raw_end],
+            sep: item.sep,
+            start_byte: item.utf8_start,
+        });
     }
 
-    let had_final_newline = if line_start < bytes.len() {
-        lines.push(OrigLine {
-            text: &body[line_start..],
-            sep: None,
-            start_byte: line_start,
-        });
-        false
-    } else {
-        true
-    };
+    let had_final_newline = lines.last().is_some_and(|l| l.sep.is_some());
     let default_eol = lines.first().and_then(|l| l.sep).unwrap_or(Eol::Lf);
     Ok((lines, had_final_newline, default_eol))
 }
@@ -353,8 +341,8 @@ fn trimmed_equal(a: &str, b: &str, mode: MatchMode) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct MatchContext<'a, 'b> {
-    lines: &'b [OrigLine<'a>],
+struct MatchContext<'orig, 'text, 'b> {
+    lines: &'b [OrigLine<'orig, 'text>],
     body_len: usize,
     shown_path: &'b str,
 }
@@ -438,26 +426,24 @@ enum BodyMissKind {
 }
 
 impl BodyMissKind {
-    fn into_error(self, line: usize, shown_path: &str, indent_hint: bool) -> ApplyError {
-        let suffix = if indent_hint {
-            " (matched when ignoring leading indentation; check indentation)."
-        } else {
-            "."
-        };
-        let message = match self {
+    fn prefix(self, shown_path: &str) -> String {
+        match self {
             Self::EofBeforeEnd => {
-                format!("Patch context not found before end of file in {shown_path}{suffix}")
+                format!("Patch context not found before end of file in {shown_path}")
             }
             Self::EofMismatch => {
-                format!("Patch context did not match at end of file in {shown_path}{suffix}")
+                format!("Patch context did not match at end of file in {shown_path}")
             }
-            Self::NotFound => format!("Patch context not found in {shown_path}{suffix}"),
-        };
-        ApplyError::edit_failed(line, message)
+            Self::NotFound => format!("Patch context not found in {shown_path}"),
+        }
+    }
+
+    fn into_plain_error(self, line: usize, shown_path: &str) -> ApplyError {
+        ApplyError::edit_failed(line, format!("{}.", self.prefix(shown_path)))
     }
 }
 
-fn range_bytes(ctx: MatchContext<'_, '_>, start: usize, end: usize) -> usize {
+fn range_bytes(ctx: MatchContext<'_, '_, '_>, start: usize, end: usize) -> usize {
     if start >= end {
         return 0;
     }
@@ -469,8 +455,15 @@ fn range_bytes(ctx: MatchContext<'_, '_>, start: usize, end: usize) -> usize {
     end_byte - ctx.lines[start].start_byte
 }
 
+fn anchor_not_found_error(anchor: Anchor<'_>, shown_path: &str) -> ApplyError {
+    ApplyError::edit_failed(
+        anchor.line,
+        diag::format_anchor_not_found(anchor.text, shown_path),
+    )
+}
+
 fn scan_anchor_range(
-    ctx: MatchContext<'_, '_>,
+    ctx: MatchContext<'_, '_, '_>,
     start: usize,
     end: usize,
     anchor: Anchor<'_>,
@@ -488,26 +481,26 @@ fn scan_anchor_range(
     )?;
     let needle = trim_for_mode(anchor.text, mode);
     let mut found = None;
-    let mut count = 0usize;
+    let mut hits = MatchHits::default();
     for (offset, orig) in ctx.lines[start..end].iter().enumerate() {
         if trimmed_equal(trim_for_mode(orig.text, mode), needle, mode) {
             if found.is_none() {
                 found = Some(start + offset);
             }
-            count += 1;
-            if count >= 2 {
-                return Err(ApplyError::edit_failed(
-                    anchor.line,
-                    format!("Anchor matched multiple lines in {}.", ctx.shown_path),
-                ));
-            }
+            hits.push(start + offset + 1);
         }
+    }
+    if hits.total >= 2 {
+        return Err(ApplyError::edit_failed(
+            anchor.line,
+            diag::format_ambiguous_anchor(ctx.shown_path, &hits),
+        ));
     }
     Ok(found)
 }
 
 fn find_unique_anchor(
-    ctx: MatchContext<'_, '_>,
+    ctx: MatchContext<'_, '_, '_>,
     cursor: usize,
     anchor: Anchor<'_>,
     allow_prefix: bool,
@@ -515,10 +508,7 @@ fn find_unique_anchor(
 ) -> Result<usize, ApplyError> {
     let len = ctx.lines.len();
     if len == 0 || (!allow_prefix && cursor >= len) {
-        return Err(ApplyError::edit_failed(
-            anchor.line,
-            format!("Anchor not found in {}.", ctx.shown_path),
-        ));
+        return Err(anchor_not_found_error(anchor, ctx.shown_path));
     }
     let prefix_end = if allow_prefix { cursor.min(len) } else { 0 };
     for &mode in ANCHOR_MODES {
@@ -529,10 +519,7 @@ fn find_unique_anchor(
             return Ok(pos);
         }
     }
-    Err(ApplyError::edit_failed(
-        anchor.line,
-        format!("Anchor not found in {}.", ctx.shown_path),
-    ))
+    Err(anchor_not_found_error(anchor, ctx.shown_path))
 }
 
 fn build_lps(old_lines: &[&str], lps: &mut [usize], mode: MatchMode) {
@@ -554,17 +541,16 @@ fn build_lps(old_lines: &[&str], lps: &mut [usize], mode: MatchMode) {
 }
 
 fn kmp_search(
-    lines: &[OrigLine<'_>],
+    lines: &[OrigLine<'_, '_>],
     start: usize,
     end: usize,
     old_lines: &[&str],
     lps: &[usize],
     mode: MatchMode,
     stop_at: usize,
-) -> (Option<usize>, usize) {
+) -> MatchHits {
     let mut matched = 0usize;
-    let mut first_match = None;
-    let mut match_count = 0usize;
+    let mut hits = MatchHits::default();
     for (rel_idx, orig_line) in lines[start..end].iter().enumerate() {
         let cur = trim_for_mode(orig_line.text, mode);
         while matched > 0 && !trimmed_equal(cur, old_lines[matched], mode) {
@@ -575,23 +561,21 @@ fn kmp_search(
         }
         if matched == old_lines.len() {
             let cand_start = start + rel_idx + 1 - old_lines.len();
-            if first_match.is_none() {
-                first_match = Some(cand_start);
-            }
-            match_count += 1;
-            if match_count >= stop_at {
+            hits.push(cand_start + 1);
+            if hits.total >= stop_at {
                 break;
             }
             matched = lps[matched - 1];
         }
     }
-    (first_match, match_count)
+    hits
 }
 
 fn find_unique_pattern<'a>(
-    ctx: MatchContext<'a, '_>,
+    ctx: MatchContext<'_, '_, '_>,
     cursor: usize,
     allow_prefix: bool,
+    anchor_file_line: Option<usize>,
     block: &UpdateBlock<'a>,
     budget: &mut ApplyBudget<'_>,
     scratch: &mut BlockScratch<'a>,
@@ -603,7 +587,15 @@ fn find_unique_pattern<'a>(
     let min_cursor = if allow_prefix { 0 } else { cursor };
     if block.is_eof {
         let Some(start) = len.checked_sub(old_count).filter(|&s| s >= min_cursor) else {
-            return Err(BodyMissKind::EofBeforeEnd.into_error(block_line, shown_path, false));
+            return Err(maybe_probe_miss(
+                ctx,
+                block,
+                BodyMissKind::EofBeforeEnd,
+                min_cursor,
+                anchor_file_line,
+                budget,
+                scratch,
+            ));
         };
         let scan_bytes = range_bytes(ctx, start, len);
         for &mode in BODY_MODES {
@@ -618,18 +610,27 @@ fn find_unique_pattern<'a>(
                 return Ok(start);
             }
         }
-        return Err(maybe_probe_indentation(
+        return Err(maybe_probe_miss(
             ctx,
             block,
             BodyMissKind::EofMismatch,
             start,
+            anchor_file_line,
             budget,
             scratch,
         ));
     }
 
     if old_count > len.saturating_sub(min_cursor) {
-        return Err(BodyMissKind::NotFound.into_error(block_line, shown_path, false));
+        return Err(maybe_probe_miss(
+            ctx,
+            block,
+            BodyMissKind::NotFound,
+            min_cursor,
+            anchor_file_line,
+            budget,
+            scratch,
+        ));
     }
 
     let has_forward = old_count <= len.saturating_sub(cursor);
@@ -661,35 +662,33 @@ fn find_unique_pattern<'a>(
             }
             let old_lines = scratch.old_lines.as_deref().expect("old_lines initialized");
             let lps = scratch.lps.as_deref().expect("lps initialized");
-            let (first_match, match_count) =
-                kmp_search(ctx.lines, start, end, old_lines, lps, mode, 2);
-            match match_count {
+            let hits = kmp_search(ctx.lines, start, end, old_lines, lps, mode, usize::MAX);
+            match hits.total {
                 0 => {}
-                1 => return Ok(first_match.expect("single match")),
+                1 => return Ok(hits.lines[0] - 1),
                 _ => {
                     return Err(ApplyError::edit_failed(
                         block_line,
-                        format!(
-                            "Patch context matched multiple locations in {shown_path}; add more context."
-                        ),
+                        diag::format_ambiguous_context(shown_path, &hits),
                     ));
                 }
             }
         }
     }
 
-    Err(maybe_probe_indentation(
+    Err(maybe_probe_miss(
         ctx,
         block,
         BodyMissKind::NotFound,
         min_cursor,
+        anchor_file_line,
         budget,
         scratch,
     ))
 }
 
 fn resolve_block<'a, 'b>(
-    ctx: MatchContext<'a, '_>,
+    ctx: MatchContext<'_, '_, '_>,
     cursor: usize,
     block: &'b UpdateBlock<'a>,
     budget: &mut ApplyBudget<'_>,
@@ -731,10 +730,12 @@ fn resolve_block<'a, 'b>(
         };
     }
 
+    let anchor_file_line = (!block.anchors.is_empty()).then_some(local_cursor);
     let match_start = find_unique_pattern(
         ctx,
         local_cursor,
         block.anchors.is_empty(),
+        anchor_file_line,
         block,
         budget,
         scratch,
@@ -749,36 +750,110 @@ fn resolve_block<'a, 'b>(
     ))
 }
 
-fn maybe_probe_indentation<'a>(
-    ctx: MatchContext<'a, '_>,
+fn probe_out_of_range<'a>(
+    ctx: MatchContext<'_, '_, '_>,
+    block: &UpdateBlock<'a>,
+    out_end: usize,
+    out_kind: OutOfRangeKind,
+    budget: &mut ApplyBudget<'_>,
+    scratch: &mut BlockScratch<'a>,
+) -> Option<ApplyError> {
+    if scratch.old_count == 0 || out_end < scratch.old_count {
+        return None;
+    }
+    let scan_bytes = range_bytes(ctx, 0, out_end);
+    for mode in [MatchMode::TrimEnd, MatchMode::TrimEndPunct] {
+        // Optional diagnostic hints must never turn EDIT_FAILED into LIMIT or OVERLOAD.
+        if scan_bytes > budget.work_limit.saturating_sub(*budget.work_used) {
+            return None;
+        }
+        if scratch.prepare_old_lines(block, mode, budget).is_err()
+            || scratch.ensure_lps(block.line, budget).is_err()
+        {
+            return None;
+        }
+        *budget.work_used += scan_bytes;
+        let old_lines = scratch.old_lines.as_deref()?;
+        let lps = scratch.lps.as_deref_mut()?;
+        build_lps(old_lines, lps, mode);
+        let hits = kmp_search(ctx.lines, 0, out_end, old_lines, lps, mode, usize::MAX);
+        if hits.total >= 1 {
+            return Some(ApplyError::edit_failed(
+                block.line,
+                diag::format_out_of_range_miss(out_kind, ctx.shown_path, &hits),
+            ));
+        }
+    }
+    None
+}
+
+fn maybe_probe_miss<'a>(
+    ctx: MatchContext<'_, '_, '_>,
     block: &UpdateBlock<'a>,
     kind: BodyMissKind,
     probe_cursor: usize,
+    anchor_file_line: Option<usize>,
     budget: &mut ApplyBudget<'_>,
     scratch: &mut BlockScratch<'a>,
 ) -> ApplyError {
-    let eof_start = block.is_eof.then(|| ctx.lines.len() - scratch.old_count);
-    let scan_bytes = match eof_start {
-        Some(start) => {
-            debug_assert_eq!(start, probe_cursor);
-            range_bytes(ctx, start, ctx.lines.len())
-        }
-        None => range_bytes(ctx, probe_cursor, ctx.lines.len()),
+    let len = ctx.lines.len();
+    let old_count = scratch.old_count;
+    let in_range_viable = match kind {
+        BodyMissKind::EofBeforeEnd => false,
+        BodyMissKind::EofMismatch => true,
+        BodyMissKind::NotFound => old_count <= len.saturating_sub(probe_cursor),
     };
-    // An optional diagnostic hint must never turn EDIT_FAILED into LIMIT.
+
+    if !block.anchors.is_empty() || block.is_eof {
+        let out_probe = match kind {
+            BodyMissKind::NotFound => anchor_file_line.map(|anchor_line| {
+                let out_end = if in_range_viable {
+                    probe_cursor.saturating_add(old_count - 1).min(len)
+                } else {
+                    len
+                };
+                (
+                    out_end,
+                    OutOfRangeKind::NotFound {
+                        anchor_file_line: anchor_line,
+                    },
+                )
+            }),
+            BodyMissKind::EofMismatch => Some((len.saturating_sub(1), OutOfRangeKind::EofMismatch)),
+            BodyMissKind::EofBeforeEnd => {
+                Some((len, OutOfRangeKind::EofBeforeEnd { anchor_file_line }))
+            }
+        };
+        if let Some((out_end, out_kind)) = out_probe
+            && let Some(err) = probe_out_of_range(ctx, block, out_end, out_kind, budget, scratch)
+        {
+            return err;
+        }
+    }
+
+    if !in_range_viable {
+        return kind.into_plain_error(block.line, ctx.shown_path);
+    }
+
+    let scan_bytes = range_bytes(ctx, probe_cursor, len);
     if scan_bytes > budget.work_limit.saturating_sub(*budget.work_used) {
-        return kind.into_error(block.line, ctx.shown_path, false);
+        return kind.into_plain_error(block.line, ctx.shown_path);
+    }
+    if scratch
+        .prepare_old_lines(block, MatchMode::TrimPunct, budget)
+        .is_err()
+        || (!block.is_eof && scratch.ensure_lps(block.line, budget).is_err())
+    {
+        return kind.into_plain_error(block.line, ctx.shown_path);
     }
     *budget.work_used += scan_bytes;
-    scratch
-        .prepare_old_lines(block, MatchMode::TrimPunct, budget)
-        .expect("old_lines already leased for probe");
+
     let old_lines = scratch
         .old_lines
         .as_deref()
         .expect("old_lines initialized for probe");
-    let hit = match eof_start {
-        Some(start) => ctx.lines[start..]
+    let first_match = if block.is_eof {
+        ctx.lines[probe_cursor..]
             .iter()
             .zip(old_lines)
             .all(|(orig, &pat)| {
@@ -787,26 +862,40 @@ fn maybe_probe_indentation<'a>(
                     pat,
                     MatchMode::TrimPunct,
                 )
-            }),
-        None => {
-            let lps = scratch
-                .lps
-                .as_deref_mut()
-                .expect("lps initialized for probe");
-            build_lps(old_lines, lps, MatchMode::TrimPunct);
-            let (_, count) = kmp_search(
-                ctx.lines,
-                probe_cursor,
-                ctx.lines.len(),
-                old_lines,
-                lps,
-                MatchMode::TrimPunct,
-                1,
-            );
-            count >= 1
-        }
+            })
+            .then_some(probe_cursor)
+    } else {
+        let lps = scratch
+            .lps
+            .as_deref_mut()
+            .expect("lps initialized for probe");
+        build_lps(old_lines, lps, MatchMode::TrimPunct);
+        let hits = kmp_search(
+            ctx.lines,
+            probe_cursor,
+            len,
+            old_lines,
+            lps,
+            MatchMode::TrimPunct,
+            1,
+        );
+        (hits.total >= 1).then(|| hits.lines[0] - 1)
     };
-    kind.into_error(block.line, ctx.shown_path, hit)
+
+    let Some(first_match) = first_match else {
+        return kind.into_plain_error(block.line, ctx.shown_path);
+    };
+
+    let pat_lines = block.lines.iter().filter_map(|line| match *line {
+        PatchLine::Context(text) | PatchLine::Remove(text) => Some(text),
+        PatchLine::Add(_) => None,
+    });
+    let pairs = ctx.lines[first_match..]
+        .iter()
+        .map(|orig| orig.text)
+        .zip(pat_lines);
+    let message = diag::format_indent_miss(&kind.prefix(ctx.shown_path), first_match + 1, pairs);
+    ApplyError::edit_failed(block.line, message)
 }
 
 fn sort_and_check_overlaps(
@@ -827,9 +916,17 @@ fn sort_and_check_overlaps(
                 if let Some((_, prev_end, prev_line)) = last_replace
                     && start < prev_end
                 {
+                    let hi = prev_line.max(block.line);
+                    let lo = prev_line.min(block.line);
                     return Err(ApplyError::edit_failed(
-                        prev_line.max(block.line),
-                        format!("Patch blocks overlap in {shown_path}."),
+                        hi,
+                        diag::format_replace_overlap(
+                            shown_path,
+                            hi,
+                            lo,
+                            start + 1,
+                            prev_end.min(start + len),
+                        ),
                     ));
                 }
                 last_replace = Some((start, start + len, block.line));
@@ -842,9 +939,11 @@ fn sort_and_check_overlaps(
                         s < at && at <= e
                     };
                     if overlaps {
+                        let hi = prev_line.max(block.line);
+                        let lo = prev_line.min(block.line);
                         return Err(ApplyError::edit_failed(
-                            prev_line.max(block.line),
-                            format!("Patch blocks overlap in {shown_path}."),
+                            hi,
+                            diag::format_insert_overlap(shown_path, hi, lo, at, s + 1, e),
                         ));
                     }
                 }
@@ -855,7 +954,7 @@ fn sort_and_check_overlaps(
 }
 
 fn match_all_blocks<'a, 'b>(
-    lines: &[OrigLine<'a>],
+    lines: &[OrigLine<'_, '_>],
     body_len: usize,
     blocks: &'b [UpdateBlock<'a>],
     target: TargetInfo<'_>,
@@ -904,14 +1003,14 @@ fn match_all_blocks<'a, 'b>(
     Ok(ops)
 }
 
-fn assemble_output_lines<'a>(
-    lines: &[OrigLine<'a>],
-    ops: &[ApplyOp<'a, '_>],
+fn assemble_output_lines<'orig, 'text, 'patch>(
+    lines: &[OrigLine<'orig, 'text>],
+    ops: &[ApplyOp<'patch, '_>],
     header_line: usize,
     lease: &mut Lease,
     retained: &mut usize,
     memory_limit: usize,
-) -> Result<Vec<OutLine<'a>>, ApplyError> {
+) -> Result<Vec<OutLine<'orig, 'patch>>, ApplyError> {
     let mut removed = 0usize;
     let mut added = 0usize;
     for op in ops {
@@ -943,8 +1042,13 @@ fn assemble_output_lines<'a>(
         .checked_sub(removed)
         .and_then(|n| n.checked_add(added))
         .ok_or_else(|| ApplyError::overload(header_line, memory_limit))?;
-    let (mut out, new_retained) =
-        reserve_exact_vec::<OutLine<'a>>(out_len, lease, *retained, header_line, memory_limit)?;
+    let (mut out, new_retained) = reserve_exact_vec::<OutLine<'orig, 'patch>>(
+        out_len,
+        lease,
+        *retained,
+        header_line,
+        memory_limit,
+    )?;
     *retained = new_retained;
     let mut orig_idx = 0usize;
     for op in ops {
@@ -953,8 +1057,8 @@ fn assemble_output_lines<'a>(
             ApplyOp::Replace { start, .. } => start,
         };
         for orig in &lines[orig_idx..op_pos] {
-            out.push(OutLine {
-                text: orig.text,
+            out.push(OutLine::Orig {
+                raw: orig.raw,
                 copied_sep: orig.sep,
             });
         }
@@ -963,9 +1067,9 @@ fn assemble_output_lines<'a>(
             ApplyOp::Insert { block, .. } => {
                 for line in &block.lines {
                     if let PatchLine::Add(text) = *line {
-                        out.push(OutLine {
+                        out.push(OutLine::Added {
                             text,
-                            copied_sep: None,
+                            line: block.line,
                         });
                     }
                 }
@@ -977,8 +1081,8 @@ fn assemble_output_lines<'a>(
                         PatchLine::Context(_) => {
                             let orig = lines[consume];
                             consume += 1;
-                            out.push(OutLine {
-                                text: orig.text,
+                            out.push(OutLine::Orig {
+                                raw: orig.raw,
                                 copied_sep: orig.sep,
                             });
                         }
@@ -986,9 +1090,9 @@ fn assemble_output_lines<'a>(
                             consume += 1;
                         }
                         PatchLine::Add(text) => {
-                            out.push(OutLine {
+                            out.push(OutLine::Added {
                                 text,
-                                copied_sep: None,
+                                line: block.line,
                             });
                         }
                     }
@@ -999,8 +1103,8 @@ fn assemble_output_lines<'a>(
         }
     }
     for orig in &lines[orig_idx..] {
-        out.push(OutLine {
-            text: orig.text,
+        out.push(OutLine::Orig {
+            raw: orig.raw,
             copied_sep: orig.sep,
         });
     }
@@ -1010,49 +1114,104 @@ fn assemble_output_lines<'a>(
 fn line_separator(
     index: usize,
     out_len: usize,
-    item: OutLine<'_>,
+    item: OutLine<'_, '_>,
     prev_sep: Option<Eol>,
     had_final_newline: bool,
     originally_empty: bool,
     default_eol: Eol,
 ) -> Option<Eol> {
-    let base =
-        if index + 1 < out_len || had_final_newline || originally_empty || item.text.is_empty() {
-            Some(item.copied_sep.unwrap_or(default_eol))
-        } else {
-            None
-        };
+    let is_empty = match item {
+        OutLine::Orig { raw, .. } => raw.is_empty(),
+        OutLine::Added { text, .. } => text.is_empty(),
+    };
+    let copied_sep = match item {
+        OutLine::Orig { copied_sep, .. } => copied_sep,
+        OutLine::Added { .. } => None,
+    };
+    let base = if index + 1 < out_len || had_final_newline || originally_empty || is_empty {
+        Some(copied_sep.unwrap_or(default_eol))
+    } else {
+        None
+    };
     match (prev_sep, base) {
-        (Some(Eol::Cr), Some(Eol::Lf)) if item.text.is_empty() => Some(Eol::CrLf),
+        (Some(Eol::Cr), Some(Eol::Lf)) if is_empty => Some(Eol::CrLf),
         _ => base,
     }
 }
 
-fn apply_update_blocks_inner<'a>(
-    original: &'a str,
-    blocks: &[UpdateBlock<'a>],
+fn map_encode_error(err: EncodeError, line: usize, shown_path: &str) -> ApplyError {
+    match err {
+        EncodeError::Overload(limit) => ApplyError::overload(line, limit),
+        EncodeError::Unmappable { encoding, ch } => ApplyError::validation(
+            line,
+            format!(
+                "Cannot encode text in {} ({shown_path}): character U+{:04X} is not representable.",
+                encoding.name(),
+                ch as u32
+            ),
+        ),
+    }
+}
+
+fn apply_update_blocks_inner(
+    original_raw: &[u8],
+    encoding: &'static Encoding,
+    blocks: &[UpdateBlock<'_>],
     has_move: bool,
     target: TargetInfo<'_>,
     budget: &mut ApplyBudget<'_>,
     baseline: usize,
-) -> Result<String, ApplyError> {
+) -> Result<Vec<u8>, ApplyError> {
     let header_line = target.header_line;
     let shown_path = target.shown_path;
-    if original.as_bytes().contains(&0) {
+    if original_raw.contains(&0) {
         return Err(ApplyError::io(
             header_line,
             format!("Cannot update {shown_path}: file contains NUL bytes."),
         ));
     }
 
-    let (has_bom, body) = match original.strip_prefix('\u{feff}') {
-        Some(rest) => (true, rest),
-        None => (false, original),
-    };
-    let originally_empty = body.is_empty();
     let mut retained = baseline;
+    let mut decoded_storage = None;
+    let (has_bom, raw_body, body): (bool, &[u8], &str) = if encoding == encoding_rs::UTF_8 {
+        let original = std::str::from_utf8(original_raw).map_err(|_| {
+            ApplyError::io(
+                header_line,
+                format!(
+                    "Cannot update {shown_path}: {}.",
+                    DecodeError::malformed_message(encoding)
+                ),
+            )
+        })?;
+        match original.strip_prefix('\u{feff}') {
+            Some(rest) => (true, &original_raw[3..], rest),
+            None => (false, original_raw, original),
+        }
+    } else {
+        let decoded = decode_strict_leased(
+            original_raw,
+            encoding,
+            budget.lease,
+            &mut retained,
+            budget.memory_limit,
+        )
+        .map_err(|err| match err {
+            DecodeError::Malformed(enc) => ApplyError::io(
+                header_line,
+                format!(
+                    "Cannot update {shown_path}: {}.",
+                    DecodeError::malformed_message(enc)
+                ),
+            ),
+            DecodeError::Overload(limit) => ApplyError::overload(header_line, limit),
+        })?;
+        let slot = decoded_storage.insert(decoded);
+        (false, original_raw, slot.as_str())
+    };
+    let originally_empty = raw_body.is_empty();
 
     let (lines, had_final_newline, default_eol) = index_original_lines(
+        raw_body,
         body,
         header_line,
         budget.lease,
@@ -1071,7 +1230,7 @@ fn apply_update_blocks_inner<'a>(
         budget.memory_limit,
     )?;
 
-    let bom_len = if has_bom { "\u{feff}".len() } else { 0 };
+    let bom_len: usize = if has_bom { 3 } else { 0 };
     let mut byte_len = Some(bom_len);
     let mut prev_sep = None;
     for (idx, &item) in out.iter().enumerate() {
@@ -1084,24 +1243,38 @@ fn apply_update_blocks_inner<'a>(
             originally_empty,
             default_eol,
         );
+        let item_bytes = match item {
+            OutLine::Orig { raw, .. } => raw.len(),
+            OutLine::Added { text, .. } => text.len(),
+        };
         byte_len = byte_len
-            .and_then(|n| n.checked_add(item.text.len()))
-            .and_then(|n| n.checked_add(sep.map_or(0, |s| s.as_str().len())));
+            .and_then(|n| n.checked_add(item_bytes))
+            .and_then(|n| n.checked_add(sep.map_or(0, Eol::len)));
         prev_sep = sep;
     }
 
     let total_bytes =
         byte_len.ok_or_else(|| ApplyError::overload(header_line, budget.memory_limit))?;
-    let peak = reserve_bytes(
-        budget.lease,
-        retained,
-        Some(total_bytes),
-        header_line,
-        budget.memory_limit,
-    )?;
 
-    let mut result = String::new();
+    // Release `lines` and temporary `decoded_storage` before allocating `result`.
+    drop(ops);
+    drop(lines);
+    if let Some(decoded) = decoded_storage.take() {
+        let cap = decoded.capacity();
+        drop(decoded);
+        retained -= cap;
+        budget.lease.shrink_to(retained);
+    }
+
+    let mut result = Vec::new();
     if total_bytes > 0 {
+        let peak = reserve_bytes(
+            budget.lease,
+            retained,
+            Some(total_bytes),
+            header_line,
+            budget.memory_limit,
+        )?;
         result
             .try_reserve_exact(total_bytes)
             .map_err(|_| ApplyError::overload(header_line, budget.memory_limit))?;
@@ -1111,9 +1284,19 @@ fn apply_update_blocks_inner<'a>(
         if actual > peak && !budget.lease.try_resize(actual) {
             return Err(ApplyError::overload(header_line, budget.memory_limit));
         }
+        retained = actual;
+        budget.lease.shrink_to(retained);
     }
+
     if has_bom {
-        result.push('\u{feff}');
+        extend_leased(
+            &mut result,
+            b"\xef\xbb\xbf",
+            budget.lease,
+            &mut retained,
+            budget.memory_limit,
+        )
+        .map_err(|err| map_encode_error(err, header_line, shown_path))?;
     }
     let mut prev_sep = None;
     for (idx, &item) in out.iter().enumerate() {
@@ -1126,18 +1309,49 @@ fn apply_update_blocks_inner<'a>(
             originally_empty,
             default_eol,
         );
-        result.push_str(item.text);
+        match item {
+            OutLine::Orig { raw, .. } => {
+                extend_leased(
+                    &mut result,
+                    raw,
+                    budget.lease,
+                    &mut retained,
+                    budget.memory_limit,
+                )
+                .map_err(|err| map_encode_error(err, header_line, shown_path))?;
+            }
+            OutLine::Added { text, line } => {
+                encode_strict_into(
+                    text,
+                    encoding,
+                    &mut result,
+                    budget.lease,
+                    &mut retained,
+                    budget.memory_limit,
+                )
+                .map_err(|err| map_encode_error(err, line, shown_path))?;
+            }
+        }
         if let Some(sep) = sep {
-            result.push_str(sep.as_str());
+            let line = match item {
+                OutLine::Added { line, .. } => line,
+                OutLine::Orig { .. } => header_line,
+            };
+            extend_leased(
+                &mut result,
+                sep.as_bytes(),
+                budget.lease,
+                &mut retained,
+                budget.memory_limit,
+            )
+            .map_err(|err| map_encode_error(err, line, shown_path))?;
         }
         prev_sep = sep;
     }
 
     drop(out);
-    drop(ops);
-    drop(lines);
 
-    if result == original && !has_move {
+    if result == original_raw && !has_move {
         return Err(ApplyError::edit_failed(
             header_line,
             format!("Patch produced no changes in {shown_path}."),

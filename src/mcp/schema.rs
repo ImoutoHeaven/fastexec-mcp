@@ -74,7 +74,7 @@ Patch mode (`patch`): enclose 1-64 sections in `*** Begin Patch` and `*** End Pa
 - `*** Update File: <path>` with optional `*** Move to: <path>` and blocks starting with `@@` or `@@ <anchor>` (first block may omit `@@`), using ` ` context, `-` remove, `+` add lines, and optional per-block `*** End of File`\n\
 - `*** Delete File: <path>`\n\
 Update blocks may be out of order; bare blank lines are context. Matching tries exact lines before trailing-whitespace or punctuation fallbacks.\n\
-Sections apply in order; failure stops without undoing earlier sections.\n\n\
+Sections apply in order after pre-check; I/O failure stops without undoing earlier sections.\n\n\
 Targeted mode (`path` and `edits`): {targeted}"
     )
 }

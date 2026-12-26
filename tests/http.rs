@@ -4529,10 +4529,10 @@ fn http_patch_multi_principal_execution_and_disabled_bypass() {
     assert_eq!(partial_direct["isError"], json!(true), "{partial_direct}");
     let partial_text = partial_direct["content"][0]["text"].as_str().unwrap();
     assert!(
-        partial_text.contains("1 section applied; failed at section 2, line 5"),
+        partial_text.contains("0 sections applied; failed at section 2, line 5"),
         "{partial_text}"
     );
-    assert_eq!(std::fs::read(work.join("p0_sec1.txt")).unwrap(), b"kept\n");
+    assert!(!work.join("p0_sec1.txt").exists());
 
     // Principal 1 runs nested JS & Python through HTTP codemode.
     std::fs::write(work.join("cm_partial.txt"), "real\n").unwrap();
@@ -4565,9 +4565,10 @@ fn http_patch_multi_principal_execution_and_disabled_bypass() {
         json!({
             "ok": {"applied": 1, "added": 1, "updated": 0, "deleted": 0, "moved": 0},
             "wsErr": {"code": "VALIDATION", "result": {"applied": 0, "line": 1, "sourceUpdated": false}},
-            "partErr": {"code": "EDIT_FAILED", "result": {"applied": 1, "section": 2, "line": 5, "sourceUpdated": false}}
+            "partErr": {"code": "EDIT_FAILED", "result": {"applied": 0, "section": 2, "line": 5, "sourceUpdated": false}}
         })
     );
+    assert!(!work.join("p1_sec1.txt").exists());
 
     let py_res = p1.call_tool(
         "codemode",
@@ -4605,8 +4606,46 @@ return {"r1": r1, "r2": r2, "part": part}
     assert!(part_lines[0].starts_with("ToolError[EDIT_FAILED] edit:"));
     assert_eq!(
         serde_json::from_str::<Value>(part_lines[1]).unwrap(),
-        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+        json!({"applied": 0, "section": 2, "line": 5, "sourceUpdated": false})
     );
     assert_eq!(std::fs::read(work.join("p1_py.txt")).unwrap(), b"two\n");
-    assert_eq!(std::fs::read(work.join("p1_py_sec1.txt")).unwrap(), b"s1\n");
+    assert!(!work.join("p1_py_sec1.txt").exists());
+
+    // Direct MCP + nested JS/Python patch with explicit GBK encoding over HTTP.
+    std::fs::write(
+        work.join("http_patch.gbk"),
+        &encoding_rs::GBK.encode("旧\n").0,
+    )
+    .unwrap();
+    let gbk_direct = p0.call_tool(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: http_patch.gbk\n@@\n-旧\n+新\n*** End Patch",
+            "encoding": "gbk"
+        }),
+    );
+    assert_ne!(gbk_direct["isError"], true, "{gbk_direct}");
+    assert_eq!(
+        std::fs::read(work.join("http_patch.gbk")).unwrap(),
+        encoding_rs::GBK.encode("新\n").0.as_ref()
+    );
+
+    let gbk_cm = p1.call_tool(
+        "codemode",
+        json!({
+            "language": "python",
+            "code": r#"
+res = await tools.edit(
+    patch="*** Begin Patch\n*** Update File: http_patch.gbk\n@@\n-新\n+终\n*** End Patch",
+    encoding="gbk"
+)
+return res
+"#
+        }),
+    );
+    assert_ne!(gbk_cm["isError"], true, "{gbk_cm}");
+    assert_eq!(
+        std::fs::read(work.join("http_patch.gbk")).unwrap(),
+        encoding_rs::GBK.encode("终\n").0.as_ref()
+    );
 }

@@ -257,6 +257,14 @@ impl Eol {
             Self::CrLf => 2,
         }
     }
+
+    pub(super) fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Lf => b"\n",
+            Self::CrLf => b"\r\n",
+            Self::Cr => b"\r",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
