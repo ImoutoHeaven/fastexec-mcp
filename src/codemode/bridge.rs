@@ -468,7 +468,7 @@ impl ToolCall {
                         .map_err(|error| format!("Invalid {tool} arguments: {error}"))
                 } else {
                     serde_json::from_value(value)
-                        .map(|req| Self::Edit(files::EditInput::Legacy(req)))
+                        .map(|req| Self::Edit(files::EditInput::Targeted(req)))
                         .map_err(invalid)
                 }
             }
@@ -801,7 +801,7 @@ impl Host {
                             encode::encode_write_program(res, &launch, &delivery, &cancel)
                         })
                     }
-                    ToolCall::Edit(files::EditInput::Legacy(request)) => {
+                    ToolCall::Edit(files::EditInput::Targeted(request)) => {
                         let permit = permit.expect("edit acquires an I/O permit");
                         let result = files::edit::edit_core(
                             request,

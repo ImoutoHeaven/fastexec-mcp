@@ -1,3 +1,8 @@
+mod source;
+
+pub(super) use self::source::*;
+
+use super::encoding::{encode_strict_into, resolve_text_encoding};
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -8,18 +13,16 @@ use super::path::SaveBuffer;
 #[cfg(windows)]
 use super::path::save_memory_error;
 use super::path::{
-    FileId, append_path, canonical_target, dir_identity, display_path, ends_in_directory,
-    native_path_bytes, open_regular, read_target_link, reserve_target_workspace, resolve,
-    target_memory_error, with_path_workspace,
+    FileId, append_path, display_path, ends_in_directory, native_path_bytes, read_target_link,
+    reserve_target_workspace, resolve, target_memory_error, with_path_workspace,
 };
-use super::read::TEXT_BLOCK;
 use super::{FileError, WriteRequest, lock};
 use crate::env::LaunchContext;
 use crate::lease::{BytePool, Lease};
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))]
 use std::fs::Metadata;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -81,8 +84,26 @@ pub(super) fn write_text_reserved(
     launch: &LaunchContext,
     lease: &mut Lease,
 ) -> Result<FileWriteData, FileError> {
+    let encoding = resolve_text_encoding(request.encoding.as_deref())?;
     let resolved = resolve(&request.path, launch).map_err(FileError::Validation)?;
     let shown_path = display_path(&resolved);
+    let mut encode_lease = Lease::empty(launch.memory());
+    let mut encoded = Vec::new();
+    let payload_bytes = if encoding == encoding_rs::UTF_8 {
+        request.content.as_bytes()
+    } else {
+        let mut encode_retained = 0usize;
+        encode_strict_into(
+            &request.content,
+            encoding,
+            &mut encoded,
+            &mut encode_lease,
+            &mut encode_retained,
+            launch.memory().limit(),
+        )
+        .map_err(|err| err.into_write_error(&shown_path))?;
+        encoded.as_slice()
+    };
     let _guard = lock();
     let map_io = |error: io::Error| {
         let message = format!("Cannot write {shown_path}: {error}.");
@@ -95,16 +116,10 @@ pub(super) fn write_text_reserved(
     let target = write_target(&resolved, launch.memory()).map_err(map_io)?;
     reserve_target_workspace(&target.value, lease, launch.memory()).map_err(map_io)?;
     create_target_directories(&target.value, launch.memory()).map_err(map_io)?;
-    save_target(
-        &target.value,
-        request.content.as_bytes(),
-        None,
-        launch.memory(),
-    )
-    .map_err(map_io)?;
+    save_target(&target.value, payload_bytes, None, launch.memory()).map_err(map_io)?;
     Ok(FileWriteData {
         path: shown_path,
-        bytes: request.content.len() as u64,
+        bytes: payload_bytes.len() as u64,
     })
 }
 
@@ -211,210 +226,10 @@ pub(crate) fn write_target(
     ))
 }
 
-fn read_uninterrupted(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match reader.read(buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
-    }
-}
-
-pub(super) fn verify_edit_content(current: &mut impl Read, content: &str) -> io::Result<()> {
-    let mut offset = 0;
-    let mut buffer = [0; TEXT_BLOCK];
-    loop {
-        let read = read_uninterrupted(current, &mut buffer)?;
-        if read == 0 {
-            return if offset == content.len() {
-                Ok(())
-            } else {
-                Err(EditSource::changed())
-            };
-        }
-        if content.as_bytes().get(offset..offset + read) != Some(&buffer[..read]) {
-            return Err(EditSource::changed());
-        }
-        offset += read;
-    }
-}
-
-pub(super) fn read_edit_content(
-    file: &mut impl Read,
-    pool: &Arc<BytePool>,
-) -> io::Result<(String, Lease)> {
-    let memory = || {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!(
-                "Server active memory budget ({} bytes) is full while editing the file; nothing was changed.",
-                pool.limit()
-            ),
-        )
-    };
-    let mut lease = pool.try_acquire(TEXT_BLOCK).ok_or_else(memory)?;
-    let mut bytes = Vec::new();
-    let mut block = [0u8; TEXT_BLOCK];
-    loop {
-        let count = read_uninterrupted(file, &mut block)?;
-        if count == 0 {
-            break;
-        }
-        let needed = bytes.len().checked_add(count).ok_or_else(memory)?;
-        if needed > bytes.capacity() {
-            let preferred = bytes
-                .capacity()
-                .checked_mul(2)
-                .ok_or_else(memory)?
-                .max(needed);
-            let mut capacity = preferred;
-            let peak = |capacity| {
-                TEXT_BLOCK
-                    .checked_add(bytes.capacity())?
-                    .checked_add(capacity)
-            };
-            if !peak(capacity).is_some_and(|peak| lease.try_resize(peak)) {
-                capacity = needed;
-                if !peak(capacity).is_some_and(|peak| lease.try_resize(peak)) {
-                    return Err(memory());
-                }
-            }
-            let mut replacement = Vec::new();
-            replacement
-                .try_reserve_exact(capacity)
-                .map_err(|_| memory())?;
-            if !peak(replacement.capacity()).is_some_and(|peak| lease.try_resize(peak)) {
-                return Err(memory());
-            }
-            replacement.extend_from_slice(&bytes);
-            bytes = replacement;
-            lease.shrink_to(
-                TEXT_BLOCK
-                    .checked_add(bytes.capacity())
-                    .ok_or_else(memory)?,
-            );
-        }
-        bytes.extend_from_slice(&block[..count]);
-    }
-    let content = String::from_utf8(bytes)
-        .map_err(|_| io::Error::other("the file is not valid UTF-8; edit it with exec"))?;
-    Ok((content, lease))
-}
-
-pub(super) fn revalidate_named_parent(
-    named_parent: &Path,
-    verified_parent: &Path,
-    expected_id: FileId,
-    pool: &Arc<BytePool>,
-) -> io::Result<()> {
-    if canonical_target(named_parent, pool)?.value != verified_parent
-        || dir_identity(verified_parent)? != expected_id
-    {
-        return Err(EditSource::changed());
-    }
-    Ok(())
-}
-
-pub(super) struct EditSource {
-    path: PathBuf,
-    pub(super) target: crate::lease::Owned<PathBuf>,
-    pub(super) file: File,
-    pub(super) content: String,
-    _content_lease: Lease,
-    parent_id: Option<FileId>,
-}
-
 impl EditSource {
-    pub(super) fn read(path: PathBuf, pool: &Arc<BytePool>) -> io::Result<Self> {
-        // A canonicalizer can discard directory requirements that the native open enforces.
-        let (mut file, _) = open_regular(&path)?;
-        let target = canonical_target(&path, pool)?;
-        let (content, mut lease) = read_edit_content(&mut file, pool)?;
-        // The reader's fixed block is gone; retain the actual String allocation.
-        lease.shrink_to(content.capacity());
-        Ok(Self {
-            path,
-            target,
-            file,
-            content,
-            _content_lease: lease,
-            parent_id: None,
-        })
-    }
-
-    pub(super) fn from_opened(
-        named_path: PathBuf,
-        target: crate::lease::Owned<PathBuf>,
-        parent_id: FileId,
-        mut file: File,
-        pool: &Arc<BytePool>,
-    ) -> io::Result<Self> {
-        let (content, mut lease) = read_edit_content(&mut file, pool)?;
-        lease.shrink_to(content.capacity());
-        Ok(Self {
-            path: named_path,
-            target,
-            file,
-            content,
-            _content_lease: lease,
-            parent_id: Some(parent_id),
-        })
-    }
-
-    pub(super) fn changed() -> io::Error {
-        io::Error::other("the file changed after it was read; read it again and retry the edit")
-    }
-
-    pub(super) fn verify_target(
-        &self,
-        current: Option<&File>,
-        pool: &Arc<BytePool>,
-    ) -> io::Result<()> {
-        let current = current.ok_or_else(Self::changed)?;
-        let original = file_identity(&self.file)?;
-        if original != file_identity(current)? {
-            return Err(Self::changed());
-        }
-        if let Some(expected_parent) = self.parent_id {
-            let named_parent = self
-                .path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let verified_parent = self.target.value.parent().unwrap_or_else(|| Path::new("."));
-            revalidate_named_parent(named_parent, verified_parent, expected_parent, pool)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let now = std::fs::symlink_metadata(&self.target.value)?;
-                if !now.is_file() || (now.dev(), now.ino(), 0) != original {
-                    return Err(Self::changed());
-                }
-            }
-            #[cfg(windows)]
-            unchanged_windows_target(&self.file, &self.target.value)?;
-            return Ok(());
-        }
-        let (named, _) = open_regular(&self.path)?;
-        if canonical_target(&self.path, pool)?.value != self.target.value
-            || original != file_identity(&named)?
-        {
-            return Err(Self::changed());
-        }
-        Ok(())
-    }
-
-    pub(super) fn verify_content(&self, current: &mut File) -> io::Result<()> {
-        current.rewind()?;
-        verify_edit_content(current, &self.content)
-    }
-
     pub(super) fn save(&self, bytes: &[u8], pool: &Arc<BytePool>) -> io::Result<()> {
-        save_target(&self.target.value, bytes, Some(self), pool)
-    }
-
-    pub(super) fn save_with_id(&self, bytes: &[u8], pool: &Arc<BytePool>) -> io::Result<FileId> {
-        save_target_id(&self.target.value, bytes, Some(self), pool)
+        let expected = self.expected()?;
+        save_target(&self.target.value, bytes, Some(&expected), pool)
     }
 }
 
@@ -956,6 +771,193 @@ pub(super) fn preserve_xattrs(
     Ok(())
 }
 
+/// Estimates the peak `BytePool` scratch needed by metadata preservation during `save_target_id`.
+pub(super) fn measure_file_metadata_scratch(
+    file: &File,
+    pool: &Arc<BytePool>,
+) -> io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::ffi::CStr;
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        let list = |buffer: *mut libc::c_char, size: usize| {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: query/read contract on live descriptor `fd`.
+            unsafe {
+                libc::flistxattr(fd, buffer, size)
+            }
+            #[cfg(target_os = "macos")]
+            // SAFETY: query/read contract on live descriptor `fd` with flags=0.
+            unsafe {
+                libc::flistxattr(fd, buffer, size, 0)
+            }
+        };
+        let count = list(std::ptr::null_mut(), 0);
+        if count < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTSUP) {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        let names_len = count as usize;
+        if names_len == 0 {
+            return Ok(4096);
+        }
+        let mut names = SaveBuffer::<u8>::new(names_len, pool)?;
+        let n = list(names.data.as_mut_ptr().cast(), names.data.len());
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        names.data.truncate(n as usize);
+        let mut max_val = 0usize;
+        for raw_name in names.data.split_inclusive(|&byte| byte == 0) {
+            let name = CStr::from_bytes_with_nul(raw_name).map_err(io::Error::other)?;
+            if skip_xattr(name.to_bytes()) {
+                continue;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: live descriptor and NUL-terminated attribute name; size-only query.
+            let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+            #[cfg(target_os = "macos")]
+            // SAFETY: live descriptor and NUL-terminated attribute name; size-only query.
+            let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            max_val = max_val.max(size as usize);
+        }
+        // `preserve_xattrs` holds `names`, `inherited` (bounded by `names_len` plus default-ACL
+        // pad), and one attribute `value` (`max_val`) simultaneously.
+        let inherited_pad = names_len.max(4096);
+        Ok(names_len
+            .saturating_add(inherited_pad)
+            .saturating_add(max_val)
+            .saturating_add(4096))
+    }
+    #[cfg(windows)]
+    {
+        let _ = pool;
+        measure_windows_security_scratch(file)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        crate::platform::freebsd_fs::measure_metadata_scratch(file, pool)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
+    {
+        let _ = (file, pool);
+        Ok(0)
+    }
+}
+
+#[cfg(windows)]
+fn measure_windows_security_scratch(handle_file: &File) -> io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetKernelObjectSecurity,
+        OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut filesystem_flags = 0u32;
+    // SAFETY: queries only volume flags on the live handle.
+    let volume_known = unsafe {
+        GetVolumeInformationByHandleW(
+            handle_file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut filesystem_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    if volume_known && filesystem_flags & 0x0000_0008 == 0 {
+        return Ok(0);
+    }
+    let info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut required = 0u32;
+    // SAFETY: size-only query on the live handle.
+    let queried = unsafe {
+        GetKernelObjectSecurity(
+            handle_file.as_raw_handle(),
+            info,
+            std::ptr::null_mut(),
+            0,
+            &mut required,
+        )
+    };
+    if queried == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(err);
+        }
+    }
+    let unit = std::mem::size_of::<usize>();
+    let rounded = (required as usize)
+        .saturating_add(unit - 1)
+        .saturating_div(unit)
+        .saturating_mul(unit);
+    // `preserve_windows_access` holds both `source` and `current` descriptors simultaneously.
+    Ok(rounded.saturating_mul(2).saturating_add(4096))
+}
+
+/// Estimates the peak `BytePool` scratch needed by `preserve_new_defaults` for a new file
+/// created under `existing_dir`.
+pub(super) fn measure_dir_default_metadata_scratch(
+    existing_dir: &Path,
+    pool: &Arc<BytePool>,
+) -> io::Result<usize> {
+    const BASELINE: usize = 16 * 1024;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+        };
+        let _ = pool;
+        let opened = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(existing_dir);
+        let extra = match opened {
+            Ok(dir) => measure_windows_security_scratch(&dir).unwrap_or(0),
+            Err(_) => 0,
+        };
+        Ok(BASELINE.max(extra))
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(existing_dir);
+        let extra = match opened {
+            Ok(dir) => {
+                crate::platform::freebsd_fs::measure_metadata_scratch(&dir, pool).unwrap_or(0)
+            }
+            Err(_) => 0,
+        };
+        Ok(BASELINE.max(extra))
+    }
+    #[cfg(not(any(windows, target_os = "freebsd")))]
+    {
+        let _ = (existing_dir, pool);
+        Ok(BASELINE)
+    }
+}
+
 /// Restore access only after the staging content is complete. ReplaceFile preserves DACLs but
 /// does not promise to preserve the owner or group, so copy those explicitly before publishing.
 /// A protected staging DACL keeps directory inheritance from widening access to an existing file.
@@ -1197,61 +1199,6 @@ pub(super) fn move_new_windows(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-pub(super) fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        GetFileInformationByHandle,
-    };
-    // SAFETY: the live file owns this handle and info is a writable output buffer.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(io::Error::other("the target is not a regular file"));
-    }
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
-}
-
-pub(super) fn file_identity(file: &File) -> io::Result<FileId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino(), 0))
-    }
-    #[cfg(windows)]
-    {
-        let (vol, hi, lo) = windows_file_identity(file)?;
-        Ok((u64::from(vol), u64::from(hi), u64::from(lo)))
-    }
-}
-
-#[cfg(windows)]
-pub(super) fn unchanged_windows_target(original: &File, target: &Path) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    };
-    let now = OpenOptions::new()
-        .read(true)
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(target)?;
-    if windows_file_identity(original)? != windows_file_identity(&now)? {
-        return Err(io::Error::other(
-            "the target changed while the replacement was being saved",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
@@ -1391,16 +1338,16 @@ pub(super) fn preserve_new_defaults(
 pub(super) fn save_target(
     target: &Path,
     bytes: &[u8],
-    source: Option<&EditSource>,
+    expected: Option<&ExpectedTarget<'_>>,
     pool: &Arc<BytePool>,
 ) -> io::Result<()> {
-    save_target_id(target, bytes, source, pool).map(|_| ())
+    save_target_id(target, bytes, expected, pool).map(|_| ())
 }
 
-fn save_target_id(
+pub(super) fn save_target_id(
     target: &Path,
     bytes: &[u8],
-    source: Option<&EditSource>,
+    expected: Option<&ExpectedTarget<'_>>,
     pool: &Arc<BytePool>,
 ) -> io::Result<FileId> {
     let mut original = match std::fs::symlink_metadata(target) {
@@ -1409,7 +1356,7 @@ fn save_target_id(
                 return Err(io::Error::other("the target is not a regular file"));
             }
             let mut options = OpenOptions::new();
-            options.write(true).read(source.is_some());
+            options.write(true).read(expected.is_some());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -1446,8 +1393,8 @@ fn save_target_id(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    if let Some(source) = source {
-        source.verify_target(original.as_ref(), pool)?;
+    if let Some(expected) = expected {
+        expected.verify_target(original.as_ref(), pool)?;
     }
     let metadata = original.as_ref().map(File::metadata).transpose()?;
     let parent = target
@@ -1475,9 +1422,9 @@ fn save_target_id(
         preserve_new_defaults(parent, file, pool)?;
     }
     file.sync_all()?;
-    if let Some(source) = source {
-        source.verify_content(original.as_mut().ok_or_else(EditSource::changed)?)?;
-        source.verify_target(original.as_ref(), pool)?;
+    if let Some(expected) = expected {
+        expected.verify_content(original.as_mut().ok_or_else(EditSource::changed)?)?;
+        expected.verify_target(original.as_ref(), pool)?;
     }
     if let Some(original) = &original {
         single_link(original)?;

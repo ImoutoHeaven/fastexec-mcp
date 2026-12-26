@@ -454,7 +454,9 @@ mod tests {
     struct NoopEvictor;
 
     impl LogEvictor for NoopEvictor {
-        fn evict_oldest_logs(&self) {}
+        fn evict_one_oldest_log(&self) -> bool {
+            false
+        }
     }
 
     struct ReplEvictor<'a> {
@@ -463,13 +465,13 @@ mod tests {
     }
 
     impl LogEvictor for ReplEvictor<'_> {
-        fn evict_oldest_logs(&self) {
-            while self.quota.log_bytes.load(Ordering::SeqCst) > self.quota.log_limit {
+        fn evict_one_oldest_log(&self) -> bool {
+            loop {
                 let Some((id, used)) = self.store.oldest_idle() else {
-                    break;
+                    return false;
                 };
-                if !self.store.evict_idle(&id, used, self.quota) {
-                    break;
+                if self.store.evict_idle(&id, used, self.quota) {
+                    return true;
                 }
             }
         }

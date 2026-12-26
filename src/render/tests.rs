@@ -350,7 +350,7 @@ async fn patch_tracked_real_failure_formats_without_duplication() {
         vec![(crate::env::PATCH.into(), "on".into())],
     ));
 
-    // 1. Real failing patch_core through call_tracked: section 1 commits, section 2 context miss.
+    // 1. Real failing patch_core through call_tracked: Phase-1 precheck fails section 2 before committing section 1.
     let patch = concat!(
         "*** Begin Patch\n",
         "*** Add File: a.txt\n",
@@ -377,10 +377,11 @@ async fn patch_tracked_real_failure_formats_without_duplication() {
     assert_eq!(
         text_of(&res.result),
         format!(
-            "Patch context not found in {hint_b} (1 section applied; failed at section 2, line 5)."
+            "Patch context not found in {hint_b} (0 sections applied; failed at section 2, line 5)."
         )
     );
-    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"one\n");
+    assert!(!dir.join("a.txt").exists());
+    std::fs::write(dir.join("a.txt"), b"one\n").unwrap();
 
     for body in ["", "@@\n-one\n+changed\n"] {
         let patch = format!(

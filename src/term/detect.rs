@@ -37,12 +37,26 @@ impl ScanMeta {
     }
 }
 
+fn bound_encoding_label(label: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_BYTES: usize = 128;
+    if label.len() <= MAX_BYTES {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    let mut end = MAX_BYTES - 3;
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}...", &label[..end]))
+}
+
 pub(crate) fn parse_ascii_compatible_encoding(label: &str) -> Result<&'static Encoding, String> {
-    Encoding::for_label(label.trim().as_bytes())
+    let trimmed = label.trim();
+    Encoding::for_label(trimmed.as_bytes())
         .filter(|encoding| encoding.is_ascii_compatible())
         .ok_or_else(|| {
+            let bounded = bound_encoding_label(trimmed);
             format!(
-                "Unknown or unsupported encoding {label:?}; use an ASCII-compatible WHATWG label such as \"utf-8\", \"big5\", or \"gbk\" (UTF-16 is not supported)."
+                "Unknown or unsupported encoding {bounded:?}; use an ASCII-compatible WHATWG label such as \"utf-8\", \"big5\", or \"gbk\" (UTF-16 is not supported)."
             )
         })
 }
@@ -972,6 +986,18 @@ mod tests {
                 .expect_err(&format!("expected rejection for {invalid:?}"));
             assert!(err.contains("Unknown or unsupported encoding"), "{err}");
             assert!(err.contains("(UTF-16 is not supported)."), "{err}");
+        }
+
+        // Oversized labels (including multi-byte UTF-8 and escaped C0 control bytes) must be
+        // bounded to <= 128 source bytes before debug formatting.
+        for huge in ["a".repeat(8192), "é".repeat(4096), "\x01".repeat(8192)] {
+            let err = parse_ascii_compatible_encoding(&huge).unwrap_err();
+            assert!(
+                err.len() <= 1024,
+                "unbounded error length {}: {err}",
+                err.len()
+            );
+            assert!(err.contains("..."), "expected truncation ellipsis: {err}");
         }
     }
 

@@ -283,6 +283,20 @@ impl Endpoint {
     fn start_with_event_pause(
         fixture: &Fixture,
         configure: impl FnOnce(&mut Command),
+        pause: Option<Receiver<()>>,
+    ) -> Endpoint {
+        let mut endpoint = Self::spawn_with_event_pause(fixture, configure, pause);
+        endpoint.request(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+        );
+        endpoint.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        endpoint
+    }
+
+    fn spawn_with_event_pause(
+        fixture: &Fixture,
+        configure: impl FnOnce(&mut Command),
         mut pause: Option<Receiver<()>>,
     ) -> Endpoint {
         let mut command = fixture.command(&[]);
@@ -315,18 +329,12 @@ impl Endpoint {
             }
         });
         let stdin = child.stdin.take();
-        let mut endpoint = Endpoint {
+        Endpoint {
             child,
             stdin,
             lines,
             next_id: 0,
-        };
-        endpoint.request(
-            "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
-        );
-        endpoint.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        endpoint
+        }
     }
 
     fn send(&mut self, message: Value) {
@@ -3614,7 +3622,7 @@ fn event_stream_terminates_cleanly_on_endpoint_backpressure_and_ends_on_daemon_s
     const COUNT: usize = 350;
     let fixture = Fixture::new("events-backpressure");
     let (resume, pause) = channel();
-    let mut endpoint = Endpoint::start_with_event_pause(&fixture, |_| {}, Some(pause));
+    let mut endpoint = Endpoint::spawn_with_event_pause(&fixture, |_| {}, Some(pause));
     let meta = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": {"name": "events-test", "version": "1"},
@@ -4143,10 +4151,10 @@ fn daemon_patch_policy_isolates_endpoints_across_daemon_defaults_and_python_repl
         );
         assert!(on_part_err, "{on_part_text}");
         assert!(
-            on_part_text.contains("1 section applied; failed at section 2, line 5"),
+            on_part_text.contains("0 sections applied; failed at section 2, line 5"),
             "{on_part_text}"
         );
-        assert_eq!(std::fs::read(work.join("on_sec1.txt")).unwrap(), b"ok\n");
+        assert!(!work.join("on_sec1.txt").exists());
 
         for (label, bad) in [
             ("empty patch", json!({"patch": ""})),
@@ -4270,6 +4278,39 @@ return res
         assert_eq!(
             std::fs::read(work.join("reuse_on_ok.txt")).unwrap(),
             b"yes\n"
+        );
+
+        // Explicit GBK encoding on patch over daemon stdio (direct + Python codemode).
+        std::fs::write(
+            work.join("daemon_enc.gbk"),
+            &encoding_rs::GBK.encode("旧\n").0,
+        )
+        .unwrap();
+        let (d_enc_text, d_enc_err) = ep_on_reuse.file(
+            "edit",
+            json!({
+                "patch": "*** Begin Patch\n*** Update File: daemon_enc.gbk\n@@\n-旧\n+中\n*** End Patch",
+                "encoding": "gbk"
+            }),
+        );
+        assert!(!d_enc_err, "{d_enc_text}");
+        let (py_enc_text, py_enc_err) = ep_on_reuse.file(
+            "codemode",
+            json!({
+                "language": "python",
+                "sessionId": sid_off,
+                "code": r#"
+return await tools.edit(
+    patch="*** Begin Patch\n*** Update File: daemon_enc.gbk\n@@\n-中\n+新\n*** End Patch",
+    encoding="gbk"
+)
+"#
+            }),
+        );
+        assert!(!py_enc_err, "{py_enc_text}");
+        assert_eq!(
+            std::fs::read(work.join("daemon_enc.gbk")).unwrap(),
+            encoding_rs::GBK.encode("新\n").0.as_ref()
         );
         ep_on_reuse.close();
 

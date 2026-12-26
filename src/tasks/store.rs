@@ -59,34 +59,36 @@ pub(super) fn new_epoch() -> std::io::Result<String> {
 pub(crate) static ONE_TASKS: Mutex<()> = Mutex::new(());
 
 impl LogEvictor for Tasks {
-    fn evict_oldest_logs(&self) {
+    fn evict_one_oldest_log(&self) -> bool {
         // Compare finished tasks (`ended_at`) and idle REPL snapshots (`last_used`) on the same
         // `Instant` timeline and evict the globally oldest idle item first.
-        loop {
-            if self.quota.log_bytes.load(Ordering::SeqCst) <= self.quota.log_limit {
-                break;
-            }
-            let oldest_task = lock(&self.registry)
-                .tasks
-                .iter()
-                .filter(|task| task.is_finished() && !lock(&task.out).evicted)
-                .filter_map(|task| task.ended_at().map(|at| (at, Arc::clone(task))))
-                .min_by(|(a, first), (b, second)| a.cmp(b).then_with(|| first.id.cmp(&second.id)));
-            let oldest_repl = self.repl.oldest_idle();
-            match (oldest_task, oldest_repl) {
-                (Some((task_at, task)), Some((repl_id, repl_at))) => {
-                    if task_at <= repl_at {
-                        self.evict_log(&task);
-                    } else {
-                        self.repl.evict_idle(&repl_id, repl_at, &self.quota);
-                    }
+        // Return `true` whenever a candidate existed—even if it was already reclaimed by a
+        // concurrent path—so `LogQuota::reserve` rechecks `try_add` before picking another victim.
+        let oldest_task = lock(&self.registry)
+            .tasks
+            .iter()
+            .filter(|task| task.is_finished() && !lock(&task.out).evicted)
+            .filter_map(|task| task.ended_at().map(|at| (at, Arc::clone(task))))
+            .min_by(|(a, first), (b, second)| a.cmp(b).then_with(|| first.id.cmp(&second.id)));
+        let oldest_repl = self.repl.oldest_idle();
+        match (oldest_task, oldest_repl) {
+            (Some((task_at, task)), Some((repl_id, repl_at))) => {
+                if task_at <= repl_at {
+                    let _ = self.evict_log(&task);
+                } else {
+                    let _ = self.repl.evict_idle(&repl_id, repl_at, &self.quota);
                 }
-                (Some((_, task)), None) => self.evict_log(&task),
-                (None, Some((repl_id, repl_at))) => {
-                    self.repl.evict_idle(&repl_id, repl_at, &self.quota);
-                }
-                (None, None) => break,
+                true
             }
+            (Some((_, task)), None) => {
+                let _ = self.evict_log(&task);
+                true
+            }
+            (None, Some((repl_id, repl_at))) => {
+                let _ = self.repl.evict_idle(&repl_id, repl_at, &self.quota);
+                true
+            }
+            (None, None) => false,
         }
     }
 }
@@ -423,11 +425,11 @@ impl Tasks {
         lock(&self.registry).pending
     }
 
-    pub(crate) fn evict_log(&self, task: &Task) {
+    pub(crate) fn evict_log(&self, task: &Task) -> bool {
         let (written, transcript, attachments) = {
             let mut out = lock(&task.out);
             if out.evicted {
-                return;
+                return false;
             }
             out.evicted = true;
             let written = out.written + out.log_tail;
@@ -447,6 +449,7 @@ impl Tasks {
         for slot in attachments {
             slot.detach_from_task();
         }
+        true
     }
 }
 

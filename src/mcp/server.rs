@@ -170,8 +170,8 @@ impl Server {
             ));
         if tools.patch {
             let mut edit = prepare_tool(Self::edit_tool_attr(), tools.yolo);
-            let legacy = edit.description.as_deref().unwrap_or_default().to_owned();
-            edit.description = Some(enabled_edit_description(&legacy).into());
+            let targeted = edit.description.as_deref().unwrap_or_default().to_owned();
+            edit.description = Some(enabled_edit_description(&targeted).into());
             edit.input_schema = Arc::new(enabled_edit_schema(&edit.input_schema));
             router = router.with_route((edit, Self::edit_with_patch));
         } else {
@@ -471,7 +471,7 @@ impl Server {
         }
     }
 
-    #[doc = "Write content to a regular file. Creates missing parent directories and saves a complete replacement. Requires a writable parent directory and refuses files with multiple hard links; use exec for deliberate in-place writes."]
+    #[doc = "Write content to a regular file. Creates missing parent directories and saves a complete replacement. Requires a writable parent directory and refuses files with multiple hard links; use exec for deliberate in-place writes. Optional encoding overrides UTF-8."]
     #[tool(
         name = "write",
         annotations(title = "Write file", destructive_hint = true, idempotent_hint = false)
@@ -502,7 +502,7 @@ impl Server {
         }
     }
 
-    #[doc = "Edit one file. Try exact matches, then fuzzy matches. Every edits[].oldText matches a unique, non-overlapping region of the original file (or starts within startLine..=endLine), or every non-overlapping match when replaceAll is true. Merge nearby changes instead of emitting overlapping edits, and avoid large unchanged bridges. Unmatched bytes are preserved. Saving requires a writable parent directory and a single-link regular file."]
+    #[doc = "Edit one file. Try exact matches, then fuzzy matches. Every edits[].oldText matches a unique, non-overlapping region of the original file (or starts within startLine..=endLine), or every non-overlapping match when replaceAll is true. Merge nearby changes instead of emitting overlapping edits, and avoid large unchanged bridges. Untouched lines keep original bytes. Saving requires a writable parent directory and a single-link regular file. Optional encoding overrides UTF-8; never auto-detects."]
     #[tool(
         name = "edit",
         annotations(title = "Edit file", destructive_hint = true, idempotent_hint = false)
@@ -546,7 +546,7 @@ impl Server {
             match &self.backend {
                 Backend::Local { launch, .. } => {
                     let res = match request {
-                        files::EditInput::Legacy(req) => {
+                        files::EditInput::Targeted(req) => {
                             render_files::edit_tracked(
                                 req,
                                 Arc::clone(launch),

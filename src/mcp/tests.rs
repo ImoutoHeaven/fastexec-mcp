@@ -255,6 +255,7 @@ mod portable_schema_tests {
         }
         for name in [
             "screenContains",
+            "screenContainsMatches",
             "screenAppears",
             "screenAppearsMatches",
             "screenGone",
@@ -2354,6 +2355,16 @@ mod patch_tool_tests {
                 off_schema["properties"]["edits"]
             );
             assert_eq!(
+                schema["properties"]["encoding"],
+                off_schema["properties"]["encoding"]
+            );
+            assert_eq!(schema["properties"]["encoding"]["type"], "string");
+            let on_write = on.iter().find(|t| t.name == "write").unwrap();
+            let write_schema = Value::Object((*on_write.input_schema).clone());
+            assert_portable_flat("write", &write_schema);
+            assert_eq!(write_schema["properties"]["encoding"]["type"], "string");
+            assert_eq!(write_schema["required"], json!(["path", "content"]));
+            assert_eq!(
                 schema["properties"]["edits"]["items"]["required"],
                 json!(["oldText", "newText"])
             );
@@ -2363,12 +2374,19 @@ mod patch_tool_tests {
             assert!(cm_desc.contains("Prefer patch"), "{cm_desc}");
             assert!(cm_desc.contains("tools.edit({patch})"), "{cm_desc}");
             assert!(
-                cm_desc.contains("Legacy edit({path, edits}) returns path,"),
+                cm_desc.contains("Targeted edit({path, edits}) returns path,"),
                 "{cm_desc}"
             );
             assert!(
-                cm_desc.contains("{path, failures} on legacy EDIT_FAILED"),
+                cm_desc.contains("{path, failures} on targeted EDIT_FAILED"),
                 "{cm_desc}"
+            );
+            assert!(!cm_desc.contains("Legacy edit"), "{cm_desc}");
+            assert!(!cm_desc.contains("legacy EDIT_FAILED"), "{cm_desc}");
+            assert!(!desc.contains("Legacy mode"), "{desc}");
+            assert!(
+                desc.contains("Targeted mode (`path` and `edits`):"),
+                "{desc}"
             );
             assert!(
                 cm_desc.contains("{applied, sourceUpdated} plus optional section and line"),

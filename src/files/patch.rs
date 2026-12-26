@@ -1,13 +1,15 @@
 //! Multi-file Codex patch execution core and domain types.
 
 pub(crate) mod apply;
+pub(crate) mod diag;
 pub(crate) mod fs;
 pub(crate) mod parse;
+pub(crate) mod plan;
 
 #[cfg(test)]
 mod tests;
 
-use self::fs::empty_receipt;
+use self::plan::empty_receipt;
 use super::{FileError, PatchRequest};
 use crate::env::LaunchContext;
 use crate::lease::{Lease, Owned, Owner};
@@ -20,8 +22,8 @@ pub const MAX_SECTIONS: usize = parse::MAX_SECTIONS;
 pub const DEFAULT_WORK_LIMIT: usize = crate::lease::DEFAULT_LIMIT;
 
 #[cfg(test)]
-pub use self::fs::PatchReceipt;
-pub use self::fs::{PatchData, PatchError, PatchOutcome};
+pub use self::plan::PatchReceipt;
+pub use self::plan::{PatchData, PatchError, PatchOutcome};
 
 pub async fn patch_core(
     request: PatchRequest,
@@ -71,7 +73,7 @@ pub(crate) fn patch_for_test(
     launch: &LaunchContext,
     hooks: Option<&fs::TestHooks>,
 ) -> Owned<PatchOutcome> {
-    fs::execute_patch_for_test(patch, launch, None, DEFAULT_WORK_LIMIT, hooks)
+    fs::execute_patch_for_test(patch, None, launch, None, DEFAULT_WORK_LIMIT, hooks)
 }
 
 fn patch_blocking(
@@ -79,5 +81,11 @@ fn patch_blocking(
     launch: &LaunchContext,
     cancel: Option<&CancellationToken>,
 ) -> Owned<PatchOutcome> {
-    fs::execute_patch(&request.patch, launch, cancel, DEFAULT_WORK_LIMIT)
+    fs::execute_patch(
+        &request.patch,
+        request.encoding.as_deref(),
+        launch,
+        cancel,
+        DEFAULT_WORK_LIMIT,
+    )
 }

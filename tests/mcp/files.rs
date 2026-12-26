@@ -1699,8 +1699,8 @@ fn edit_patch_grammar_byte_table_and_partial_commits_over_stdio() {
     assert!(text.contains("0 sections applied"), "{text}");
     assert!(!dir.join("never_created.txt").exists());
 
-    // 4. Earlier insertion cannot satisfy later match, and partial failure on section 2
-    // commits section 1 while leaving section 3 untouched.
+    // 4. Earlier insertion cannot satisfy later match, and Phase-1 failure on section 2
+    // leaves zero mutations across sections 1 and 3.
     std::fs::write(dir.join("partial_target.txt"), "alpha\nbeta\n").unwrap();
     let partial_patch = concat!(
         "*** Begin Patch\n",
@@ -1718,17 +1718,14 @@ fn edit_patch_grammar_byte_table_and_partial_commits_over_stdio() {
     let (text, err) = server.file("edit", json!({"patch": partial_patch}));
     assert!(err, "{text}");
     assert!(
-        text.contains("1 section applied; failed at section 2, line 7"),
+        text.contains("0 sections applied; failed at section 2, line 7"),
         "{text}"
     );
     assert!(
         !text.contains("nothing was changed") && !text.contains("original file was not replaced"),
         "{text}"
     );
-    assert_eq!(
-        std::fs::read(dir.join("committed_sec1.txt")).unwrap(),
-        b"kept\n"
-    );
+    assert!(!dir.join("committed_sec1.txt").exists());
     assert_eq!(
         std::fs::read(dir.join("partial_target.txt")).unwrap(),
         b"alpha\nbeta\n"
@@ -2036,4 +2033,248 @@ fn edit_patch_ergonomics_over_stdio() {
         std::fs::read(dir.join("fuzzy.md")).unwrap(),
         fuzzy_after.as_bytes()
     );
+}
+
+#[test]
+fn write_and_targeted_edit_explicit_encoding_over_stdio() {
+    let dir = Scratch::new("mcp-write-edit-enc");
+    std::fs::create_dir_all(&*dir).unwrap();
+
+    for patch_mode in ["off", "on"] {
+        let mut server = Server::start_with(|command| {
+            command.current_dir(&*dir);
+            command.env("FASTEXEC_PATCH", patch_mode);
+        });
+
+        let sub = format!("mode_{patch_mode}");
+        let gbk_file = format!("{sub}/doc.gbk");
+        let (text, err) = server.file(
+            "write",
+            json!({
+                "path": gbk_file,
+                "content": "标题\r\n正文\n",
+                "encoding": "gbk"
+            }),
+        );
+        assert!(!err, "{text}");
+        let (expected_gbk, _, _) = encoding_rs::GBK.encode("标题\r\n正文\n");
+        assert_eq!(
+            std::fs::read(dir.join(&gbk_file)).unwrap(),
+            expected_gbk.as_ref()
+        );
+
+        // Unmappable character on write does not create missing parent directories.
+        let never_path = format!("{sub}/never_created/bad.gbk");
+        let (text, err) = server.file(
+            "write",
+            json!({
+                "path": never_path,
+                "content": "bad 🚀",
+                "encoding": "gbk"
+            }),
+        );
+        assert!(err, "{text}");
+        assert!(text.contains("U+1F680"), "{text}");
+        assert!(!dir.join(format!("{sub}/never_created")).exists());
+
+        // Non-bijective GBK 0xA2 0xE3 preserved verbatim on untouched line while editing another line.
+        let mut nonbij = Vec::new();
+        nonbij.extend_from_slice(&[0xA2, 0xE3]);
+        nonbij.extend_from_slice(b"\n");
+        nonbij.extend_from_slice(&encoding_rs::GBK.encode("旧行").0);
+        nonbij.push(b'\n');
+        let nonbij_rel = format!("{sub}/nonbij.gbk");
+        std::fs::write(dir.join(&nonbij_rel), &nonbij).unwrap();
+
+        let (text, err) = server.file(
+            "edit",
+            json!({
+                "path": nonbij_rel,
+                "edits": [{"oldText": "旧行", "newText": "新行"}],
+                "encoding": "gbk"
+            }),
+        );
+        assert!(!err, "{text}");
+        let mut expected_nonbij = Vec::new();
+        expected_nonbij.extend_from_slice(&[0xA2, 0xE3]);
+        expected_nonbij.extend_from_slice(b"\n");
+        expected_nonbij.extend_from_slice(&encoding_rs::GBK.encode("新行").0);
+        expected_nonbij.push(b'\n');
+        assert_eq!(
+            std::fs::read(dir.join(&nonbij_rel)).unwrap(),
+            expected_nonbij
+        );
+
+        // Read roundtrip with explicit encoding.
+        let (read_text, err) = server.file(
+            "read",
+            json!({
+                "path": nonbij_rel,
+                "encoding": "gbk"
+            }),
+        );
+        assert!(!err, "{read_text}");
+        assert!(read_text.contains("€\n新行\n"), "{read_text}");
+
+        // Unsupported encoding (x-user-defined, utf-16le) and oversized invalid encoding fail cleanly.
+        for bad_enc in ["x-user-defined", "utf-16le", &"z".repeat(9000)] {
+            let (text, err) = server.file(
+                "edit",
+                json!({
+                    "path": nonbij_rel,
+                    "edits": [{"oldText": "新行", "newText": "X"}],
+                    "encoding": bad_enc
+                }),
+            );
+            assert!(err, "{text}");
+            assert!(text.contains("Unknown or unsupported encoding"), "{text}");
+        }
+
+        // Malformed GBK file rejects without auto-detect.
+        let bad_rel = format!("{sub}/bad.gbk");
+        std::fs::write(dir.join(&bad_rel), b"ok\x81\n").unwrap();
+        let (text, err) = server.file(
+            "edit",
+            json!({
+                "path": bad_rel,
+                "edits": [{"oldText": "ok", "newText": "no"}],
+                "encoding": "gbk"
+            }),
+        );
+        assert!(err, "{text}");
+        assert!(text.contains("not valid GBK"), "{text}");
+    }
+}
+
+#[test]
+fn edit_patch_encoding_diagnostics_and_two_phase_over_stdio() {
+    let dir = Scratch::new("mcp-patch-enc-diag-precheck");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_PATCH", "on");
+    });
+
+    // 1. Patch explicit GBK encoding preserves non-bijective 0xA2 0xE3 and updates another line.
+    let mut gbk_raw = vec![0xA2, 0xE3, b'\n'];
+    gbk_raw.extend_from_slice(&encoding_rs::GBK.encode("旧\n").0);
+    std::fs::write(dir.join("doc.gbk"), &gbk_raw).unwrap();
+    let (text, err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: doc.gbk\n@@\n-旧\n+新\n*** End Patch",
+            "encoding": "gbk"
+        }),
+    );
+    assert!(!err, "{text}");
+    let mut gbk_expected = vec![0xA2, 0xE3, b'\n'];
+    gbk_expected.extend_from_slice(&encoding_rs::GBK.encode("新\n").0);
+    assert_eq!(std::fs::read(dir.join("doc.gbk")).unwrap(), gbk_expected);
+
+    // Unmappable character in Add fails with 0 applied and creates zero parent dirs.
+    let (text, err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Add File: never_dir/bad.gbk\n+🚀\n*** End Patch",
+            "encoding": "gbk"
+        }),
+    );
+    assert!(err, "{text}");
+    assert!(
+        text.contains("U+1F680") && text.contains("0 sections applied"),
+        "{text}"
+    );
+    assert!(!dir.join("never_dir").exists());
+
+    // 2. Agent-native diagnostics over stdio: unified diff hint, indent details, out-of-range, overlap.
+    std::fs::write(dir.join("diag.txt"), "top\n\tindented\nanchor\nbottom\n").unwrap();
+    let (hunk_text, hunk_err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: diag.txt\n@@ -162,7 +162,7 @@\n-top\n+TOP\n*** End Patch"
+        }),
+    );
+    assert!(hunk_err, "{hunk_text}");
+    assert!(
+        hunk_text.contains("looks like a unified-diff hunk header"),
+        "{hunk_text}"
+    );
+
+    let (ind_text, ind_err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: diag.txt\n@@\n-  indented\n+X\n*** End Patch"
+        }),
+    );
+    assert!(ind_err, "{ind_text}");
+    assert!(
+        ind_text.contains("matched when ignoring leading indentation; check indentation: line 2, file line 2 has 1 tab, patch has 2 spaces"),
+        "{ind_text}"
+    );
+
+    let (oor_text, oor_err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: diag.txt\n@@ anchor\n-top\n+TOP\n*** End Patch"
+        }),
+    );
+    assert!(oor_err, "{oor_text}");
+    assert!(
+        oor_text.contains("found at line 1, at or before `@@` anchor at line 3"),
+        "{oor_text}"
+    );
+
+    let (ov_text, ov_err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: diag.txt\n@@\n top\n-\tindented\n+X\n@@\n top\n-\tindented\n+Y\n*** End Patch"
+        }),
+    );
+    assert!(ov_err, "{ov_text}");
+    assert!(
+        ov_text.contains("patch line 7 overlaps patch line 3 at file lines 1..=2"),
+        "{ov_text}"
+    );
+
+    // 3. VirtualFS chaining over stdio: Delete file -> Add file/sub/child.txt, 3-way swap, created_dirs guard.
+    std::fs::write(dir.join("leaf_to_dir"), "old\n").unwrap();
+    let (ok_chain, err_chain) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Delete File: leaf_to_dir\n*** Add File: leaf_to_dir/sub/child.txt\n+hi\n*** End Patch"
+        }),
+    );
+    assert!(!err_chain, "{ok_chain}");
+    assert_eq!(
+        std::fs::read(dir.join("leaf_to_dir/sub/child.txt")).unwrap(),
+        b"hi\n"
+    );
+
+    let (dir_block_text, dir_block_err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Add File: vdir/a.txt\n+x\n*** Delete File: vdir/a.txt\n*** Add File: vdir\n+y\n*** End Patch"
+        }),
+    );
+    assert!(dir_block_err, "{dir_block_text}");
+    assert!(
+        dir_block_text.contains("0 sections applied"),
+        "{dir_block_text}"
+    );
+    assert!(!dir.join("vdir").exists());
+
+    std::fs::write(dir.join("swap1.txt"), "one\n").unwrap();
+    std::fs::write(dir.join("swap2.txt"), "two\n").unwrap();
+    let (swap_text, swap_err) = server.file(
+        "edit",
+        json!({
+            "patch": "*** Begin Patch\n*** Update File: swap1.txt\n*** Move to: swap_tmp.txt\n*** Update File: swap2.txt\n*** Move to: swap1.txt\n*** Update File: swap_tmp.txt\n*** Move to: swap2.txt\n*** End Patch"
+        }),
+    );
+    if !swap_err {
+        assert_eq!(std::fs::read(dir.join("swap1.txt")).unwrap(), b"two\n");
+        assert_eq!(std::fs::read(dir.join("swap2.txt")).unwrap(), b"one\n");
+        assert!(!dir.join("swap_tmp.txt").exists());
+    } else {
+        assert!(swap_text.contains("0 sections applied"), "{swap_text}");
+    }
 }

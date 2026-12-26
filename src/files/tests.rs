@@ -270,6 +270,7 @@ fn change(path: &str, edits: &[(&str, &str)], launch: &LaunchContext) -> Result<
                     replace_all: false,
                 })
                 .collect(),
+            encoding: None,
         },
         launch,
     )
@@ -323,6 +324,7 @@ fn a_relative_home_stays_anchored_to_the_session_directory() {
         &WriteRequest {
             path: "~/written.txt".into(),
             content: "initial\n".into(),
+            encoding: None,
         },
         &nested,
     )
@@ -410,6 +412,7 @@ fn home_expansion_keeps_repeated_separators_under_home() {
         &WriteRequest {
             path: "~//notes/a.txt".into(),
             content: "updated\n".into(),
+            encoding: None,
         },
         &launch,
     )
@@ -983,6 +986,7 @@ fn write_creates_parents_and_overwrites_in_place() {
         &WriteRequest {
             path: "deep/er/file.txt".to_owned(),
             content: "first".to_owned(),
+            encoding: None,
         },
         &launch,
     )
@@ -994,6 +998,7 @@ fn write_creates_parents_and_overwrites_in_place() {
         &WriteRequest {
             path: "deep/er/file.txt".to_owned(),
             content: "second".to_owned(),
+            encoding: None,
         },
         &launch,
     )
@@ -1013,6 +1018,7 @@ fn write_keeps_an_existing_files_mode() {
         &WriteRequest {
             path: "script.sh".to_owned(),
             content: "#!/bin/sh\necho hi\n".to_owned(),
+            encoding: None,
         },
         &launch,
     )
@@ -1117,6 +1123,7 @@ fn windows_root_relative_symlink_write_matches_native_resolution() {
         &WriteRequest {
             path: display_path(&link),
             content: "after".into(),
+            encoding: None,
         },
         &launch,
     )
@@ -1130,6 +1137,7 @@ fn windows_root_relative_symlink_write_matches_native_resolution() {
         &WriteRequest {
             path: display_path(&link),
             content: "created".into(),
+            encoding: None,
         },
         &launch,
     )
@@ -1268,6 +1276,7 @@ fn write_creates_dangling_symlink_target_parents() {
             &WriteRequest {
                 path: path.clone(),
                 content: "created".to_owned(),
+                encoding: None,
             },
             &launch,
         )
@@ -1322,7 +1331,8 @@ fn directory_only_spellings_never_overwrite_regular_files() {
                 write_text(
                     &WriteRequest {
                         path: requested.into(),
-                        content: "bad".into()
+                        content: "bad".into(),
+                        encoding: None,
                     },
                     &launch
                 )
@@ -1382,7 +1392,8 @@ fn write_does_not_replace_a_symlink_targets_non_directory_parent() {
         write_text(
             &WriteRequest {
                 path: "link.txt".to_owned(),
-                content: "new".to_owned()
+                content: "new".to_owned(),
+                encoding: None,
             },
             &launch,
         )
@@ -2346,6 +2357,7 @@ fn failed_save_worker() {
             &WriteRequest {
                 path: path.display().to_string(),
                 content: "N".repeat(2048),
+                encoding: None,
             },
             &launch,
         )
@@ -2428,6 +2440,7 @@ fn edit_reports_original_lines_after_deletion_and_bom_restoration() {
                     replace_all: false,
                 },
             ],
+            encoding: None,
         },
         &launch,
     )
@@ -2897,7 +2910,9 @@ fn edit_refuses_a_file_that_is_not_utf8() {
     scratch.file("a.txt", b"one\n\xfftwo\n");
     assert_eq!(
         change("a.txt", &[("two", "TWO")], &launch).unwrap_err(),
-        format!("Could not edit file: {shown}. the file is not valid UTF-8; edit it with exec.")
+        format!(
+            "Could not edit file: {shown}. the file is not valid UTF-8; pass encoding (e.g. \"gbk\", \"big5\") or edit it with exec."
+        )
     );
 }
 
@@ -2928,6 +2943,7 @@ fn the_mutation_lock_keeps_every_edit_of_one_file() {
                             end_line: None,
                             replace_all: false,
                         }],
+                        encoding: None,
                     };
                     edit_text(&request, launch)
                         .unwrap_or_else(|error| panic!("{old} was lost: {error}"));
@@ -3479,6 +3495,7 @@ fn edit_collects_all_failures_containment_overlaps_nfkc_cr_lines_and_caps() {
                     replace_all: false,
                 },
             ],
+            encoding: None,
         },
         &launch,
     )
@@ -3508,6 +3525,7 @@ fn edit_collects_all_failures_containment_overlaps_nfkc_cr_lines_and_caps() {
                 end_line: None,
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -3541,6 +3559,7 @@ fn edit_collects_all_failures_containment_overlaps_nfkc_cr_lines_and_caps() {
         &EditRequest {
             path: "many-ov.txt".into(),
             edits: ov_edits,
+            encoding: None,
         },
         &launch,
     )
@@ -3562,6 +3581,7 @@ fn edit_counts_exact_matches_absorbed_by_normalization_and_partial_fuzzy_copies(
             end_line: None,
             replace_all: false,
         }],
+        encoding: None,
     };
     for (sample, lines) in [
         ("e\u{301}\nｅ\nｅ\n", vec![1, 2, 3]),
@@ -3590,6 +3610,7 @@ fn edit_counts_exact_matches_absorbed_by_normalization_and_partial_fuzzy_copies(
             end_line: None,
             replace_all: false,
         }],
+        encoding: None,
     };
     let failures = apply_edits("a\u{301}\u{341}", &mark_request, "marks.txt")
         .unwrap_err()
@@ -3612,6 +3633,7 @@ fn edit_counts_exact_matches_absorbed_by_normalization_and_partial_fuzzy_copies(
             end_line: None,
             replace_all: false,
         }],
+        encoding: None,
     };
     assert_eq!(
         apply_edits("é \u{301}!", &trimmed_request, "trim.txt")
@@ -3690,6 +3712,7 @@ fn write_accepts_forty_symlinks_and_refuses_the_next() {
         &WriteRequest {
             path: "link40".into(),
             content: "after\n".into(),
+            encoding: None,
         },
         &launch,
     )
@@ -3702,6 +3725,7 @@ fn write_accepts_forty_symlinks_and_refuses_the_next() {
             &WriteRequest {
                 path: path.into(),
                 content: "wrong\n".into(),
+                encoding: None,
             },
             &launch,
         )
@@ -3778,6 +3802,7 @@ async fn cancelled_nested_file_read_retains_io_permit_until_blocking_worker_fini
         WriteRequest {
             path: write_path,
             content: "updated\n".into(),
+            encoding: None,
         },
         write_launch,
         Some(permit),
@@ -3955,11 +3980,11 @@ fn file_readers_retry_interrupted_and_keep_other_errors() {
         2
     );
     let pool = BytePool::new(TEXT_BLOCK + 64);
-    let (content, lease) = read_edit_content(&mut reader(), &pool).unwrap();
-    assert_eq!(content, original);
+    let (content, lease) = read_edit_bytes(&mut reader(), &pool).unwrap();
+    assert_eq!(content, original.as_bytes());
     assert!(pool.used() >= TEXT_BLOCK + content.capacity());
-    verify_edit_content(&mut reader(), original).unwrap();
-    assert!(verify_edit_content(&mut reader(), "changed").is_err());
+    verify_raw_content(&mut reader(), original.as_bytes()).unwrap();
+    assert!(verify_raw_content(&mut reader(), b"changed").is_err());
     drop(content);
     drop(lease);
     assert_eq!(pool.used(), 0);
@@ -3975,11 +4000,11 @@ fn file_readers_retry_interrupted_and_keep_other_errors() {
         io::ErrorKind::UnexpectedEof
     );
     assert_eq!(
-        read_edit_content(&mut Failed, &pool).unwrap_err().kind(),
+        read_edit_bytes(&mut Failed, &pool).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
     assert_eq!(
-        verify_edit_content(&mut Failed, original)
+        verify_raw_content(&mut Failed, original.as_bytes())
             .unwrap_err()
             .kind(),
         io::ErrorKind::UnexpectedEof
@@ -4027,14 +4052,14 @@ fn edit_workspace_read_growth_is_reserved_and_owned() {
     let required = TEXT_BLOCK + TEXT_BLOCK + original.len();
     for cap in [required - 1, required, required + 1] {
         let pool = BytePool::new(cap);
-        let source = read_edit_content(&mut File::open(&path).unwrap(), &pool);
+        let source = read_edit_bytes(&mut File::open(&path).unwrap(), &pool);
         if cap < required {
             let error = source.expect_err("growth needs the complete peak");
             assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
             assert_eq!(pool.used(), 0);
         } else {
             let (content, lease) = source.unwrap();
-            assert_eq!(content, original);
+            assert_eq!(content, original.as_bytes());
             assert_eq!(pool.used(), TEXT_BLOCK + content.capacity());
             drop(content);
             drop(lease);
@@ -4304,9 +4329,13 @@ async fn edit_workspace_worker_keeps_its_buffers_after_waiter_drop() {
         with_path_workspace(&request.path, &launch, 0, |lease| {
             let source = EditSource::read(launch.cwd.join("small.txt"), &worker_pool).unwrap();
             let mut workspace = EditWorkspace::new(lease, worker_pool.limit());
-            let result =
-                apply_edits_budgeted(&source.content, &request, "small.txt", &mut workspace)
-                    .unwrap();
+            let result = apply_edits_budgeted(
+                source.as_utf8().unwrap(),
+                &request,
+                "small.txt",
+                &mut workspace,
+            )
+            .unwrap();
             ready.send(worker_pool.used()).unwrap();
             blocked
                 .recv_timeout(std::time::Duration::from_secs(5))
@@ -4616,6 +4645,7 @@ async fn ipc_ingress_file_worker_keeps_input_after_wait_is_dropped() {
     let request = WriteRequest {
         path: "owned.txt".into(),
         content: "ordinary input\n".into(),
+        encoding: None,
     };
     let mut waiting = Box::pin(write_tracked(request, launch, owner));
     assert!(
@@ -4849,6 +4879,7 @@ fn outside_range_hints_count_exact_and_editable_fuzzy_sources_once() {
                 end_line: Some(line),
                 replace_all: false,
             }],
+            encoding: None,
         };
         apply_edits(source, &request, "sources.txt")
             .unwrap_err()
@@ -4899,6 +4930,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 end_line: None,
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -4918,6 +4950,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 end_line: Some(30),
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -4938,6 +4971,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 end_line: None,
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -4957,6 +4991,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 end_line: Some(50),
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -4983,6 +5018,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                     replace_all: false,
                 },
             ],
+            encoding: None,
         },
         &launch,
     )
@@ -5003,6 +5039,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 end_line: Some(50),
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -5030,6 +5067,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 end_line: Some(3),
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -5129,6 +5167,7 @@ fn edit_start_line_and_end_line_disambiguate_report_outside_and_detect_overlap()
                 end_line: Some(2),
                 replace_all: false,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -5563,6 +5602,7 @@ async fn write_core_writes_file_and_validates() {
         WriteRequest {
             path: "nested/out.txt".into(),
             content: "hello core\n".into(),
+            encoding: None,
         },
         Arc::clone(&launch),
         None,
@@ -5581,6 +5621,7 @@ async fn write_core_writes_file_and_validates() {
         WriteRequest {
             path: String::new(),
             content: "x".into(),
+            encoding: None,
         },
         launch,
         None,
@@ -5623,6 +5664,7 @@ async fn edit_core_returns_matches_and_structured_failures() {
                     replace_all: false,
                 },
             ],
+            encoding: None,
         },
         Arc::clone(&launch),
         None,
@@ -5690,6 +5732,7 @@ async fn edit_core_returns_matches_and_structured_failures() {
                     replace_all: false,
                 },
             ],
+            encoding: None,
         },
         Arc::clone(&launch),
         None,
@@ -5756,6 +5799,7 @@ async fn edit_core_returns_matches_and_structured_failures() {
                 end_line: None,
                 replace_all: false,
             }],
+            encoding: None,
         },
         launch,
         None,
@@ -5785,6 +5829,7 @@ async fn write_and_edit_tracked_propagate_overload_when_pool_exhausted() {
         WriteRequest {
             path: "out.txt".into(),
             content: "data".into(),
+            encoding: None,
         },
         Arc::clone(&launch),
         Default::default(),
@@ -5804,6 +5849,7 @@ async fn write_and_edit_tracked_propagate_overload_when_pool_exhausted() {
                 end_line: None,
                 replace_all: false,
             }],
+            encoding: None,
         },
         launch,
         Default::default(),
@@ -6644,6 +6690,7 @@ fn edit_replace_all_whole_file_multi_single_and_not_found() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -6677,6 +6724,7 @@ fn edit_replace_all_whole_file_multi_single_and_not_found() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -6705,6 +6753,7 @@ fn edit_replace_all_whole_file_multi_single_and_not_found() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -6733,6 +6782,7 @@ fn edit_replace_all_line_ranges_and_out_of_range_diagnostics() {
                 end_line: Some(4),
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -6755,6 +6805,7 @@ fn edit_replace_all_line_ranges_and_out_of_range_diagnostics() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -6776,6 +6827,7 @@ fn edit_replace_all_line_ranges_and_out_of_range_diagnostics() {
                 end_line: Some(2),
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -6798,6 +6850,7 @@ fn edit_replace_all_line_ranges_and_out_of_range_diagnostics() {
                 end_line: Some(3),
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -6825,6 +6878,7 @@ fn edit_replace_all_line_ranges_and_out_of_range_diagnostics() {
                 end_line: Some(3),
                 replace_all: true,
             }],
+            encoding: None,
         },
         &metered,
     );
@@ -6850,6 +6904,7 @@ fn edit_replace_all_greedy_non_overlapping_vs_single_ambiguous() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         "a.txt",
     )
@@ -6877,6 +6932,7 @@ fn edit_replace_all_greedy_non_overlapping_vs_single_ambiguous() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         "a.txt",
     )
@@ -6897,6 +6953,7 @@ fn edit_replace_all_greedy_non_overlapping_vs_single_ambiguous() {
                 end_line: None,
                 replace_all: false,
             }],
+            encoding: None,
         },
         "a.txt",
     )
@@ -6930,6 +6987,7 @@ fn edit_replace_all_mixed_batch_disjoint_and_overlap() {
                     replace_all: false,
                 },
             ],
+            encoding: None,
         },
         &launch,
     )
@@ -6967,6 +7025,7 @@ fn edit_replace_all_mixed_batch_disjoint_and_overlap() {
                     replace_all: false,
                 },
             ],
+            encoding: None,
         },
         &launch,
     )
@@ -7001,6 +7060,7 @@ fn edit_replace_all_high_count_overlap_returns_overlap_not_overload() {
                 replace_all: true,
             },
         ],
+        encoding: None,
     };
     // Both inputs have 8000 matches. Only the number of overlaps changes.
     let run = |content: &str, limit| {
@@ -7047,6 +7107,7 @@ fn edit_replace_all_exact_first_fuzzy_fallback_and_unmappable_edges() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         "exact_first.txt",
     )
@@ -7075,6 +7136,7 @@ fn edit_replace_all_exact_first_fuzzy_fallback_and_unmappable_edges() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         "fuzzy_all.txt",
     )
@@ -7103,6 +7165,7 @@ fn edit_replace_all_exact_first_fuzzy_fallback_and_unmappable_edges() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         "lig_only.txt",
     )
@@ -7121,6 +7184,7 @@ fn edit_replace_all_exact_first_fuzzy_fallback_and_unmappable_edges() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         "lig_and_fuzzy.txt",
     )
@@ -7150,6 +7214,7 @@ fn edit_replace_all_exact_first_fuzzy_fallback_and_unmappable_edges() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         "marks.txt",
     )
@@ -7175,6 +7240,7 @@ fn edit_replace_all_same_line_dedup_and_truncation() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -7203,6 +7269,7 @@ fn edit_replace_all_same_line_dedup_and_truncation() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -7234,6 +7301,7 @@ fn edit_replace_all_same_line_dedup_and_truncation() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -7262,6 +7330,7 @@ fn edit_replace_all_no_change_crlf_and_bom_preservation() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -7281,6 +7350,7 @@ fn edit_replace_all_no_change_crlf_and_bom_preservation() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -7302,6 +7372,7 @@ fn edit_replace_all_no_change_crlf_and_bom_preservation() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -7327,6 +7398,7 @@ fn edit_replace_all_lease_covers_matches_and_rendered_text_together() {
                 replace_all: true,
             })
             .collect(),
+        encoding: None,
     };
     let mut row = String::new();
     for edit in &request.edits {
@@ -7366,6 +7438,7 @@ fn edit_replace_all_memory_lease_overload_leaves_file_untouched() {
                 end_line: None,
                 replace_all: true,
             }],
+            encoding: None,
         },
         &launch,
     )
@@ -7419,4 +7492,868 @@ fn edit_replace_all_serde_validation() {
         serde_json::to_value(&parsed_true).unwrap(),
         json!({ "oldText": "a", "newText": "b", "replaceAll": true })
     );
+}
+
+#[test]
+fn encoding_codec_resolve_validate_decode_encode_and_lockstep() {
+    use super::encoding::{
+        DecodeError, EncodeError, Eol, decode_strict_leased, encode_strict_into, extend_leased,
+        resolve_text_encoding, split_lines_lockstep, validate_strict,
+    };
+
+    assert_eq!(resolve_text_encoding(None).unwrap(), encoding_rs::UTF_8);
+    assert_eq!(
+        resolve_text_encoding(Some("  UTF-8 ")).unwrap(),
+        encoding_rs::UTF_8
+    );
+    assert_eq!(
+        resolve_text_encoding(Some("gbk")).unwrap(),
+        encoding_rs::GBK
+    );
+    assert_eq!(
+        resolve_text_encoding(Some("gb18030")).unwrap(),
+        encoding_rs::GB18030
+    );
+    assert_eq!(
+        resolve_text_encoding(Some("big5")).unwrap(),
+        encoding_rs::BIG5
+    );
+    assert_eq!(
+        resolve_text_encoding(Some("shift_jis")).unwrap(),
+        encoding_rs::SHIFT_JIS
+    );
+    assert_eq!(
+        resolve_text_encoding(Some("windows-1252")).unwrap(),
+        encoding_rs::WINDOWS_1252
+    );
+
+    for bad in [
+        "",
+        "   ",
+        "utf-16le",
+        "utf-16be",
+        "iso-2022-jp",
+        "x-user-defined",
+        "not-an-encoding",
+    ] {
+        let err = resolve_text_encoding(Some(bad)).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION", "bad={bad:?}");
+        assert!(
+            err.message()
+                .contains("UTF-16 and x-user-defined are not supported"),
+            "{err}"
+        );
+    }
+
+    let huge_label = "中".repeat(4000);
+    let huge_err = resolve_text_encoding(Some(&huge_label)).unwrap_err();
+    assert_eq!(huge_err.code(), "VALIDATION");
+    assert!(
+        huge_err.message().len() < 300,
+        "{}",
+        huge_err.message().len()
+    );
+    assert!(huge_err.message().contains("..."));
+
+    // Multi-chunk validate_strict (> 8 KiB) for GBK and UTF-8.
+    let mut big_gbk = Vec::new();
+    let (gbk_phrase, _, had_err) = encoding_rs::GBK.encode("中文测试\r\n");
+    assert!(!had_err);
+    for _ in 0..1200 {
+        big_gbk.extend_from_slice(&gbk_phrase);
+    }
+    assert!(big_gbk.len() > 8192);
+    validate_strict(&big_gbk, encoding_rs::GBK).unwrap();
+    let mut bad_big_gbk = big_gbk.clone();
+    bad_big_gbk.push(0x81);
+    assert_eq!(
+        validate_strict(&bad_big_gbk, encoding_rs::GBK),
+        Err(DecodeError::Malformed(encoding_rs::GBK))
+    );
+    assert_eq!(
+        validate_strict(b"ok\xff", encoding_rs::UTF_8),
+        Err(DecodeError::Malformed(encoding_rs::UTF_8))
+    );
+
+    // Leased decode (> 4 KiB chunk) shrinks to retained and cleans up on malformed/overload.
+    let pool = BytePool::new(512 * 1024);
+    let mut lease = pool.try_acquire(128).unwrap();
+    let mut retained = lease.bytes();
+    let decoded = decode_strict_leased(
+        &big_gbk,
+        encoding_rs::GBK,
+        &mut lease,
+        &mut retained,
+        pool.limit(),
+    )
+    .unwrap();
+    assert_eq!(decoded, "中文测试\r\n".repeat(1200));
+    assert_eq!(lease.bytes(), retained);
+    assert_eq!(retained, 128 + decoded.capacity());
+    drop(decoded);
+    lease.shrink_to(128);
+    retained = 128;
+
+    let err = decode_strict_leased(
+        &bad_big_gbk,
+        encoding_rs::GBK,
+        &mut lease,
+        &mut retained,
+        pool.limit(),
+    )
+    .unwrap_err();
+    assert_eq!(err, DecodeError::Malformed(encoding_rs::GBK));
+    assert_eq!(retained, 128);
+    assert_eq!(lease.bytes(), 128);
+    drop(lease);
+    assert_eq!(pool.used(), 0);
+
+    // Tight-pool decode overload frees partial buffer cleanly.
+    let tiny_pool = BytePool::new(64);
+    let mut tiny_lease = Lease::empty(&tiny_pool);
+    let mut tiny_retained = 0;
+    assert_eq!(
+        decode_strict_leased(
+            &big_gbk,
+            encoding_rs::GBK,
+            &mut tiny_lease,
+            &mut tiny_retained,
+            tiny_pool.limit(),
+        ),
+        Err(DecodeError::Overload(64))
+    );
+    assert_eq!(tiny_retained, 0);
+    assert_eq!(tiny_lease.bytes(), 0);
+    assert_eq!(tiny_pool.used(), 0);
+
+    // Floor/delta multi-call contract on extend_leased + encode_strict_into.
+    let mut out = Vec::new();
+    let mut enc_lease = pool.try_acquire(64).unwrap();
+    let mut enc_retained = enc_lease.bytes();
+    extend_leased(
+        &mut out,
+        b"abc",
+        &mut enc_lease,
+        &mut enc_retained,
+        pool.limit(),
+    )
+    .unwrap();
+    encode_strict_into(
+        "中文",
+        encoding_rs::GBK,
+        &mut out,
+        &mut enc_lease,
+        &mut enc_retained,
+        pool.limit(),
+    )
+    .unwrap();
+    encode_strict_into(
+        "!\r",
+        encoding_rs::GBK,
+        &mut out,
+        &mut enc_lease,
+        &mut enc_retained,
+        pool.limit(),
+    )
+    .unwrap();
+    assert_eq!(enc_retained, 64 + out.capacity());
+    assert_eq!(enc_lease.bytes(), enc_retained);
+    assert_eq!(
+        out,
+        [
+            b"abc".as_slice(),
+            &encoding_rs::GBK.encode("中文!").0,
+            b"\r"
+        ]
+        .concat()
+    );
+    let unmap_err = encode_strict_into(
+        "🚀",
+        encoding_rs::GBK,
+        &mut out,
+        &mut enc_lease,
+        &mut enc_retained,
+        pool.limit(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        unmap_err,
+        EncodeError::Unmappable {
+            encoding: encoding_rs::GBK,
+            ch: '🚀'
+        }
+    );
+    assert_eq!(enc_retained, 64 + out.capacity());
+    assert_eq!(enc_lease.bytes(), enc_retained);
+    drop(out);
+    drop(enc_lease);
+    assert_eq!(pool.used(), 0);
+
+    // Lockstep splitter handles LF, CRLF, CR, and non-ASCII multibyte text.
+    let lock_utf8 = "一\r\n二\r三\n四";
+    let (lock_raw, _, had_err) = encoding_rs::GB18030.encode(lock_utf8);
+    assert!(!had_err);
+    let lines: Vec<_> = split_lines_lockstep(&lock_raw, lock_utf8).collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0].sep, Some(Eol::CrLf));
+    assert_eq!(lines[1].sep, Some(Eol::Cr));
+    assert_eq!(lines[2].sep, Some(Eol::Lf));
+    assert_eq!(lines[3].sep, None);
+    assert_eq!(&lock_utf8[lines[0].utf8_start..lines[0].utf8_end], "一");
+    assert_eq!(&lock_utf8[lines[1].utf8_start..lines[1].utf8_end], "二");
+    assert_eq!(&lock_utf8[lines[2].utf8_start..lines[2].utf8_end], "三");
+    assert_eq!(&lock_utf8[lines[3].utf8_start..lines[3].utf8_end], "四");
+    assert_eq!(split_lines_lockstep(b"", "").count(), 0);
+}
+
+#[test]
+fn write_explicit_encoding_roundtrip_unmappable_and_lease_accounting() {
+    let scratch = Scratch::new("write-encodings");
+    let pool = BytePool::new(512 * 1024);
+    let launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool));
+
+    for (name, enc_label, enc, text) in [
+        ("out.gbk", "gbk", encoding_rs::GBK, "标题\r\n正文内容\n"),
+        (
+            "out.gb18030",
+            "gb18030",
+            encoding_rs::GB18030,
+            "汉字🚀补充\r\n",
+        ),
+        ("out.big5", "big5", encoding_rs::BIG5, "繁體中文測試\n"),
+        (
+            "out.sjis",
+            "shift_jis",
+            encoding_rs::SHIFT_JIS,
+            "日本語テスト\n",
+        ),
+        (
+            "out.win1252",
+            "windows-1252",
+            encoding_rs::WINDOWS_1252,
+            "café €\n",
+        ),
+    ] {
+        let (expected_bytes, _, had_err) = enc.encode(text);
+        assert!(!had_err);
+        let data = write_blocking(
+            &WriteRequest {
+                path: name.into(),
+                content: text.into(),
+                encoding: Some(enc_label.into()),
+            },
+            &launch,
+        )
+        .run(|r| r)
+        .unwrap();
+        assert_eq!(data.bytes, expected_bytes.len() as u64);
+        assert_eq!(scratch.read(name), expected_bytes.as_ref());
+        assert_eq!(pool.used(), 0);
+    }
+
+    // Explicit utf-8 preserves UTF-8 BOM + CRLF + CR-only.
+    let utf8_bom = "\u{feff}first\r\nsecond\rthird\n";
+    let data = write_blocking(
+        &WriteRequest {
+            path: "bom.txt".into(),
+            content: utf8_bom.into(),
+            encoding: Some(" UTF-8 ".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(data.bytes, utf8_bom.len() as u64);
+    assert_eq!(scratch.read("bom.txt"), utf8_bom.as_bytes());
+    assert_eq!(pool.used(), 0);
+
+    // Unmappable character in non-existent directory creates zero directories and zero &#...;.
+    let shown = display_path(&scratch.0.join("missing_dir/nested/bad.gbk"));
+    let err = write_blocking(
+        &WriteRequest {
+            path: "missing_dir/nested/bad.gbk".into(),
+            content: "hello 🚀 world".into(),
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap_err();
+    assert_eq!(err.code(), "VALIDATION");
+    assert_eq!(
+        err.message(),
+        format!("Cannot write {shown}: character U+1F680 is not representable in GBK.")
+    );
+    assert!(!scratch.0.join("missing_dir").exists());
+    assert_eq!(pool.used(), 0);
+
+    // Invalid / unsupported / oversized encoding rejected before directory creation.
+    for bad_enc in [
+        "utf-16le",
+        "utf-16be",
+        "iso-2022-jp",
+        "x-user-defined",
+        &"a".repeat(9000),
+    ] {
+        let err = write_blocking(
+            &WriteRequest {
+                path: "never_dir/file.txt".into(),
+                content: "abc".into(),
+                encoding: Some(bad_enc.into()),
+            },
+            &launch,
+        )
+        .run(|r| r)
+        .unwrap_err();
+        assert_eq!(err.code(), "VALIDATION");
+        assert!(!scratch.0.join("never_dir").exists());
+        assert_eq!(pool.used(), 0);
+    }
+
+    // Verify encode_lease is released BEFORE write_blocking returns Owned,
+    // while Owned<Result<FileWriteData, FileError>> is still alive.
+    let owned_short = write_blocking(
+        &WriteRequest {
+            path: "big_lease.gbk".into(),
+            content: "a".into(),
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    );
+    let used_short = pool.used();
+    owned_short.run(|r| r).unwrap();
+
+    let big_content = "标题内容".repeat(4000);
+    let (big_gbk, _, had_err) = encoding_rs::GBK.encode(&big_content);
+    assert!(!had_err);
+    let encoded_len = big_gbk.len();
+    let owned_big = write_blocking(
+        &WriteRequest {
+            path: "big_lease.gbk".into(),
+            content: big_content,
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    );
+    assert_eq!(pool.used(), used_short);
+    let big_data = owned_big.run(|r| r).unwrap();
+    assert_eq!(big_data.bytes, encoded_len as u64);
+    assert_eq!(pool.used(), 0);
+
+    // Tight-pool OVERLOAD during write encoding creates zero directories and reports exact message.
+    let overload_path = "overload_dir/nested/fail.gbk";
+    let path_ws = path_workspace_bytes(overload_path, &launch, 0);
+    let tight_pool = BytePool::new(path_ws + 1024);
+    let tight_launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&tight_pool));
+    let overload_err = write_blocking(
+        &WriteRequest {
+            path: overload_path.into(),
+            content: "中文".repeat(2000),
+            encoding: Some("gbk".into()),
+        },
+        &tight_launch,
+    )
+    .run(|r| r)
+    .unwrap_err();
+    assert_eq!(overload_err.code(), "OVERLOAD");
+    assert_eq!(
+        overload_err.message(),
+        format!(
+            "Server active memory budget ({} bytes) is full while encoding file content.",
+            tight_pool.limit()
+        )
+    );
+    assert!(!scratch.0.join("overload_dir").exists());
+    assert_eq!(tight_pool.used(), 0);
+}
+
+#[test]
+fn edit_explicit_encoding_roundtrip_non_bijective_noop_bom_eol_and_errors() {
+    let scratch = Scratch::new("edit-encodings");
+    let pool = BytePool::new(512 * 1024);
+    let launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool));
+
+    // 1. GBK non-bijective preservation: 0xA2 0xE3 (U+20AC) on untouched line stays 0xA2 0xE3
+    // while another line is edited; also test CR-only and CRLF line preservation.
+    let mut gbk_raw = Vec::new();
+    gbk_raw.extend_from_slice(b"keep=");
+    gbk_raw.extend_from_slice(&[0xA2, 0xE3, 0x80]); // both decode to € in GBK
+    gbk_raw.extend_from_slice(b"\r\n");
+    gbk_raw.extend_from_slice(&encoding_rs::GBK.encode("旧标题").0);
+    gbk_raw.extend_from_slice(b"\r");
+    gbk_raw.extend_from_slice(&encoding_rs::GBK.encode("尾行").0);
+    gbk_raw.push(b'\n');
+    scratch.file("nonbij.gbk", &gbk_raw);
+
+    let res = edit_blocking(
+        &EditRequest {
+            path: "nonbij.gbk".into(),
+            edits: vec![Edit {
+                old_text: "旧标题".into(),
+                new_text: "新标题".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(res.replacements, 1);
+    assert_eq!(res.edits[0].line, 2);
+    let mut expected_gbk = Vec::new();
+    expected_gbk.extend_from_slice(b"keep=");
+    expected_gbk.extend_from_slice(&[0xA2, 0xE3, 0x80]);
+    expected_gbk.extend_from_slice(b"\r\n");
+    expected_gbk.extend_from_slice(&encoding_rs::GBK.encode("新标题").0);
+    expected_gbk.extend_from_slice(b"\r");
+    expected_gbk.extend_from_slice(&encoding_rs::GBK.encode("尾行").0);
+    expected_gbk.push(b'\n');
+    assert_eq!(scratch.read("nonbij.gbk"), expected_gbk);
+    assert_eq!(pool.used(), 0);
+
+    // 2. Pure no-op edit (and mixed-EOL no-op) on non-bijective GBK 0xA2 0xE3 returns edit_no_change without drift.
+    for (old_t, new_t) in [("€€", "€€"), ("keep=€€\n新标题", "keep=€€\r\n新标题")]
+    {
+        let noop = edit_blocking(
+            &EditRequest {
+                path: "nonbij.gbk".into(),
+                edits: vec![Edit {
+                    old_text: old_t.into(),
+                    new_text: new_t.into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: false,
+                }],
+                encoding: Some("gbk".into()),
+            },
+            &launch,
+        )
+        .run(|r| r)
+        .unwrap_err();
+        assert_eq!(noop.error.code(), "VALIDATION");
+        assert!(noop.message().contains("identical content"), "{noop}");
+        assert_eq!(scratch.read("nonbij.gbk"), expected_gbk);
+    }
+
+    // 3. Big5 0x88 0x62 (U+00CA U+0304) untouched line preserved verbatim, and no-op on Big5 0x88 0x62 does not fail or mutate!
+    let mut big5_raw = Vec::new();
+    big5_raw.extend_from_slice(&[0x88, 0x62]);
+    big5_raw.extend_from_slice(b"\n");
+    big5_raw.extend_from_slice(&encoding_rs::BIG5.encode("舊值").0);
+    big5_raw.push(b'\n');
+    scratch.file("test.big5", &big5_raw);
+
+    let big5_noop = edit_blocking(
+        &EditRequest {
+            path: "test.big5".into(),
+            edits: vec![Edit {
+                old_text: "\u{00CA}\u{0304}".into(),
+                new_text: "\u{00CA}\u{0304}".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("big5".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap_err();
+    assert!(big5_noop.message().contains("identical content"));
+    assert_eq!(scratch.read("test.big5"), big5_raw);
+
+    edit_blocking(
+        &EditRequest {
+            path: "test.big5".into(),
+            edits: vec![Edit {
+                old_text: "舊值".into(),
+                new_text: "新值".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("big5".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    let mut expected_big5 = Vec::new();
+    expected_big5.extend_from_slice(&[0x88, 0x62]);
+    expected_big5.extend_from_slice(b"\n");
+    expected_big5.extend_from_slice(&encoding_rs::BIG5.encode("新值").0);
+    expected_big5.push(b'\n');
+    assert_eq!(scratch.read("test.big5"), expected_big5);
+
+    // 4. GB18030 / Shift-JIS / Windows-1252 / explicit UTF-8 + BOM + CRLF + CR-only.
+    let gb18030_bom_start = encoding_rs::GB18030
+        .encode("\u{feff}首行\n次行\n")
+        .0
+        .to_vec();
+    scratch.file("bom.gb18030", &gb18030_bom_start);
+    edit_blocking(
+        &EditRequest {
+            path: "bom.gb18030".into(),
+            edits: vec![Edit {
+                old_text: "次行".into(),
+                new_text: "末行🚀".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("gb18030".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(
+        scratch.read("bom.gb18030"),
+        encoding_rs::GB18030
+            .encode("\u{feff}首行\n末行🚀\n")
+            .0
+            .as_ref()
+    );
+
+    let sjis_bytes = encoding_rs::SHIFT_JIS
+        .encode("前文\n日本語\n後文\n")
+        .0
+        .to_vec();
+    scratch.file("edit.sjis", &sjis_bytes);
+    edit_blocking(
+        &EditRequest {
+            path: "edit.sjis".into(),
+            edits: vec![Edit {
+                old_text: "日本語".into(),
+                new_text: "東京".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("shift_jis".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(
+        scratch.read("edit.sjis"),
+        encoding_rs::SHIFT_JIS
+            .encode("前文\n東京\n後文\n")
+            .0
+            .as_ref()
+    );
+
+    let win1252_bytes = encoding_rs::WINDOWS_1252.encode("café\n€10\n").0.to_vec();
+    scratch.file("edit.win1252", &win1252_bytes);
+    edit_blocking(
+        &EditRequest {
+            path: "edit.win1252".into(),
+            edits: vec![Edit {
+                old_text: "café".into(),
+                new_text: "naïve".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("windows-1252".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(
+        scratch.read("edit.win1252"),
+        encoding_rs::WINDOWS_1252.encode("naïve\n€10\n").0.as_ref()
+    );
+
+    // Explicit UTF-8 preserves leading BOM and mixed CRLF/CR.
+    scratch.file("bom.utf8", "\u{feff}one\r\ntwo\rthree\n".as_bytes());
+    edit_blocking(
+        &EditRequest {
+            path: "bom.utf8".into(),
+            edits: vec![Edit {
+                old_text: "one".into(),
+                new_text: "ONE".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("utf-8".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(
+        scratch.read("bom.utf8"),
+        "\u{feff}ONE\r\ntwo\rthree\n".as_bytes()
+    );
+
+    // 5. Unmappable character in non-UTF-8 edit fails cleanly with zero disk mutation and zero &#...;.
+    let shown_gbk = display_path(&scratch.0.join("nonbij.gbk"));
+    let unmap = edit_blocking(
+        &EditRequest {
+            path: "nonbij.gbk".into(),
+            edits: vec![Edit {
+                old_text: "新标题".into(),
+                new_text: "🚀".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap_err();
+    assert_eq!(unmap.error.code(), "VALIDATION");
+    assert_eq!(
+        unmap.message(),
+        format!(
+            "Cannot edit {shown_gbk}; nothing was changed: character U+1F680 is not representable in GBK."
+        )
+    );
+    assert_eq!(scratch.read("nonbij.gbk"), expected_gbk);
+
+    // 6. Oversized (> 8 KiB) invalid encoding label stays bounded in edit_blocking (no debug_assert panic).
+    let huge_err = edit_blocking(
+        &EditRequest {
+            path: "nonbij.gbk".into(),
+            edits: vec![Edit {
+                old_text: "新标题".into(),
+                new_text: "ok".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("x".repeat(9000)),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap_err();
+    assert_eq!(huge_err.error.code(), "VALIDATION");
+    assert!(huge_err.message().len() < 300);
+
+    // 7. Malformed non-UTF-8 bytes reject with IO (never auto-detected).
+    scratch.file("bad.gbk", b"abc\x81\n");
+    let shown_bad = display_path(&scratch.0.join("bad.gbk"));
+    let bad_err = edit_blocking(
+        &EditRequest {
+            path: "bad.gbk".into(),
+            edits: vec![Edit {
+                old_text: "abc".into(),
+                new_text: "def".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap_err();
+    assert_eq!(bad_err.error.code(), "IO");
+    assert_eq!(
+        bad_err.message(),
+        format!(
+            "Could not edit file: {shown_bad}. the file is not valid GBK; verify the encoding or edit it with exec."
+        )
+    );
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn edit_non_utf8_multiline_replace_all_mixed_noop_fuzzy_and_no_eof_nl() {
+    let scratch = Scratch::new("edit-nonutf8-edge");
+    let pool = BytePool::new(512 * 1024);
+    let launch = context(&scratch.0, &scratch.0).with_memory(Arc::clone(&pool));
+
+    // 1. Multi-line span crossing CRLF and CR while untouched lines keep exact raw bytes & EOLs.
+    let mut multi_raw = Vec::new();
+    multi_raw.extend_from_slice(&[0xA2, 0xE3]);
+    multi_raw.extend_from_slice(b"\r\n");
+    multi_raw.extend_from_slice(&encoding_rs::GBK.encode("甲\r\n乙\r丙\n").0);
+    scratch.file("multiline.gbk", &multi_raw);
+    edit_blocking(
+        &EditRequest {
+            path: "multiline.gbk".into(),
+            edits: vec![Edit {
+                old_text: "甲\n乙".into(),
+                new_text: "丁\n戊".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    let mut multi_expected = Vec::new();
+    multi_expected.extend_from_slice(&[0xA2, 0xE3]);
+    multi_expected.extend_from_slice(b"\r\n");
+    multi_expected.extend_from_slice(&encoding_rs::GBK.encode("丁\r\n戊\r丙\n").0);
+    assert_eq!(scratch.read("multiline.gbk"), multi_expected);
+
+    // 2. Multiple spans on one line via replaceAll: true.
+    scratch.file(
+        "multi_line_spans.gbk",
+        encoding_rs::GBK.encode("一 foo 二 foo\n").0.as_ref(),
+    );
+    let rep_all = edit_blocking(
+        &EditRequest {
+            path: "multi_line_spans.gbk".into(),
+            edits: vec![Edit {
+                old_text: "foo".into(),
+                new_text: "甲".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: true,
+            }],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(rep_all.replacements, 2);
+    assert_eq!(rep_all.edits[0].count, Some(2));
+    assert_eq!(rep_all.edits[0].lines, Some(vec![1]));
+    assert_eq!(
+        scratch.read("multi_line_spans.gbk"),
+        encoding_rs::GBK.encode("一 甲 二 甲\n").0.as_ref()
+    );
+
+    // 3. Mixed no-op + real edit in one batch preserves untouched non-bijective 0xA2 0xE3 and reports all replacements.
+    let mut mixed_raw = Vec::new();
+    mixed_raw.extend_from_slice(b"k=");
+    mixed_raw.extend_from_slice(&[0xA2, 0xE3]);
+    mixed_raw.extend_from_slice(b"\n");
+    mixed_raw.extend_from_slice(&encoding_rs::GBK.encode("旧\n").0);
+    scratch.file("mixed_noop.gbk", &mixed_raw);
+    let mixed_res = edit_blocking(
+        &EditRequest {
+            path: "mixed_noop.gbk".into(),
+            edits: vec![
+                Edit {
+                    old_text: "€".into(),
+                    new_text: "€".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: false,
+                },
+                Edit {
+                    old_text: "旧".into(),
+                    new_text: "新".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: false,
+                },
+            ],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(mixed_res.replacements, 2);
+    let mut mixed_expected = Vec::new();
+    mixed_expected.extend_from_slice(b"k=");
+    mixed_expected.extend_from_slice(&[0xA2, 0xE3]);
+    mixed_expected.extend_from_slice(b"\n");
+    mixed_expected.extend_from_slice(&encoding_rs::GBK.encode("新\n").0);
+    assert_eq!(scratch.read("mixed_noop.gbk"), mixed_expected);
+
+    // 4. Non-UTF-8 fuzzy match (curly quotes + trailing spaces in windows-1252).
+    scratch.file(
+        "fuzzy.win1252",
+        encoding_rs::WINDOWS_1252
+            .encode("café\n\u{201c}hello\u{201d}  \n")
+            .0
+            .as_ref(),
+    );
+    let fuzzy_res = edit_blocking(
+        &EditRequest {
+            path: "fuzzy.win1252".into(),
+            edits: vec![Edit {
+                old_text: "\"hello\"".into(),
+                new_text: "\"world\"".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("windows-1252".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert!(fuzzy_res.edits[0].fuzzy);
+    assert_eq!(
+        scratch.read("fuzzy.win1252"),
+        encoding_rs::WINDOWS_1252
+            .encode("café\n\"world\"  \n")
+            .0
+            .as_ref()
+    );
+
+    // 5. No trailing newline: both untouched final line and edited final line stay without trailing newline.
+    let mut no_nl_raw = Vec::new();
+    no_nl_raw.extend_from_slice(&encoding_rs::GBK.encode("首行\n").0);
+    no_nl_raw.extend_from_slice(&[0xA2, 0xE3]);
+    scratch.file("no_nl_untouched.gbk", &no_nl_raw);
+    edit_blocking(
+        &EditRequest {
+            path: "no_nl_untouched.gbk".into(),
+            edits: vec![Edit {
+                old_text: "首行".into(),
+                new_text: "改行".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    let mut no_nl_expected = Vec::new();
+    no_nl_expected.extend_from_slice(&encoding_rs::GBK.encode("改行\n").0);
+    no_nl_expected.extend_from_slice(&[0xA2, 0xE3]);
+    assert_eq!(scratch.read("no_nl_untouched.gbk"), no_nl_expected);
+
+    scratch.file(
+        "no_nl_edited.gbk",
+        encoding_rs::GBK.encode("首行\n末行").0.as_ref(),
+    );
+    edit_blocking(
+        &EditRequest {
+            path: "no_nl_edited.gbk".into(),
+            edits: vec![Edit {
+                old_text: "末行".into(),
+                new_text: "新末".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            encoding: Some("gbk".into()),
+        },
+        &launch,
+    )
+    .run(|r| r)
+    .unwrap();
+    assert_eq!(
+        scratch.read("no_nl_edited.gbk"),
+        encoding_rs::GBK.encode("首行\n新末").0.as_ref()
+    );
+    assert_eq!(pool.used(), 0);
 }

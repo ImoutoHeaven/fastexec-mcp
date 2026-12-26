@@ -1,4 +1,5 @@
 mod fuzzy;
+mod splice;
 
 pub(crate) use self::fuzzy::normalize_to_lf;
 pub(super) use self::fuzzy::{
@@ -7,7 +8,8 @@ pub(super) use self::fuzzy::{
 #[cfg(test)]
 pub(super) use self::fuzzy::{mapped, nfkc, trimmed_form, units_of};
 
-use self::fuzzy::{FuzzyMap, LfText, is_js_whitespace};
+use self::fuzzy::{FuzzyMap, LfText, exact_survives_fuzzy, fuzzy_boundary_context};
+use super::encoding::{decode_strict_leased, resolve_text_encoding};
 use super::path::{display_path, reserve_target_workspace, resolve, with_path_workspace};
 use super::read::TEXT_BLOCK;
 use super::write::EditSource;
@@ -18,7 +20,6 @@ use serde::Serialize;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::canonical_combining_class;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -212,6 +213,15 @@ impl<'a> EditWorkspace<'a> {
             ])
         }))
     }
+
+    fn clear_scratch(&mut self) {
+        self.scratch = 0;
+        self.lease.shrink_to(self.retained);
+    }
+
+    fn splice_parts(&mut self) -> (&mut Lease, &mut usize, usize) {
+        (self.lease, &mut self.retained, self.limit)
+    }
 }
 
 /// Count the dependency's fully decomposed characters without constructing text.
@@ -356,7 +366,7 @@ fn prepare_edit_workspace(
     let entry_bytes = std::mem::size_of::<(String, String)>()
         + std::mem::size_of::<String>()
         + std::mem::size_of::<Option<EntryProblem>>()
-        + std::mem::size_of::<Matched<'_>>()
+        + std::mem::size_of::<MatchedIdx>()
         + std::mem::size_of::<EditMatch>();
     let retained = (|| {
         edit_sum(&[
@@ -390,13 +400,19 @@ fn prepare_edit_workspace(
 }
 
 /// One replacement matched against the content it is applied to.
-struct Matched<'a> {
+struct MatchedIdx {
     /// The edit's position in the request, which names it in errors and in the result.
     index: usize,
     /// Where it matched in the content, and how long the matched text there is.
     at: usize,
     len: usize,
-    new_text: &'a str,
+    same_as_original: bool,
+}
+
+struct MatchedPlan {
+    inserted: Vec<String>,
+    matched: Vec<MatchedIdx>,
+    edit_matches: Vec<EditMatch>,
 }
 
 const MAX_REPORTED_ITEMS: usize = 20;
@@ -507,6 +523,7 @@ pub(super) fn edit_outcome_reserved(
             .into());
         }
     }
+    let encoding = resolve_text_encoding(request.encoding.as_deref())?;
     let resolved = resolve(&request.path, launch).map_err(FileError::Validation)?;
     let shown_path = display_path(&resolved);
     let map_io = |error: io::Error| -> EditError {
@@ -520,22 +537,106 @@ pub(super) fn edit_outcome_reserved(
     let _guard = lock();
     let source = EditSource::read(resolved, launch.memory()).map_err(map_io)?;
     reserve_target_workspace(&source.target.value, lease, launch.memory()).map_err(map_io)?;
-    let mut workspace = EditWorkspace::new(lease, launch.memory().limit());
-    let AppliedEdits {
-        mut written,
-        replacements,
-        edits,
-    } = apply_edits_budgeted(&source.content, request, &shown_path, &mut workspace)?;
-    if source.content.starts_with('\u{feff}') && !written.starts_with('\u{feff}') {
-        written.insert(0, '\u{feff}');
-    }
-    if written == source.content {
-        return Err(edit_no_change(&shown_path));
-    }
+    let (out_bytes, replacements, edits, mut workspace) = if encoding == encoding_rs::UTF_8 {
+        let content = source.as_utf8().map_err(map_io)?;
+        let mut workspace = EditWorkspace::new(lease, launch.memory().limit());
+        let AppliedEdits {
+            mut written,
+            replacements,
+            edits,
+        } = apply_edits_budgeted(content, request, &shown_path, &mut workspace)?;
+        if content.starts_with('\u{feff}') && !written.starts_with('\u{feff}') {
+            written.insert(0, '\u{feff}');
+        }
+        if written == content {
+            return Err(edit_no_change(&shown_path));
+        }
+        (written.into_bytes(), replacements, edits, workspace)
+    } else {
+        let limit = launch.memory().limit();
+        let mut lease_retained = lease.bytes();
+        let decoded =
+            decode_strict_leased(&source.raw, encoding, lease, &mut lease_retained, limit)
+                .map_err(|err| EditError::from(err.into_edit_error(&shown_path)))?;
+        let mut workspace = EditWorkspace::new(lease, limit);
+        let matched_plan = match_edits_budgeted(&decoded, request, &shown_path, &mut workspace)?;
+        workspace.clear_scratch();
+        let is_active = |m: &MatchedIdx| -> bool {
+            !m.same_as_original && matched_plan.inserted[m.index] != decoded[m.at..m.at + m.len]
+        };
+        let span_count = matched_plan.matched.iter().filter(|m| is_active(m)).count();
+        if span_count == 0 {
+            return Err(edit_no_change(&shown_path));
+        }
+        let (ws_lease, ws_retained, ws_limit) = workspace.splice_parts();
+        let span_bytes = span_count
+            .checked_mul(std::mem::size_of::<splice::SpliceSpan<'_>>())
+            .ok_or_else(|| edit_memory_error(ws_limit))?;
+        let with_spans = ws_retained
+            .checked_add(span_bytes)
+            .ok_or_else(|| edit_memory_error(ws_limit))?;
+        if !ws_lease.try_resize(with_spans) {
+            return Err(edit_memory_error(ws_limit));
+        }
+        let mut spans = Vec::new();
+        if spans.try_reserve_exact(span_count).is_err() {
+            ws_lease.shrink_to(*ws_retained);
+            return Err(edit_memory_error(ws_limit));
+        }
+        let Some(spans_cap_bytes) = spans
+            .capacity()
+            .checked_mul(std::mem::size_of::<splice::SpliceSpan<'_>>())
+        else {
+            drop(spans);
+            ws_lease.shrink_to(*ws_retained);
+            return Err(edit_memory_error(ws_limit));
+        };
+        let Some(retained_with_spans) = ws_retained.checked_add(spans_cap_bytes) else {
+            drop(spans);
+            ws_lease.shrink_to(*ws_retained);
+            return Err(edit_memory_error(ws_limit));
+        };
+        if retained_with_spans > ws_lease.bytes() && !ws_lease.try_resize(retained_with_spans) {
+            drop(spans);
+            ws_lease.shrink_to(*ws_retained);
+            return Err(edit_memory_error(ws_limit));
+        }
+        *ws_retained = retained_with_spans;
+        for m in &matched_plan.matched {
+            if is_active(m) {
+                spans.push(splice::SpliceSpan {
+                    at: m.at,
+                    len: m.len,
+                    replacement: matched_plan.inserted[m.index].as_str(),
+                });
+            }
+        }
+        let splice_res = splice::splice_non_utf8_lines(
+            &source.raw,
+            &decoded,
+            &spans,
+            encoding,
+            ws_lease,
+            ws_retained,
+            ws_limit,
+        );
+        drop(spans);
+        *ws_retained -= spans_cap_bytes;
+        ws_lease.shrink_to(*ws_retained);
+        let out_bytes = match splice_res {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(edit_no_change(&shown_path)),
+            Err(err) => return Err(err.into_edit_error(&shown_path).into()),
+        };
+        let replacements = matched_plan.matched.len();
+        let edits = matched_plan.edit_matches;
+        drop(decoded);
+        drop(matched_plan.inserted);
+        drop(matched_plan.matched);
+        (out_bytes, replacements, edits, workspace)
+    };
     workspace.diagnostics(request.edits.len(), &shown_path, false)?;
-    source
-        .save(written.as_bytes(), launch.memory())
-        .map_err(map_io)?;
+    source.save(&out_bytes, launch.memory()).map_err(map_io)?;
     Ok(FileEditData {
         path: shown_path,
         replacements,
@@ -609,9 +710,9 @@ impl ReplaceAllSummary {
     }
 }
 
-fn push_matched<'a>(
-    matched: &mut Vec<Matched<'a>>,
-    item: Matched<'a>,
+fn push_matched(
+    matched: &mut Vec<MatchedIdx>,
+    item: MatchedIdx,
     workspace: &mut EditWorkspace<'_>,
 ) -> Result<(), EditError> {
     let old_cap = matched.capacity();
@@ -622,7 +723,7 @@ fn push_matched<'a>(
             .ok_or_else(|| edit_memory_error(workspace.limit))?;
         let delta = new_cap
             .checked_sub(old_cap)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<Matched<'_>>()))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<MatchedIdx>()))
             .and_then(|bytes| bytes.checked_mul(4));
         workspace.retain(delta)?;
         matched.reserve_exact(new_cap - matched.len());
@@ -766,6 +867,51 @@ pub(super) fn apply_edits_budgeted(
     path: &str,
     workspace: &mut EditWorkspace<'_>,
 ) -> Result<AppliedEdits, EditError> {
+    let plan = match_edits_budgeted(content, request, path, workspace)?;
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    for edit in &plan.matched {
+        let new_len = if edit.same_as_original {
+            edit.len
+        } else {
+            plan.inserted[edit.index].len()
+        };
+        removed = removed
+            .checked_add(edit.len)
+            .ok_or_else(|| edit_memory_error(workspace.limit))?;
+        added = added
+            .checked_add(new_len)
+            .ok_or_else(|| edit_memory_error(workspace.limit))?;
+    }
+    let bom_extra = if content.starts_with('\u{feff}') {
+        3
+    } else {
+        0
+    };
+    let final_len = content
+        .len()
+        .checked_sub(removed)
+        .and_then(|base| base.checked_add(added))
+        .and_then(|len| len.checked_add(bom_extra))
+        .ok_or_else(|| edit_memory_error(workspace.limit))?;
+    workspace.retain(final_len.checked_add(16))?;
+    let replaced = replace(content, &plan.matched, &plan.inserted, final_len);
+    if replaced == content {
+        return Err(edit_no_change(path));
+    }
+    Ok(AppliedEdits {
+        written: replaced,
+        replacements: plan.matched.len(),
+        edits: plan.edit_matches,
+    })
+}
+
+fn match_edits_budgeted(
+    content: &str,
+    request: &EditRequest,
+    path: &str,
+    workspace: &mut EditWorkspace<'_>,
+) -> Result<MatchedPlan, EditError> {
     let size = prepare_edit_workspace(content, request, workspace)?;
     let total = request.edits.len();
     let normalized = LfText::new(content);
@@ -795,7 +941,7 @@ pub(super) fn apply_edits_budgeted(
         .collect();
 
     let mut problems: Vec<Option<EntryProblem>> = (0..total).map(|_| None).collect();
-    let mut matched: Vec<Matched<'_>> = Vec::with_capacity(total);
+    let mut matched: Vec<MatchedIdx> = Vec::with_capacity(total);
     let mut edit_matches: Vec<EditMatch> = vec![
         EditMatch {
             line: 0,
@@ -821,18 +967,14 @@ pub(super) fn apply_edits_budgeted(
             let raw_end = normalized.original(at + len);
             debug_assert!(raw_at >= last_raw_end);
             last_raw_end = raw_end;
-            let new_text = if normalized.text[at..at + len] == *new {
-                &content[raw_at..raw_end]
-            } else {
-                &inserted[index]
-            };
+            let same_as_original = normalized.text[at..at + len] == *new;
             push_matched(
                 &mut matched,
-                Matched {
+                MatchedIdx {
                     index,
                     at: raw_at,
                     len: raw_end - raw_at,
-                    new_text,
+                    same_as_original,
                 },
                 workspace,
             )?;
@@ -1187,36 +1329,10 @@ pub(super) fn apply_edits_budgeted(
         });
     }
 
-    let mut removed = 0usize;
-    let mut added = 0usize;
-    for edit in &matched {
-        removed = removed
-            .checked_add(edit.len)
-            .ok_or_else(|| edit_memory_error(workspace.limit))?;
-        added = added
-            .checked_add(edit.new_text.len())
-            .ok_or_else(|| edit_memory_error(workspace.limit))?;
-    }
-    let bom_extra = if content.starts_with('\u{feff}') {
-        3
-    } else {
-        0
-    };
-    let final_len = content
-        .len()
-        .checked_sub(removed)
-        .and_then(|base| base.checked_add(added))
-        .and_then(|len| len.checked_add(bom_extra))
-        .ok_or_else(|| edit_memory_error(workspace.limit))?;
-    workspace.retain(final_len.checked_add(16))?;
-    let replaced = replace(content, &matched, final_len);
-    if replaced == content {
-        return Err(edit_no_change(path));
-    }
-    Ok(AppliedEdits {
-        written: replaced,
-        replacements: matched.len(),
-        edits: edit_matches,
+    Ok(MatchedPlan {
+        inserted,
+        matched,
+        edit_matches,
     })
 }
 
@@ -1235,86 +1351,6 @@ pub(super) fn apply_edits(
         &mut EditWorkspace::new(&mut lease, pool.limit()),
     )?;
     Ok((applied.written, applied.edits))
-}
-
-fn fuzzy_boundary_context(text: &str, at: usize, len: usize) -> Option<(usize, &str)> {
-    let after = at + len;
-    let bytes = text.as_bytes();
-    // A following ASCII character cannot combine backwards across a boundary.
-    if (at == 0 || bytes[at].is_ascii() || bytes[at - 1] == b'\n')
-        && (after == bytes.len() || bytes[after].is_ascii())
-    {
-        return None;
-    }
-    // ASCII starts a new normalization unit. Keep a graphic character or newline on the
-    // right so the enclosing line's trailing-whitespace rule is also preserved.
-    let start = bytes[..=at].iter().rposition(u8::is_ascii).unwrap_or(0);
-    let end = bytes[after..]
-        .iter()
-        .position(|&b| b.is_ascii_graphic() || b == b'\n')
-        .map_or(text.len(), |pos| after + pos + 1);
-    Some((start, &text[start..end]))
-}
-
-/// Normalization can absorb the sole exact match into an adjacent character (e + acute → é).
-/// Count it separately when its source units contribute none of the fuzzy copies.
-fn exact_survives_fuzzy(text: &str, at: usize, len: usize, needle: &str) -> bool {
-    let Some((start, context)) = fuzzy_boundary_context(text, at, len) else {
-        return true;
-    };
-    let after = at + len;
-    let mut normalized: Vec<_> = context.nfkc().map(|ch| (ch, true)).collect();
-    // Both strings have the same canonically ordered compatibility decomposition. Pairing
-    // those characters identifies every source byte range contributing to each NFKC character,
-    // including a mark that reorders past another before it composes with the starter.
-    let sources = tagged_nfkd(
-        context
-            .char_indices()
-            .map(|(pos, ch)| (ch, (at - start..after - start).contains(&pos))),
-    );
-    let outputs = tagged_nfkd(
-        normalized
-            .iter()
-            .enumerate()
-            .map(|(index, &(ch, _))| (ch, index)),
-    );
-    debug_assert_eq!(sources.len(), outputs.len());
-    for ((source, inside), (output, index)) in sources.into_iter().zip(outputs) {
-        debug_assert_eq!(source, output);
-        normalized[index].1 &= inside;
-    }
-    let mut owned = String::new();
-    for line in normalized.split_inclusive(|&(ch, _)| ch == '\n') {
-        let newline = line.last().filter(|&&(ch, _)| ch == '\n');
-        let body = &line[..line.len() - usize::from(newline.is_some())];
-        let kept = body
-            .iter()
-            .rposition(|&(ch, _)| !is_js_whitespace(ch))
-            .map_or(0, |pos| pos + 1);
-        for &(ch, inside) in body[..kept].iter().chain(newline) {
-            if inside {
-                owned.push(mapped_character(ch));
-            } else {
-                if owned.contains(needle) {
-                    return true;
-                }
-                owned.clear();
-            }
-        }
-    }
-    owned.contains(needle)
-}
-
-/// NFKD with a source label carried through decomposition and stable canonical ordering.
-fn tagged_nfkd<T: Copy>(chars: impl Iterator<Item = (char, T)>) -> Vec<(char, T)> {
-    let mut parts = Vec::new();
-    for (ch, tag) in chars {
-        unicode_normalization::char::decompose_compatible(ch, |part| parts.push((part, tag)));
-    }
-    for marks in parts.split_mut(|&(ch, _)| canonical_combining_class(ch) == 0) {
-        marks.sort_by_key(|&(ch, _)| canonical_combining_class(ch));
-    }
-    parts
 }
 
 #[derive(Clone, Default)]
@@ -1379,12 +1415,16 @@ fn matching_starts<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item
 }
 
 /// Applies non-overlapping matches in a single forward copy into a pre-sized buffer.
-fn replace(content: &str, matched: &[Matched<'_>], capacity: usize) -> String {
+fn replace(content: &str, matched: &[MatchedIdx], inserted: &[String], capacity: usize) -> String {
     let mut result = String::with_capacity(capacity);
     let mut cursor = 0usize;
     for edit in matched {
         result.push_str(&content[cursor..edit.at]);
-        result.push_str(edit.new_text);
+        if edit.same_as_original {
+            result.push_str(&content[edit.at..edit.at + edit.len]);
+        } else {
+            result.push_str(&inserted[edit.index]);
+        }
         cursor = edit.at + edit.len;
     }
     result.push_str(&content[cursor..]);

@@ -218,6 +218,21 @@ impl Client {
         }
     }
 
+    async fn welcome_with(
+        &mut self,
+        session: &str,
+        connection: u64,
+        name: &str,
+        value: &str,
+    ) -> ToEndpoint {
+        self.send(&hello_with(session, connection, name, value))
+            .await;
+        match self.next().await {
+            Some(message @ ToEndpoint::Welcome { .. }) => message,
+            other => panic!("expected a Welcome, got {other:?}"),
+        }
+    }
+
     /// The result of `id`, whatever progress frames came before it.
     async fn result(&mut self, id: u64) -> CallToolResult {
         loop {
@@ -836,7 +851,7 @@ async fn kill_narrows_over_reserved_dual_frame_and_overload_preserves_cursor_and
     let daemon = &fixture.daemon;
 
     let mut both_client = connect(daemon).await;
-    let h = hello("bothkill", 1);
+    let h = hello_with("bothkill", 1, "FASTEXEC_CODEMODE", "true");
     both_client.send(&h).await;
     assert!(matches!(
         both_client.next().await,
@@ -890,7 +905,7 @@ async fn kill_narrows_over_reserved_dual_frame_and_overload_preserves_cursor_and
     // When start/poll hits active-memory overload, read.commit() must NOT advance the cursor,
     // and the error receipt must name the bare taskId (never advising a blind retry of start).
     let mut nosc_client = connect(daemon).await;
-    let h2 = hello("nosc01", 1);
+    let h2 = hello_with("nosc01", 1, "FASTEXEC_CODEMODE", "true");
     nosc_client.send(&h2).await;
     assert!(matches!(
         nosc_client.next().await,
@@ -985,7 +1000,9 @@ async fn zero_progress_write_stall_disconnects_reclaims_lease_and_recovers_via_b
 
     // 64-byte duplex pipe: client stops reading after Welcome so a >2 KiB result stalls completely.
     let mut stalled = connect_to(daemon, 64).await;
-    stalled.welcome("stallrec", 1).await;
+    stalled
+        .welcome_with("stallrec", 1, "FASTEXEC_CODEMODE", "true")
+        .await;
     stalled
         .send(&ToDaemon::Call {
             id: 1,
@@ -1044,7 +1061,9 @@ async fn held_render_slots_leave_a_receipt_and_do_not_block_kill_or_list() {
     let fixture = fixture();
     let daemon = &fixture.daemon;
     let mut client = connect(daemon).await;
-    client.welcome("sessrender", 1).await;
+    client
+        .welcome_with("sessrender", 1, "FASTEXEC_CODEMODE", "true")
+        .await;
     let held = Arc::clone(&daemon.render)
         .acquire_many_owned(RENDER_SLOTS as u32)
         .await
@@ -2542,5 +2561,42 @@ async fn g15_http_launch_handoff_bidirectional_stop_and_panic_propagation() {
             .unwrap();
         assert_eq!(client.next().await, None);
         tasks.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn codemode_disabled_when_env_unset_or_false_rejects_raw_daemon_ipc() {
+    let fixture = fixture();
+    let daemon = &fixture.daemon;
+
+    for (tag, val) in [("unset", None), ("false", Some("false"))] {
+        let mut h = hello(&format!("nocm{tag}"), 1);
+        if let ToDaemon::Hello { env, .. } = &mut h {
+            env.retain(|(k, _)| !matches!(k, OsText::Text(name) if name == "FASTEXEC_CODEMODE"));
+            if let Some(v) = val {
+                env.push((
+                    OsText::Text("FASTEXEC_CODEMODE".to_owned()),
+                    OsText::Text(v.to_owned()),
+                ));
+            }
+        }
+        let mut client = connect(daemon).await;
+        client.send(&h).await;
+        assert!(matches!(
+            client.next().await,
+            Some(ToEndpoint::Welcome { .. })
+        ));
+        client
+            .send(&ToDaemon::Call {
+                id: 1,
+                tool: "codemode".into(),
+                request_id: "1".into(),
+                arguments: json!({"code": "return 1;"}),
+            })
+            .await;
+        let res = client.result(1).await;
+        assert_eq!(res.is_error, Some(true), "{tag}: {res:?}");
+        let msg = text_of(&res);
+        assert!(msg.contains("FASTEXEC_CODEMODE=true"), "{tag}: {msg}");
     }
 }

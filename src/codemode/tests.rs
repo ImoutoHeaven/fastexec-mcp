@@ -5341,11 +5341,11 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
         assert!(!fixture.dir.join("py_moved.txt").exists());
     }
 
-    // 3. Real failing multi-section patch in Python & JS: section 1 succeeds, section 2 context miss.
+    // 3. Real failing multi-section patch in Python & JS: Phase-1 precheck fails section 2 before section 1 writes.
     std::fs::write(fixture.dir.join("b.txt"), "actual\n").unwrap();
     let shown_b = crate::files::path::display_path(&fixture.dir.join("b.txt"));
     let hint_b = crate::files::path::bounded_path_hint(&shown_b);
-    let expected_fail_msg = format!("Patch context not found in {hint_b} (1 section applied).");
+    let expected_fail_msg = format!("Patch context not found in {hint_b} (0 sections applied).");
     let fail_patch = concat!(
         "*** Begin Patch\n",
         "*** Add File: ok1.txt\n",
@@ -5386,10 +5386,10 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(lines[1]).unwrap(),
-        json!({"applied": 1, "section": 2, "line": 5, "sourceUpdated": false})
+        json!({"applied": 0, "section": 2, "line": 5, "sourceUpdated": false})
     );
+    assert!(!fixture.dir.join("ok1.txt").exists());
 
-    let _ = std::fs::remove_file(fixture.dir.join("ok1.txt"));
     let ((task_js_fail, _, _), _) = spawn_script(
         &fixture.tasks,
         ScriptSpawnArgs {
@@ -5417,11 +5417,13 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
         json!({
             "code": "EDIT_FAILED",
             "msg": expected_fail_msg,
-            "result": {"applied": 1, "section": 2, "line": 5, "sourceUpdated": false}
+            "result": {"applied": 0, "section": 2, "line": 5, "sourceUpdated": false}
         })
     );
+    assert!(!fixture.dir.join("ok1.txt").exists());
 
-    // 4. Tight BytePool: section 1 commits, section 2 hits OVERLOAD; receipt survives with 0 free pool bytes.
+    // 4. Tight BytePool: Phase-1 precheck fails section 2 OVERLOAD with applied: 0 and zero mutations;
+    // receipt survives with 0 free pool bytes.
     let tight_pool = BytePool::new(256 * 1024);
     let tight_launch = Arc::new(
         LaunchContext::new(
@@ -5448,6 +5450,7 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     let outcome = patch_core(
         PatchRequest {
             patch: mid_patch.into(),
+            encoding: None,
         },
         Arc::clone(&tight_launch),
         None,
@@ -5481,14 +5484,14 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     assert_eq!(parsed["code"], "OVERLOAD");
     assert_eq!(
         parsed["result"],
-        json!({"applied": 1, "section": 2, "line": 4, "sourceUpdated": false})
+        json!({"applied": 0, "section": 2, "line": 4, "sourceUpdated": false})
     );
+    assert!(!fixture.dir.join("tight_ok.txt").exists());
     drop(val);
     drop(_saturated);
     assert_eq!(tight_pool.used(), 0);
 
     // Also verify end-to-end JS and Python under tight_pool deliver the receipt JSON cleanly.
-    let _ = std::fs::remove_file(fixture.dir.join("tight_ok.txt"));
     let ((task_js_tight, _, _), _) = spawn_script(
         &fixture.tasks,
         ScriptSpawnArgs {
@@ -5513,10 +5516,10 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     let js_tight_out = std::fs::read_to_string(&task_js_tight.log_path).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(js_tight_out.trim()).unwrap(),
-        json!({"code": "OVERLOAD", "result": {"applied": 1, "section": 2, "line": 4, "sourceUpdated": false}})
+        json!({"code": "OVERLOAD", "result": {"applied": 0, "section": 2, "line": 4, "sourceUpdated": false}})
     );
+    assert!(!fixture.dir.join("tight_ok.txt").exists());
 
-    let _ = std::fs::remove_file(fixture.dir.join("tight_ok.txt"));
     let ((task_py_tight, _, _), _) = spawn_script(
         &fixture.tasks,
         ScriptSpawnArgs {
@@ -5547,6 +5550,62 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(py_tight_lines[1]).unwrap(),
+        json!({"applied": 0, "section": 2, "line": 4, "sourceUpdated": false})
+    );
+    assert!(!fixture.dir.join("tight_ok.txt").exists());
+
+    // 5. Phase-2 hook failure after section 1 commits: applied: 1 receipt survives with 0 free pool bytes.
+    std::fs::write(fixture.dir.join("p2_target.txt"), "before\n").unwrap();
+    let p2_hooks = crate::files::patch::fs::TestHooks {
+        before_commit: Some(Box::new(|sec, path| {
+            if sec == 2 {
+                std::fs::write(path, "raced\n").unwrap();
+            }
+        })),
+        ..Default::default()
+    };
+    let p2_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: p2_sec1.txt\n",
+        "+committed\n",
+        "*** Update File: p2_target.txt\n",
+        "@@\n",
+        "-before\n",
+        "+after\n",
+        "*** End Patch"
+    );
+    let p2_outcome = crate::files::patch::patch_for_test(p2_patch, &tight_launch, Some(&p2_hooks));
+    let _sat_p2 = tight_pool.try_acquire(tight_pool.available()).unwrap();
+    assert_eq!(tight_pool.available(), 0);
+    script.test_pending_result(10, 0, 4096);
+    let p2_delivery = ProgramDelivery {
+        script: &script,
+        pending_id: 10,
+        is_control: false,
+    };
+    let p2_encoded = p2_outcome.run(|res| {
+        encode_patch_program(
+            res,
+            &tight_launch,
+            &p2_delivery,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    });
+    let Outcome::Value(p2_val) = p2_encoded.outcome else {
+        panic!("expected Phase-2 failure receipt to survive with 0 free pool bytes");
+    };
+    let p2_parsed: serde_json::Value = serde_json::from_str(&p2_val.value).unwrap();
+    assert_eq!(p2_parsed["ok"], false);
+    assert_eq!(p2_parsed["code"], "IO");
+    assert_eq!(
+        p2_parsed["result"],
         json!({"applied": 1, "section": 2, "line": 4, "sourceUpdated": false})
     );
+    assert_eq!(
+        std::fs::read(fixture.dir.join("p2_sec1.txt")).unwrap(),
+        b"committed\n"
+    );
+    drop(p2_val);
+    drop(_sat_p2);
+    assert_eq!(tight_pool.used(), 0);
 }

@@ -5,6 +5,7 @@
 //! because they rewrite it.
 
 pub(crate) mod edit;
+pub(crate) mod encoding;
 pub(crate) mod patch;
 pub(crate) mod path;
 pub(crate) mod read;
@@ -103,6 +104,9 @@ pub struct WriteRequest {
     pub path: String,
     /// Content to write to the file
     pub content: String,
+    /// ASCII-compatible WHATWG encoding (e.g. "gbk"). Default UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -112,6 +116,9 @@ pub struct EditRequest {
     pub path: String,
     /// One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
     pub edits: Vec<Edit>,
+    /// ASCII-compatible WHATWG encoding (e.g. "gbk"). Default UTF-8; never auto-detects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -142,18 +149,20 @@ pub struct Edit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PatchRequest {
     pub patch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug)]
 pub enum EditInput {
-    Legacy(EditRequest),
+    Targeted(EditRequest),
     Patch(PatchRequest),
 }
 
 impl Serialize for EditInput {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Legacy(request) => request.serialize(serializer),
+            Self::Targeted(request) => request.serialize(serializer),
             Self::Patch(request) => request.serialize(serializer),
         }
     }
@@ -173,6 +182,7 @@ impl<'de> serde::de::Visitor<'de> for EditInputVisitor {
         let mut patch: Option<String> = None;
         let mut path: Option<String> = None;
         let mut edits: Option<Vec<Edit>> = None;
+        let mut encoding: Option<Option<String>> = None;
 
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
             match key.as_ref() {
@@ -209,20 +219,34 @@ impl<'de> serde::de::Visitor<'de> for EditInputVisitor {
                     }
                     edits = Some(map.next_value::<Vec<Edit>>()?);
                 }
+                "encoding" => {
+                    if encoding.is_some() {
+                        return Err(M::Error::duplicate_field("encoding"));
+                    }
+                    encoding = Some(map.next_value::<Option<String>>()?);
+                }
                 other => {
-                    return Err(M::Error::unknown_field(other, &["patch", "path", "edits"]));
+                    return Err(M::Error::unknown_field(
+                        other,
+                        &["patch", "path", "edits", "encoding"],
+                    ));
                 }
             }
         }
 
+        let encoding = encoding.flatten();
         match (patch, path, edits) {
             (Some(patch), None, None) => {
                 if patch.is_empty() {
                     return Err(M::Error::custom("`patch` must not be empty"));
                 }
-                Ok(EditInput::Patch(PatchRequest { patch }))
+                Ok(EditInput::Patch(PatchRequest { patch, encoding }))
             }
-            (None, Some(path), Some(edits)) => Ok(EditInput::Legacy(EditRequest { path, edits })),
+            (None, Some(path), Some(edits)) => Ok(EditInput::Targeted(EditRequest {
+                path,
+                edits,
+                encoding,
+            })),
             (None, Some(_), None) => Err(M::Error::missing_field("edits")),
             (None, None, Some(_)) => Err(M::Error::missing_field("path")),
             (None, None, None) => Err(M::Error::custom(

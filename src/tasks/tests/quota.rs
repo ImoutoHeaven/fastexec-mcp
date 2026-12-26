@@ -334,3 +334,241 @@ fn self_evicting_chunk_records_dropped_bytes_last_output_and_reclaims_quota() {
     drop(out);
     tasks.shutdown();
 }
+
+#[test]
+fn reserve_above_log_limit_fails_without_evicting_existing_logs_or_repl_snapshots() {
+    let (runtime, mut tasks, session) = fixture(Limits::OFF);
+    Arc::get_mut(&mut tasks).unwrap().set_log_limit(1024);
+
+    // Populate a finished task attachment and an idle committed REPL snapshot.
+    let ((task, _, _), _) =
+        crate::codemode::spawn_script(&tasks, script_args(&tasks), &session, "ovr1".into())
+            .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), task.done().wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while task.is_running() || !task.output_closed() {
+        assert!(Instant::now() < deadline, "script capture never closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let att = tasks
+        .store_attachment(&task, MediaKind::Image, "image/png", &[b'a'; 128])
+        .unwrap();
+    let guard = tasks.reserve_repl_turn(None).unwrap();
+    let repl_id = tasks
+        .commit_repl_snapshot(&task, guard, &[b'r'; 128])
+        .unwrap();
+    let repl_path = tasks.dir.join("repl").join(format!("{repl_id}.monty"));
+    assert!(att.path.exists());
+    assert!(repl_path.exists());
+    let before = tasks.quota.log_bytes.load(Ordering::SeqCst);
+    assert!((256..=1024).contains(&before), "unexpected before={before}");
+
+    // Requesting > log_limit must immediately fail without evicting finished tasks or REPL snapshots.
+    assert!(!tasks.reserve(1025));
+    assert_eq!(tasks.quota.log_bytes.load(Ordering::SeqCst), before);
+    assert!(!task.evicted(), "finished task must not be evicted");
+    assert!(att.path.exists(), "attachment must remain on disk");
+    assert!(repl_path.exists(), "REPL snapshot must remain on disk");
+    tasks.shutdown();
+}
+
+#[test]
+fn failing_large_reserve_does_not_overshoot_or_block_concurrent_smaller_reserve() {
+    let mut quota = Arc::try_unwrap(LogQuota::new()).ok().unwrap();
+    quota.set_log_limit(100);
+    let quota = Arc::new(quota);
+
+    struct NoopEvictor;
+    impl LogEvictor for NoopEvictor {
+        fn evict_one_oldest_log(&self) -> bool {
+            false
+        }
+    }
+
+    struct ProbeEvictor {
+        quota: Arc<LogQuota>,
+        saw_overshoot: AtomicBool,
+        smaller_ok: AtomicBool,
+    }
+    impl LogEvictor for ProbeEvictor {
+        fn evict_one_oldest_log(&self) -> bool {
+            let observed = self.quota.log_bytes.load(Ordering::SeqCst);
+            if observed > self.quota.log_limit {
+                self.saw_overshoot.store(true, Ordering::SeqCst);
+            }
+            // Simulate a concurrent task reserving the actual free 40 bytes while the 80-byte
+            // request is running eviction checks.
+            if self.quota.reserve(20, &NoopEvictor) {
+                self.smaller_ok.store(true, Ordering::SeqCst);
+            }
+            false
+        }
+    }
+
+    // Seed 60 bytes (leaving 40 bytes free under the 100-byte limit).
+    assert!(quota.reserve(60, &NoopEvictor));
+    assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 60);
+
+    let probe = ProbeEvictor {
+        quota: Arc::clone(&quota),
+        saw_overshoot: AtomicBool::new(false),
+        smaller_ok: AtomicBool::new(false),
+    };
+    // 80 <= 100, but 60 + 80 > 100 and nothing can be evicted.
+    assert!(!quota.reserve(80, &probe));
+    assert!(
+        !probe.saw_overshoot.load(Ordering::SeqCst),
+        "log_bytes transiently exceeded log_limit"
+    );
+    assert!(
+        probe.smaller_ok.load(Ordering::SeqCst),
+        "failing large reserve must not block a concurrent 20-byte reserve"
+    );
+    assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 80);
+}
+
+#[test]
+fn concurrent_slow_path_reserves_share_first_eviction_without_evicting_second_victim() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut quota = Arc::try_unwrap(LogQuota::new()).ok().unwrap();
+    quota.set_log_limit(100);
+    let quota = Arc::new(quota);
+
+    struct TwoVictimEvictor {
+        quota: Arc<LogQuota>,
+        calls: AtomicUsize,
+        first_released: AtomicBool,
+        second_evicted: AtomicBool,
+    }
+    impl LogEvictor for TwoVictimEvictor {
+        fn evict_one_oldest_log(&self) -> bool {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First victim (40 bytes) fits BOTH concurrent 10-byte requests.
+                self.quota.log_bytes.fetch_sub(40, Ordering::SeqCst);
+                self.first_released.store(true, Ordering::SeqCst);
+                // Hold briefly so the second thread definitely queues on the slow path.
+                std::thread::sleep(Duration::from_millis(20));
+                true
+            } else {
+                // Second victim (e.g. idle REPL snapshot) must never be touched!
+                self.second_evicted.store(true, Ordering::SeqCst);
+                self.quota.log_bytes.fetch_sub(40, Ordering::SeqCst);
+                true
+            }
+        }
+    }
+
+    struct NoopEvictor;
+    impl LogEvictor for NoopEvictor {
+        fn evict_one_oldest_log(&self) -> bool {
+            false
+        }
+    }
+
+    // Fill quota to 100/100 so both threads miss the lock-free fast path.
+    assert!(quota.reserve(100, &NoopEvictor));
+    let evictor = Arc::new(TwoVictimEvictor {
+        quota: Arc::clone(&quota),
+        calls: AtomicUsize::new(0),
+        first_released: AtomicBool::new(false),
+        second_evicted: AtomicBool::new(false),
+    });
+    let start = Arc::new(Barrier::new(2));
+
+    let q1 = Arc::clone(&quota);
+    let e1 = Arc::clone(&evictor);
+    let b1 = Arc::clone(&start);
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        q1.reserve(10, e1.as_ref())
+    });
+    let q2 = Arc::clone(&quota);
+    let e2 = Arc::clone(&evictor);
+    let b2 = Arc::clone(&start);
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        q2.reserve(10, e2.as_ref())
+    });
+
+    assert!(t1.join().unwrap(), "first reserve must succeed");
+    assert!(
+        t2.join().unwrap(),
+        "second reserve must share the 40B refund"
+    );
+    assert!(evictor.first_released.load(Ordering::SeqCst));
+    assert!(
+        !evictor.second_evicted.load(Ordering::SeqCst),
+        "second victim must not be evicted when first refund satisfies both reserves"
+    );
+    assert_eq!(evictor.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 80);
+}
+
+#[test]
+fn stale_eviction_candidate_and_final_refund_recheck_before_extra_eviction() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mut quota = Arc::try_unwrap(LogQuota::new()).ok().unwrap();
+    quota.set_log_limit(100);
+    let quota = Arc::new(quota);
+
+    struct NoopEvictor;
+    impl LogEvictor for NoopEvictor {
+        fn evict_one_oldest_log(&self) -> bool {
+            false
+        }
+    }
+
+    // Case 1: Stale candidate returns `true` after a concurrent refund made room;
+    // `reserve` must recheck `try_add` and NOT call `evict_one_oldest_log` a second time.
+    struct StaleThenSecondVictim {
+        quota: Arc<LogQuota>,
+        calls: AtomicUsize,
+    }
+    impl LogEvictor for StaleThenSecondVictim {
+        fn evict_one_oldest_log(&self) -> bool {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Concurrent path reclaimed the stale candidate and freed 20 bytes.
+                self.quota.log_bytes.fetch_sub(20, Ordering::SeqCst);
+                true
+            } else {
+                panic!("must not evict a second victim after stale candidate already freed room");
+            }
+        }
+    }
+    assert!(quota.reserve(100, &NoopEvictor));
+    let stale = StaleThenSecondVictim {
+        quota: Arc::clone(&quota),
+        calls: AtomicUsize::new(0),
+    };
+    assert!(quota.reserve(10, &stale));
+    assert_eq!(stale.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 90);
+
+    // Case 2: No victims left (`false`), but a concurrent refund freed space right before
+    // `evict_one_oldest_log` returned `false`; final `try_add` must admit the request.
+    struct RefundOnEmpty {
+        quota: Arc<LogQuota>,
+    }
+    impl LogEvictor for RefundOnEmpty {
+        fn evict_one_oldest_log(&self) -> bool {
+            self.quota.log_bytes.fetch_sub(20, Ordering::SeqCst);
+            false
+        }
+    }
+    assert!(quota.reserve(10, &NoopEvictor)); // now 100/100
+    let refund_empty = RefundOnEmpty {
+        quota: Arc::clone(&quota),
+    };
+    assert!(quota.reserve(15, &refund_empty));
+    assert_eq!(quota.log_bytes.load(Ordering::SeqCst), 95);
+}

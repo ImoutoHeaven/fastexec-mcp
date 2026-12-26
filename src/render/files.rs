@@ -41,7 +41,7 @@ pub async fn call_tracked(
         "edit" => {
             if launch.patch_enabled() {
                 match crate::files::decode_edit_input(arguments) {
-                    Ok(EditInput::Legacy(request)) => {
+                    Ok(EditInput::Targeted(request)) => {
                         edit_tracked(request, launch, input_owner).await
                     }
                     Ok(EditInput::Patch(request)) => {

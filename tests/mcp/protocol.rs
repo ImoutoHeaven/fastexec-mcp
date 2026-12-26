@@ -2125,3 +2125,71 @@ fn fastexec_patch_env_validation_and_discovery_contract() {
         assert!(cm_desc.contains("Prefer patch"), "{cm_desc}");
     }
 }
+
+#[test]
+fn legacy_2025_11_25_stdio_session_ignores_2026_07_28_inline_meta_on_discover_list_and_events() {
+    let mut server =
+        Server::spawn_bin(std::path::Path::new(env!("CARGO_BIN_EXE_fastexec")), |_| {});
+    let init = server.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "legacy-meta-probe", "version": "1"}
+        }),
+    );
+    assert!(init["result"].is_object(), "{init}");
+    server.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let modern_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "legacy-meta-probe", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+
+    let discover = server.request("server/discover", json!({ "_meta": modern_meta }));
+    assert!(discover["result"].is_object(), "{discover}");
+    assert!(
+        discover["result"]["capabilities"]
+            .get("extensions")
+            .and_then(|e| e.get("io.modelcontextprotocol/events"))
+            .is_none(),
+        "legacy stdio session leaked events extension via _meta: {discover}"
+    );
+    assert!(
+        discover["result"]["capabilities"].get("skills").is_none()
+            && discover["result"]["capabilities"]
+                .get("resources")
+                .is_none(),
+        "legacy stdio session leaked skills/resources via _meta: {discover}"
+    );
+
+    let plain_listed = server.request("tools/list", json!({}));
+    let listed = server.request("tools/list", json!({ "_meta": modern_meta }));
+    assert!(listed["result"]["tools"].is_array(), "{listed}");
+    assert_eq!(
+        listed["result"]["tools"], plain_listed["result"]["tools"],
+        "legacy stdio session tools changed with 2026-07-28 _meta"
+    );
+    assert!(
+        listed["result"].get("resultType").is_none()
+            && listed["result"].get("cacheScope") != Some(&json!("public")),
+        "legacy stdio session unlocked 2026-07-28 handler cache metadata via _meta: {listed}"
+    );
+
+    for (method, params) in [
+        ("events/list", json!({ "_meta": modern_meta })),
+        (
+            "events/poll",
+            json!({ "cursor": "00000000:0", "_meta": modern_meta }),
+        ),
+        ("events/stream", json!({ "_meta": modern_meta })),
+    ] {
+        let reply = server.request(method, params);
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32601),
+            "legacy stdio session unlocked {method} via _meta: {reply}"
+        );
+    }
+}

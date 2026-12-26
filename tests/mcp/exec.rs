@@ -2083,7 +2083,7 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         (json!({"action": "transcript"}), "needs `taskId`"),
         (
             json!({"action": "start", "command": "true", "returnWhen": {}}),
-            "returnWhen needs outputContains, outputMatches, screenContains, screenAppears, screenAppearsMatches, screenGone, or quietMs.",
+            "returnWhen needs outputContains, outputMatches, screenContains, screenContainsMatches, screenAppears, screenAppearsMatches, screenGone, or quietMs.",
         ),
         (
             json!({"action": "start", "command": "true", "returnWhen": {"outputContains": ["a\nb"]}}),
@@ -2096,6 +2096,10 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         (
             json!({"action": "start", "command": "true", "returnWhen": {"screenGone": ["x"]}}),
             "screenGone needs a PTY",
+        ),
+        (
+            json!({"action": "start", "command": "true", "returnWhen": {"screenContainsMatches": ["x"]}}),
+            "screenContainsMatches needs a PTY",
         ),
         (
             json!({"action": "poll", "taskId": "t1", "keyDelayMs": 100}),
@@ -2914,9 +2918,12 @@ fn p1_1_login_environment_snapshot_bash_cache_and_fallbacks() {
 
 #[test]
 fn task_exit_events_count_kept_children_until_the_tree_ends() {
-    let mut server = Server::start_with(|command| {
-        command.env("FASTEXEC_DAEMON", "off");
-    });
+    let mut server = Server::spawn_bin(
+        std::path::Path::new(env!("CARGO_BIN_EXE_fastexec")),
+        |command| {
+            command.env("FASTEXEC_DAEMON", "off");
+        },
+    );
     let meta = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": {"name": "events-test", "version": "1"},
@@ -2925,10 +2932,13 @@ fn task_exit_events_count_kept_children_until_the_tree_ends() {
     let initial = server.request("events/poll", json!({"name": "task.exited", "_meta": meta}));
     let mut cursor = initial["result"]["cursor"].clone();
     assert!(cursor.is_string(), "{initial}");
-    let text = server.ok(json!({
-        "action": "start", "command": "sleep 300 &", "keepTree": true,
-        "loginShell": false, "waitMs": 10000
-    }));
+    let text = server.ok_modern(
+        json!({
+            "action": "start", "command": "sleep 300 &", "keepTree": true,
+            "loginShell": false, "waitMs": 10000
+        }),
+        &meta,
+    );
     let handle = task_id_of(&text).to_owned();
     let task_id = bare_id(&handle);
     let next_event = |server: &mut Server, cursor: &mut Value| {
@@ -2948,7 +2958,7 @@ fn task_exit_events_count_kept_children_until_the_tree_ends() {
         }
     };
     let root = next_event(&mut server, &mut cursor);
-    server.ok(json!({"action": "kill", "taskId": handle}));
+    server.ok_modern(json!({"action": "kill", "taskId": handle}), &meta);
     let ended = next_event(&mut server, &mut cursor);
     assert_eq!(root["taskId"], task_id);
     assert!(root["keptProcesses"].as_u64().unwrap() > 0, "{root}");
@@ -3034,9 +3044,12 @@ fn output_matches_does_not_treat_a_delivered_line_terminator_as_a_blank_line() {
 
 #[test]
 fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
-    let mut server = Server::start_with(|command| {
-        command.env("FASTEXEC_DAEMON", "off");
-    });
+    let mut server = Server::spawn_bin(
+        std::path::Path::new(env!("CARGO_BIN_EXE_fastexec")),
+        |command| {
+            command.env("FASTEXEC_DAEMON", "off");
+        },
+    );
     let meta = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": {"name": "keeptree-e2e", "version": "1"},
@@ -3070,34 +3083,40 @@ fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
 
     // 1. keepTree running root shows `[running] · keepTree` in list; killing while running
     // emits a single `task.exited` event with `treeEnded: false`.
-    let running_res = server.ok(json!({
-        "action": "start",
-        "command": "sleep 30",
-        "keepTree": true,
-        "waitMs": 0
-    }));
+    let running_res = server.ok_modern(
+        json!({
+            "action": "start",
+            "command": "sleep 30",
+            "keepTree": true,
+            "waitMs": 0
+        }),
+        &meta,
+    );
     let running_handle = task_id_of(&running_res).to_owned();
     let running_id = bare_id(&running_handle).to_owned();
-    let list_running = server.ok(json!({"action": "list", "limit": 5}));
+    let list_running = server.ok_modern(json!({"action": "list", "limit": 5}), &meta);
     assert!(
         list_running.contains(&format!("{running_id} [running] · keepTree · ")),
         "expected running keepTree marker:\n{list_running}"
     );
-    server.ok(json!({"action": "kill", "taskId": running_handle}));
+    server.ok_modern(json!({"action": "kill", "taskId": running_handle}), &meta);
     std::thread::sleep(Duration::from_millis(150));
     let running_events = drain_events(&mut server, &mut cursor, &running_id, 1);
     assert_eq!(running_events.len(), 1, "{running_events:?}");
     assert_eq!(running_events[0]["treeEnded"], false, "{running_events:?}");
 
     // 2. keepTree root exiting cleanly with no leftovers shows `[exited 0] · keepTree`.
-    let clean_res = server.ok(json!({
-        "action": "start",
-        "command": "echo clean",
-        "keepTree": true,
-        "waitMs": 10000
-    }));
+    let clean_res = server.ok_modern(
+        json!({
+            "action": "start",
+            "command": "echo clean",
+            "keepTree": true,
+            "waitMs": 10000
+        }),
+        &meta,
+    );
     let clean_id = bare_id(task_id_of(&clean_res)).to_owned();
-    let list_clean = server.ok(json!({"action": "list", "limit": 5}));
+    let list_clean = server.ok_modern(json!({"action": "list", "limit": 5}), &meta);
     assert!(
         list_clean.contains(&format!("{clean_id} [exited 0] · keepTree · ")),
         "expected clean keepTree marker:\n{list_clean}"
@@ -3108,20 +3127,23 @@ fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
     // 3. keepTree non-zero exit holding a child shows `[exited 3] · keeps {sleep} (`, then
     // after child ends shows `[exited 3] · kept processes ended`, remains idempotent across
     // repeated `exec: list` calls after footer acknowledgement, and emits ordered events.
-    let held_res = server.ok(json!({
-        "action": "start",
-        "command": "sleep 300 & exit 3",
-        "keepTree": true,
-        "waitMs": 10000
-    }));
+    let held_res = server.ok_modern(
+        json!({
+            "action": "start",
+            "command": "sleep 300 & exit 3",
+            "keepTree": true,
+            "waitMs": 10000
+        }),
+        &meta,
+    );
     let held_handle = task_id_of(&held_res).to_owned();
     let held_id = bare_id(&held_handle).to_owned();
-    let list_held = server.ok(json!({"action": "list", "limit": 5}));
+    let list_held = server.ok_modern(json!({"action": "list", "limit": 5}), &meta);
     assert!(
         list_held.contains(&format!("{held_id} [exited 3] · keeps {sleep} (")),
         "expected non-zero kept marker:\n{list_held}"
     );
-    server.ok(json!({"action": "kill", "taskId": held_handle}));
+    server.ok_modern(json!({"action": "kill", "taskId": held_handle}), &meta);
     let held_events = drain_events(&mut server, &mut cursor, &held_id, 2);
     assert_eq!(held_events.len(), 2, "{held_events:?}");
     assert_eq!(held_events[0]["treeEnded"], false, "{held_events:?}");
@@ -3133,10 +3155,10 @@ fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
     assert_eq!(held_events[1]["keptProcesses"], 0, "{held_events:?}");
 
     // Consume any footer notices, then verify repeated `exec: list` stays idempotent.
-    let _ = server.ok(json!({"action": "start", "command": "true"}));
-    let _ = server.ok(json!({"action": "start", "command": "true"}));
-    let list_ended_1 = server.ok(json!({"action": "list", "limit": 10}));
-    let list_ended_2 = server.ok(json!({"action": "list", "limit": 10}));
+    let _ = server.ok_modern(json!({"action": "start", "command": "true"}), &meta);
+    let _ = server.ok_modern(json!({"action": "start", "command": "true"}), &meta);
+    let list_ended_1 = server.ok_modern(json!({"action": "list", "limit": 10}), &meta);
+    let list_ended_2 = server.ok_modern(json!({"action": "list", "limit": 10}), &meta);
     assert!(
         list_ended_1.contains(&format!("{held_id} [exited 3] · kept processes ended · ")),
         "expected kept processes ended:\n{list_ended_1}"
@@ -3148,19 +3170,25 @@ fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
 
     // 4. 12 background processes with `limit: 1, maxBytes: 100` triggers Tier 3 (short PIDs) or
     // Tier 4 (long PIDs) with ` … [cut]`, and confirms keeps acknowledgement in the footer.
-    let twelve_res = server.ok(json!({
-        "action": "start",
-        "command": "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 300 & done; echo twelve",
-        "keepTree": true,
-        "waitMs": 10000
-    }));
+    let twelve_res = server.ok_modern(
+        json!({
+            "action": "start",
+            "command": "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 300 & done; echo twelve",
+            "keepTree": true,
+            "waitMs": 10000
+        }),
+        &meta,
+    );
     let twelve_handle = task_id_of(&twelve_res).to_owned();
     let twelve_id = bare_id(&twelve_handle).to_owned();
-    let narrow = server.ok(json!({
-        "action": "list",
-        "limit": 1,
-        "maxBytes": 100
-    }));
+    let narrow = server.ok_modern(
+        json!({
+            "action": "list",
+            "limit": 1,
+            "maxBytes": 100
+        }),
+        &meta,
+    );
     let first_line = narrow.lines().next().unwrap_or("");
     assert!(
         first_line.len() <= 100,
@@ -3178,12 +3206,12 @@ fn keeptree_list_lifecycle_idempotence_narrow_cut_and_ordered_events() {
         "expected inline cut marker:\n{narrow}"
     );
     // Tier 4 confirmed keeps, so the next direct start must not repeat `twelve_id keeps` in footer.
-    let after_narrow = server.ok(json!({"action": "start", "command": "true"}));
+    let after_narrow = server.ok_modern(json!({"action": "start", "command": "true"}), &meta);
     assert!(
         !after_narrow.contains(&format!("{twelve_id} keeps ")),
         "Tier 4 ack should suppress duplicate footer keeps notice:\n{after_narrow}"
     );
-    server.ok(json!({"action": "kill", "taskId": twelve_handle}));
+    server.ok_modern(json!({"action": "kill", "taskId": twelve_handle}), &meta);
 }
 
 #[test]
