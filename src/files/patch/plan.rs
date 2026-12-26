@@ -796,6 +796,32 @@ fn resolve_virtual_path(
     pool: &Arc<BytePool>,
 ) -> io::Result<VirtualTarget> {
     let (parent, leaf) = split_parent_and_leaf(resolved)?;
+    // Reject `..` traversing a non-existent (or non-directory) segment before calling
+    // `symlink_metadata` on the full parent, since Win32 path normalization lexically folds
+    // `missing\..` before hitting NTFS.
+    for anc_path in parent.ancestors() {
+        if anc_path.components().next_back() == Some(Component::ParentDir) {
+            let Some(before) = anc_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path cannot traverse '..' through a non-existent directory",
+                ));
+            };
+            let ok = match std::fs::symlink_metadata(before) {
+                Ok(m) if m.is_dir() => true,
+                Ok(m) if m.file_type().is_symlink() || is_windows_reparse_point(&m) => {
+                    std::fs::metadata(before).is_ok_and(|t| t.is_dir())
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path cannot traverse '..' through a non-existent directory",
+                ));
+            }
+        }
+    }
     let mut missing_tail: Vec<OsString> = Vec::new();
     let mut cur: &Path = parent;
 
