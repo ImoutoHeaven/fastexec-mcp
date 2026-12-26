@@ -210,13 +210,13 @@ pub(super) fn format_replace_overlap(
 
 pub(super) fn format_insert_overlap(
     shown_path: &str,
-    hi: usize,
-    lo: usize,
+    insert_line: usize,
+    replace_line: usize,
     at: usize,
     s1: usize,
     e1: usize,
 ) -> String {
     format!(
-        "Patch blocks overlap in {shown_path} (patch line {hi} inserts at file line {at}, inside patch line {lo} covering file lines {s1}..={e1}; merge them into one block)."
+        "Patch blocks overlap in {shown_path} (patch line {insert_line} inserts at file line {at}, inside patch line {replace_line} covering file lines {s1}..={e1}; merge them into one block)."
     )
 }

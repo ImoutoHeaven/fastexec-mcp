@@ -1,22 +1,24 @@
 //! Phase-2 ordered disk commit engine for pre-planned Codex patches.
 
 use super::super::FileError;
-use super::super::path::{append_path, canonical_target, dir_identity};
+use super::super::path::{
+    FileId, append_path, canonical_target, dir_identity, native_path_bytes, target_memory_error,
+};
 use super::super::write::{
-    EditSource, ExpectedTarget, Staged, create_target_directories, file_identity,
-    preserve_new_defaults, publish, rename_no_replace, revalidate_named_parent, save_target_id,
-    verify_raw_content,
+    EditSource, ExpectedTarget, Staged, file_identity, preserve_new_defaults, publish,
+    rename_no_replace, revalidate_named_parent, save_target_id, verify_raw_content,
 };
 use super::plan::{
-    CommitPlan, LiveFile, PatchData, PatchError, PatchOutcome, PatchReceipt, PlannedStep,
-    SectionPos, acquire_extra_path_lease, build_plan, empty_receipt, map_commit_io_error,
-    open_no_follow, path_hint, prepare, split_parent_and_leaf, with_path_lease,
+    CommitPlan, DestAnchor, LiveFile, PatchData, PatchError, PatchOutcome, PatchReceipt,
+    PlannedStep, SectionPos, acquire_extra_path_lease, build_plan, empty_receipt,
+    is_windows_reparse_point, map_commit_io_error, open_no_follow, path_hint, prepare,
+    split_parent_and_leaf, tail_matches_policy, with_path_lease,
 };
 use crate::env::LaunchContext;
 use crate::lease::{BytePool, Owned, Owner};
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +36,7 @@ pub(crate) struct TestHooks {
     pub(crate) before_commit: Option<PathHook>,
     pub(crate) before_move_recheck: Option<MoveHook>,
     pub(crate) rename_override: Option<RenameHook>,
+    pub(crate) policy_override: Option<DirPolicy>,
 }
 
 #[cfg(not(test))]
@@ -102,6 +105,8 @@ fn execute_patch_inner(
 
     #[cfg(test)]
     let before_open = hooks.and_then(|h| h.before_open.as_deref());
+    #[cfg(test)]
+    let policy_override = hooks.and_then(|h| h.policy_override);
     let plan = match build_plan(
         prepared,
         cancel,
@@ -110,6 +115,8 @@ fn execute_patch_inner(
         &mut work_lease,
         #[cfg(test)]
         before_open,
+        #[cfg(test)]
+        policy_override,
     ) {
         Ok(plan) => plan,
         Err(err) => {
@@ -127,11 +134,14 @@ fn execute_patch_inner(
     let CommitPlan {
         origins: mut live,
         steps,
+        commit_lease,
     } = plan;
+    let commit_pool = BytePool::new(commit_lease.bytes().max(1));
     let mut ctx = CommitCtx {
         live: &mut live,
         applied: 0,
-        pool,
+        pool: &commit_pool,
+        memory_limit: pool.limit(),
         hooks,
     };
     let mut added = 0usize;
@@ -161,10 +171,13 @@ fn execute_patch_inner(
                 pos,
                 key,
                 resolved,
+                anchor,
                 bytes,
+                ..
             } => {
                 let keep_live = has_later_consumer(rest, &key);
-                commit_add(&mut ctx, pos, key, &resolved, bytes, keep_live).map(|()| added += 1)
+                commit_add(&mut ctx, pos, key, &resolved, anchor, bytes, keep_live)
+                    .map(|()| added += 1)
             }
             PlannedStep::Update {
                 pos,
@@ -185,7 +198,9 @@ fn execute_patch_inner(
                 src_resolved,
                 dest_key,
                 dest_resolved,
+                dest_anchor,
                 updated_bytes,
+                ..
             } => {
                 let keep_dest = has_later_consumer(rest, &dest_key);
                 commit_move(
@@ -196,6 +211,7 @@ fn execute_patch_inner(
                         src_resolved,
                         dest_key,
                         dest_resolved,
+                        dest_anchor,
                         updated_bytes,
                         keep_dest,
                     },
@@ -216,6 +232,8 @@ fn execute_patch_inner(
     let applied = ctx.applied;
     drop(iter);
     drop(live);
+    debug_assert_eq!(commit_pool.used(), 0);
+    drop(commit_lease);
 
     let result = match failure {
         Some(err) => {
@@ -260,6 +278,7 @@ struct CommitCtx<'a> {
     live: &'a mut HashMap<super::plan::VirtualKey, LiveFile>,
     applied: usize,
     pool: &'a Arc<BytePool>,
+    memory_limit: usize,
     hooks: Option<&'a TestHooks>,
 }
 
@@ -269,8 +288,90 @@ struct MoveCommit {
     src_resolved: std::path::PathBuf,
     dest_key: super::plan::VirtualKey,
     dest_resolved: std::path::PathBuf,
+    dest_anchor: DestAnchor,
     updated_bytes: Option<Owned<Vec<u8>>>,
     keep_dest: bool,
+}
+
+fn verify_dest_anchor(anchor: &DestAnchor, pool: &Arc<BytePool>) -> io::Result<()> {
+    revalidate_named_parent(
+        &anchor.named_ancestor,
+        &anchor.canonical_ancestor,
+        anchor.ancestor_id,
+        pool,
+    )
+}
+
+fn ensure_real_dir(path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a parent component is not a directory",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies the Phase-1 destination ancestor anchor before creating any missing tail directories
+/// directly beneath the canonical ancestor, then returns the verified canonical destination parent.
+fn resolve_and_verify_dest_parent(
+    dest_resolved: &Path,
+    dest_parent: &Path,
+    anchor: &DestAnchor,
+    pool: &Arc<BytePool>,
+) -> io::Result<(Owned<PathBuf>, FileId)> {
+    verify_dest_anchor(anchor, pool)?;
+    if anchor.missing_tail.as_os_str().is_empty() {
+        let verified_parent = canonical_target(dest_parent, pool)?;
+        if verified_parent.value != anchor.canonical_ancestor {
+            return Err(EditSource::changed());
+        }
+        let parent_id = dir_identity(&verified_parent.value)?;
+        if parent_id != anchor.ancestor_id {
+            return Err(EditSource::changed());
+        }
+        return Ok((verified_parent, parent_id));
+    }
+
+    let mkdir_bytes = native_path_bytes(dest_resolved).ok_or_else(|| target_memory_error(pool))?;
+    let mkdir_lease = pool
+        .try_acquire(mkdir_bytes)
+        .ok_or_else(|| target_memory_error(pool))?;
+    let mut cur = anchor.canonical_ancestor.clone();
+    for comp in anchor.missing_tail.components() {
+        let std::path::Component::Normal(name) = comp else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a parent component is not a directory",
+            ));
+        };
+        cur.push(name);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(_) => ensure_real_dir(&cur)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => ensure_real_dir(&cur)?,
+                Err(e) => return Err(e),
+            },
+            Err(err) => return Err(err),
+        }
+    }
+    drop(mkdir_lease);
+
+    verify_dest_anchor(anchor, pool)?;
+    let verified_parent = canonical_target(dest_parent, pool)?;
+    let Ok(rel) = verified_parent
+        .value
+        .strip_prefix(&anchor.canonical_ancestor)
+    else {
+        return Err(EditSource::changed());
+    };
+    if !tail_matches_policy(rel, &anchor.missing_tail, anchor.policy) {
+        return Err(EditSource::changed());
+    }
+    let parent_id = dir_identity(&verified_parent.value)?;
+    Ok((verified_parent, parent_id))
 }
 
 fn commit_add(
@@ -278,34 +379,19 @@ fn commit_add(
     pos: SectionPos,
     key: super::plan::VirtualKey,
     resolved: &Path,
+    anchor: DestAnchor,
     bytes: Owned<Vec<u8>>,
     keep_live: bool,
 ) -> Result<(), PatchError> {
     let hint = path_hint(resolved);
-    let map_err = |err: io::Error| map_commit_io_error(err, ctx.applied, pos, &hint, false);
+    let memory_limit = ctx.memory_limit;
+    let map_err =
+        |err: io::Error| map_commit_io_error(err, ctx.applied, pos, &hint, false, memory_limit);
     let pool = ctx.pool;
 
     let (parent, leaf) = split_parent_and_leaf(resolved).map_err(map_err)?;
-    match std::fs::symlink_metadata(resolved) {
-        Ok(_) => {
-            return Err(map_err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "target path already exists",
-            )));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(map_err(err)),
-    }
-
-    let verified_parent = match canonical_target(parent, pool) {
-        Ok(verified) => verified,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_target_directories(resolved, pool).map_err(map_err)?;
-            canonical_target(parent, pool).map_err(map_err)?
-        }
-        Err(err) => return Err(map_err(err)),
-    };
-    let parent_id = dir_identity(&verified_parent.value).map_err(map_err)?;
+    let (verified_parent, parent_id) =
+        resolve_and_verify_dest_parent(resolved, parent, &anchor, pool).map_err(map_err)?;
     let target_path = append_path(&verified_parent.value, Path::new(leaf));
     let verified_target =
         with_path_lease(target_path, verified_parent.owner, pool).map_err(map_err)?;
@@ -336,6 +422,7 @@ fn commit_add(
         hook(pos.section, &verified_target.value);
     }
 
+    verify_dest_anchor(&anchor, pool).map_err(map_err)?;
     revalidate_named_parent(parent, &verified_parent.value, parent_id, pool).map_err(map_err)?;
     match std::fs::symlink_metadata(&verified_target.value) {
         Ok(_) => {
@@ -350,6 +437,7 @@ fn commit_add(
 
     publish(&staged.path, &verified_target.value, false).map_err(map_err)?;
     if keep_live {
+        debug_assert!(ctx.live.len() < ctx.live.capacity() || ctx.live.contains_key(&key));
         ctx.live.insert(
             key,
             LiveFile {
@@ -358,6 +446,7 @@ fn commit_add(
                 file_id,
                 pinned_handle: None,
                 raw: bytes,
+                meta_scratch: 0,
             },
         );
     }
@@ -373,7 +462,9 @@ fn commit_update(
     keep_live: bool,
 ) -> Result<(), PatchError> {
     let hint = path_hint(resolved);
-    let map_err = |err: io::Error| map_commit_io_error(err, ctx.applied, pos, &hint, false);
+    let memory_limit = ctx.memory_limit;
+    let map_err =
+        |err: io::Error| map_commit_io_error(err, ctx.applied, pos, &hint, false, memory_limit);
 
     let entry = ctx.live.get_mut(&key).expect("update target in live");
     #[cfg(test)]
@@ -413,7 +504,9 @@ fn commit_delete(
     resolved: &Path,
 ) -> Result<(), PatchError> {
     let hint = path_hint(resolved);
-    let map_err = |err: io::Error| map_commit_io_error(err, ctx.applied, pos, &hint, false);
+    let memory_limit = ctx.memory_limit;
+    let map_err =
+        |err: io::Error| map_commit_io_error(err, ctx.applied, pos, &hint, false, memory_limit);
 
     let mut entry = ctx.live.remove(&key).expect("delete target in live");
     #[cfg(test)]
@@ -421,14 +514,15 @@ fn commit_delete(
         hook(pos.section, &entry.verified_target.value);
     }
 
-    let (parent, _) = split_parent_and_leaf(resolved).map_err(map_err)?;
+    let (parent, leaf) = split_parent_and_leaf(resolved).map_err(map_err)?;
     let verified_parent = entry
         .verified_target
         .value
         .parent()
         .unwrap_or_else(|| Path::new("."));
     revalidate_named_parent(parent, verified_parent, entry.parent_id, ctx.pool).map_err(map_err)?;
-    let mut current = open_no_follow(&entry.verified_target.value).map_err(map_err)?;
+    let requested_target = append_path(verified_parent, Path::new(leaf));
+    let mut current = open_no_follow(&requested_target).map_err(map_err)?;
     if file_identity(&current).map_err(map_err)? != entry.file_id {
         return Err(map_err(EditSource::changed()));
     }
@@ -437,7 +531,7 @@ fn commit_delete(
     drop(entry.pinned_handle.take());
     drop(entry.raw);
 
-    std::fs::remove_file(&entry.verified_target.value).map_err(map_err)?;
+    std::fs::remove_file(&requested_target).map_err(map_err)?;
     Ok(())
 }
 
@@ -448,6 +542,7 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
         src_resolved,
         dest_key,
         dest_resolved,
+        dest_anchor,
         updated_bytes,
         keep_dest,
     } = mv;
@@ -457,35 +552,21 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
         ..pos
     };
     let hint_dest = path_hint(&dest_resolved);
-    let dest_error =
-        |err, saved| map_commit_io_error(err, ctx.applied, dest_pos, &hint_dest, saved);
+    let memory_limit = ctx.memory_limit;
+    let dest_error = |err, saved| {
+        map_commit_io_error(err, ctx.applied, dest_pos, &hint_dest, saved, memory_limit)
+    };
     let map_dest = |err| dest_error(err, false);
     let pool = ctx.pool;
 
-    let (src_parent, _) = split_parent_and_leaf(&src_resolved)
-        .map_err(|err| map_commit_io_error(err, ctx.applied, pos, &hint_src, false))?;
+    let (src_parent, src_leaf) = split_parent_and_leaf(&src_resolved).map_err(|err| {
+        map_commit_io_error(err, ctx.applied, pos, &hint_src, false, memory_limit)
+    })?;
     let (dest_parent, dest_leaf) = split_parent_and_leaf(&dest_resolved).map_err(map_dest)?;
 
-    match std::fs::symlink_metadata(&dest_resolved) {
-        Ok(_) => {
-            return Err(map_dest(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "move destination already exists",
-            )));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(map_dest(err)),
-    }
-
-    let verified_dest_parent = match canonical_target(dest_parent, pool) {
-        Ok(parent) => parent,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_target_directories(&dest_resolved, pool).map_err(map_dest)?;
-            canonical_target(dest_parent, pool).map_err(map_dest)?
-        }
-        Err(err) => return Err(map_dest(err)),
-    };
-    let dest_parent_id = dir_identity(&verified_dest_parent.value).map_err(map_dest)?;
+    let (verified_dest_parent, dest_parent_id) =
+        resolve_and_verify_dest_parent(&dest_resolved, dest_parent, &dest_anchor, pool)
+            .map_err(map_dest)?;
     let dest_target_path = append_path(&verified_dest_parent.value, Path::new(dest_leaf));
     let dest_extra_lease = if keep_dest {
         acquire_extra_path_lease(
@@ -534,15 +615,25 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
             Some(&expected),
             pool,
         )
-        .map_err(|err| map_commit_io_error(err, ctx.applied, pos, &hint_src, false))?;
+        .map_err(|err| {
+            map_commit_io_error(err, ctx.applied, pos, &hint_src, false, memory_limit)
+        })?;
         source_updated = true;
         entry.pinned_handle = None;
         entry.file_id = saved_id;
         entry.raw = new_bytes;
     }
 
-    let map_post =
-        |err: io::Error| map_commit_io_error(err, ctx.applied, pos, &hint_src, source_updated);
+    let map_post = |err: io::Error| {
+        map_commit_io_error(
+            err,
+            ctx.applied,
+            pos,
+            &hint_src,
+            source_updated,
+            memory_limit,
+        )
+    };
     let mut entry = ctx.live.remove(&src_key).expect("move source in live");
 
     #[cfg(test)]
@@ -557,7 +648,8 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
         .unwrap_or_else(|| Path::new("."));
     revalidate_named_parent(src_parent, verified_src_parent, entry.parent_id, pool)
         .map_err(map_post)?;
-    let mut current_src = open_no_follow(&entry.verified_target.value).map_err(map_post)?;
+    let requested_src = append_path(verified_src_parent, Path::new(src_leaf));
+    let mut current_src = open_no_follow(&requested_src).map_err(map_post)?;
     if file_identity(&current_src).map_err(map_post)? != entry.file_id {
         return Err(map_post(EditSource::changed()));
     }
@@ -566,6 +658,7 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
     drop(entry.pinned_handle.take());
 
     let map_dest_post = |err| dest_error(err, source_updated);
+    verify_dest_anchor(&dest_anchor, pool).map_err(map_dest_post)?;
     revalidate_named_parent(
         dest_parent,
         &verified_dest_parent.value,
@@ -584,13 +677,8 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
         Err(err) => return Err(map_dest_post(err)),
     }
 
-    rename_exclusive(
-        pos.section,
-        &entry.verified_target.value,
-        &dest_target_path,
-        ctx.hooks,
-    )
-    .map_err(map_post)?;
+    rename_exclusive(pos.section, &requested_src, &dest_target_path, ctx.hooks)
+        .map_err(map_post)?;
 
     if keep_dest {
         let dest_owner = match dest_extra_lease {
@@ -598,6 +686,7 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
             None => verified_dest_parent.owner,
         };
         let dest_target = Owned::new(dest_target_path, dest_owner);
+        debug_assert!(ctx.live.len() < ctx.live.capacity() || ctx.live.contains_key(&dest_key));
         ctx.live.insert(
             dest_key,
             LiveFile {
@@ -606,6 +695,7 @@ fn commit_move(ctx: &mut CommitCtx<'_>, mv: MoveCommit) -> Result<(), PatchError
                 file_id: entry.file_id,
                 pinned_handle: None,
                 raw: entry.raw,
+                meta_scratch: 0,
             },
         );
     }
@@ -677,3 +767,5 @@ pub(crate) fn supports_exclusive_rename(dir: &Path) -> bool {
         true
     }
 }
+#[cfg(test)]
+use super::plan::DirPolicy;

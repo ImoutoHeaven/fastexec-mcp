@@ -165,6 +165,48 @@ fn decode_into_vec(
     }
 }
 
+pub(super) fn reserve_leased(
+    out: &mut Vec<u8>,
+    exact_cap: usize,
+    lease: &mut Lease,
+    retained: &mut usize,
+    memory_limit: usize,
+) -> Result<(), EncodeError> {
+    if exact_cap <= out.capacity() {
+        return Ok(());
+    }
+    let old_cap = out.capacity();
+    let peak = retained
+        .checked_add(exact_cap)
+        .ok_or(EncodeError::Overload(memory_limit))?;
+    if !lease.try_resize(peak) {
+        lease.shrink_to(*retained);
+        return Err(EncodeError::Overload(memory_limit));
+    }
+    let mut replacement = Vec::new();
+    if replacement.try_reserve_exact(exact_cap).is_err() {
+        drop(replacement);
+        lease.shrink_to(*retained);
+        return Err(EncodeError::Overload(memory_limit));
+    }
+    let Some(actual_peak) = retained.checked_add(replacement.capacity()) else {
+        drop(replacement);
+        lease.shrink_to(*retained);
+        return Err(EncodeError::Overload(memory_limit));
+    };
+    if actual_peak > peak && !lease.try_resize(actual_peak) {
+        drop(replacement);
+        lease.shrink_to(*retained);
+        return Err(EncodeError::Overload(memory_limit));
+    }
+    replacement.extend_from_slice(out);
+    let next_retained = (*retained - old_cap) + replacement.capacity();
+    *out = replacement;
+    *retained = next_retained;
+    lease.shrink_to(*retained);
+    Ok(())
+}
+
 pub(super) fn extend_leased(
     out: &mut Vec<u8>,
     bytes: &[u8],
@@ -181,19 +223,49 @@ pub(super) fn extend_leased(
         .ok_or(EncodeError::Overload(memory_limit))?;
     if needed > out.capacity() {
         let old_cap = out.capacity();
-        let preferred = old_cap.saturating_mul(2).max(needed);
-        let mut target_cap = preferred;
         let fits = |cap: usize, lease: &mut Lease, base: usize| -> bool {
             base.checked_add(cap)
                 .is_some_and(|peak| lease.try_resize(peak))
         };
-        if !fits(target_cap, lease, *retained) {
-            target_cap = needed;
-            if !fits(target_cap, lease, *retained) {
+        // Retain at least a 12.5% geometric step on non-empty buffers so tight pools
+        // never degenerate into O(N^2) byte-by-byte full-buffer copies.
+        let min_geometric = if old_cap == 0 {
+            needed
+        } else {
+            old_cap.saturating_add((old_cap / 8).max(64)).max(needed)
+        };
+        let candidates = [
+            old_cap.saturating_mul(2).max(needed),
+            old_cap.saturating_add(old_cap / 2).max(needed),
+            old_cap.saturating_add(old_cap / 4).max(needed),
+            min_geometric,
+        ];
+        let mut chosen = None;
+        let mut prev = usize::MAX;
+        for cand in candidates {
+            if cand == prev {
+                continue;
+            }
+            prev = cand;
+            if fits(cand, lease, *retained) {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        // Allow exact `needed` only when the append itself is already a >=12.5% jump
+        // (or initial allocation), preserving O(N) total copy cost.
+        let target_cap = match chosen {
+            Some(cap) => cap,
+            None if (old_cap == 0 || needed >= old_cap.saturating_add(old_cap / 8))
+                && fits(needed, lease, *retained) =>
+            {
+                needed
+            }
+            None => {
                 lease.shrink_to(*retained);
                 return Err(EncodeError::Overload(memory_limit));
             }
-        }
+        };
         let mut replacement = Vec::new();
         if replacement.try_reserve_exact(target_cap).is_err()
             || !fits(replacement.capacity(), lease, *retained)
@@ -364,5 +436,76 @@ pub(super) fn split_lines_lockstep<'a>(
         utf8: utf8_body.as_bytes(),
         raw_pos: 0,
         utf8_pos: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lease::BytePool;
+
+    #[test]
+    fn extend_leased_avoids_quadratic_exact_reallocations_under_tight_pool() {
+        // Simulate a tight pool: initial 64 KiB payload fits, 2x (128 KiB) does NOT fit
+        // alongside the 64 KiB old buffer (peak 192 KiB > 150 KiB), while 1.25x (80 KiB,
+        // peak 144 KiB) fits geometrically, and once even 1.125x cannot fit, tiny appends
+        // fail cleanly with Overload rather than copying 64 KiB per byte.
+        let pool = BytePool::new(150 * 1024);
+        let mut lease = Lease::empty(&pool);
+        let mut retained = 0usize;
+        let mut out = Vec::new();
+
+        let seed = vec![b'a'; 64 * 1024];
+        extend_leased(&mut out, &seed, &mut lease, &mut retained, pool.limit()).unwrap();
+        let mut last_ptr = out.as_ptr();
+        let mut reallocs = 0usize;
+        let mut overloaded = false;
+
+        for _ in 0..40_000 {
+            match extend_leased(&mut out, b"\n", &mut lease, &mut retained, pool.limit()) {
+                Ok(()) => {
+                    if out.as_ptr() != last_ptr {
+                        reallocs += 1;
+                        last_ptr = out.as_ptr();
+                    }
+                }
+                Err(EncodeError::Overload(_)) => {
+                    overloaded = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        assert!(
+            overloaded,
+            "tight pool must terminate with Overload before unbounded copying"
+        );
+        assert!(
+            reallocs <= 8,
+            "expected logarithmic geometric reallocations, got {reallocs}"
+        );
+        drop(out);
+        drop(lease);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn reserve_leased_preallocates_exact_add_output_with_zero_reallocs() {
+        let pool = BytePool::new(256 * 1024);
+        let mut lease = Lease::empty(&pool);
+        let mut retained = 0usize;
+        let mut out = Vec::new();
+        let total = 100 * 1024;
+        reserve_leased(&mut out, total, &mut lease, &mut retained, pool.limit()).unwrap();
+        let ptr = out.as_ptr();
+        for _ in 0..total {
+            extend_leased(&mut out, b"x", &mut lease, &mut retained, pool.limit()).unwrap();
+        }
+        assert_eq!(out.as_ptr(), ptr, "pre-reserved buffer must not reallocate");
+        assert_eq!(out.len(), total);
+        drop(out);
+        drop(lease);
+        assert_eq!(pool.used(), 0);
     }
 }

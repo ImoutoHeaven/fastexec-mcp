@@ -82,6 +82,9 @@ pub(super) struct LogQuota {
     /// Files whose unlink failed keep their byte charge here until a later unlink succeeds.
     pub(super) pending_deletes: Mutex<Vec<PendingDelete>>,
     delete_retry_gate: Mutex<()>,
+    /// Serializes only the slow eviction path so concurrent reserves recheck freed space
+    /// before evicting additional finished logs or idle REPL snapshots.
+    evict_gate: Mutex<()>,
     #[cfg(test)]
     pub(super) remove_hook: Mutex<Option<RemoveHook>>,
     #[cfg(test)]
@@ -101,6 +104,7 @@ impl LogQuota {
                 .unwrap_or(TOTAL_LOG_LIMIT),
             pending_deletes: Mutex::default(),
             delete_retry_gate: Mutex::new(()),
+            evict_gate: Mutex::new(()),
             #[cfg(test)]
             remove_hook: Mutex::new(None),
             #[cfg(test)]
@@ -219,6 +223,10 @@ impl LogQuota {
         if self.try_add(bytes) {
             return true;
         }
+        let _evict = lock(&self.evict_gate);
+        if self.try_add(bytes) {
+            return true;
+        }
         self.retry_pending_deletes();
         if self.try_add(bytes) {
             return true;
@@ -228,6 +236,6 @@ impl LogQuota {
                 return true;
             }
         }
-        false
+        self.try_add(bytes)
     }
 }

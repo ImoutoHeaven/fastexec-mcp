@@ -771,6 +771,193 @@ pub(super) fn preserve_xattrs(
     Ok(())
 }
 
+/// Estimates the peak `BytePool` scratch needed by metadata preservation during `save_target_id`.
+pub(super) fn measure_file_metadata_scratch(
+    file: &File,
+    pool: &Arc<BytePool>,
+) -> io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::ffi::CStr;
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        let list = |buffer: *mut libc::c_char, size: usize| {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: query/read contract on live descriptor `fd`.
+            unsafe {
+                libc::flistxattr(fd, buffer, size)
+            }
+            #[cfg(target_os = "macos")]
+            // SAFETY: query/read contract on live descriptor `fd` with flags=0.
+            unsafe {
+                libc::flistxattr(fd, buffer, size, 0)
+            }
+        };
+        let count = list(std::ptr::null_mut(), 0);
+        if count < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTSUP) {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        let names_len = count as usize;
+        if names_len == 0 {
+            return Ok(4096);
+        }
+        let mut names = SaveBuffer::<u8>::new(names_len, pool)?;
+        let n = list(names.data.as_mut_ptr().cast(), names.data.len());
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        names.data.truncate(n as usize);
+        let mut max_val = 0usize;
+        for raw_name in names.data.split_inclusive(|&byte| byte == 0) {
+            let name = CStr::from_bytes_with_nul(raw_name).map_err(io::Error::other)?;
+            if skip_xattr(name.to_bytes()) {
+                continue;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: live descriptor and NUL-terminated attribute name; size-only query.
+            let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+            #[cfg(target_os = "macos")]
+            // SAFETY: live descriptor and NUL-terminated attribute name; size-only query.
+            let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            max_val = max_val.max(size as usize);
+        }
+        // `preserve_xattrs` holds `names`, `inherited` (bounded by `names_len` plus default-ACL
+        // pad), and one attribute `value` (`max_val`) simultaneously.
+        let inherited_pad = names_len.max(4096);
+        Ok(names_len
+            .saturating_add(inherited_pad)
+            .saturating_add(max_val)
+            .saturating_add(4096))
+    }
+    #[cfg(windows)]
+    {
+        let _ = pool;
+        measure_windows_security_scratch(file)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        crate::platform::freebsd_fs::measure_metadata_scratch(file, pool)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
+    {
+        let _ = (file, pool);
+        Ok(0)
+    }
+}
+
+#[cfg(windows)]
+fn measure_windows_security_scratch(handle_file: &File) -> io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetKernelObjectSecurity,
+        OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut filesystem_flags = 0u32;
+    // SAFETY: queries only volume flags on the live handle.
+    let volume_known = unsafe {
+        GetVolumeInformationByHandleW(
+            handle_file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut filesystem_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    if volume_known && filesystem_flags & 0x0000_0008 == 0 {
+        return Ok(0);
+    }
+    let info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut required = 0u32;
+    // SAFETY: size-only query on the live handle.
+    let queried = unsafe {
+        GetKernelObjectSecurity(
+            handle_file.as_raw_handle(),
+            info,
+            std::ptr::null_mut(),
+            0,
+            &mut required,
+        )
+    };
+    if queried == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(err);
+        }
+    }
+    let unit = std::mem::size_of::<usize>();
+    let rounded = (required as usize)
+        .saturating_add(unit - 1)
+        .saturating_div(unit)
+        .saturating_mul(unit);
+    // `preserve_windows_access` holds both `source` and `current` descriptors simultaneously.
+    Ok(rounded.saturating_mul(2).saturating_add(4096))
+}
+
+/// Estimates the peak `BytePool` scratch needed by `preserve_new_defaults` for a new file
+/// created under `existing_dir`.
+pub(super) fn measure_dir_default_metadata_scratch(
+    existing_dir: &Path,
+    pool: &Arc<BytePool>,
+) -> io::Result<usize> {
+    const BASELINE: usize = 16 * 1024;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+        };
+        let _ = pool;
+        let opened = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(existing_dir);
+        let extra = match opened {
+            Ok(dir) => measure_windows_security_scratch(&dir).unwrap_or(0),
+            Err(_) => 0,
+        };
+        Ok(BASELINE.max(extra))
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(existing_dir);
+        let extra = match opened {
+            Ok(dir) => {
+                crate::platform::freebsd_fs::measure_metadata_scratch(&dir, pool).unwrap_or(0)
+            }
+            Err(_) => 0,
+        };
+        Ok(BASELINE.max(extra))
+    }
+    #[cfg(not(any(windows, target_os = "freebsd")))]
+    {
+        let _ = (existing_dir, pool);
+        Ok(BASELINE)
+    }
+}
+
 /// Restore access only after the staging content is complete. ReplaceFile preserves DACLs but
 /// does not promise to preserve the owner or group, so copy those explicitly before publishing.
 /// A protected staging DACL keeps directory inheritance from widening access to an existing file.

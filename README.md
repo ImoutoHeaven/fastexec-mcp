@@ -117,7 +117,7 @@ With `FASTEXEC_PATCH=on` (default `off`), `edit` accepts either `patch` (a non-e
 }
 ```
 
-In `codemode`, call `await tools.edit({patch})` in JavaScript or `await tools.edit(patch=...)` in Python. A patch contains 1 to 64 sections (`*** Add File:`, `*** Update File:` with optional `*** Move to:`, or `*** Delete File:`). `write` and `edit` (both `path`/`edits` and `patch`) default to strict UTF-8 with no encoding auto-detection, and accept an optional ASCII-compatible `encoding` label. Before touching disk, the server pre-checks and computes all patch sections in memory (syntax, paths, matches, encoding, and budgets) before applying them in order; only an I/O failure during commit stops without undoing earlier sections.
+In `codemode`, call `await tools.edit({patch})` in JavaScript or `await tools.edit(patch=...)` in Python. A patch contains 1 to 64 sections (`*** Add File:`, `*** Update File:` with optional `*** Move to:`, or `*** Delete File:`). `write` and `edit` (both `path`/`edits` and `patch`) default to strict UTF-8 with no encoding auto-detection, and accept an optional ASCII-compatible `encoding` label. Before touching disk, the server pre-checks and computes all patch sections in memory (syntax, paths, matches, encoding, and budgets) before applying them in order; an I/O failure or cancellation during commit stops without undoing earlier sections.
 
 Patch errors report how many sections completed and identify the failing section and patch line when known. When a move changes the file contents, the server saves the source before renaming it. If the move fails after that save, the source keeps the edits and the failed move is excluded from the count. Nested calls report this as `sourceUpdated: true`.
 

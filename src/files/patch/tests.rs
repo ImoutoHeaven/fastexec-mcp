@@ -4521,24 +4521,869 @@ fn windows_fold_virtual_key_and_collision_semantics() {
     assert_eq!(err.receipt.applied, 0);
     assert_eq!(err.receipt.section, Some(2));
     assert!(!scratch.0.join("Same.txt").exists());
+
+    // Per-directory NTFS case-sensitive test (runs on Win10 1803+/Win11 when `fsutil` is permitted;
+    // skips cleanly on Win7/unprivileged runners where `fsutil setCaseSensitiveInfo` is unavailable).
+    let cs_dir = scratch.0.join("ntfs_cs");
+    std::fs::create_dir(&cs_dir).unwrap();
+    let enabled = std::process::Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&cs_dir)
+        .arg("enable")
+        .status()
+        .is_ok_and(|s| s.success());
+    if enabled {
+        let lower = cs_dir.join("a");
+        let upper = cs_dir.join("A");
+        std::fs::write(&lower, b"lower\n").unwrap();
+        std::fs::write(&upper, b"upper\n").unwrap();
+
+        let cs_launch = patch_launch(&cs_dir, None);
+        let patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a\n",
+            "@@\n",
+            "-lower\n",
+            "+updated_lower\n",
+            "*** Delete File: A\n",
+            "*** End Patch"
+        );
+        let data = run_fs_patch(patch, &cs_launch, DEFAULT_WORK_LIMIT, None).expect(
+            "Update a then Delete A in NTFS case-sensitive dir must preserve a and delete A",
+        );
+        assert_eq!(data.applied, 2);
+        assert_eq!(data.updated, 1);
+        assert_eq!(data.deleted, 1);
+        assert!(lower.exists(), "`a` must not be deleted by `Delete A`");
+        assert_eq!(std::fs::read(&lower).unwrap(), b"updated_lower\n");
+        assert!(!upper.exists(), "`A` must be deleted");
+
+        // Updating `a` then deleting non-existent `A` must fail in Phase 1 with applied=0.
+        let missing_upper = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a\n",
+            "@@\n",
+            "-updated_lower\n",
+            "+again\n",
+            "*** Delete File: A\n",
+            "*** End Patch"
+        );
+        let err_missing =
+            run_fs_patch(missing_upper, &cs_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+        assert_eq!(err_missing.receipt.applied, 0);
+        assert_eq!(err_missing.receipt.section, Some(2));
+        assert_eq!(std::fs::read(&lower).unwrap(), b"updated_lower\n");
+    }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_fold_one_to_one_and_collision_semantics() {
-    use super::plan::fold_macos_one_to_one;
+    use super::plan::fold_unicode_bytes;
 
     assert_eq!(
-        fold_macos_one_to_one(Path::new("/Dir/FooBar.TXT")),
-        fold_macos_one_to_one(Path::new("/dir/foobar.txt"))
+        fold_unicode_bytes(b"FooBar.TXT", true, true),
+        fold_unicode_bytes(b"foobar.txt", true, true)
     );
-    // 1-to-1 folding uppercases single-scalar pairs (café -> CAFÉ) and leaves 1-to-many ß untouched.
+    // NFD + 1-to-1 folding aligns NFC/NFD pairs and leaves 1-to-many ß distinct from SS.
     assert_eq!(
-        fold_macos_one_to_one(Path::new("/Dir/café.txt")),
-        fold_macos_one_to_one(Path::new("/Dir/CAFÉ.TXT"))
+        fold_unicode_bytes("caf\u{00E9}.txt".as_bytes(), true, true),
+        fold_unicode_bytes("CAFE\u{0301}.TXT".as_bytes(), true, true)
     );
     assert_ne!(
-        fold_macos_one_to_one(Path::new("/Dir/straße.txt")),
-        fold_macos_one_to_one(Path::new("/Dir/STRASSE.TXT"))
+        fold_unicode_bytes("stra\u{00DF}e.txt".as_bytes(), true, true),
+        fold_unicode_bytes(b"STRASSE.TXT", true, true)
     );
+
+    // Real APFS collision tests (both case-sensitive and case-insensitive APFS are NFD-insensitive).
+    let scratch = Scratch::new("macos-apfs-nfd-collision");
+    let launch = patch_launch(&scratch.0, None);
+
+    let dup_leaf = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: caf\u{00E9}.txt\n",
+        "+nfc\n",
+        "*** Add File: cafe\u{0301}.txt\n",
+        "+nfd\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(dup_leaf, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(
+        err.receipt.applied, 0,
+        "APFS NFD leaf collision must fail in Phase 1"
+    );
+    assert_eq!(err.receipt.section, Some(2));
+    assert!(!scratch.0.join("caf\u{00E9}.txt").exists());
+    assert!(!scratch.0.join("cafe\u{0301}.txt").exists());
+
+    let dup_missing_dir = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: caf\u{00E9}/item.txt\n",
+        "+one\n",
+        "*** Add File: cafe\u{0301}/item.txt\n",
+        "+two\n",
+        "*** End Patch"
+    );
+    let err_dir = run_fs_patch(dup_missing_dir, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(
+        err_dir.receipt.applied, 0,
+        "APFS NFD missing-dir collision must fail in Phase 1"
+    );
+    assert_eq!(err_dir.receipt.section, Some(2));
+    assert!(!scratch.0.join("caf\u{00E9}").exists());
+
+    let dir_vs_file = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: caf\u{00E9}/item.txt\n",
+        "+one\n",
+        "*** Add File: cafe\u{0301}\n",
+        "+two\n",
+        "*** End Patch"
+    );
+    let err_dvf = run_fs_patch(dir_vs_file, &launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(
+        err_dvf.receipt.applied, 0,
+        "APFS NFD created-dir vs file collision must fail in Phase 1"
+    );
+    assert_eq!(err_dvf.receipt.section, Some(2));
+    assert!(!scratch.0.join("caf\u{00E9}").exists());
+}
+
+#[test]
+fn reversed_insert_replace_overlap_attributes_each_role_accurately() {
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: rev.txt\n",
+        "@@ a\n",
+        "+new\n",
+        "@@\n",
+        "-a\n",
+        "-b\n",
+        "+c\n",
+        "*** End Patch"
+    );
+    let err = apply_test(
+        "a\nb\n",
+        patch,
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("insert at line 1 overlaps replace covering lines 1..=2");
+    assert_eq!(err.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(
+        err.line,
+        Some(5),
+        "receipt line keeps max of overlapping blocks"
+    );
+    assert!(
+        err.message.contains(
+            "patch line 3 inserts at file line 1, inside patch line 5 covering file lines 1..=2"
+        ),
+        "unexpected overlap message: {}",
+        err.message
+    );
+}
+
+#[test]
+fn virtual_key_policy_handles_per_dir_case_sensitivity_and_apfs_nfd() {
+    use super::plan::{DirPolicy, build_virtual_path_parts, fold_unicode_bytes};
+    use std::ffi::OsStr;
+
+    // Case-sensitive APFS (NFD-insensitive, case-sensitive): NFC and NFD collide, case stays distinct.
+    assert_eq!(
+        fold_unicode_bytes("caf\u{00E9}".as_bytes(), false, true),
+        fold_unicode_bytes("cafe\u{0301}".as_bytes(), false, true)
+    );
+    assert_ne!(
+        fold_unicode_bytes("Caf\u{00E9}".as_bytes(), false, true),
+        fold_unicode_bytes("caf\u{00E9}".as_bytes(), false, true)
+    );
+    // Canonical combining mark order equivalence (NFD).
+    assert_eq!(
+        fold_unicode_bytes("e\u{0301}\u{0323}".as_bytes(), false, true),
+        fold_unicode_bytes("e\u{0323}\u{0301}".as_bytes(), false, true)
+    );
+
+    // Case-sensitive parent with case-insensitive new child dirs (NTFS per-directory semantics):
+    // direct children `a` vs `A` stay distinct, while leaves inside newly created `sub` fold.
+    let ntfs_cs_parent = DirPolicy {
+        case_sensitive: Some(true),
+        normalization_insensitive: false,
+        child_case_sensitive: Some(false),
+    };
+    let root = Path::new("/cs_dir");
+    let (_, key_a, _) = build_virtual_path_parts(root, &[], OsStr::new("a"), ntfs_cs_parent);
+    let (_, key_upper_a, _) = build_virtual_path_parts(root, &[], OsStr::new("A"), ntfs_cs_parent);
+    assert_ne!(
+        key_a, key_upper_a,
+        "direct children of a case-sensitive directory must keep distinct keys"
+    );
+
+    let (_, sub_lower, _) = build_virtual_path_parts(
+        root,
+        &[OsStr::new("sub")],
+        OsStr::new("leaf.txt"),
+        ntfs_cs_parent,
+    );
+    let (_, sub_upper, _) = build_virtual_path_parts(
+        root,
+        &[OsStr::new("SUB")],
+        OsStr::new("leaf.txt"),
+        ntfs_cs_parent,
+    );
+    assert_ne!(
+        sub_lower, sub_upper,
+        "first missing subdir under a case-sensitive parent must stay case-sensitive"
+    );
+    let (_, child_a, _) = build_virtual_path_parts(
+        root,
+        &[OsStr::new("sub")],
+        OsStr::new("Leaf.txt"),
+        ntfs_cs_parent,
+    );
+    let (_, child_b, _) = build_virtual_path_parts(
+        root,
+        &[OsStr::new("sub")],
+        OsStr::new("LEAF.TXT"),
+        ntfs_cs_parent,
+    );
+    assert_eq!(
+        child_a, child_b,
+        "leaves inside a newly created case-insensitive subdir must fold together"
+    );
+
+    // APFS case-sensitive normalization-insensitive missing dir & leaf collision (Unix/macOS).
+    #[cfg(unix)]
+    {
+        let apfs_cs = DirPolicy {
+            case_sensitive: Some(true),
+            normalization_insensitive: true,
+            child_case_sensitive: Some(true),
+        };
+        let (_, nfc_key, _) = build_virtual_path_parts(
+            root,
+            &[OsStr::new("caf\u{00E9}")],
+            OsStr::new("r\u{00E9}sum\u{00E9}.txt"),
+            apfs_cs,
+        );
+        let (_, nfd_key, _) = build_virtual_path_parts(
+            root,
+            &[OsStr::new("cafe\u{0301}")],
+            OsStr::new("re\u{0301}sume\u{0301}.txt"),
+            apfs_cs,
+        );
+        assert_eq!(nfc_key, nfd_key);
+    }
+}
+
+#[test]
+fn tight_pool_four_adds_then_four_deletes_never_overloads_mid_commit() {
+    let scratch = Scratch::new("tight-pool-add-delete-chain");
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: f1.txt\n+one\n",
+        "*** Add File: f2.txt\n+two\n",
+        "*** Add File: f3.txt\n+three\n",
+        "*** Add File: f4.txt\n+four\n",
+        "*** Delete File: f1.txt\n",
+        "*** Delete File: f2.txt\n",
+        "*** Delete File: f3.txt\n",
+        "*** Delete File: f4.txt\n",
+        "*** End Patch"
+    );
+
+    // Binary-search the exact passing pool threshold and verify that EVERY tested limit
+    // below it fails in Phase 1 with `applied: 0` (never mid-commit OVERLOAD), while the
+    // exact threshold succeeds cleanly with all 8 sections applied.
+    let mut lo = 4 * 1024usize;
+    let mut hi = 512 * 1024usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let launch = patch_launch_with_pool(&scratch.0, mid);
+        match run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, None) {
+            Ok(data) => {
+                assert_eq!(data.applied, 8);
+                assert_eq!(data.added, 4);
+                assert_eq!(data.deleted, 4);
+                hi = mid;
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.code(),
+                    "OVERLOAD",
+                    "unexpected error at pool={mid}: {err}"
+                );
+                assert_eq!(
+                    err.receipt.applied, 0,
+                    "tight pool={mid} must fail in Phase 1, never after partial publications"
+                );
+                for name in ["f1.txt", "f2.txt", "f3.txt", "f4.txt"] {
+                    assert!(
+                        !scratch.0.join(name).exists(),
+                        "no file should remain on Phase-1 OVERLOAD at pool={mid}"
+                    );
+                }
+                lo = mid + 1;
+            }
+        }
+        assert_eq!(launch.memory().used(), 0, "zero leaked bytes at pool={mid}");
+    }
+
+    // Confirm the exact passing pool succeeds and 1 byte less fails cleanly at applied=0.
+    let ok_launch = patch_launch_with_pool(&scratch.0, lo);
+    let ok = run_fs_patch(patch, &ok_launch, DEFAULT_WORK_LIMIT, None).expect("exact pool passes");
+    assert_eq!(ok.applied, 8);
+    assert_eq!(ok_launch.memory().used(), 0);
+
+    let tight_launch = patch_launch_with_pool(&scratch.0, lo - 1);
+    let err = run_fs_patch(patch, &tight_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err.code(), "OVERLOAD");
+    assert_eq!(err.receipt.applied, 0);
+    assert_eq!(tight_launch.memory().used(), 0);
+}
+
+#[test]
+fn deep_missing_ancestor_chain_is_compact_and_leased_in_phase1() {
+    use super::plan::{
+        DirPolicy, DirTrie, TestMapInsertCharge, dir_trie_children_rehash_peak,
+        test_leased_hashmap_insert,
+    };
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+
+    // 1. Direct `DirTrie` 1,793-component test covering the 1,792 -> 3,584 hashbrown rehash
+    //    (2,048 + 4,096 raw buckets live simultaneously), deriving thresholds from exact
+    //    platform bucket sizes so both 32-bit and 64-bit targets are tested accurately.
+    let deep_tail_str = (0..1793).map(|_| "a").collect::<Vec<_>>().join("/");
+    let deep_tail = Path::new(&deep_tail_str);
+    let policy = DirPolicy {
+        case_sensitive: Some(true),
+        normalization_insensitive: false,
+        child_case_sensitive: Some(true),
+    };
+    let rehash_peak = dir_trie_children_rehash_peak(1792);
+    // Pool strictly below the old+new rehash peak must fail with OutOfMemory BEFORE rehashing.
+    let below_rehash_pool = BytePool::new(rehash_peak.saturating_sub(4096));
+    let mut below_lease = Lease::empty(&below_rehash_pool);
+    let mut below_retained = 0usize;
+    let mut below_trie = DirTrie::new();
+    let err = below_trie
+        .insert_chain(
+            OsStr::new("/r"),
+            deep_tail,
+            policy,
+            &mut below_lease,
+            &mut below_retained,
+            below_rehash_pool.limit(),
+        )
+        .expect_err("pool below 1,792 -> 3,584 old+new rehash peak must fail");
+    assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+    drop(below_trie);
+    drop(below_lease);
+    assert_eq!(below_rehash_pool.used(), 0);
+
+    // Pool above the rehash peak + edge names (still far below O(depth^2) ~3.6 MiB!) succeeds
+    // cleanly and shrinks retained bytes back below the old+new peak.
+    let ok_pool = BytePool::new(rehash_peak + 64 * 1024);
+    let mut ok_lease = Lease::empty(&ok_pool);
+    let mut ok_retained = 0usize;
+    let mut ok_trie = DirTrie::new();
+    ok_trie
+        .insert_chain(
+            OsStr::new("/r"),
+            deep_tail,
+            policy,
+            &mut ok_lease,
+            &mut ok_retained,
+            ok_pool.limit(),
+        )
+        .expect("compact 1,793-edge DirTrie must succeed once old+new rehash peak fits");
+    assert_eq!(ok_lease.bytes(), ok_retained);
+    assert!(
+        ok_retained < rehash_peak,
+        "post-rehash retained bytes ({ok_retained}) must drop old table below peak ({rehash_peak})"
+    );
+    assert!(ok_trie.contains_path(
+        OsStr::new("/r"),
+        deep_tail.parent().unwrap(),
+        OsStr::new("a"),
+        policy,
+    ));
+    drop(ok_trie);
+    drop(ok_lease);
+    assert_eq!(ok_pool.used(), 0);
+
+    // 1b. Overwriting an existing key in a full HashMap (len == cap == 3 in hashbrown) must
+    //     replace in place via `get_mut` without triggering an uncharged 4->8 bucket rehash.
+    let full_pool = BytePool::new(4096);
+    let mut full_lease = Lease::empty(&full_pool);
+    let mut full_retained = 0usize;
+    let mut map: HashMap<String, String> = HashMap::new();
+    for k in ["k1", "k2", "k3"] {
+        let key = k.to_string();
+        let val = "old".to_string();
+        let heap = key.capacity() + val.capacity();
+        test_leased_hashmap_insert(
+            &mut map,
+            key,
+            val,
+            TestMapInsertCharge {
+                new_heap: heap,
+                replaced_heap: 0,
+            },
+            &mut full_lease,
+            &mut full_retained,
+            full_pool.limit(),
+        )
+        .unwrap();
+    }
+    let cap_before = map.capacity();
+    assert_eq!(map.len(), 3);
+    let replaced_heap = map["k2"].capacity();
+    let new_val = "updated".to_string();
+    let new_heap = new_val.capacity();
+    test_leased_hashmap_insert(
+        &mut map,
+        "k2".to_string(),
+        new_val,
+        TestMapInsertCharge {
+            new_heap,
+            replaced_heap,
+        },
+        &mut full_lease,
+        &mut full_retained,
+        full_pool.limit(),
+    )
+    .unwrap();
+    assert_eq!(
+        map.capacity(),
+        cap_before,
+        "overwrite on full HashMap must replace in place without rehashing"
+    );
+    assert_eq!(map["k2"], "updated");
+    assert_eq!(full_lease.bytes(), full_retained);
+    drop(map);
+    drop(full_lease);
+    assert_eq!(full_pool.used(), 0);
+
+    // 2. End-to-end `run_fs_patch` with a PATH_MAX-aware missing-dir depth (safe on macOS/FreeBSD
+    //    PATH_MAX=1024, Windows MAX_PATH=260, and Linux PATH_MAX=4096).
+    let scratch = Scratch::new("deep-missing-trie-lease");
+    #[cfg(unix)]
+    let max_path = libc::PATH_MAX as usize;
+    #[cfg(not(unix))]
+    let max_path = 220usize;
+    let scratch_len = scratch.0.as_os_str().as_encoded_bytes().len();
+    let depth = (max_path.saturating_sub(scratch_len + 48) / 2).clamp(32, 1200);
+    let rel_dirs = (0..depth).map(|_| "a").collect::<Vec<_>>().join("/");
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: {rel_dirs}/f.txt\n+x\n*** Add File: {rel_dirs}\n+dup\n*** End Patch"
+    );
+
+    let bounded_launch = patch_launch_with_pool(&scratch.0, 1024 * 1024);
+    let err_dup = run_fs_patch(&patch, &bounded_launch, DEFAULT_WORK_LIMIT, None).unwrap_err();
+    assert_eq!(err_dup.receipt.applied, 0);
+    assert_eq!(err_dup.receipt.section, Some(2));
+    assert!(
+        err_dup.message().contains("already exists"),
+        "expected dir-vs-file collision, got: {}",
+        err_dup.message()
+    );
+    assert!(!scratch.0.join("a").exists());
+    assert_eq!(bounded_launch.memory().used(), 0);
+}
+
+#[test]
+fn thirty_two_adds_then_thirty_two_deletes_pre_sizes_live_table_under_tight_pool() {
+    let scratch = Scratch::new("tight-pool-32-adds-32-deletes");
+    let mut patch = String::from("*** Begin Patch\n");
+    for i in 0..32 {
+        patch.push_str(&format!("*** Add File: f{i:02}.txt\n+v{i}\n"));
+    }
+    for i in 0..32 {
+        patch.push_str(&format!("*** Delete File: f{i:02}.txt\n"));
+    }
+    patch.push_str("*** End Patch");
+
+    let mut lo = 32 * 1024usize;
+    let mut hi = 1024 * 1024usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let launch = patch_launch_with_pool(&scratch.0, mid);
+        match run_fs_patch(&patch, &launch, DEFAULT_WORK_LIMIT, None) {
+            Ok(data) => {
+                assert_eq!(data.applied, 64);
+                assert_eq!(data.added, 32);
+                assert_eq!(data.deleted, 32);
+                hi = mid;
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.code(),
+                    "OVERLOAD",
+                    "unexpected error at pool={mid}: {err}"
+                );
+                assert_eq!(
+                    err.receipt.applied, 0,
+                    "32-Add/32-Delete tight pool={mid} must fail in Phase 1, never mid-commit"
+                );
+                assert!(!scratch.0.join("f00.txt").exists());
+                lo = mid + 1;
+            }
+        }
+        assert_eq!(launch.memory().used(), 0);
+    }
+    let ok_launch = patch_launch_with_pool(&scratch.0, lo);
+    let ok = run_fs_patch(&patch, &ok_launch, DEFAULT_WORK_LIMIT, None).expect("threshold passes");
+    assert_eq!(ok.applied, 64);
+    assert_eq!(ok_launch.memory().used(), 0);
+}
+
+#[test]
+fn unknown_case_policy_rejects_ancestor_descendant_and_sibling_aliases() {
+    use super::plan::DirPolicy;
+
+    let unknown = DirPolicy {
+        case_sensitive: None,
+        normalization_insensitive: false,
+        child_case_sensitive: None,
+    };
+    let hooks = TestHooks {
+        policy_override: Some(unknown),
+        ..Default::default()
+    };
+
+    // 1. Sibling alias: `Add a` then `Add A`.
+    let s1 = Scratch::new("unknown-case-sibling");
+    let l1 = patch_launch(&s1.0, None);
+    let p1 = "*** Begin Patch\n*** Add File: a\n+1\n*** Add File: A\n+2\n*** End Patch";
+    let e1 = run_fs_patch(p1, &l1, DEFAULT_WORK_LIMIT, Some(&hooks)).unwrap_err();
+    assert_eq!(e1.receipt.applied, 0);
+    assert_eq!(e1.receipt.section, Some(2));
+    assert!(e1.message().contains("ambiguous"), "{}", e1.message());
+    assert!(!s1.0.join("a").exists());
+
+    // 2. File then different-case descendant: `Add a` then `Add A/child`.
+    let s2 = Scratch::new("unknown-case-file-then-dir");
+    let l2 = patch_launch(&s2.0, None);
+    let p2 = "*** Begin Patch\n*** Add File: a\n+1\n*** Add File: A/child\n+2\n*** End Patch";
+    let e2 = run_fs_patch(p2, &l2, DEFAULT_WORK_LIMIT, Some(&hooks)).unwrap_err();
+    assert_eq!(e2.receipt.applied, 0);
+    assert_eq!(e2.receipt.section, Some(2));
+    assert!(e2.message().contains("ambiguous"), "{}", e2.message());
+    assert!(!s2.0.join("a").exists());
+
+    // 3. Reverse order: `Add a/child` then `Add A`.
+    let s3 = Scratch::new("unknown-case-dir-then-file");
+    let l3 = patch_launch(&s3.0, None);
+    let p3 = "*** Begin Patch\n*** Add File: a/child\n+1\n*** Add File: A\n+2\n*** End Patch";
+    let e3 = run_fs_patch(p3, &l3, DEFAULT_WORK_LIMIT, Some(&hooks)).unwrap_err();
+    assert_eq!(e3.receipt.applied, 0);
+    assert_eq!(e3.receipt.section, Some(2));
+    assert!(e3.message().contains("ambiguous"), "{}", e3.message());
+    assert!(!s3.0.join("a").exists());
+
+    // 4. Nested prefix collision: `Add a/sub/x` then `Add A/sub`.
+    let s4 = Scratch::new("unknown-case-nested-prefix");
+    let l4 = patch_launch(&s4.0, None);
+    let p4 = "*** Begin Patch\n*** Add File: a/sub/x\n+1\n*** Add File: A/sub\n+2\n*** End Patch";
+    let e4 = run_fs_patch(p4, &l4, DEFAULT_WORK_LIMIT, Some(&hooks)).unwrap_err();
+    assert_eq!(e4.receipt.applied, 0);
+    assert_eq!(e4.receipt.section, Some(2));
+    assert!(e4.message().contains("ambiguous"), "{}", e4.message());
+    assert!(!s4.0.join("a").exists());
+
+    // 5. Distinct names still succeed cleanly under Unknown policy.
+    let s5 = Scratch::new("unknown-case-distinct");
+    let l5 = patch_launch(&s5.0, None);
+    let p5 = "*** Begin Patch\n*** Add File: a\n+1\n*** Add File: b/child\n+2\n*** End Patch";
+    let ok = run_fs_patch(p5, &l5, DEFAULT_WORK_LIMIT, Some(&hooks)).unwrap();
+    assert_eq!(ok.applied, 2);
+    assert_eq!(std::fs::read(s5.0.join("a")).unwrap(), b"1\n");
+    assert_eq!(std::fs::read(s5.0.join("b/child")).unwrap(), b"2\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeted_destination_symlink_between_precheck_and_commit_is_rejected_before_mutation() {
+    use std::os::unix::fs::symlink;
+
+    // Case 1: Add through `link/sub/x.txt` followed by Update `other.txt`; retarget `link`
+    // from `dir_a` to `dir_b` while `other.txt` is opened in Phase 1. Phase 2 must reject
+    // before creating `dir_b/sub` or publishing `dir_b/sub/x.txt`.
+    let scratch = Scratch::new("retarget-dest-anchor-add");
+    let dir_a = scratch.0.join("dir_a");
+    let dir_b = scratch.0.join("dir_b");
+    std::fs::create_dir(&dir_a).unwrap();
+    std::fs::create_dir(&dir_b).unwrap();
+    let link = scratch.0.join("link");
+    symlink(&dir_a, &link).unwrap();
+    scratch.file("other.txt", b"old\n");
+
+    let link_for_hook = link.clone();
+    let dir_b_for_hook = dir_b.clone();
+    let hooks = TestHooks {
+        before_open: Some(Box::new(move |section, _| {
+            if section == 2 {
+                std::fs::remove_file(&link_for_hook).unwrap();
+                symlink(&dir_b_for_hook, &link_for_hook).unwrap();
+            }
+        })),
+        ..Default::default()
+    };
+    let launch = patch_launch(&scratch.0, None);
+    let add_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: link/sub/x.txt\n",
+        "+secret\n",
+        "*** Update File: other.txt\n",
+        "@@\n",
+        "-old\n",
+        "+new\n",
+        "*** End Patch"
+    );
+    let err = run_fs_patch(add_patch, &launch, DEFAULT_WORK_LIMIT, Some(&hooks)).unwrap_err();
+    assert_eq!(err.code(), "IO");
+    assert_eq!(err.receipt.applied, 0);
+    assert_eq!(err.receipt.section, Some(1));
+    assert!(!dir_a.join("sub").exists(), "dir_a must not be mutated");
+    assert!(
+        !dir_b.join("sub").exists(),
+        "dir_b must not receive mkdir or file"
+    );
+    assert_eq!(
+        std::fs::read(scratch.0.join("other.txt")).unwrap(),
+        b"old\n"
+    );
+
+    // Case 2: Move with content update `src.txt -> link/sub/moved.txt` followed by Update
+    // `other.txt`; retarget `link` from `dir_a` to `dir_b` while `other.txt` opens. Phase 2
+    // must reject BEFORE `mkdir` AND BEFORE saving `src.txt` (`source_updated == false`).
+    let scratch2 = Scratch::new("retarget-dest-anchor-move");
+    let dir_a2 = scratch2.0.join("dir_a");
+    let dir_b2 = scratch2.0.join("dir_b");
+    std::fs::create_dir(&dir_a2).unwrap();
+    std::fs::create_dir(&dir_b2).unwrap();
+    let link2 = scratch2.0.join("link");
+    symlink(&dir_a2, &link2).unwrap();
+    scratch2.file("src.txt", b"orig\n");
+    scratch2.file("other.txt", b"old\n");
+
+    let link2_hook = link2.clone();
+    let dir_b2_hook = dir_b2.clone();
+    let hooks2 = TestHooks {
+        before_open: Some(Box::new(move |section, _| {
+            if section == 2 {
+                std::fs::remove_file(&link2_hook).unwrap();
+                symlink(&dir_b2_hook, &link2_hook).unwrap();
+            }
+        })),
+        ..Default::default()
+    };
+    let launch2 = patch_launch(&scratch2.0, None);
+    let move_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: src.txt\n",
+        "*** Move to: link/sub/moved.txt\n",
+        "@@\n",
+        "-orig\n",
+        "+edited\n",
+        "*** Update File: other.txt\n",
+        "@@\n",
+        "-old\n",
+        "+new\n",
+        "*** End Patch"
+    );
+    let err2 = run_fs_patch(move_patch, &launch2, DEFAULT_WORK_LIMIT, Some(&hooks2)).unwrap_err();
+    assert_eq!(err2.code(), "IO");
+    assert_eq!(err2.receipt.applied, 0);
+    assert!(
+        !err2.receipt.source_updated,
+        "src must not be saved before anchor check"
+    );
+    assert_eq!(
+        std::fs::read(scratch2.0.join("src.txt")).unwrap(),
+        b"orig\n"
+    );
+    assert!(
+        !dir_b2.join("sub").exists(),
+        "dir_b2 must not receive mkdir or moved file"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn large_xattr_update_headroom_prevents_mid_commit_overload() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let scratch = Scratch::new("xattr-headroom");
+    let target = scratch.file("target.txt", b"before\n");
+    let c_path = CString::new(target.as_os_str().as_bytes()).unwrap();
+    let name = c"user.fastexec_headroom";
+    // Try 48 KiB first (XFS/btrfs/ext4 ea_inode), falling back to 3500 B (standard 4 KiB ext4).
+    let mut chosen = None;
+    for size in [48 * 1024, 32 * 1024, 3500, 2048] {
+        let candidate = vec![b'x'; size];
+        // SAFETY: NUL-terminated path & attr name; `candidate` owns `size` bytes.
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                name.as_ptr(),
+                candidate.as_ptr().cast(),
+                candidate.len(),
+                0,
+            )
+        };
+        if rc == 0 {
+            chosen = Some(candidate);
+            break;
+        }
+    }
+    let Some(val) = chosen else {
+        // Skip gracefully only if the test filesystem returns ENOTSUP for all user xattrs.
+        return;
+    };
+    let opened = std::fs::File::open(&target).unwrap();
+    let measured =
+        crate::files::write::measure_file_metadata_scratch(&opened, &BytePool::new(1024 * 1024))
+            .unwrap();
+    assert!(
+        measured >= val.len() + 4096,
+        "measured scratch {measured} must cover xattr value len {}",
+        val.len()
+    );
+    drop(opened);
+
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: first.txt\n",
+        "+created\n",
+        "*** Update File: target.txt\n",
+        "@@\n",
+        "-before\n",
+        "+after\n",
+        "*** End Patch"
+    );
+
+    let mut lo = 8 * 1024usize;
+    let mut hi = 512 * 1024usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        // Reset target & remove first.txt before each probe.
+        let _ = std::fs::remove_file(scratch.0.join("first.txt"));
+        std::fs::write(&target, b"before\n").unwrap();
+        // Re-apply xattr in case write recreated or preserved it.
+        // SAFETY: valid path, name, and 48 KiB value buffer.
+        assert_eq!(
+            unsafe {
+                libc::setxattr(
+                    c_path.as_ptr(),
+                    name.as_ptr(),
+                    val.as_ptr().cast(),
+                    val.len(),
+                    0,
+                )
+            },
+            0
+        );
+        let launch = patch_launch_with_pool(&scratch.0, mid);
+        match run_fs_patch(patch, &launch, DEFAULT_WORK_LIMIT, None) {
+            Ok(data) => {
+                assert_eq!(data.applied, 2);
+                hi = mid;
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.code(),
+                    "OVERLOAD",
+                    "unexpected error at pool={mid}: {err}"
+                );
+                assert_eq!(
+                    err.receipt.applied, 0,
+                    "large xattr update must fail in Phase 1 at pool={mid}, never after Add"
+                );
+                assert!(
+                    !scratch.0.join("first.txt").exists(),
+                    "first.txt must not be published when Phase 2 lacks xattr headroom"
+                );
+                lo = mid + 1;
+            }
+        }
+        assert_eq!(launch.memory().used(), 0);
+    }
+}
+
+#[test]
+fn commit_budget_reserves_large_metadata_scratch_across_multi_step_updates() {
+    use super::plan::{TestStepCost, test_estimate_commit_budget};
+    use std::collections::HashMap;
+
+    let mut origin_meta = HashMap::new();
+    origin_meta.insert(1usize, 64 * 1024);
+    let steps = vec![
+        TestStepCost::Add {
+            slot: 0,
+            named_len: 32,
+            parent_named_len: 24,
+            canonical_len: 32,
+            canonical_parent_len: 24,
+            anc_named_len: 24,
+            anc_canonical_len: 24,
+            dir_default_scratch: 16 * 1024,
+            keep_live: true,
+        },
+        TestStepCost::Update {
+            slot: 1,
+            parent_named_len: 24,
+            canonical_parent_len: 24,
+            keep_live: false,
+        },
+        TestStepCost::Delete {
+            slot: 0,
+            parent_named_len: 24,
+            canonical_parent_len: 24,
+        },
+    ];
+    let budget = test_estimate_commit_budget(&origin_meta, &steps).unwrap();
+    #[cfg(unix)]
+    let min_retained = (libc::PATH_MAX as usize).max(128);
+    #[cfg(not(unix))]
+    let min_retained = 128usize;
+    assert!(
+        budget.0 >= 64 * 1024 + min_retained,
+        "budget {} must cover retained Add destination plus 64 KiB Update metadata scratch",
+        budget.0
+    );
+    assert_eq!(
+        budget.1, 1,
+        "one kept Add requires one Phase-2 live insert slot"
+    );
+}
+
+#[test]
+fn plan_add_large_line_plus_many_empty_lines_preallocates_without_quadratic_copy() {
+    let scratch = Scratch::new("add-prereserve-tight-pool");
+    let mut patch = String::with_capacity(2 * 1024 * 1024 + 100_000);
+    patch.push_str("*** Begin Patch\n*** Add File: big.txt\n+");
+    for _ in 0..(2 * 1024 * 1024) {
+        patch.push('a');
+    }
+    patch.push('\n');
+    for _ in 0..20_000 {
+        patch.push_str("+\n");
+    }
+    patch.push_str("*** End Patch");
+
+    // Pool fits the ~2.02 MiB encoded payload + parse/plan/commit overhead, while strictly
+    // excluding 2x doubling (~4.04 MiB alongside the 2.02 MiB buffer).
+    let launch = patch_launch_with_pool(&scratch.0, 3 * 1024 * 1024);
+    let data = run_fs_patch(&patch, &launch, DEFAULT_WORK_LIMIT, None)
+        .expect("pre-reserved Add must succeed cleanly in a tight pool");
+    assert_eq!(data.applied, 1);
+    assert_eq!(data.added, 1);
+    let written = std::fs::read(scratch.0.join("big.txt")).unwrap();
+    assert_eq!(written.len(), 2 * 1024 * 1024 + 1 + 20_000);
+    assert_eq!(launch.memory().used(), 0);
 }

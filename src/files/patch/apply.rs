@@ -940,10 +940,16 @@ fn sort_and_check_overlaps(
                     };
                     if overlaps {
                         let hi = prev_line.max(block.line);
-                        let lo = prev_line.min(block.line);
                         return Err(ApplyError::edit_failed(
                             hi,
-                            diag::format_insert_overlap(shown_path, hi, lo, at, s + 1, e),
+                            diag::format_insert_overlap(
+                                shown_path,
+                                block.line,
+                                prev_line,
+                                at,
+                                s + 1,
+                                e,
+                            ),
                         ));
                     }
                 }

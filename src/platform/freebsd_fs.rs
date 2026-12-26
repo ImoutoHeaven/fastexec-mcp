@@ -523,6 +523,64 @@ fn preserve_attributes(
     Ok(())
 }
 
+/// Estimates the peak `BytePool` scratch needed by `preserve_attributes` for `source`.
+pub fn measure_metadata_scratch(source: &File, pool: &Arc<BytePool>) -> io::Result<usize> {
+    let mut peak = 0usize;
+    for namespace in [libc::EXTATTR_NAMESPACE_USER, libc::EXTATTR_NAMESPACE_SYSTEM] {
+        let raw = match read_sized(
+            |buffer, size| {
+                // SAFETY: live descriptor and query/read buffer contract.
+                unsafe { libc::extattr_list_fd(source.as_raw_fd(), namespace, buffer, size) }
+            },
+            pool,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => continue,
+            Err(error)
+                if namespace == libc::EXTATTR_NAMESPACE_SYSTEM
+                    && matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let names = attribute_names(&raw.value, pool)?;
+        let list_len = raw.value.len();
+        let names_peak = names
+            .value
+            .len()
+            .saturating_mul(std::mem::size_of::<CString>())
+            .saturating_add(list_len.saturating_mul(2))
+            .saturating_add(512);
+        drop(raw);
+        let mut max_val = 0usize;
+        for name in &names.value {
+            if native_acl_attribute(name, namespace) {
+                continue;
+            }
+            // SAFETY: live descriptor and NUL-terminated name; size-only query.
+            let size = unsafe {
+                libc::extattr_get_fd(
+                    source.as_raw_fd(),
+                    namespace,
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            max_val = max_val.max(size as usize);
+        }
+        let ns_peak = names_peak
+            .saturating_add(max_val.max(names_peak))
+            .saturating_add(4096);
+        peak = peak.max(ns_peak);
+    }
+    Ok(peak)
+}
+
 /// Restore access only after all content is complete. chmod precedes the ACL because ZFS
 /// aclmode=discard would otherwise remove the original named grants.
 pub fn preserve(

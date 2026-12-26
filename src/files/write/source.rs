@@ -1,6 +1,6 @@
 //! Raw-byte edit source, file identity verification, and borrowed target checks.
 
-use super::super::path::{FileId, canonical_target, dir_identity, open_regular};
+use super::super::path::{FileId, append_path, canonical_target, dir_identity, open_regular};
 use super::super::read::TEXT_BLOCK;
 use crate::lease::{BytePool, Lease, Owned};
 use std::fs::File;
@@ -197,6 +197,10 @@ impl ExpectedTarget<'_> {
                 .unwrap_or_else(|| Path::new("."));
             let verified_parent = self.target.parent().unwrap_or_else(|| Path::new("."));
             revalidate_named_parent(named_parent, verified_parent, expected_parent, pool)?;
+            let requested_target = self
+                .path
+                .file_name()
+                .map(|leaf| append_path(verified_parent, Path::new(leaf)));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -204,9 +208,24 @@ impl ExpectedTarget<'_> {
                 if !now.is_file() || (now.dev(), now.ino(), 0) != self.file_id {
                     return Err(EditSource::changed());
                 }
+                if let Some(ref req) = requested_target
+                    && req != self.target
+                {
+                    let req_meta = std::fs::symlink_metadata(req)?;
+                    if !req_meta.is_file() || (req_meta.dev(), req_meta.ino(), 0) != self.file_id {
+                        return Err(EditSource::changed());
+                    }
+                }
             }
             #[cfg(windows)]
-            unchanged_windows_id(self.file_id, self.target)?;
+            {
+                unchanged_windows_id(self.file_id, self.target)?;
+                if let Some(ref req) = requested_target
+                    && req != self.target
+                {
+                    unchanged_windows_id(self.file_id, req)?;
+                }
+            }
             return Ok(());
         }
         let (named, _) = open_regular(self.path)?;

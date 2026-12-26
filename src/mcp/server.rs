@@ -502,7 +502,7 @@ impl Server {
         }
     }
 
-    #[doc = "Edit one file. Try exact matches, then fuzzy matches. Every edits[].oldText matches a unique, non-overlapping region of the original file (or starts within startLine..=endLine), or every non-overlapping match when replaceAll is true. Merge nearby changes instead of emitting overlapping edits, and avoid large unchanged bridges. Unmatched bytes are preserved. Saving requires a writable parent directory and a single-link regular file. Optional encoding overrides UTF-8; never auto-detects."]
+    #[doc = "Edit one file. Try exact matches, then fuzzy matches. Every edits[].oldText matches a unique, non-overlapping region of the original file (or starts within startLine..=endLine), or every non-overlapping match when replaceAll is true. Merge nearby changes instead of emitting overlapping edits, and avoid large unchanged bridges. Untouched lines keep original bytes. Saving requires a writable parent directory and a single-link regular file. Optional encoding overrides UTF-8; never auto-detects."]
     #[tool(
         name = "edit",
         annotations(title = "Edit file", destructive_hint = true, idempotent_hint = false)
