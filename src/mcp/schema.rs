@@ -71,8 +71,9 @@ pub(super) fn enabled_edit_description(legacy: &str) -> String {
 Provide either `patch` alone or both `path` and `edits`.\n\n\
 Patch mode (`patch`): enclose 1-64 sections in `*** Begin Patch` and `*** End Patch`:\n\
 - `*** Add File: <path>` with `+` lines\n\
-- `*** Update File: <path>` with optional `*** Move to: <path>` and blocks starting with `@@` or `@@ <anchor>` (first block may omit `@@`), using ` ` context, `-` remove, `+` add lines, and optional `*** End of File`\n\
+- `*** Update File: <path>` with optional `*** Move to: <path>` and blocks starting with `@@` or `@@ <anchor>` (first block may omit `@@`), using ` ` context, `-` remove, `+` add lines, and optional per-block `*** End of File`\n\
 - `*** Delete File: <path>`\n\
+Update blocks may be out of order; bare blank lines are context. Matching tries exact lines before trailing-whitespace or punctuation fallbacks.\n\
 Sections apply in order; failure stops without undoing earlier sections.\n\n\
 Legacy mode (`path` and `edits`): {legacy}"
     )

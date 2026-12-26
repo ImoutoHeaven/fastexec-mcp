@@ -1277,9 +1277,29 @@ fn apply_resolves_out_of_order_blocks_and_rejects_overlaps() {
     .expect("out-of-order anchored blocks");
     assert_eq!(anchored_ooo, "sec1\nA\nsec2\nB\n");
 
-    // Forward disambiguation stays preferred over earlier matches, including via TrimEnd.
+    // Forward disambiguation stays preferred over earlier matches at the same tier (Exact and TrimEnd).
+    let forward_exact = apply_test(
+        "dup\nend\nmid\ndup\nend\n",
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: t\n",
+            "-mid\n",
+            "+MID\n",
+            "@@\n",
+            " dup\n",
+            "-end\n",
+            "+END\n",
+            "*** End Patch"
+        ),
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("forward Exact disambiguation");
+    assert_eq!(forward_exact, "dup\nend\nMID\ndup\nEND\n");
+
     let forward_trim = apply_test(
-        "dup\nend\nmid\ndup   \nend\n",
+        "dup \nend\nmid\ndup   \nend\n",
         concat!(
             "*** Begin Patch\n",
             "*** Update File: t\n",
@@ -1296,7 +1316,7 @@ fn apply_resolves_out_of_order_blocks_and_rejects_overlaps() {
         DEFAULT_WORK_LIMIT,
     )
     .expect("forward TrimEnd disambiguation");
-    assert_eq!(forward_trim, "dup\nend\nMID\ndup   \nEND\n");
+    assert_eq!(forward_trim, "dup \nend\nMID\ndup   \nEND\n");
 
     // Full-file fallback rejects duplicate candidates before cursor as ambiguous.
     let fallback_ambig = apply_test(
@@ -1333,29 +1353,41 @@ fn apply_resolves_out_of_order_blocks_and_rejects_overlaps() {
         fallback_anchor_ambig.message
     );
 
-    // Cross-cursor match (spanning cursor-1..cursor+1) is caught by overlap detection.
+    // Cross-cursor match (spanning cursor-1..cursor+1) is caught by overlap detection and
+    // charges only the bounded prefix scan: 8 (block 1) + 4 (forward) + 6 (prefix 0..3) = 18 bytes.
+    let cross_cursor_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: t\n",
+        " a\n",
+        "-b\n",
+        "+B\n",
+        "@@\n",
+        " b\n",
+        "-c\n",
+        "+C\n",
+        "*** End Patch"
+    );
     let cross_cursor = apply_test(
         "a\nb\nc\nd\n",
-        concat!(
-            "*** Begin Patch\n",
-            "*** Update File: t\n",
-            " a\n",
-            "-b\n",
-            "+B\n",
-            "@@\n",
-            " b\n",
-            "-c\n",
-            "+C\n",
-            "*** End Patch"
-        ),
+        cross_cursor_patch,
         false,
-        DEFAULT_WORK_LIMIT,
+        18,
         DEFAULT_WORK_LIMIT,
     )
-    .expect_err("cross-cursor overlap");
+    .expect_err("cross-cursor overlap at exact 18-byte budget");
     assert_eq!(cross_cursor.kind, ApplyErrorKind::EditFailed);
     assert_eq!(cross_cursor.line, Some(6));
     assert!(cross_cursor.message.contains("Patch blocks overlap"));
+
+    let cross_cursor_limit = apply_test(
+        "a\nb\nc\nd\n",
+        cross_cursor_patch,
+        false,
+        17,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("cross-cursor prefix scan exceeds 17-byte budget");
+    assert_eq!(cross_cursor_limit.kind, ApplyErrorKind::Limit);
 
     // Overlap errors report prev_line.max(block.line) even when blocks sort in reverse order.
     let reverse_overlap = apply_test(
@@ -1758,7 +1790,89 @@ fn apply_tiered_fuzzy_matching_kmp_and_context_preservation() {
 }
 
 #[test]
-fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
+fn apply_tier_priority_prevents_forward_fuzzy_preempting_earlier_tighter_match() {
+    // Earlier Exact body beats forward TrimEndPunct (curly quotes) and forward TrimEnd (trailing space).
+    let exact_beats_fwd_punct = apply_test(
+        "\"hi\"\nmid\n\u{201c}hi\u{201d}\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+M\n@@\n-\"hi\"\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("earlier Exact body beats forward TrimEndPunct");
+    assert_eq!(exact_beats_fwd_punct, "X\nM\n\u{201c}hi\u{201d}\n");
+
+    let exact_beats_fwd_trim_end = apply_test(
+        "\"hi\"\nmid\n\"hi\"   \n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+M\n@@\n-\"hi\"\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("earlier Exact body beats forward TrimEnd");
+    assert_eq!(exact_beats_fwd_trim_end, "X\nM\n\"hi\"   \n");
+
+    // Earlier TrimEnd body beats forward TrimEndPunct.
+    let trim_end_beats_fwd_punct = apply_test(
+        "\"hi\" \nmid\n\u{201c}hi\u{201d}\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+M\n@@\n-\"hi\"\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("earlier TrimEnd body beats forward TrimEndPunct");
+    assert_eq!(trim_end_beats_fwd_punct, "X\nM\n\u{201c}hi\u{201d}\n");
+
+    // Ambiguous earlier Exact rejects instead of falling through to a forward fuzzy match.
+    let earlier_exact_ambig = apply_test(
+        "\"hi\"\n\"hi\"\nmid\n\u{201c}hi\u{201d}\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+M\n@@\n-\"hi\"\n+X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("ambiguous earlier Exact must not fall through to forward fuzzy");
+    assert_eq!(earlier_exact_ambig.kind, ApplyErrorKind::EditFailed);
+    assert!(
+        earlier_exact_ambig
+            .message
+            .contains("matched multiple locations")
+    );
+
+    // Earlier Exact anchor beats forward indented Trim anchor for anchored insertion.
+    let exact_anchor_insert = apply_test(
+        "fn item()\nmid\n    fn item()\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+M\n@@ fn item()\n+    added\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect("earlier Exact anchor beats forward Trim anchor for insert");
+    assert_eq!(
+        exact_anchor_insert,
+        "fn item()\n    added\nM\n    fn item()\n"
+    );
+
+    // When both functions share the body line, selecting the earlier Exact anchor detects ambiguity
+    // across the full suffix instead of silently editing only the forward Trim-anchored copy.
+    let exact_anchor_shared_body = apply_test(
+        "fn item()\n    x\nmid\n    fn item()\n    x\n",
+        "*** Begin Patch\n*** Update File: t\n-mid\n+M\n@@ fn item()\n-    x\n+    X\n*** End Patch",
+        false,
+        DEFAULT_WORK_LIMIT,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("earlier Exact anchor exposes duplicate body instead of silently editing Trim copy");
+    assert_eq!(exact_anchor_shared_body.kind, ApplyErrorKind::EditFailed);
+    assert!(
+        exact_anchor_shared_body
+            .message
+            .contains("matched multiple locations")
+    );
+}
+
+#[test]
+fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
     // Forward-disambiguated exact anchor (with earlier duplicate before cursor) + body indentation
     // mismatch returns body NotFound with indentation hint, not AnchorAmbiguous.
     let fwd_exact_indent = apply_test(
@@ -1785,8 +1899,8 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 
-    // Fuzzy Phase-1 anchor (Trim after cursor) + body NotFound falls back to an earlier Exact anchor.
-    let fuzzy_p1_to_exact_p2 = apply_test(
+    // Earlier Exact anchor wins immediately over a forward indented Trim anchor.
+    let exact_prefix_over_fwd_trim_anchor = apply_test(
         "fn item()\nreal\nmid\n    fn item()\nother\n",
         concat!(
             "*** Begin Patch\n",
@@ -1802,16 +1916,16 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         DEFAULT_WORK_LIMIT,
         DEFAULT_WORK_LIMIT,
     )
-    .expect("fuzzy Phase-1 anchor falls back to earlier Exact anchor");
+    .expect("earlier Exact anchor beats forward Trim anchor");
     assert_eq!(
-        fuzzy_p1_to_exact_p2,
+        exact_prefix_over_fwd_trim_anchor,
         "fn item()\nREAL\nMID\n    fn item()\nother\n"
     );
 
-    // Fuzzy Phase-1 anchor + body indent mismatch when Phase 2 resolves the same p1_cursor
-    // preserves Phase 1's body NotFound + indentation hint without double-scanning the body.
-    // Exact budget: 34 (block 1) + 4*25 (P1 anchor) + 3*11 (P1 body) + 4*34 (P2 anchor) + 11 (probe) = 314.
-    let same_cursor_patch = concat!(
+    // Forward Trim anchor + body indent mismatch charges each anchor tier once across the file
+    // and emits the indentation hint without a second-phase anchor/body rescan.
+    // Exact budget: 34 (block 1) + 3*34 + 25 (anchor: 3 misses + Trim forward hit) + 3*11 (body) + 11 (probe) = 205.
+    let trim_anchor_indent_patch = concat!(
         "*** Begin Patch\n",
         "*** Update File: t\n",
         "-mid\n",
@@ -1821,40 +1935,39 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         "+TARGET\n",
         "*** End Patch"
     );
-    let same_cursor_err = apply_test(
+    let trim_anchor_exact_budget = apply_test(
         "head\nmid\n    fn item()\n    target\n",
-        same_cursor_patch,
+        trim_anchor_indent_patch,
         false,
-        314,
+        205,
         DEFAULT_WORK_LIMIT,
     )
-    .expect_err("same p1_cursor skips body rescan and emits indentation hint");
-    assert_eq!(same_cursor_err.kind, ApplyErrorKind::EditFailed);
+    .expect_err("tier-major anchor resolves once and emits indentation hint at exact budget");
+    assert_eq!(trim_anchor_exact_budget.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
-        same_cursor_err.message,
+        trim_anchor_exact_budget.message,
         "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 
-    // Fuzzy Phase-1 anchor + body indent mismatch when Phase 2 hits AnchorAmbiguous preserves
-    // Phase 1's body NotFound + indentation hint.
-    let fuzzy_p1_p2_ambig = apply_test(
+    // Forward Trim anchor disambiguates over an earlier duplicate Trim anchor and emits the body indent hint.
+    let fwd_trim_anchor_indent = apply_test(
         "    fn item()\nother\nmid\n    fn item()\n    target\n",
-        same_cursor_patch,
+        trim_anchor_indent_patch,
         false,
         DEFAULT_WORK_LIMIT,
         DEFAULT_WORK_LIMIT,
     )
-    .expect_err("Phase 2 AnchorAmbiguous preserves Phase 1 body indent hint");
-    assert_eq!(fuzzy_p1_p2_ambig.kind, ApplyErrorKind::EditFailed);
+    .expect_err("forward Trim anchor disambiguation preserves body indent hint");
+    assert_eq!(fwd_trim_anchor_indent.kind, ApplyErrorKind::EditFailed);
     assert_eq!(
-        fuzzy_p1_p2_ambig.message,
+        fwd_trim_anchor_indent.message,
         "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 
-    // Fuzzy Phase-1 anchors[0] + AnchorNotFound on anchors[1] when Phase 2 hits AnchorAmbiguous
-    // preserves Phase 1's AnchorNotFound on anchors[1].
-    let fuzzy_p1_anchor_miss = apply_test(
-        "    sec\na\nmid\n    sec\nb\n",
+    // Forward Trim anchors[0] disambiguates over an earlier duplicate Trim anchor; subsequent anchors[1]
+    // never search backward even when the text exists before anchors[0].
+    let fwd_trim_second_anchor_miss = apply_test(
+        "    sec\nmissing\nmid\n    sec\nb\n",
         concat!(
             "*** Begin Patch\n",
             "*** Update File: t\n",
@@ -1870,11 +1983,11 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         DEFAULT_WORK_LIMIT,
         DEFAULT_WORK_LIMIT,
     )
-    .expect_err("Phase 2 AnchorAmbiguous preserves Phase 1 second-anchor NotFound");
-    assert_eq!(fuzzy_p1_anchor_miss.kind, ApplyErrorKind::EditFailed);
-    assert_eq!(fuzzy_p1_anchor_miss.line, Some(6));
+    .expect_err("forward Trim anchors[0] reports AnchorNotFound on missing anchors[1]");
+    assert_eq!(fwd_trim_second_anchor_miss.kind, ApplyErrorKind::EditFailed);
+    assert_eq!(fwd_trim_second_anchor_miss.line, Some(6));
     assert_eq!(
-        fuzzy_p1_anchor_miss.message,
+        fwd_trim_second_anchor_miss.message,
         "Anchor not found in test.txt."
     );
 
@@ -1954,17 +2067,17 @@ fn apply_diagnostic_probe_phase2_anchor_interactions_and_budget_guard() {
         "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 
-    // Phase 2 must restore Raw old_lines for Exact after Phase 1 ran TrimEnd/TrimEndPunct,
-    // uniquely selecting line 1 ("foo  ") instead of touching line 0 ("foo") or failing Ambiguous.
-    let phase2_raw_restore = apply_test(
+    // Exact prefix scan runs with Raw old_lines before TrimEnd, uniquely selecting line 1 ("foo  ")
+    // instead of touching line 0 ("foo") or failing Ambiguous.
+    let exact_prefix_raw = apply_test(
         "foo\nfoo  \nmid\nother\n",
         "*** Begin Patch\n*** Update File: t\n-mid\n+MID\n@@\n-foo  \n+FOO\n*** End Patch",
         false,
         DEFAULT_WORK_LIMIT,
         DEFAULT_WORK_LIMIT,
     )
-    .expect("Phase 2 Exact restores Raw old_lines after Phase 1 TrimEnd");
-    assert_eq!(phase2_raw_restore, "foo\nFOO\nMID\nother\n");
+    .expect("Exact prefix scan keeps Raw old_lines before TrimEnd");
+    assert_eq!(exact_prefix_raw, "foo\nFOO\nMID\nother\n");
 
     // Indentation probe trims cached TrimEnd old_lines to Trim in place when the patch line
     // carries both leading and trailing whitespace.

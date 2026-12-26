@@ -2321,6 +2321,10 @@ mod patch_tool_tests {
                 "*** End of File",
                 "*** End Patch",
                 "@@",
+                "per-block",
+                "out of order",
+                "bare blank lines",
+                "exact lines",
                 "Sections apply in order",
             ] {
                 assert!(desc.contains(marker), "missing {marker} in {desc}");
