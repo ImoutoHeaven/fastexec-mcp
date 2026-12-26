@@ -5448,6 +5448,7 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     let outcome = patch_core(
         PatchRequest {
             patch: mid_patch.into(),
+            encoding: None,
         },
         Arc::clone(&tight_launch),
         None,

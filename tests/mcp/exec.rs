@@ -2083,7 +2083,7 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         (json!({"action": "transcript"}), "needs `taskId`"),
         (
             json!({"action": "start", "command": "true", "returnWhen": {}}),
-            "returnWhen needs outputContains, outputMatches, screenContains, screenAppears, screenAppearsMatches, screenGone, or quietMs.",
+            "returnWhen needs outputContains, outputMatches, screenContains, screenContainsMatches, screenAppears, screenAppearsMatches, screenGone, or quietMs.",
         ),
         (
             json!({"action": "start", "command": "true", "returnWhen": {"outputContains": ["a\nb"]}}),
@@ -2096,6 +2096,10 @@ fn invalid_parameters_are_rejected_and_null_means_omitted() {
         (
             json!({"action": "start", "command": "true", "returnWhen": {"screenGone": ["x"]}}),
             "screenGone needs a PTY",
+        ),
+        (
+            json!({"action": "start", "command": "true", "returnWhen": {"screenContainsMatches": ["x"]}}),
+            "screenContainsMatches needs a PTY",
         ),
         (
             json!({"action": "poll", "taskId": "t1", "keyDelayMs": 100}),

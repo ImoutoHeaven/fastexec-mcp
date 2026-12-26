@@ -32,6 +32,16 @@ fn wait_note_formats_agent_status_without_changing_match_ownership() {
     drop(re_ended);
     assert_eq!(memory.used(), 0);
 
+    let scm = WaitEnd::ScreenContainsMatches(r"Worked for \d+s".into());
+    assert_eq!(
+        wait_note(&scm, true),
+        r#" · wait: screen matched regex "Worked for \\d+s""#
+    );
+    assert_eq!(
+        scm.parts(),
+        ("screen_contains_matches", Some(r"Worked for \d+s"))
+    );
+
     let scr = WaitEnd::ScreenAppearsMatches(r"Worked for \d+s".into());
     assert_eq!(
         wait_note(&scr, true),

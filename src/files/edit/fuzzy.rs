@@ -247,3 +247,83 @@ pub(super) fn is_js_whitespace(character: char) -> bool {
                 | '\u{feff}'
     )
 }
+
+pub(super) fn fuzzy_boundary_context(text: &str, at: usize, len: usize) -> Option<(usize, &str)> {
+    let after = at + len;
+    let bytes = text.as_bytes();
+    // A following ASCII character cannot combine backwards across a boundary.
+    if (at == 0 || bytes[at].is_ascii() || bytes[at - 1] == b'\n')
+        && (after == bytes.len() || bytes[after].is_ascii())
+    {
+        return None;
+    }
+    // ASCII starts a new normalization unit. Keep a graphic character or newline on the
+    // right so the enclosing line's trailing-whitespace rule is also preserved.
+    let start = bytes[..=at].iter().rposition(u8::is_ascii).unwrap_or(0);
+    let end = bytes[after..]
+        .iter()
+        .position(|&b| b.is_ascii_graphic() || b == b'\n')
+        .map_or(text.len(), |pos| after + pos + 1);
+    Some((start, &text[start..end]))
+}
+
+/// Normalization can absorb the sole exact match into an adjacent character (e + acute → é).
+/// Count it separately when its source units contribute none of the fuzzy copies.
+pub(super) fn exact_survives_fuzzy(text: &str, at: usize, len: usize, needle: &str) -> bool {
+    let Some((start, context)) = fuzzy_boundary_context(text, at, len) else {
+        return true;
+    };
+    let after = at + len;
+    let mut normalized: Vec<_> = context.nfkc().map(|ch| (ch, true)).collect();
+    // Both strings have the same canonically ordered compatibility decomposition. Pairing
+    // those characters identifies every source byte range contributing to each NFKC character,
+    // including a mark that reorders past another before it composes with the starter.
+    let sources = tagged_nfkd(
+        context
+            .char_indices()
+            .map(|(pos, ch)| (ch, (at - start..after - start).contains(&pos))),
+    );
+    let outputs = tagged_nfkd(
+        normalized
+            .iter()
+            .enumerate()
+            .map(|(index, &(ch, _))| (ch, index)),
+    );
+    debug_assert_eq!(sources.len(), outputs.len());
+    for ((source, inside), (output, index)) in sources.into_iter().zip(outputs) {
+        debug_assert_eq!(source, output);
+        normalized[index].1 &= inside;
+    }
+    let mut owned = String::new();
+    for line in normalized.split_inclusive(|&(ch, _)| ch == '\n') {
+        let newline = line.last().filter(|&&(ch, _)| ch == '\n');
+        let body = &line[..line.len() - usize::from(newline.is_some())];
+        let kept = body
+            .iter()
+            .rposition(|&(ch, _)| !is_js_whitespace(ch))
+            .map_or(0, |pos| pos + 1);
+        for &(ch, inside) in body[..kept].iter().chain(newline) {
+            if inside {
+                owned.push(mapped_character(ch));
+            } else {
+                if owned.contains(needle) {
+                    return true;
+                }
+                owned.clear();
+            }
+        }
+    }
+    owned.contains(needle)
+}
+
+/// NFKD with a source label carried through decomposition and stable canonical ordering.
+fn tagged_nfkd<T: Copy>(chars: impl Iterator<Item = (char, T)>) -> Vec<(char, T)> {
+    let mut parts = Vec::new();
+    for (ch, tag) in chars {
+        unicode_normalization::char::decompose_compatible(ch, |part| parts.push((part, tag)));
+    }
+    for marks in parts.split_mut(|&(ch, _)| canonical_combining_class(ch) == 0) {
+        marks.sort_by_key(|&(ch, _)| canonical_combining_class(ch));
+    }
+    parts
+}

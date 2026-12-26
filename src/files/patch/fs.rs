@@ -7,7 +7,7 @@ use super::super::path::{
 };
 use super::super::write::{
     EditSource, Staged, create_target_directories, file_identity, preserve_new_defaults, publish,
-    rename_no_replace, revalidate_named_parent, single_link, verify_edit_content,
+    rename_no_replace, revalidate_named_parent, single_link, verify_raw_content,
 };
 use super::apply::{ApplyBudget, ApplyError, ApplyErrorKind, apply_update_blocks};
 use super::parse::{ParseError, ParseErrorKind, ParsedPatch, PatchOp, parse_patch};
@@ -631,6 +631,9 @@ fn execute_update<'a>(
     let (source, _) =
         open_patch_source(pos.section, resolved, state.pool, state.lease, state.hooks)
             .map_err(|err| map_source_io_error(err, state.applied, pos, &hint))?;
+    let content = source
+        .as_utf8()
+        .map_err(|err| map_source_io_error(err, state.applied, pos, &hint))?;
 
     let mut budget = ApplyBudget {
         work_used: &mut state.work_used,
@@ -638,7 +641,7 @@ fn execute_update<'a>(
         lease: state.lease,
         memory_limit: state.pool.limit(),
     };
-    let updated = apply_update_blocks(&source.content, blocks, false, pos.line, &hint, &mut budget)
+    let updated = apply_update_blocks(content, blocks, false, pos.line, &hint, &mut budget)
         .map_err(|err| map_apply_error(err, state.applied, pos))?;
 
     #[cfg(test)]
@@ -682,12 +685,16 @@ fn execute_delete(
     if file_identity(&current).map_err(map_commit)? != original_id {
         return Err(map_commit(EditSource::changed()));
     }
-    source.verify_content(&mut current).map_err(map_commit)?;
-    let target = source.target.value.clone();
+    source
+        .expected()
+        .map_err(map_commit)?
+        .verify_content(&mut current)
+        .map_err(map_commit)?;
     drop(current);
-    drop(source);
+    let (_, target, file, raw, raw_lease, _) = source.into_parts();
+    drop((file, raw, raw_lease));
 
-    std::fs::remove_file(&target).map_err(map_commit)?;
+    std::fs::remove_file(&target.value).map_err(map_commit)?;
     Ok(())
 }
 
@@ -710,6 +717,7 @@ fn execute_move<'a>(
         state.hooks,
     )
     .map_err(map_src)?;
+    let content = source.as_utf8().map_err(map_src)?;
 
     let updated = if blocks.is_empty() {
         None
@@ -721,15 +729,8 @@ fn execute_move<'a>(
             memory_limit: state.pool.limit(),
         };
         Some(
-            apply_update_blocks(
-                &source.content,
-                blocks,
-                true,
-                pos.line,
-                &hint_src,
-                &mut budget,
-            )
-            .map_err(|err| map_apply_error(err, state.applied, pos))?,
+            apply_update_blocks(content, blocks, true, pos.line, &hint_src, &mut budget)
+                .map_err(|err| map_apply_error(err, state.applied, pos))?,
         )
     };
 
@@ -783,9 +784,7 @@ fn execute_move<'a>(
     }
     reserve_target_workspace(&dest_target, state.lease, state.pool).map_err(map_dest)?;
 
-    let needs_save = updated
-        .as_deref()
-        .is_some_and(|text| text != source.content);
+    let needs_save = updated.as_deref().is_some_and(|text| text != content);
     let mut source_updated = false;
     let expected_id = if needs_save {
         let text = updated.as_deref().expect("updated text present");
@@ -818,11 +817,13 @@ fn execute_move<'a>(
     if file_identity(&current_src).map_err(map_post)? != expected_id {
         return Err(map_post(EditSource::changed()));
     }
-    let expected_str = updated.as_deref().unwrap_or(&source.content);
-    verify_edit_content(&mut current_src, expected_str).map_err(map_post)?;
-    let src_target = source.target.value.clone();
+    let expected_bytes = updated
+        .as_deref()
+        .map_or(source.raw.as_slice(), str::as_bytes);
+    verify_raw_content(&mut current_src, expected_bytes).map_err(map_post)?;
     drop(current_src);
-    drop(source);
+    let (_, src_target, file, raw, raw_lease, _) = source.into_parts();
+    drop((file, raw, raw_lease));
 
     let map_dest_post = |err| dest_error(err, source_updated);
     revalidate_named_parent(
@@ -843,7 +844,8 @@ fn execute_move<'a>(
         Err(err) => return Err(map_dest_post(err)),
     }
 
-    rename_exclusive(pos.section, &src_target, &dest_target, state.hooks).map_err(map_post)?;
+    rename_exclusive(pos.section, &src_target.value, &dest_target, state.hooks)
+        .map_err(map_post)?;
     Ok(())
 }
 
@@ -875,12 +877,13 @@ fn open_patch_source(
         file,
         pool,
     )?;
-    if source.content.as_bytes().contains(&0) {
+    if source.raw.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the file contains NUL bytes",
         ));
     }
+    let _ = source.as_utf8()?;
     reserve_target_workspace(&source.target.value, lease, pool)?;
     Ok((source, parent_id))
 }

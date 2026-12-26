@@ -3638,3 +3638,83 @@ return {"r_kw": r_kw, "r_dict": r_dict, "ws_msg": ws_msg, "partial_msg": partial
         b"kept\n"
     );
 }
+
+#[test]
+fn codemode_write_and_targeted_edit_explicit_encoding_js_and_python() {
+    let dir = Scratch::new("cm-write-edit-enc");
+    std::fs::create_dir_all(&*dir).unwrap();
+
+    for patch_mode in ["off", "on"] {
+        let mut server = Server::start_with(|command| {
+            command.current_dir(&*dir);
+            command.env("FASTEXEC_CODEMODE", "true");
+            command.env("FASTEXEC_PATCH", patch_mode);
+        });
+        let prefix = format!("p_{patch_mode}");
+
+        let js = code_result(
+            &mut server,
+            json!({
+                "language": "js",
+                "code": format!(r#"
+const w = await tools.write({{ path: "{prefix}_js.gbk", content: "中文\n旧内容\n", encoding: "gbk" }});
+const e = await tools.edit({{
+    path: "{prefix}_js.gbk",
+    edits: [{{ oldText: "旧内容", newText: "新内容" }}],
+    encoding: "gbk"
+}});
+let badErr = null;
+try {{
+    await tools.write({{ path: "{prefix}_never/bad.gbk", content: "🚀", encoding: "gbk" }});
+}} catch (err) {{
+    badErr = {{ code: err.code, message: err.message }};
+}}
+const r = await tools.read({{ path: "{prefix}_js.gbk", encoding: "gbk" }});
+return {{ w, e, badErr, text: r.text }};
+"#)
+            }),
+        );
+        let js_text = code_text(&js);
+        assert!(js_text.contains("[exited 0]"), "{js}");
+        let js_json: Value = serde_json::from_str(body_of(js_text)).unwrap();
+        let (expected_init, _, _) = encoding_rs::GBK.encode("中文\n旧内容\n");
+        assert_eq!(js_json["w"]["bytes"], expected_init.len());
+        assert_eq!(js_json["e"]["replacements"], 1);
+        assert_eq!(js_json["badErr"]["code"], "VALIDATION");
+        assert_eq!(js_json["text"], "中文\n新内容\n");
+        assert!(!dir.join(format!("{prefix}_never")).exists());
+
+        std::fs::write(dir.join(format!("{prefix}_bad.gbk")), b"hi\x81\n").unwrap();
+        let py = code_result(
+            &mut server,
+            json!({
+                "language": "python",
+                "code": format!(r#"
+w = await tools.write(path="{prefix}_py.gbk", content="甲\n乙\n", encoding="gbk")
+e = await tools.edit(path="{prefix}_py.gbk", edits=[{{"oldText": "乙", "newText": "丙"}}], encoding="gbk")
+bad_io = ""
+try:
+    await tools.edit(path="{prefix}_bad.gbk", edits=[{{"oldText": "hi", "newText": "ok"}}], encoding="gbk")
+except RuntimeError as err:
+    bad_io = str(err)
+r = await tools.read(path="{prefix}_py.gbk", encoding="gbk")
+return {{"w": w, "e": e, "bad_io": bad_io, "text": r["text"]}}
+"#)
+            }),
+        );
+        let py_text = code_text(&py);
+        assert!(py_text.contains("[exited 0]"), "{py}");
+        let py_json: Value = serde_json::from_str(body_of(py_text)).unwrap();
+        let (expected_py_init, _, _) = encoding_rs::GBK.encode("甲\n乙\n");
+        assert_eq!(py_json["w"]["bytes"], expected_py_init.len());
+        assert_eq!(py_json["e"]["replacements"], 1);
+        assert!(
+            py_json["bad_io"]
+                .as_str()
+                .unwrap()
+                .starts_with("ToolError[IO] edit:"),
+            "{py_json}"
+        );
+        assert_eq!(py_json["text"], "甲\n丙\n");
+    }
+}

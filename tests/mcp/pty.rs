@@ -1,6 +1,6 @@
-use super::common::Server;
+use super::common::{Server, code_result, code_text, codemode_server, task_id_of};
 #[cfg(not(all(windows, feature = "legacy-windows")))]
-use super::common::{log_path_of, scratch, status_line, task_id_of};
+use super::common::{log_path_of, scratch, status_line};
 use serde_json::json;
 #[cfg(not(all(windows, feature = "legacy-windows")))]
 use std::path::PathBuf;
@@ -1183,6 +1183,121 @@ fn screen_appears_matches_ignores_scrolled_rows_and_matches_dynamic_tui_rows() {
     let body = text.split("\n\n[").next().unwrap();
     assert!(body.contains("Worked for 12s"), "{text}");
     server.ok(json!({"action": "kill", "taskId": server.id(1)}));
+}
+
+#[test]
+fn screen_contains_matches_fires_on_start_existing_screen_and_later_redraw() {
+    let mut server = Server::start();
+    let command = concat!(
+        "stty -echo; printf 'Worked for 3s\\r\\n'; read -r x; ",
+        "sleep 0.3; printf 'Step 2 done\\r\\n'; read -r x"
+    );
+    let started = server.ok(json!({
+        "action": "start",
+        "command": command,
+        "pty": true,
+        "screen": true,
+        "waitMs": 20000,
+        "returnWhen": {"screenContainsMatches": [r"Worked for \d+s"]}
+    }));
+    assert!(
+        started.contains(r#"wait: screen matched regex "Worked for \\d+s""#),
+        "{started}"
+    );
+
+    // Existing dynamic row is already on screen before poll input: screenAppearsMatches times out,
+    // whereas screenContainsMatches fires immediately (even with waitMs: 0).
+    let appears_miss = server.ok(json!({
+        "action": "poll",
+        "taskId": server.id(1),
+        "waitMs": 0,
+        "returnWhen": {"screenAppearsMatches": [r"Worked for \d+s"]}
+    }));
+    assert!(
+        appears_miss.contains("wait: waitMs elapsed"),
+        "{appears_miss}"
+    );
+
+    let contains_hit = server.ok(json!({
+        "action": "poll",
+        "taskId": server.id(1),
+        "waitMs": 0,
+        "returnWhen": {"screenContainsMatches": [r"Worked for \d+s"]}
+    }));
+    assert!(
+        contains_hit.contains(r#"wait: screen matched regex "Worked for \\d+s""#),
+        "{contains_hit}"
+    );
+
+    // Later redraw triggers screenContainsMatches on poll.
+    let redraw = server.ok(json!({
+        "action": "poll",
+        "taskId": server.id(1),
+        "keys": ["Enter"],
+        "screen": true,
+        "waitMs": 20000,
+        "returnWhen": {"screenContainsMatches": [r"Step \d+ done"]}
+    }));
+    assert!(
+        redraw.contains(r#"wait: screen matched regex "Step \\d+ done""#),
+        "{redraw}"
+    );
+    let body = redraw.split("\n\n[").next().unwrap();
+    assert!(body.contains("Step 2 done"), "{redraw}");
+    server.ok(json!({"action": "kill", "taskId": server.id(1)}));
+
+    // Codemode rejects screenContainsMatches on the codemode tool itself and on polling a script,
+    // while nested tools.exec on a PTY returns waitEndedBy.condition === "screen_contains_matches".
+    let mut cm = codemode_server();
+    let bad_cm = code_result(
+        &mut cm,
+        json!({"code": "return 1", "returnWhen": {"screenContainsMatches": ["x"]}}),
+    );
+    assert_eq!(bad_cm["isError"], true, "{bad_cm}");
+
+    let running_script = code_result(&mut cm, json!({"code": "await sleep(60000);", "waitMs": 0}));
+    let script_id = task_id_of(code_text(&running_script)).to_owned();
+    let (poll_text, poll_err) = cm.call(json!({
+        "action": "poll",
+        "taskId": script_id,
+        "waitMs": 0,
+        "returnWhen": {"screenContainsMatches": ["x"]}
+    }));
+    assert!(
+        poll_err && poll_text.contains("A codemode task takes no input"),
+        "{poll_text}"
+    );
+    cm.ok(json!({"action": "kill", "taskId": script_id}));
+
+    let nested = code_result(
+        &mut cm,
+        json!({
+            "code": r#"
+                const started = await tools.exec({
+                    action: "start",
+                    pty: true,
+                    loginShell: false,
+                    command: "stty -echo; printf 'Worked for 7s\\r\\n'; read -r x",
+                    waitMs: 20000,
+                    returnWhen: { screenContainsMatches: ["Worked for \\d+s"] },
+                });
+                const polled = await tools.exec({
+                    action: "poll",
+                    taskId: started.taskId,
+                    waitMs: 0,
+                    returnWhen: { screenContainsMatches: ["Worked for \\d+s"] },
+                });
+                await tools.exec({ action: "kill", taskId: started.taskId });
+                return { startEnded: started.waitEndedBy, pollEnded: polled.waitEndedBy };
+            "#
+        }),
+    );
+    let nested_text = code_text(&nested);
+    assert!(
+        nested_text.contains(r#""condition":"screen_contains_matches""#)
+            && nested_text.contains(r#""text":"Worked for \\d+s""#),
+        "{nested_text}"
+    );
 }
 
 #[test]

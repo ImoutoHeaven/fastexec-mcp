@@ -66,7 +66,7 @@ fn edit_input_decoder_accepts_exact_two_shapes_and_rejects_all_invalid() {
         }]
     }))
     .expect("valid legacy shape");
-    assert!(matches!(legacy, EditInput::Legacy(_)));
+    assert!(matches!(legacy, EditInput::Targeted(_)));
     let legacy_json = serde_json::to_value(&legacy).unwrap();
     assert_eq!(legacy_json.get("patch"), None);
     assert_eq!(legacy_json["path"], "a.txt");
@@ -78,6 +78,46 @@ fn edit_input_decoder_accepts_exact_two_shapes_and_rejects_all_invalid() {
     assert_eq!(patch_json, json!({ "patch": patch_text }));
     assert_eq!(patch_json.get("path"), None);
     assert_eq!(patch_json.get("edits"), None);
+
+    // Optional encoding (string or null) works on both Targeted and Patch shapes.
+    let targeted_enc = decode_edit_input(json!({
+        "path": "a.txt",
+        "edits": [],
+        "encoding": "gbk"
+    }))
+    .expect("targeted with encoding");
+    assert!(matches!(
+        targeted_enc,
+        EditInput::Targeted(ref req) if req.encoding.as_deref() == Some("gbk")
+    ));
+    let targeted_null = decode_edit_input(json!({
+        "path": "a.txt",
+        "edits": [],
+        "encoding": null
+    }))
+    .expect("targeted with null encoding");
+    assert!(matches!(
+        targeted_null,
+        EditInput::Targeted(ref req) if req.encoding.is_none()
+    ));
+    let patch_enc = decode_edit_input(json!({
+        "patch": patch_text,
+        "encoding": "big5"
+    }))
+    .expect("patch with encoding");
+    assert!(matches!(
+        patch_enc,
+        EditInput::Patch(ref req) if req.encoding.as_deref() == Some("big5")
+    ));
+    let patch_null = decode_edit_input(json!({
+        "patch": patch_text,
+        "encoding": null
+    }))
+    .expect("patch with null encoding");
+    assert!(matches!(
+        patch_null,
+        EditInput::Patch(ref req) if req.encoding.is_none()
+    ));
 
     // Nonempty whitespace-only patch passes argument decoding to reach the parser.
     for ws in [" ", "   ", "\n", "\t"] {
@@ -101,6 +141,10 @@ fn edit_input_decoder_accepts_exact_two_shapes_and_rejects_all_invalid() {
         json!({ "patch": null, "path": "a.txt", "edits": [] }),
         json!({ "path": "a.txt", "edits": [], "patch": null }),
         json!({ "mode": "patch", "patch": "x" }),
+        json!({ "encoding": "gbk" }),
+        json!({ "encoding": null }),
+        json!({ "path": "a.txt", "edits": [], "encoding": 123 }),
+        json!({ "patch": "x", "encoding": 123 }),
         json!({ "patch": "x", "extra": 1 }),
         json!({ "path": "a.txt", "edits": [], "extra": 1 }),
         json!({ "path": "a.txt", "edits": [{ "oldText": "x", "newText": "y", "extra": 1 }] }),
@@ -123,6 +167,10 @@ fn edit_input_decoder_accepts_exact_two_shapes_and_rejects_all_invalid() {
     // Duplicate keys in JSON text are rejected both top-level and nested.
     for raw in [
         r#"{"patch":"a","patch":"b"}"#,
+        r#"{"patch":"a","encoding":"gbk","encoding":"big5"}"#,
+        r#"{"patch":"a","encoding":null,"encoding":"gbk"}"#,
+        r#"{"path":"a","edits":[],"encoding":"gbk","encoding":"big5"}"#,
+        r#"{"path":"a","edits":[],"encoding":null,"encoding":"gbk"}"#,
         r#"{"path":"a","path":"b","edits":[]}"#,
         r#"{"path":"a","edits":[],"edits":[]}"#,
         r#"{"path":"a","edits":[{"oldText":"x","oldText":"y","newText":"z"}]}"#,
@@ -132,6 +180,9 @@ fn edit_input_decoder_accepts_exact_two_shapes_and_rejects_all_invalid() {
             "expected duplicate-key rejection for {raw}"
         );
     }
+
+    let unknown_err = decode_edit_input(json!({ "patch": "x", "extra": 1 })).unwrap_err();
+    assert!(unknown_err.contains("encoding"), "{unknown_err}");
 }
 
 #[test]
@@ -2108,6 +2159,7 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
     let cancelled = patch_core(
         PatchRequest {
             patch: "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch".into(),
+            encoding: None,
         },
         Arc::clone(&launch_on),
         None,
@@ -2131,6 +2183,7 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
         let rejected = patch_core(
             PatchRequest {
                 patch: "   \n".into(),
+                encoding: None,
             },
             disabled_launch,
             None,
@@ -2158,6 +2211,7 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
     let invalid = patch_core(
         PatchRequest {
             patch: "   \n".into(),
+            encoding: None,
         },
         Arc::clone(&launch_on),
         None,
@@ -2177,6 +2231,7 @@ async fn patch_core_cancellation_validation_and_receipt_serialization() {
     let missing = patch_core(
         PatchRequest {
             patch: "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch".into(),
+            encoding: None,
         },
         launch_on,
         None,
@@ -2345,6 +2400,7 @@ async fn patch_executes_spec_grammar_example_single_ops_and_repeated_paths() {
     let res = patch_core(
         PatchRequest {
             patch: grammar_example.into(),
+            encoding: None,
         },
         Arc::clone(&launch),
         None,
@@ -3272,9 +3328,18 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
         let p = "*** Begin Patch\n*** Add File: w_ok.txt\n+from_patch\n*** End Patch".to_owned();
         if i == 0 {
             handles.push(tokio::spawn(async move {
-                let _ = patch_core(PatchRequest { patch: p }, l, None, None, Owner::default())
-                    .await
-                    .run(|r| r);
+                let _ = patch_core(
+                    PatchRequest {
+                        patch: p,
+                        encoding: None,
+                    },
+                    l,
+                    None,
+                    None,
+                    Owner::default(),
+                )
+                .await
+                .run(|r| r);
             }));
         } else {
             handles.push(tokio::spawn(async move {
@@ -3282,6 +3347,7 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
                     WriteRequest {
                         path: format!("c_{i}.txt"),
                         content: "from_write\n".into(),
+                        encoding: None,
                     },
                     l,
                     None,
@@ -3312,6 +3378,7 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
     let cancelled = patch_core(
         PatchRequest {
             patch: "*** Begin Patch\n*** Add File: cancelled.txt\n+no\n*** End Patch".into(),
+            encoding: None,
         },
         Arc::clone(&launch),
         Some(permit),
@@ -3337,6 +3404,7 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
         let mut waiter = Box::pin(patch_core(
             PatchRequest {
                 patch: patch.into(),
+                encoding: None,
             },
             Arc::clone(&launch),
             Some(permit2),
@@ -3382,6 +3450,7 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
     let patch_handle = tokio::spawn(patch_core(
         PatchRequest {
             patch: "*** Begin Patch\n*** Add File: blocked_cancel.txt\n+no\n*** End Patch".into(),
+            encoding: None,
         },
         Arc::clone(&launch),
         None,

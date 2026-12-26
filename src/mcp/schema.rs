@@ -42,18 +42,18 @@ pub(super) fn exec_description(launch: &LaunchContext, codemode: bool) -> String
     description
 }
 
-const CODEMODE_PATCH_NOTE: &str = "\n\nPrefer patch for code changes. tools.edit({patch}) or tools.edit(patch=...) returns {applied,added,updated,deleted,moved}. Patch failures carry {applied, sourceUpdated} plus optional section and line.";
+const CODEMODE_PATCH_NOTE: &str = "\n\nPrefer patch for code changes. tools.edit({patch}) or tools.edit(patch=...) returns {applied,added,updated,deleted,moved}. Patch failures carry {applied, sourceUpdated} plus optional section and line. Optional encoding overrides UTF-8.";
 
 pub(super) fn codemode_description(patch: bool) -> String {
     let base = include_str!("../description-codemode.md");
     let mut description = if patch {
         base.replace(
             "edit returns path,",
-            "Legacy edit({path, edits}) returns path,",
+            "Targeted edit({path, edits}) returns path,",
         )
         .replace(
             "{path, failures} on EDIT_FAILED",
-            "{path, failures} on legacy EDIT_FAILED",
+            "{path, failures} on targeted EDIT_FAILED",
         ) + CODEMODE_PATCH_NOTE
     } else {
         base.to_owned()
@@ -65,7 +65,7 @@ pub(super) fn codemode_description(patch: bool) -> String {
     description
 }
 
-pub(super) fn enabled_edit_description(legacy: &str) -> String {
+pub(super) fn enabled_edit_description(targeted: &str) -> String {
     format!(
         "Prefer patch for code changes. Use path and edits for targeted replacements, line ranges or replaceAll.\n\n\
 Provide either `patch` alone or both `path` and `edits`.\n\n\
@@ -75,7 +75,7 @@ Patch mode (`patch`): enclose 1-64 sections in `*** Begin Patch` and `*** End Pa
 - `*** Delete File: <path>`\n\
 Update blocks may be out of order; bare blank lines are context. Matching tries exact lines before trailing-whitespace or punctuation fallbacks.\n\
 Sections apply in order; failure stops without undoing earlier sections.\n\n\
-Legacy mode (`path` and `edits`): {legacy}"
+Targeted mode (`path` and `edits`): {targeted}"
     )
 }
 

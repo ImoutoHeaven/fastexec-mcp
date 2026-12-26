@@ -2037,3 +2037,114 @@ fn edit_patch_ergonomics_over_stdio() {
         fuzzy_after.as_bytes()
     );
 }
+
+#[test]
+fn write_and_targeted_edit_explicit_encoding_over_stdio() {
+    let dir = Scratch::new("mcp-write-edit-enc");
+    std::fs::create_dir_all(&*dir).unwrap();
+
+    for patch_mode in ["off", "on"] {
+        let mut server = Server::start_with(|command| {
+            command.current_dir(&*dir);
+            command.env("FASTEXEC_PATCH", patch_mode);
+        });
+
+        let sub = format!("mode_{patch_mode}");
+        let gbk_file = format!("{sub}/doc.gbk");
+        let (text, err) = server.file(
+            "write",
+            json!({
+                "path": gbk_file,
+                "content": "标题\r\n正文\n",
+                "encoding": "gbk"
+            }),
+        );
+        assert!(!err, "{text}");
+        let (expected_gbk, _, _) = encoding_rs::GBK.encode("标题\r\n正文\n");
+        assert_eq!(
+            std::fs::read(dir.join(&gbk_file)).unwrap(),
+            expected_gbk.as_ref()
+        );
+
+        // Unmappable character on write does not create missing parent directories.
+        let never_path = format!("{sub}/never_created/bad.gbk");
+        let (text, err) = server.file(
+            "write",
+            json!({
+                "path": never_path,
+                "content": "bad 🚀",
+                "encoding": "gbk"
+            }),
+        );
+        assert!(err, "{text}");
+        assert!(text.contains("U+1F680"), "{text}");
+        assert!(!dir.join(format!("{sub}/never_created")).exists());
+
+        // Non-bijective GBK 0xA2 0xE3 preserved verbatim on untouched line while editing another line.
+        let mut nonbij = Vec::new();
+        nonbij.extend_from_slice(&[0xA2, 0xE3]);
+        nonbij.extend_from_slice(b"\n");
+        nonbij.extend_from_slice(&encoding_rs::GBK.encode("旧行").0);
+        nonbij.push(b'\n');
+        let nonbij_rel = format!("{sub}/nonbij.gbk");
+        std::fs::write(dir.join(&nonbij_rel), &nonbij).unwrap();
+
+        let (text, err) = server.file(
+            "edit",
+            json!({
+                "path": nonbij_rel,
+                "edits": [{"oldText": "旧行", "newText": "新行"}],
+                "encoding": "gbk"
+            }),
+        );
+        assert!(!err, "{text}");
+        let mut expected_nonbij = Vec::new();
+        expected_nonbij.extend_from_slice(&[0xA2, 0xE3]);
+        expected_nonbij.extend_from_slice(b"\n");
+        expected_nonbij.extend_from_slice(&encoding_rs::GBK.encode("新行").0);
+        expected_nonbij.push(b'\n');
+        assert_eq!(
+            std::fs::read(dir.join(&nonbij_rel)).unwrap(),
+            expected_nonbij
+        );
+
+        // Read roundtrip with explicit encoding.
+        let (read_text, err) = server.file(
+            "read",
+            json!({
+                "path": nonbij_rel,
+                "encoding": "gbk"
+            }),
+        );
+        assert!(!err, "{read_text}");
+        assert!(read_text.contains("€\n新行\n"), "{read_text}");
+
+        // Unsupported encoding (x-user-defined, utf-16le) and oversized invalid encoding fail cleanly.
+        for bad_enc in ["x-user-defined", "utf-16le", &"z".repeat(9000)] {
+            let (text, err) = server.file(
+                "edit",
+                json!({
+                    "path": nonbij_rel,
+                    "edits": [{"oldText": "新行", "newText": "X"}],
+                    "encoding": bad_enc
+                }),
+            );
+            assert!(err, "{text}");
+            assert!(text.contains("Unknown or unsupported encoding"), "{text}");
+        }
+
+        // Malformed GBK file rejects without auto-detect.
+        let bad_rel = format!("{sub}/bad.gbk");
+        std::fs::write(dir.join(&bad_rel), b"ok\x81\n").unwrap();
+        let (text, err) = server.file(
+            "edit",
+            json!({
+                "path": bad_rel,
+                "edits": [{"oldText": "ok", "newText": "no"}],
+                "encoding": "gbk"
+            }),
+        );
+        assert!(err, "{text}");
+        assert!(text.contains("not valid GBK"), "{text}");
+    }
+}

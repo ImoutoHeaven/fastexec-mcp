@@ -294,3 +294,24 @@ pub(super) fn write_test_log(task: &Task, bytes: &[u8], closed: bool) {
     out.closed = closed;
     out.lines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
 }
+
+impl Tasks {
+    pub(crate) fn test_pty_task(
+        self: &Arc<Self>,
+        session: &Session,
+        screen_bytes: &[u8],
+    ) -> Started {
+        let task =
+            simulated_pty_task_with_parent(self, process::PTY_COLS, process::PTY_ROWS, false, None);
+        // Drop the transcript handle so Windows shutdown does not stall on an open test file.
+        *lock(&task.transcript_file) = None;
+        if let Some(terminal) = task.terminal.as_ref() {
+            lock(terminal)
+                .live
+                .process(screen_bytes, Instant::now(), None);
+        }
+        let entry = session.entry(&task);
+        let reader = entry.start_reader("p001".into());
+        (task, entry, reader)
+    }
+}
