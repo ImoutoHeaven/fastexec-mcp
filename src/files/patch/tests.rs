@@ -1353,29 +1353,41 @@ fn apply_resolves_out_of_order_blocks_and_rejects_overlaps() {
         fallback_anchor_ambig.message
     );
 
-    // Cross-cursor match (spanning cursor-1..cursor+1) is caught by overlap detection.
+    // Cross-cursor match (spanning cursor-1..cursor+1) is caught by overlap detection and
+    // charges only the bounded prefix scan: 8 (block 1) + 4 (forward) + 6 (prefix 0..3) = 18 bytes.
+    let cross_cursor_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: t\n",
+        " a\n",
+        "-b\n",
+        "+B\n",
+        "@@\n",
+        " b\n",
+        "-c\n",
+        "+C\n",
+        "*** End Patch"
+    );
     let cross_cursor = apply_test(
         "a\nb\nc\nd\n",
-        concat!(
-            "*** Begin Patch\n",
-            "*** Update File: t\n",
-            " a\n",
-            "-b\n",
-            "+B\n",
-            "@@\n",
-            " b\n",
-            "-c\n",
-            "+C\n",
-            "*** End Patch"
-        ),
+        cross_cursor_patch,
         false,
-        DEFAULT_WORK_LIMIT,
+        18,
         DEFAULT_WORK_LIMIT,
     )
-    .expect_err("cross-cursor overlap");
+    .expect_err("cross-cursor overlap at exact 18-byte budget");
     assert_eq!(cross_cursor.kind, ApplyErrorKind::EditFailed);
     assert_eq!(cross_cursor.line, Some(6));
     assert!(cross_cursor.message.contains("Patch blocks overlap"));
+
+    let cross_cursor_limit = apply_test(
+        "a\nb\nc\nd\n",
+        cross_cursor_patch,
+        false,
+        17,
+        DEFAULT_WORK_LIMIT,
+    )
+    .expect_err("cross-cursor prefix scan exceeds 17-byte budget");
+    assert_eq!(cross_cursor_limit.kind, ApplyErrorKind::Limit);
 
     // Overlap errors report prev_line.max(block.line) even when blocks sort in reverse order.
     let reverse_overlap = apply_test(
@@ -1952,10 +1964,10 @@ fn apply_diagnostic_probe_tier_anchor_interactions_and_budget_guard() {
         "Patch context not found in test.txt (matched when ignoring leading indentation; check indentation)."
     );
 
-    // Forward Trim anchors[0] disambiguates over an earlier duplicate Trim anchor; missing anchors[1]
-    // still reports AnchorNotFound at anchors[1].
+    // Forward Trim anchors[0] disambiguates over an earlier duplicate Trim anchor; subsequent anchors[1]
+    // never search backward even when the text exists before anchors[0].
     let fwd_trim_second_anchor_miss = apply_test(
-        "    sec\na\nmid\n    sec\nb\n",
+        "    sec\nmissing\nmid\n    sec\nb\n",
         concat!(
             "*** Begin Patch\n",
             "*** Update File: t\n",
