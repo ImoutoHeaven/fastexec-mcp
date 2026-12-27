@@ -18,7 +18,7 @@ use crate::files::encoding;
 use crate::files::fs_ops::{FsError, FsErrorKind, map_io_error, resolve_fs_path};
 use crate::files::path::{display_path, open_regular, with_path_workspace};
 use crate::lease::Lease;
-use encoding_rs::{Decoder, DecoderResult, Encoding};
+use encoding_rs::Encoding;
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{DirEntry, Error as IgnoreError, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use std::collections::{HashSet, VecDeque};
@@ -402,37 +402,6 @@ impl GrepContext<'_> {
         }
     }
 
-    fn decode_into_scratch(
-        decoder: &mut Decoder,
-        src: &[u8],
-        scratch: &mut WorkerScratch,
-        decoded_len: &mut usize,
-        last: bool,
-    ) -> Result<bool, FsError> {
-        let mut pos = 0usize;
-        loop {
-            if *decoded_len == scratch.decode_buf.len() {
-                let next_cap = (scratch.decode_buf.len() * 2).max(SCRATCH_BASE_BYTES);
-                scratch.reserve_decode(next_cap)?;
-            }
-            let (res, read, written) = decoder.decode_to_utf8_without_replacement(
-                &src[pos..],
-                &mut scratch.decode_buf[*decoded_len..],
-                last,
-            );
-            pos += read;
-            *decoded_len += written;
-            match res {
-                DecoderResult::InputEmpty => return Ok(true),
-                DecoderResult::OutputFull => {
-                    let next_cap = (scratch.decode_buf.len() * 2).max(SCRATCH_BASE_BYTES);
-                    scratch.reserve_decode(next_cap)?;
-                }
-                DecoderResult::Malformed(_, _) => return Ok(false),
-            }
-        }
-    }
-
     fn drain_complete_lines(
         buf: &mut [u8],
         filled: &mut usize,
@@ -563,9 +532,7 @@ impl GrepContext<'_> {
                 if raw_len == 0 {
                     eof = true;
                 }
-                let src = scratch.raw_buf[..raw_len].to_vec();
-                if !Self::decode_into_scratch(&mut decoder, &src, scratch, &mut decode_filled, eof)?
-                {
+                if !scratch.decode_raw_into(&mut decoder, raw_len, &mut decode_filled, eof)? {
                     outcome.skipped_encoding = true;
                     return Ok(outcome);
                 }
@@ -637,8 +604,7 @@ impl GrepContext<'_> {
         } else {
             let mut decoder = self.enc.new_decoder_without_bom_handling();
             let mut decoded_len = 0usize;
-            let src = scratch.raw_buf[..filled].to_vec();
-            if !Self::decode_into_scratch(&mut decoder, &src, scratch, &mut decoded_len, true)? {
+            if !scratch.decode_raw_into(&mut decoder, filled, &mut decoded_len, true)? {
                 outcome.skipped_encoding = true;
                 return Ok(outcome);
             }

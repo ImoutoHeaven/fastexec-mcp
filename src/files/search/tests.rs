@@ -735,3 +735,33 @@ fn io_budget_condvar_waits_and_refunds_on_partial_commit_and_drop() {
     assert_eq!(budget.actual_read(), MAX_SCAN_BYTES);
     assert!(matches!(budget.reserve(1), IoGrant::Exhausted));
 }
+
+#[test]
+fn grep_multiline_gbk_decodes_in_place_under_tight_byte_pool() {
+    let dir = temp_dir("grep-ml-gbk-pool");
+    // Build a 256 KiB GBK file containing multi-byte chars and a cross-line match near the end.
+    let mut gbk_bytes = Vec::with_capacity(260 * 1024);
+    while gbk_bytes.len() < 256 * 1024 {
+        gbk_bytes.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4, b' ', b'p', b'a', b'd', b'\n']);
+    }
+    gbk_bytes.extend_from_slice(&[0xD6, 0xD0, b'\n', 0xCE, 0xC4, b'_', b'H', b'I', b'T', b'\n']);
+    fs::write(dir.join("big.gbk"), &gbk_bytes).unwrap();
+
+    // raw_buf grows to 256 KiB + 1 (512 KiB doubling cap) and decode_buf grows to ~512 KiB.
+    // A 1.25 MiB pool fits both leased buffers plus match result lease cleanly with zero leaks.
+    let pool = BytePool::new(1280 * 1024);
+    let launch = LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone());
+    let mut req = GrepRequest::new("中\n文_HIT");
+    req.paths = vec!["big.gbk".into()];
+    req.encoding = Some("gbk".into());
+    req.multiline = true;
+    let (res, lease) = grep(&req, &launch, None).unwrap();
+    assert_eq!(res.skipped_encoding, 0);
+    assert_eq!(res.matches.len(), 1);
+    assert!(res.matches[0].end_line.is_some());
+    drop(res);
+    drop(lease);
+    assert_eq!(pool.used(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -4,7 +4,7 @@ use super::types::{GrepRequest, MAX_REGEX_BYTES, MAX_SCAN_BYTES};
 use crate::files::encoding;
 use crate::files::fs_ops::FsError;
 use crate::lease::{BytePool, Lease};
-use encoding_rs::Encoding;
+use encoding_rs::{Decoder, DecoderResult, Encoding};
 use memchr::memmem::Finder;
 use regex_automata::Input;
 use regex_automata::meta::Regex;
@@ -497,6 +497,39 @@ impl WorkerScratch {
         self.decode_buf.resize(exact_cap, 0);
         self.retained = raw_cap.saturating_add(decode_retained);
         Ok(())
+    }
+
+    /// Decodes `self.raw_buf[..raw_len]` directly into `self.decode_buf` using split field
+    /// borrows so non-UTF-8 reads never allocate an unleased intermediate buffer.
+    pub(super) fn decode_raw_into(
+        &mut self,
+        decoder: &mut Decoder,
+        raw_len: usize,
+        decoded_len: &mut usize,
+        last: bool,
+    ) -> Result<bool, FsError> {
+        let mut pos = 0usize;
+        loop {
+            if *decoded_len == self.decode_buf.len() {
+                let next_cap = (self.decode_buf.len() * 2).max(SCRATCH_BASE_BYTES);
+                self.reserve_decode(next_cap)?;
+            }
+            let (res, read, written) = decoder.decode_to_utf8_without_replacement(
+                &self.raw_buf[pos..raw_len],
+                &mut self.decode_buf[*decoded_len..],
+                last,
+            );
+            pos += read;
+            *decoded_len += written;
+            match res {
+                DecoderResult::InputEmpty => return Ok(true),
+                DecoderResult::OutputFull => {
+                    let next_cap = (self.decode_buf.len() * 2).max(SCRATCH_BASE_BYTES);
+                    self.reserve_decode(next_cap)?;
+                }
+                DecoderResult::Malformed(_, _) => return Ok(false),
+            }
+        }
     }
 
     pub(super) fn reset_after_file(&mut self) {
