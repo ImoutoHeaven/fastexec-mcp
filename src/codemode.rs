@@ -3,8 +3,10 @@
 pub(crate) mod bridge;
 pub(crate) mod control;
 pub(crate) mod encode;
+pub(crate) mod fs_bridge;
 mod js;
 mod python;
+mod python_fs;
 pub(crate) mod python_proto;
 mod python_sh;
 #[cfg(test)]

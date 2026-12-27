@@ -71,18 +71,18 @@ impl ProgramOutcome {
 }
 
 #[derive(Serialize)]
-struct OkEnvelope<'a, T: Serialize> {
-    ok: bool,
-    value: &'a T,
+pub(super) struct OkEnvelope<'a, T: Serialize> {
+    pub(super) ok: bool,
+    pub(super) value: &'a T,
 }
 
 #[derive(Serialize)]
-struct ErrEnvelope<'a, R: Serialize> {
-    ok: bool,
-    code: &'static str,
-    error: &'a str,
+pub(super) struct ErrEnvelope<'a, R: Serialize> {
+    pub(super) ok: bool,
+    pub(super) code: &'static str,
+    pub(super) error: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<&'a R>,
+    pub(super) result: Option<&'a R>,
 }
 
 #[derive(Serialize)]
@@ -542,7 +542,7 @@ fn list_task_dto<'a>(
 /// 3. Reserve `wire_len` on `script.reserve_result(pending_id, wire_len)` once.
 /// 4. Serialize the result, then transfer the lease on success.
 ///    Failure leaves the caller's raw data charged; success drops data before shrinking.
-fn admit_bridge_result<T: Serialize>(
+pub(super) fn admit_bridge_result<T: Serialize>(
     envelope: &T,
     held_lease: Option<&mut Lease>,
     retained_data: usize,

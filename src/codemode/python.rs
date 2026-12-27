@@ -454,6 +454,7 @@ pub(super) fn run_vm(
         max_suspensions: MAX_SUSPENSIONS,
         max_feed_duration_ms: None,
         turn_nonce,
+        cwd: crate::files::path::display_path(&launch.cwd),
     };
     let prior_bytes: &[u8] = prior_snapshot
         .as_ref()

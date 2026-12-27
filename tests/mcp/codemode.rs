@@ -3802,3 +3802,62 @@ return {"ok": ok, "io_err": io_err, "text": r["text"]}
     );
     assert_eq!(py_json["text"], "乙\n");
 }
+
+#[test]
+fn codemode_fs_search_and_yaml_e2e_js_and_python() {
+    let dir = Scratch::new("cm-fs-yaml-e2e");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/app.rs"), "pub fn run() { /* NEEDLE */ }\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "skip.rs\n").unwrap();
+    std::fs::write(dir.join("skip.rs"), "// NEEDLE\n").unwrap();
+    std::fs::write(dir.join("config.yaml"), "env: prod\nreplicas: 3\n").unwrap();
+
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_CODEMODE", "true");
+    });
+
+    let js = code_result(
+        &mut server,
+        json!({
+            "language": "js",
+            "code": r#"
+const g = await fs.glob("**/*.rs");
+const m = await fs.grep("NEEDLE", { fixedStrings: true });
+const cfg = YAML.parse(await fs.readText("config.yaml"));
+return { paths: g.paths, matched: m.filesMatched, hit: m.matches[0].path, cfg };
+"#
+        }),
+    );
+    let js_text = code_text(&js);
+    assert!(js_text.contains("[exited 0]"), "{js}");
+    let js_json: Value = serde_json::from_str(body_of(js_text)).unwrap();
+    assert_eq!(js_json["paths"], json!(["src/app.rs"]));
+    assert_eq!(js_json["matched"], 1);
+    assert_eq!(js_json["hit"], "src/app.rs");
+    assert_eq!(js_json["cfg"], json!({"env": "prod", "replicas": 3}));
+
+    let py = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": r#"
+from pathlib import Path
+import fs
+import yaml
+
+cfg = yaml.safe_load(Path("config.yaml").read_text())
+m = await fs.grep("NEEDLE", fixed_strings=True)
+assert m["files_matched"] == 1
+assert m["matches"][0]["path"] == "src/app.rs"
+assert Path("nope.txt").exists() is False
+{"cfg": cfg, "hit": m["matches"][0]["path"]}
+"#
+        }),
+    );
+    let py_text = code_text(&py);
+    assert!(py_text.contains("[exited 0]"), "{py}");
+    let py_json: Value = serde_json::from_str(body_of(py_text)).unwrap();
+    assert_eq!(py_json["cfg"], json!({"env": "prod", "replicas": 3}));
+    assert_eq!(py_json["hit"], "src/app.rs");
+}

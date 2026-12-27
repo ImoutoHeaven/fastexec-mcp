@@ -6,9 +6,11 @@
 
 pub(crate) mod edit;
 pub(crate) mod encoding;
+pub(crate) mod fs_ops;
 pub(crate) mod patch;
 pub(crate) mod path;
 pub(crate) mod read;
+pub(crate) mod search;
 pub(crate) mod write;
 
 #[cfg(test)]

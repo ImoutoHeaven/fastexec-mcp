@@ -61,11 +61,21 @@ impl PyFixture {
     }
 
     async fn run_py(&self, code: &str, session_id: Option<&str>, wait_ms: Option<u64>) -> String {
+        self.run_py_in(code, session_id, None, wait_ms).await
+    }
+
+    async fn run_py_in(
+        &self,
+        code: &str,
+        session_id: Option<&str>,
+        cwd: Option<&str>,
+        wait_ms: Option<u64>,
+    ) -> String {
         let req = Request {
             code: code.into(),
             language: Some(Language::Python),
             session_id: session_id.map(str::to_owned),
-            cwd: None,
+            cwd: cwd.map(str::to_owned),
             wait_ms,
             return_when: None,
             kill_after_ms: Some(15_000),
@@ -740,4 +750,124 @@ s = sh
             "round-trip mismatch for {key}: {cmd}"
         );
     }
+}
+
+#[tokio::test]
+async fn python_real_fs_bridge_read_only_os_calls_cwd_and_async_fs() {
+    let f = PyFixture::new();
+    std::fs::create_dir_all(f.dir.join(".git")).unwrap();
+    std::fs::create_dir_all(f.dir.join("sub")).unwrap();
+    std::fs::write(f.dir.join("a.txt"), "alpha-line\nTODO: fix\n").unwrap();
+    std::fs::write(f.dir.join("main.rs"), "fn main() {} // TODO: root\n").unwrap();
+    std::fs::write(f.dir.join("sub/b.bin"), [0x01u8, 0x02, 0x03, 0xff]).unwrap();
+    std::fs::write(f.dir.join("sub/b.txt"), "inside-sub\n").unwrap();
+    std::fs::write(f.dir.join("sub/lib.rs"), "pub fn sub() {}\n").unwrap();
+    std::fs::write(f.dir.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::write(f.dir.join("ignored.rs"), "// TODO: hidden\n").unwrap();
+    std::fs::write(
+        f.dir.join("long.txt"),
+        format!("{} TODO: trunc {}\n", "x".repeat(3000), "y".repeat(3000)),
+    )
+    .unwrap();
+    std::fs::write(f.dir.join("gbk.txt"), encoding_rs::GBK.encode("你好世界").0).unwrap();
+    std::fs::write(
+        f.dir.join("cfg.yaml"),
+        "name: fastexec\nport: 8080\nenabled: true\n",
+    )
+    .unwrap();
+
+    let abs_a = crate::files::path::display_path(&f.dir.join("a.txt"));
+
+    // Turn 1: real host-to-worker open, Path, os.walk/scandir, fs.glob/grep/read_text, yaml, write rejections.
+    let t1 = f
+        .run_py(
+            &format!(
+                r#"
+import os
+from pathlib import Path
+import fs
+import yaml
+
+with open("a.txt") as fp:
+    a_text = fp.read()
+assert a_text == "alpha-line\nTODO: fix\n"
+
+with open({abs_a:?}) as fp:
+    assert fp.read() == a_text
+
+with open("sub/b.bin", "rb") as fp:
+    assert fp.read() == b"\x01\x02\x03\xff"
+
+def expect_perm(fn):
+    try:
+        fn()
+    except PermissionError as e:
+        assert "Read-only filesystem" in str(e)
+        return
+    raise AssertionError("expected PermissionError")
+
+expect_perm(lambda: open("a.txt", "w"))
+expect_perm(lambda: open("new_file.txt", "wb"))
+expect_perm(lambda: Path("nope.txt").write_text("x"))
+assert not Path("new_file.txt").exists()
+assert not Path("nope.txt").exists()
+assert Path("a.txt").read_text() == a_text
+
+assert sorted(p.name for p in Path("sub").iterdir()) == ["b.bin", "b.txt", "lib.rs"]
+rglob_rs = sorted(str(p) for p in Path(".").rglob("*.rs"))
+assert "main.rs" in rglob_rs and "sub/lib.rs" in rglob_rs, rglob_rs
+walk_entries = list(os.walk("."))
+assert "sub" in walk_entries[0][1]
+assert "a.txt" in walk_entries[0][2]
+sc_names = sorted(e.name for e in os.scandir("."))
+assert "sub" in sc_names and "a.txt" in sc_names
+
+resolved_a = Path("a.txt").resolve()
+assert resolved_a.read_text() == a_text
+
+g = await fs.glob("**/*.rs")
+assert "main.rs" in g["paths"]
+assert "sub/lib.rs" in g["paths"]
+assert "ignored.rs" not in g["paths"]
+
+m = await fs.grep("TODO", fixed_strings=True)
+assert m["files_matched"] == 3, m
+assert m["truncated"] is False
+assert any(hit["path"] == "long.txt" and hit.get("line_truncated") is True for hit in m["matches"]), m
+assert all("line_truncated" not in hit for hit in m["matches"] if hit["path"] != "long.txt"), m
+assert all(hit["path"] != "ignored.rs" for hit in m["matches"])
+
+assert await fs.read_text("gbk.txt", encoding="gbk") == "你好世界"
+cfg = yaml.safe_load(Path("cfg.yaml").read_text())
+assert cfg == {{"name": "fastexec", "port": 8080, "enabled": True}}
+
+"turn1-ok"
+"#
+            ),
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    assert!(t1.contains("turn1-ok"), "{t1}");
+    let sid = extract_session_id(&t1);
+
+    // Turn 2: custom `cwd: "sub"` applies to BOTH Path(...) and await fs.glob/grep.
+    let t2 = f
+        .run_py_in(
+            r#"
+assert Path("b.txt").read_text() == "inside-sub\n"
+sub_g = await fs.glob("*.rs")
+assert sub_g["paths"] == ["lib.rs"], sub_g
+sub_m = await fs.grep("pub fn", fixed_strings=True)
+assert sub_m["files_matched"] == 1 and sub_m["matches"][0]["path"] == "lib.rs", sub_m
+"turn2-ok"
+"#,
+            Some(&sid),
+            Some("sub"),
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 0] "), "{t2}");
+    assert!(t2.contains("turn2-ok"), "{t2}");
 }

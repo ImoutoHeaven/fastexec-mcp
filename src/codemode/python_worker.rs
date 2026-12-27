@@ -1,5 +1,6 @@
 //! Isolated child worker process executing stateful Python turns via Monty 1.7.0.
 
+use super::python_fs;
 use super::python_proto::{
     AsyncResult, AttachArgs, HostToWorker, WorkerToHost, read_frame_sync, write_frame_sync,
 };
@@ -250,6 +251,7 @@ fn turn_inputs(new_session: bool) -> NamedValues {
     inputs.push("tools", tools_module());
     if new_session {
         inputs.push("sh", sh_object());
+        inputs.push("fs", python_fs::fs_module());
         inputs.push("yaml", yaml_module());
     }
     inputs.push("text", MontyObject::function("text", None));
@@ -262,6 +264,7 @@ fn resolve_builtin_name(name: &str) -> NameLookupResult {
     match name {
         "tools" => NameLookupResult::Value(tools_module()),
         "sh" => NameLookupResult::Value(sh_object()),
+        "fs" => NameLookupResult::Value(python_fs::fs_module()),
         "yaml" => NameLookupResult::Value(yaml_module()),
         "text" => NameLookupResult::Value(MontyObject::function("text", None)),
         "attach" => NameLookupResult::Value(MontyObject::function("attach", None)),
@@ -355,15 +358,17 @@ impl<W: Write> PrintWriterCallback for FramePrinter<'_, W> {
 
 struct TurnState {
     turn_nonce: String,
+    host_cwd: String,
     next_handle_seq: u64,
     attachment_handles: HashMap<String, u64>,
     call_tools: HashMap<u32, String>,
 }
 
 impl TurnState {
-    fn new(turn_nonce: String) -> Self {
+    fn new(turn_nonce: String, host_cwd: String) -> Self {
         Self {
             turn_nonce,
+            host_cwd,
             next_handle_seq: 1,
             attachment_handles: HashMap::new(),
             call_tools: HashMap::new(),
@@ -426,6 +431,7 @@ pub(crate) fn run_worker(
         max_suspensions,
         max_feed_duration_ms,
         turn_nonce,
+        cwd,
     } = frame
     else {
         return write_error(writer, "Expected Init frame as first message.", false);
@@ -450,7 +456,7 @@ pub(crate) fn run_worker(
     }
 
     let new_session = snapshot_blob.is_empty();
-    let repl = if new_session {
+    let mut repl = if new_session {
         MontyRepl::new(
             SCRIPT_NAME,
             ResourceTracker::new(limits),
@@ -482,9 +488,11 @@ pub(crate) fn run_worker(
         repl.set_os_policy(worker_os_policy());
         repl
     };
+    let vcwd = python_fs::virtual_cwd(&cwd);
+    repl.set_cwd(&vcwd);
     drop(snapshot_blob);
 
-    let mut state = TurnState::new(turn_nonce);
+    let mut state = TurnState::new(turn_nonce, cwd);
     let mut suspensions: usize = 0;
 
     let step = {
@@ -759,7 +767,7 @@ fn handle_function_call(
                     super::yaml::parse_yaml_one(text)
                 };
                 parsed
-                    .map(json_to_monty)
+                    .map(python_fs::json_to_monty)
                     .map_err(|err| MontyException::new(ExcType::ValueError, Some(err.to_string())))
             }) {
                 Ok(obj) => ExtFunctionResult::Return(obj),
@@ -771,6 +779,25 @@ fn handle_function_call(
             let tool = name.strip_prefix("tools.").unwrap_or(name).to_owned();
             match extract_tool_args(&call.args) {
                 Ok(args_json) => {
+                    let call_id = call.call_id;
+                    state.call_tools.insert(call_id, tool.clone());
+                    write_frame_sync(
+                        writer,
+                        &WorkerToHost::StartCall {
+                            call_id: u64::from(call_id),
+                            tool,
+                            args_json,
+                        },
+                        &[],
+                    )?;
+                    run_with_printer(writer, |pw| call.resume_pending(pw))
+                }
+                Err(exc) => run_with_printer(writer, |pw| call.resume(exc, pw)),
+            }
+        }
+        (None, "fs.glob" | "fs.grep" | "fs.read_text") => {
+            match python_fs::build_fs_async_call(name, &call.args) {
+                Ok((tool, args_json)) => {
                     let call_id = call.call_id;
                     state.call_tools.insert(call_id, tool.clone());
                     write_frame_sync(
@@ -841,7 +868,7 @@ fn handle_function_call(
                 };
                 let ext = if sync_res.0 {
                     match serde_json::from_str::<Value>(&sync_res.1) {
-                        Ok(val) => ExtFunctionResult::Return(json_to_monty(val)),
+                        Ok(val) => ExtFunctionResult::Return(python_fs::json_to_monty(val)),
                         Err(error) => ExtFunctionResult::Error(MontyException::new(
                             ExcType::RuntimeError,
                             Some(format!("Invalid attach response: {error}")),
@@ -882,6 +909,15 @@ fn handle_os_call(
     writer: &mut impl Write,
     state: &mut TurnState,
 ) -> io::Result<Result<ReplProgress, Box<ReplStartError>>> {
+    if let Some(ext) = python_fs::handle_os_fs_call(
+        os_call.call_id,
+        &os_call.function_call,
+        &state.host_cwd,
+        reader,
+        writer,
+    )? {
+        return run_with_printer(writer, |pw| os_call.resume(ext, pw));
+    }
     match &os_call.function_call {
         OsFunctionCall::AsyncSleep(dur) | OsFunctionCall::AsyncSystemSleep(dur) => {
             let ms_str = duration_to_ms_string(*dur);
@@ -927,6 +963,9 @@ fn handle_os_call(
         }
         OsFunctionCall::Import(args) if args.module == "shlex" => {
             run_with_printer(writer, |pw| os_call.resume(shlex_module(), pw))
+        }
+        OsFunctionCall::Import(args) if args.module == "fs" => {
+            run_with_printer(writer, |pw| os_call.resume(python_fs::fs_module(), pw))
         }
         OsFunctionCall::Import(args) if args.module == "yaml" => {
             run_with_printer(writer, |pw| os_call.resume(yaml_module(), pw))
@@ -1180,6 +1219,9 @@ fn parse_data_url(value: &str) -> Result<Option<(&str, &str)>, MontyException> {
 }
 
 fn convert_async_result(tool: &str, item: AsyncResult, state: &mut TurnState) -> ExtFunctionResult {
+    if python_fs::is_fs_tool(tool) {
+        return python_fs::convert_fs_async_result(tool, item);
+    }
     if !item.ok {
         let code = item.error_code.as_deref().unwrap_or("IO");
         let msg = item
@@ -1219,7 +1261,7 @@ fn convert_async_result(tool: &str, item: AsyncResult, state: &mut TurnState) ->
             .map(Value::take)
             .unwrap_or(Value::Null);
         state.seal_nested_attachments(&mut val);
-        ExtFunctionResult::Return(json_to_monty(val))
+        ExtFunctionResult::Return(python_fs::json_to_monty(val))
     } else {
         let code = envelope.get("code").and_then(Value::as_str).unwrap_or("IO");
         let msg = envelope
@@ -1301,30 +1343,8 @@ fn monty_to_json(obj: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
     }
 }
 
-fn json_to_monty(value: Value) -> MontyObject {
-    match value {
-        Value::Null => MontyObject::none(),
-        Value::Bool(b) => MontyObject::bool(b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                MontyObject::int(i)
-            } else if let Some(u) = n.as_u64() {
-                MontyObject::bigint(u.into())
-            } else {
-                MontyObject::float(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        Value::String(s) => MontyObject::string(s),
-        Value::Array(items) => MontyObject::list(items.into_iter().map(json_to_monty)),
-        Value::Object(map) => MontyObject::dict(
-            map.into_iter()
-                .map(|(k, v)| (MontyObject::string(k), json_to_monty(v))),
-        ),
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::codemode::python_proto::{
         MAX_SUSPENSIONS, MEMORY_LIMIT, read_frame_async, write_frame_async,
@@ -1336,7 +1356,7 @@ mod tests {
     type TurnResult = Result<(Option<String>, Vec<u8>), (String, bool)>;
 
     /// In-memory bidirectional pipe between a test host and `run_worker`.
-    fn run_turn_with_host(
+    pub(in crate::codemode) fn run_turn_with_host(
         code: &str,
         snapshot: &[u8],
         turn_nonce: &str,
@@ -1352,6 +1372,7 @@ mod tests {
             max_suspensions: MAX_SUSPENSIONS,
             max_feed_duration_ms: None,
             turn_nonce: turn_nonce.to_owned(),
+            cwd: String::new(),
         };
         let snap = snapshot.to_vec();
         let worker_thread = std::thread::spawn(move || {
@@ -1443,6 +1464,7 @@ mod tests {
             max_suspensions: 100,
             max_feed_duration_ms: Some(5000),
             turn_nonce: "nonce123".into(),
+            cwd: "/work".into(),
         };
         let blob = b"snapshot-bytes".to_vec();
         let mut wire = Vec::new();
@@ -1862,7 +1884,7 @@ expect_err(lambda: sh.join(xs=[]), TypeError)
             json!(i64::MAX as u64 + 2),
             json!(u64::MAX),
         ] {
-            let python = json_to_monty(value.clone());
+            let python = python_fs::json_to_monty(value.clone());
             assert_eq!(python.as_ref().type_name(), "int");
             assert_eq!(monty_to_json(python.as_ref(), 0).unwrap(), value);
         }

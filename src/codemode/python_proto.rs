@@ -32,6 +32,7 @@ pub(crate) enum HostToWorker {
         max_suspensions: usize,
         max_feed_duration_ms: Option<u64>,
         turn_nonce: String,
+        cwd: String,
     },
     SyncResult {
         call_id: u64,
