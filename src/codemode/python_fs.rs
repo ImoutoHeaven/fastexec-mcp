@@ -295,6 +295,56 @@ fn expect_opt_str_list(
     Ok(Some(out))
 }
 
+fn expect_opt_str_or_list(
+    obj: ObjectRef<'_>,
+    field: &str,
+) -> Result<Option<Value>, MontyException> {
+    if obj.type_name() == "NoneType" {
+        return Ok(None);
+    }
+    if let Some(s) = obj.as_str() {
+        return Ok(Some(Value::String(s.to_owned())));
+    }
+    if matches!(obj.type_name(), "list" | "tuple") {
+        let items = obj.items().unwrap_or_default();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let s = item
+                .as_str()
+                .ok_or_else(|| type_error(format!("{field} items must be str.")))?;
+            out.push(s.to_owned());
+        }
+        return Ok(Some(json!(out)));
+    }
+    Err(type_error(format!(
+        "{field} must be a str, list, or tuple of str."
+    )))
+}
+
+fn expect_opt_path_or_list(
+    obj: ObjectRef<'_>,
+    field: &str,
+) -> Result<Option<Value>, MontyException> {
+    if obj.type_name() == "NoneType" {
+        return Ok(None);
+    }
+    if let Some(p) = as_path_str(obj) {
+        return Ok(Some(Value::String(p.to_owned())));
+    }
+    if matches!(obj.type_name(), "list" | "tuple") {
+        let items = obj.items().unwrap_or_default();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let p = expect_path(item, field)?;
+            out.push(p.to_owned());
+        }
+        return Ok(Some(json!(out)));
+    }
+    Err(type_error(format!(
+        "{field} must be a str, Path, or list/tuple of str or Path."
+    )))
+}
+
 /// Parses Python arguments for `fs.glob`, `fs.grep`, and `fs.read_text` into `(wire_tool, args_json)`.
 pub(super) fn build_fs_async_call(
     name: &str,
@@ -321,8 +371,8 @@ fn parse_glob_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
     let mut has_pattern = false;
     if let Some(first) = args.arg(0) {
         has_pattern = true;
-        if let Some(pat) = expect_opt_str(first, "pattern")? {
-            map.insert("pattern".into(), Value::String(pat.to_owned()));
+        if let Some(pat) = expect_opt_str_or_list(first, "pattern")? {
+            map.insert("pattern".into(), pat);
         }
     }
     for (k, v) in args.kwargs() {
@@ -335,8 +385,8 @@ fn parse_glob_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
                     ));
                 }
                 has_pattern = true;
-                if let Some(pat) = expect_opt_str(v, key)? {
-                    map.insert("pattern".into(), Value::String(pat.to_owned()));
+                if let Some(pat) = expect_opt_str_or_list(v, key)? {
+                    map.insert("pattern".into(), pat);
                 }
             }
             "root" => {
@@ -359,9 +409,24 @@ fn parse_glob_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
                     map.insert("maxDepth".into(), json!(n));
                 }
             }
+            "include" => {
+                if let Some(list) = expect_opt_str_list(v, key)? {
+                    map.insert("include".into(), json!(list));
+                }
+            }
             "exclude" => {
                 if let Some(list) = expect_opt_str_list(v, key)? {
                     map.insert("exclude".into(), json!(list));
+                }
+            }
+            "types" => {
+                if let Some(list) = expect_opt_str_list(v, key)? {
+                    map.insert("types".into(), json!(list));
+                }
+            }
+            "types_not" => {
+                if let Some(list) = expect_opt_str_list(v, key)? {
+                    map.insert("typesNot".into(), json!(list));
                 }
             }
             "kind" => {
@@ -411,16 +476,27 @@ fn parse_grep_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
                 );
             }
             "path" => {
-                map.insert(
-                    "path".into(),
-                    Value::String(expect_path(v, key)?.to_owned()),
-                );
+                if let Some(p) = expect_opt_path_or_list(v, key)? {
+                    map.insert("path".into(), p);
+                }
             }
             "fixed_strings" => {
                 map.insert("fixedStrings".into(), Value::Bool(expect_bool(v, key)?));
             }
             "case_insensitive" => {
                 map.insert("caseInsensitive".into(), Value::Bool(expect_bool(v, key)?));
+            }
+            "smart_case" => {
+                map.insert("smartCase".into(), Value::Bool(expect_bool(v, key)?));
+            }
+            "word" => {
+                map.insert("word".into(), Value::Bool(expect_bool(v, key)?));
+            }
+            "multiline" => {
+                map.insert("multiline".into(), Value::Bool(expect_bool(v, key)?));
+            }
+            "mode" => {
+                map.insert("mode".into(), Value::String(expect_str(v, key)?.to_owned()));
             }
             "include" => {
                 if let Some(list) = expect_opt_str_list(v, key)? {
@@ -430,6 +506,16 @@ fn parse_grep_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
             "exclude" => {
                 if let Some(list) = expect_opt_str_list(v, key)? {
                     map.insert("exclude".into(), json!(list));
+                }
+            }
+            "types" => {
+                if let Some(list) = expect_opt_str_list(v, key)? {
+                    map.insert("types".into(), json!(list));
+                }
+            }
+            "types_not" => {
+                if let Some(list) = expect_opt_str_list(v, key)? {
+                    map.insert("typesNot".into(), json!(list));
                 }
             }
             "gitignore" => {
@@ -456,6 +542,11 @@ fn parse_grep_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
             }
             "max_matches" => {
                 map.insert("maxMatches".into(), json!(expect_usize(v, key)?));
+            }
+            "max_count" => {
+                if let Some(n) = expect_opt_usize(v, key)? {
+                    map.insert("maxCount".into(), json!(n));
+                }
             }
             "max_file_bytes" => {
                 map.insert("maxFileBytes".into(), json!(expect_usize(v, key)?));
@@ -525,6 +616,29 @@ fn parse_read_text_args(args: &CallArgs) -> Result<Map<String, Value>, MontyExce
     Ok(map)
 }
 
+fn glob_value_to_monty(value: Value) -> MontyObject {
+    let Value::Object(mut obj) = value else {
+        return json_to_monty(value);
+    };
+    let mut out = Vec::with_capacity(9);
+    for (camel, snake) in [
+        ("root", "root"),
+        ("paths", "paths"),
+        ("truncated", "truncated"),
+        ("truncatedReason", "truncated_reason"),
+        ("walkErrors", "walk_errors"),
+        ("skippedNonUtf8", "skipped_non_utf8"),
+        ("skippedSymlinks", "skipped_symlinks"),
+        ("skippedNonRegular", "skipped_non_regular"),
+        ("errors", "errors"),
+    ] {
+        if let Some(v) = obj.remove(camel) {
+            out.push((MontyObject::string(snake), json_to_monty(v)));
+        }
+    }
+    MontyObject::dict(out)
+}
+
 fn grep_value_to_monty(value: Value) -> MontyObject {
     let Value::Object(mut obj) = value else {
         return json_to_monty(value);
@@ -534,11 +648,14 @@ fn grep_value_to_monty(value: Value) -> MontyObject {
             .into_iter()
             .map(|item| match item {
                 Value::Object(mut m) => {
-                    let mut pairs = Vec::with_capacity(7);
+                    let mut pairs = Vec::with_capacity(8);
                     for key in ["path", "line", "column", "text", "before", "after"] {
                         if let Some(v) = m.remove(key) {
                             pairs.push((MontyObject::string(key), json_to_monty(v)));
                         }
+                    }
+                    if let Some(v) = m.remove("endLine") {
+                        pairs.push((MontyObject::string("end_line"), json_to_monty(v)));
                     }
                     if let Some(v) = m.remove("lineTruncated") {
                         pairs.push((MontyObject::string("line_truncated"), json_to_monty(v)));
@@ -554,10 +671,19 @@ fn grep_value_to_monty(value: Value) -> MontyObject {
     for (camel, snake) in [
         ("filesMatched", "files_matched"),
         ("filesScanned", "files_scanned"),
+        ("bytesRead", "bytes_read"),
         ("truncated", "truncated"),
         ("skippedBinary", "skipped_binary"),
         ("skippedLarge", "skipped_large"),
         ("skippedEncoding", "skipped_encoding"),
+        ("walkErrors", "walk_errors"),
+        ("truncatedReason", "truncated_reason"),
+        ("skippedNonUtf8", "skipped_non_utf8"),
+        ("skippedSymlinks", "skipped_symlinks"),
+        ("skippedNonRegular", "skipped_non_regular"),
+        ("errors", "errors"),
+        ("files", "files"),
+        ("counts", "counts"),
     ] {
         if let Some(v) = obj.remove(camel) {
             out.push((MontyObject::string(snake), json_to_monty(v)));
@@ -604,10 +730,10 @@ fn unwrap_fs_envelope(item: AsyncResult) -> Result<Value, (String, String)> {
 pub(super) fn convert_fs_async_result(tool: &str, item: AsyncResult) -> ExtFunctionResult {
     match unwrap_fs_envelope(item) {
         Ok(val) => {
-            let obj = if tool == "fs.grep" {
-                grep_value_to_monty(val)
-            } else {
-                json_to_monty(val)
+            let obj = match tool {
+                "fs.glob" => glob_value_to_monty(val),
+                "fs.grep" => grep_value_to_monty(val),
+                _ => json_to_monty(val),
             };
             ExtFunctionResult::Return(obj)
         }

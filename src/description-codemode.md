@@ -23,7 +23,11 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   `YAML.parse(text)` / `YAML.parseAll(text)`. Python supports read-only `open()`, `pathlib.Path`,
   `os.walk`, `os.scandir` (`Path.glob`/`rglob`), `await fs.glob(...)`, `await fs.grep(...)`
   (snake_case result), `await fs.read_text(path, encoding=...)`, and sync `yaml.safe_load` /
-  `yaml.safe_load_all`. `fs.glob` and `fs.grep` honor `.gitignore` by default.
+  `yaml.safe_load_all`. `fs.glob` and `fs.grep` honor `.gitignore` by default; `glob` accepts
+  array `pattern`, `include`, and `types`/`typesNot`, and `grep` accepts array `path`,
+  `smartCase`/`smart_case`, `word`, `types`/`typesNot`, `mode` (`content`, `files_with_matches`,
+  `files_without_match`, `count`), `maxCount`, and `multiline` (`endLine`). Results include
+  `bytesRead`/`walkErrors` and sparse `truncatedReason` (snake_case in Python).
 - Await tools.exec/read/write/edit with the tool's arguments (Python accepts a dict or keywords).
   Results contain raw output/text and separate diagnostics. exec returns action, taskId, state,
   exitCode, output, logPath and truncation fields. Nonzero exitCode is a result. write returns path and

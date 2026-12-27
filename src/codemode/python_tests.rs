@@ -871,3 +871,109 @@ assert sub_m["files_matched"] == 1 and sub_m["matches"][0]["path"] == "lib.rs", 
     assert!(status_line(&t2).starts_with("[exited 0] "), "{t2}");
     assert!(t2.contains("turn2-ok"), "{t2}");
 }
+
+#[tokio::test]
+async fn python_ripgrep_glob_and_grep_options_and_telemetry() {
+    let f = PyFixture::new();
+    std::fs::create_dir_all(f.dir.join(".git")).unwrap();
+    std::fs::create_dir_all(f.dir.join("dir_a")).unwrap();
+    std::fs::create_dir_all(f.dir.join("dir_b")).unwrap();
+    std::fs::write(f.dir.join("dir_a/one.rs"), "pub fn alpha() {}\n").unwrap();
+    std::fs::write(f.dir.join("dir_a/two.rs"), "alpha\nalpha_word\n").unwrap();
+    std::fs::write(f.dir.join("dir_a/multi.rs"), "START\nMIDDLE\nEND\n").unwrap();
+    std::fs::write(f.dir.join("dir_a/data.json"), "{\"alpha\": 1}\n").unwrap();
+    std::fs::write(f.dir.join("dir_b/cfg.toml"), "name = \"demo\"\n").unwrap();
+    std::fs::write(f.dir.join("dir_b/notes.md"), "# notes\n").unwrap();
+    std::fs::write(f.dir.join("dir_b/nohit.rs"), "pub fn other() {}\n").unwrap();
+    std::fs::write(
+        f.dir.join("dir_b/big_hit.rs"),
+        format!("FIRST_HIT\n{}", "padding line here\n".repeat(4000)),
+    )
+    .unwrap();
+    std::fs::write(f.dir.join("dir_b/broken.json"), "{\"bad\": true}\n").unwrap();
+
+    #[cfg(unix)]
+    let expect_symlink = {
+        std::os::unix::fs::symlink(f.dir.join("dir_a/one.rs"), f.dir.join("dir_a/link.rs"))
+            .unwrap();
+        true
+    };
+    #[cfg(not(unix))]
+    let expect_symlink = false;
+
+    let out = f
+        .run_py(
+            &format!(
+                r#"
+from pathlib import Path
+import fs
+
+# Invalid pattern element raises TypeError before IPC.
+try:
+    await fs.glob([123])
+    raise AssertionError("expected TypeError")
+except TypeError:
+    pass
+
+# Multi-pattern + include + types (clean key set when no symlink in dir_b).
+clean = await fs.glob(["**/*.toml"], root=Path("dir_b"), include=["**/*.md"], types=["toml", "markdown"])
+assert set(clean.keys()) == {{"root", "paths", "truncated"}}, clean
+assert clean["paths"] == ["cfg.toml", "notes.md"], clean
+assert clean["truncated"] is False
+
+# Truncation telemetry uses snake_case.
+trunc = await fs.glob(["**/*.rs", "**/*.toml"], include=["**/*.md"], types=["rust", "toml", "markdown"], max_results=2)
+assert trunc["truncated"] is True, trunc
+assert trunc["truncated_reason"] == "max_results", trunc
+assert len(trunc["paths"]) == 2, trunc
+if {expect_sym}:
+    assert trunc.get("skipped_symlinks", 0) >= 1, trunc
+
+# Multi-path grep with smart_case, word, types, types_not.
+w = await fs.grep("alpha", path=[Path("dir_a"), "dir_b"], smart_case=True, word=True, types=["rust"], types_not=["json"])
+assert all(m["path"].endswith(".rs") for m in w["matches"]), w
+assert any(m["path"] == "dir_a/one.rs" for m in w["matches"]), w
+assert any(m["path"] == "dir_a/two.rs" and m["text"] == "alpha" for m in w["matches"]), w
+assert not any(m["text"] == "alpha_word" for m in w["matches"]), w
+assert w["walk_errors"] == 0, w
+assert w["bytes_read"] > 0, w
+
+# Uppercase pattern with smart_case stays case-sensitive.
+sc = await fs.grep("ALPHA", path="dir_a", smart_case=True)
+assert sc["files_matched"] == 0, sc
+
+# Multiline match populates snake_case end_line.
+ml = await fs.grep("START\\nMIDDLE\\nEND", path="dir_a/multi.rs", multiline=True)
+assert ml["files_matched"] == 1, ml
+assert ml["matches"][0]["line"] == 1, ml
+assert ml["matches"][0]["end_line"] == 3, ml
+
+# files_with_matches early exits on first 8 KiB chunk.
+fwm = await fs.grep("FIRST_HIT", path="dir_b/big_hit.rs", mode="files_with_matches")
+assert len(fwm["files"]) == 1 and fwm["files"][0].endswith("dir_b/big_hit.rs"), fwm
+assert fwm["bytes_read"] <= 8192, fwm
+
+# files_without_match lists non-matching files.
+fwom = await fs.grep("FIRST_HIT", path="dir_b", mode="files_without_match", types=["rust"])
+assert fwom["files"] == ["nohit.rs"], fwom
+
+# count mode + max_count cap.
+cnt = await fs.grep("a", path="dir_a/two.rs", mode="count", max_count=1)
+assert len(cnt["counts"]) == 1 and cnt["counts"][0]["path"].endswith("dir_a/two.rs") and cnt["counts"][0]["count"] == 1, cnt
+
+# max_matches truncation telemetry.
+mm = await fs.grep("alpha", path="dir_a", max_matches=1)
+assert mm["truncated"] is True, mm
+assert mm["truncated_reason"] == "max_matches", mm
+
+"ripgrep-py-ok"
+"#,
+                expect_sym = if expect_symlink { "True" } else { "False" },
+            ),
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&out).starts_with("[exited 0] "), "{out}");
+    assert!(out.contains("ripgrep-py-ok"), "{out}");
+}
