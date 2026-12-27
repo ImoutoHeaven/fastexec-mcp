@@ -309,7 +309,6 @@ fn entry_info_for(path: &Path) -> Option<EntryInfo> {
 struct HostScanSource<'a> {
     root: PathBuf,
     shown_root: String,
-    root_error: Option<FsError>,
     cancel: Option<&'a CancellationToken>,
     visited: usize,
     check_cycles: bool,
@@ -375,12 +374,10 @@ impl ScanSource for HostScanSource<'_> {
         }
         let iter = match std::fs::read_dir(&full) {
             Ok(iter) => iter,
-            Err(err) => {
-                if dir.is_empty() {
-                    self.root_error = Some(fs_ops::map_io_error("scan", &self.shown_root, err));
-                }
-                return Ok(None);
+            Err(err) if dir.is_empty() => {
+                return Err(fs_ops::map_io_error("scan", &self.shown_root, err));
             }
+            Err(_) => return Ok(None),
         };
         let mut children = Vec::new();
         for (scanned, item) in iter.enumerate() {
@@ -505,7 +502,6 @@ pub(super) fn scan_dir(
     let mut source = HostScanSource {
         root,
         shown_root: shown_root.clone(),
-        root_error: None,
         cancel,
         visited: 0,
         check_cycles,
@@ -527,18 +523,13 @@ pub(super) fn scan_dir(
             }
             Ok((dto, source.lease))
         }
-        None => {
-            if let Some(err) = source.root_error {
-                return Err(err);
-            }
-            Err(FsError::new(
-                FsErrorKind::NotFound,
-                format!(
-                    "Cannot scan {shown_root}: {}.",
-                    io::Error::from(io::ErrorKind::NotFound)
-                ),
-            ))
-        }
+        None => Err(FsError::new(
+            FsErrorKind::NotFound,
+            format!(
+                "Cannot scan {shown_root}: {}.",
+                io::Error::from(io::ErrorKind::NotFound)
+            ),
+        )),
     }
 }
 
@@ -930,7 +921,6 @@ mod tests {
         let mut source = HostScanSource {
             root: dir.join("does-not-exist-root"),
             shown_root: "does-not-exist-root".into(),
-            root_error: None,
             cancel: None,
             visited: 0,
             check_cycles: false,
@@ -939,17 +929,17 @@ mod tests {
             lease: Lease::empty(&pool),
             pool_limit: pool.limit(),
         };
-        assert!(source.list("").unwrap().is_none());
-        assert!(source.root_error.is_some());
+        assert_eq!(source.list("").unwrap_err().kind, FsErrorKind::NotFound);
         drop(source);
         assert_eq!(pool.used(), 0);
 
-        // Root (euid 0) bypasses chmod 000 DAC checks.
-        if unsafe { libc::geteuid() } != 0 {
-            let secret = dir.join("secret");
-            fs::create_dir(&secret).unwrap();
-            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
-            let err = scan_dir(
+        let secret = dir.join("secret");
+        fs::create_dir(&secret).unwrap();
+        fs::write(secret.join("child.txt"), "x").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let dac_enforced = fs::read_dir(&secret).is_err();
+        if dac_enforced {
+            let result = scan_dir(
                 ScanWireArgs {
                     path: "secret".into(),
                     max_depth: None,
@@ -960,10 +950,11 @@ mod tests {
                 },
                 &launch,
                 None,
-            )
-            .unwrap_err();
+            );
             fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(err.kind, FsErrorKind::Permission);
+            assert_eq!(result.unwrap_err().kind, FsErrorKind::Permission);
+        } else {
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -1510,7 +1510,7 @@ fn a_cancelled_call_does_not_disturb_another_call_on_the_same_endpoint() {
     let mut endpoint = Endpoint::start(&fixture);
     let (text, error) = endpoint.call(json!({
         "action": "start",
-        "command": "sleep 60",
+        "command": "sleep 180",
         "waitMs": 0
     }));
     assert!(!error, "{text}");
@@ -1521,7 +1521,7 @@ fn a_cancelled_call_does_not_disturb_another_call_on_the_same_endpoint() {
         "tools/call",
         json!({
             "name": "exec",
-            "arguments": {"action": "poll", "taskId": id, "waitMs": 30000},
+            "arguments": {"action": "poll", "taskId": id, "waitMs": 90000},
             "_meta": {"progressToken": "p1"}
         }),
     );

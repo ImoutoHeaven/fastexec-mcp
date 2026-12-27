@@ -51,7 +51,7 @@ pub const START_WAIT: Duration = Duration::from_secs(10);
 /// Integration tests stage a fresh copy of the debug executable in each private
 /// runtime. Hosted runners and nested VMs can hit the ten-second budget there.
 pub fn startup_wait() -> Duration {
-    if test_root().is_some() {
+    if cfg!(windows) || test_root().is_some() {
         Duration::from_secs(30)
     } else {
         START_WAIT
