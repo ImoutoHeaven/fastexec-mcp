@@ -25,6 +25,7 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http2", "service"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 ignore = "0.4"
+memchr = "2.8"
 monty = "=1.7.0"
 monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
 monty-types = { version = "=1.7.0", features = ["tzdb"] }

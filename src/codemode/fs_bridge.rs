@@ -22,7 +22,7 @@ use crate::files::fs_ops::{self, FsError, FsErrorKind};
 use crate::files::path::{display_path, target_dir_identity, with_path_workspace};
 use crate::files::search::{
     self, DEFAULT_GLOB_MAX_RESULTS, DEFAULT_GREP_MAX_FILE_BYTES, DEFAULT_GREP_MAX_MATCHES,
-    GlobKind, GlobRequest, GrepRequest, WalkOptions,
+    GlobKind, GlobRequest, GrepMode, GrepRequest, WalkOptions,
 };
 use crate::lease::Lease;
 use base64::Engine;
@@ -126,10 +126,26 @@ pub(super) struct ScanWireArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct GlobWireArgs {
     #[serde(default)]
-    pattern: Option<String>,
+    pattern: Option<StringOrVec>,
     #[serde(default)]
     root: Option<String>,
     #[serde(default = "default_true")]
@@ -141,7 +157,13 @@ pub(super) struct GlobWireArgs {
     #[serde(default)]
     max_depth: Option<usize>,
     #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default)]
+    types_not: Vec<String>,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -153,15 +175,27 @@ pub(super) struct GlobWireArgs {
 pub(super) struct GrepWireArgs {
     pattern: String,
     #[serde(default)]
-    path: Option<String>,
+    path: Option<StringOrVec>,
     #[serde(default)]
     fixed_strings: bool,
     #[serde(default)]
     case_insensitive: bool,
     #[serde(default)]
+    smart_case: bool,
+    #[serde(default)]
+    word: bool,
+    #[serde(default)]
+    multiline: bool,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
     include: Vec<String>,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default)]
+    types_not: Vec<String>,
     #[serde(default = "default_true")]
     gitignore: bool,
     #[serde(default)]
@@ -176,6 +210,8 @@ pub(super) struct GrepWireArgs {
     context: Option<usize>,
     #[serde(default)]
     max_matches: Option<usize>,
+    #[serde(default)]
+    max_count: Option<usize>,
     #[serde(default)]
     max_file_bytes: Option<usize>,
 }
@@ -649,7 +685,7 @@ pub(super) fn execute_and_encode(
                 Err(err) => return admit_fs_err(err, launch, &delivery),
             };
             let req = GlobRequest {
-                pattern: args.pattern,
+                pattern: args.pattern.map(StringOrVec::into_vec),
                 root: args.root,
                 kind,
                 max_results: args.max_results.unwrap_or(DEFAULT_GLOB_MAX_RESULTS),
@@ -658,20 +694,42 @@ pub(super) fn execute_and_encode(
                     hidden: args.hidden,
                     follow_symlinks: args.follow_symlinks,
                     max_depth: args.max_depth,
-                    include: Vec::new(),
+                    include: args.include,
                     exclude: args.exclude,
+                    types: args.types,
+                    types_not: args.types_not,
                 },
             };
             match search::glob(&req, launch, Some(cancel)) {
-                Ok(result) => admit_ok(&result.value, None, 0, launch, &delivery, cancel),
+                Ok((result, mut lease)) => {
+                    let retained = lease.bytes();
+                    admit_ok(
+                        &result,
+                        Some(&mut lease),
+                        retained,
+                        launch,
+                        &delivery,
+                        cancel,
+                    )
+                }
                 Err(err) => admit_fs_err(err, launch, &delivery),
             }
         }
         FsCall::Grep(args) => {
+            let mode = match GrepMode::parse(args.mode.as_deref()) {
+                Ok(m) => m,
+                Err(err) => return admit_fs_err(err, launch, &delivery),
+            };
             let mut req = GrepRequest::new(args.pattern);
             req.fixed_strings = args.fixed_strings;
             req.case_insensitive = args.case_insensitive;
-            req.path = args.path;
+            req.smart_case = args.smart_case;
+            req.word = args.word;
+            req.multiline = args.multiline;
+            req.mode = mode;
+            if let Some(p) = args.path {
+                req.paths = p.into_vec();
+            }
             req.walk = WalkOptions {
                 gitignore: args.gitignore,
                 hidden: args.hidden,
@@ -679,13 +737,26 @@ pub(super) fn execute_and_encode(
                 max_depth: args.max_depth,
                 include: args.include,
                 exclude: args.exclude,
+                types: args.types,
+                types_not: args.types_not,
             };
             req.encoding = args.encoding;
             req.context = args.context.unwrap_or(0);
             req.max_matches = args.max_matches.unwrap_or(DEFAULT_GREP_MAX_MATCHES);
+            req.max_count = args.max_count;
             req.max_file_bytes = args.max_file_bytes.unwrap_or(DEFAULT_GREP_MAX_FILE_BYTES);
             match search::grep(&req, launch, Some(cancel)) {
-                Ok(result) => admit_ok(&result.value, None, 0, launch, &delivery, cancel),
+                Ok((result, mut lease)) => {
+                    let retained = lease.bytes();
+                    admit_ok(
+                        &result,
+                        Some(&mut lease),
+                        retained,
+                        launch,
+                        &delivery,
+                        cancel,
+                    )
+                }
                 Err(err) => admit_fs_err(err, launch, &delivery),
             }
         }
