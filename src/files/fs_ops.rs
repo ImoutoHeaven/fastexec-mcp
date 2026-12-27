@@ -8,7 +8,7 @@ use super::path::{
     canonical_target, display_path, open_regular, resolve as resolve_path, with_path_workspace,
 };
 use crate::env::LaunchContext;
-use crate::lease::{Lease, Owned, Owner};
+use crate::lease::Lease;
 use serde::Serialize;
 use std::fmt;
 use std::io::{self, Read};
@@ -203,7 +203,7 @@ pub(crate) fn read_bytes(
     path: &str,
     launch: &LaunchContext,
     cancel: Option<&CancellationToken>,
-) -> Result<Owned<Vec<u8>>, FsError> {
+) -> Result<(Vec<u8>, Lease), FsError> {
     check_cancelled(cancel, "while reading file")?;
     let prepared = with_path_workspace(path, launch, 0, |_| {
         let resolved = resolve_fs_path(path, launch)?;
@@ -264,7 +264,17 @@ pub(crate) fn read_bytes(
     }
 
     lease.shrink_to(buf.capacity());
-    Ok(Owned::new(buf, Owner::new(lease)))
+    Ok((buf, lease))
+}
+
+fn shown_path_for_error(path: &str, launch: &LaunchContext) -> String {
+    with_path_workspace(path, launch, 0, |_| {
+        resolve_fs_path(path, launch)
+            .map(|p| display_path(&p))
+            .unwrap_or_else(|_| path.to_owned())
+    })
+    .map(|owned| owned.value)
+    .unwrap_or_else(|_| path.to_owned())
 }
 
 pub(crate) fn read_text(
@@ -272,29 +282,39 @@ pub(crate) fn read_text(
     encoding_label: Option<&str>,
     launch: &LaunchContext,
     cancel: Option<&CancellationToken>,
-) -> Result<Owned<String>, FsError> {
+) -> Result<(String, Lease), FsError> {
     check_cancelled(cancel, "while reading file")?;
     let enc = encoding::resolve_text_encoding(encoding_label)
         .map_err(|err| FsError::validation(err.into_message()))?;
-    let raw = read_bytes(path, launch, cancel)?;
+    let (bytes, mut raw_lease) = read_bytes(path, launch, cancel)?;
+    if enc == encoding_rs::UTF_8 {
+        if simdutf8::basic::from_utf8(&bytes).is_err() {
+            let shown = shown_path_for_error(path, launch);
+            return Err(FsError::new(
+                FsErrorKind::Encoding,
+                format!(
+                    "Cannot read {shown}: {}.",
+                    DecodeError::malformed_message(encoding_rs::UTF_8)
+                ),
+            ));
+        }
+        // SAFETY: `simdutf8::basic::from_utf8(&bytes)` just verified strict UTF-8 validity.
+        let text = unsafe { String::from_utf8_unchecked(bytes) };
+        raw_lease.shrink_to(text.capacity());
+        return Ok((text, raw_lease));
+    }
     let pool = launch.memory();
     let mut lease = Lease::empty(pool);
     let mut retained = 0usize;
     let decoded =
-        encoding::decode_strict_leased(&raw.value, enc, &mut lease, &mut retained, pool.limit());
+        encoding::decode_strict_leased(&bytes, enc, &mut lease, &mut retained, pool.limit());
     match decoded {
         Ok(text) => {
-            drop(raw);
-            Ok(Owned::new(text, Owner::new(lease)))
+            drop((bytes, raw_lease));
+            Ok((text, lease))
         }
         Err(DecodeError::Malformed(bad_enc)) => {
-            let shown = with_path_workspace(path, launch, 0, |_| {
-                resolve_fs_path(path, launch)
-                    .map(|p| display_path(&p))
-                    .unwrap_or_else(|_| path.to_owned())
-            })
-            .map(|owned| owned.value)
-            .unwrap_or_else(|_| path.to_owned());
+            let shown = shown_path_for_error(path, launch);
             Err(FsError::new(
                 FsErrorKind::Encoding,
                 format!(
@@ -322,18 +342,13 @@ pub(crate) fn stat(
     .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))?;
     let (resolved, shown_path) = prepared.value?;
 
-    let (meta, is_symlink) = if follow_symlinks {
-        let target =
-            std::fs::metadata(&resolved).map_err(|err| map_io_error("stat", &shown_path, err))?;
-        let link = std::fs::symlink_metadata(&resolved)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        (target, link)
+    let link_meta = std::fs::symlink_metadata(&resolved)
+        .map_err(|err| map_io_error("stat", &shown_path, err))?;
+    let is_symlink = link_meta.file_type().is_symlink();
+    let meta = if is_symlink && follow_symlinks {
+        std::fs::metadata(&resolved).map_err(|err| map_io_error("stat", &shown_path, err))?
     } else {
-        let link_meta = std::fs::symlink_metadata(&resolved)
-            .map_err(|err| map_io_error("stat", &shown_path, err))?;
-        let link = link_meta.file_type().is_symlink();
-        (link_meta, link)
+        link_meta
     };
 
     let readonly = meta.permissions().readonly();
@@ -373,7 +388,7 @@ pub(crate) fn readdir(
     path: &str,
     launch: &LaunchContext,
     cancel: Option<&CancellationToken>,
-) -> Result<Owned<Vec<DirEntry>>, FsError> {
+) -> Result<(Vec<DirEntry>, Lease), FsError> {
     check_cancelled(cancel, "while reading directory")?;
     let prepared = with_path_workspace(path, launch, 0, |_| {
         let resolved = resolve_fs_path(path, launch)?;
@@ -420,7 +435,7 @@ pub(crate) fn readdir(
 
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     lease.shrink_to(retained);
-    Ok(Owned::new(entries, Owner::new(lease)))
+    Ok((entries, lease))
 }
 
 pub(crate) fn resolve(path: &str, strict: bool, launch: &LaunchContext) -> Result<String, FsError> {
@@ -475,10 +490,10 @@ mod tests {
         fs::write(dir.join("gbk.txt"), [0xD6, 0xD0, 0xCE, 0xC4]).unwrap();
 
         let utf8 = read_text("utf8.txt", None, &launch, None).unwrap();
-        assert_eq!(utf8.value, "hello 世界");
+        assert_eq!(utf8.0, "hello 世界");
 
         let gbk = read_text("gbk.txt", Some("gbk"), &launch, None).unwrap();
-        assert_eq!(gbk.value, "中文");
+        assert_eq!(gbk.0, "中文");
 
         let err = read_text("gbk.txt", None, &launch, None).unwrap_err();
         assert_eq!(err.kind, FsErrorKind::Encoding);
@@ -548,7 +563,7 @@ mod tests {
 
         let entries = readdir(".", &launch, None).unwrap();
         let names: Vec<_> = entries
-            .value
+            .0
             .iter()
             .map(|e| (e.name.as_str(), e.kind))
             .collect();
@@ -606,7 +621,7 @@ mod tests {
             fs::write(dir.join(bad_name), "x").unwrap();
             fs::write(dir.join("good.txt"), "g").unwrap();
             let entries = readdir(".", &launch, None).unwrap();
-            let names: Vec<_> = entries.value.iter().map(|e| e.name.as_str()).collect();
+            let names: Vec<_> = entries.0.iter().map(|e| e.name.as_str()).collect();
             assert!(names.contains(&"good.txt"));
             assert!(!names.iter().any(|n| n.starts_with("bad-")));
         }
@@ -633,6 +648,24 @@ mod tests {
 
         let err = read_bytes("data.bin", &launch, None).unwrap_err();
         assert_eq!(err.kind, FsErrorKind::Overload);
+        assert_eq!(pool.used(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_utf8_1mib_fits_in_1_5mib_pool_and_releases_lease() {
+        let dir = temp_dir("utf8-zero-copy");
+        let payload = "a".repeat(1024 * 1024);
+        fs::write(dir.join("one_mib.txt"), &payload).unwrap();
+        let pool = crate::lease::BytePool::new(1536 * 1024);
+        let launch =
+            Arc::new(LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone()));
+
+        let (text, lease) = read_text("one_mib.txt", None, &launch, None).unwrap();
+        assert_eq!(text.len(), payload.len());
+        assert!(pool.used() <= 1536 * 1024);
+        drop((text, lease));
         assert_eq!(pool.used(), 0);
 
         let _ = fs::remove_dir_all(&dir);

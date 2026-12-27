@@ -90,7 +90,7 @@ impl EncodeError {
 
 pub(super) fn validate_strict(raw: &[u8], encoding: &'static Encoding) -> Result<(), DecodeError> {
     if encoding == encoding_rs::UTF_8 {
-        return std::str::from_utf8(raw)
+        return simdutf8::basic::from_utf8(raw)
             .map(|_| ())
             .map_err(|_| DecodeError::Malformed(encoding_rs::UTF_8));
     }

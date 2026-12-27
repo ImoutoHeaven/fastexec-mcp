@@ -19,7 +19,7 @@ use super::control::{BridgeHandle, ProgramDelivery};
 use super::encode::{self, ErrEnvelope, OkEnvelope, ProgramOutcome};
 use crate::env::LaunchContext;
 use crate::files::fs_ops::{self, FsError, FsErrorKind};
-use crate::files::path::{display_path, with_path_workspace};
+use crate::files::path::{display_path, target_dir_identity, with_path_workspace};
 use crate::files::search::{
     self, DEFAULT_GLOB_MAX_RESULTS, DEFAULT_GREP_MAX_FILE_BYTES, DEFAULT_GREP_MAX_MATCHES,
     GlobKind, GlobRequest, GrepRequest, WalkOptions,
@@ -230,34 +230,22 @@ impl FsCall {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum DirId {
-    #[cfg(unix)]
-    Unix(u64, u64),
-    #[cfg(not(unix))]
-    Path(PathBuf),
-}
+type DirId = (u64, u64, u64);
 
 fn dir_identity(path: &Path) -> Option<DirId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
-        Some(DirId::Unix(meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let canon = std::fs::canonicalize(path).ok()?;
-        Some(DirId::Path(canon))
-    }
+    target_dir_identity(path).ok()
 }
 
-fn dir_id_heap_bytes(id: &DirId) -> usize {
-    match id {
-        #[cfg(unix)]
-        DirId::Unix(_, _) => 0,
-        #[cfg(not(unix))]
-        DirId::Path(p) => p.as_os_str().len(),
+fn scan_dto_heap_bytes(dto: &ScanReplyDto) -> usize {
+    match dto {
+        ScanReplyDto::Tree { entries } => entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ScanEntryDto>())
+            .saturating_add(entries.iter().map(|e| e.path.capacity()).sum::<usize>()),
+        ScanReplyDto::Matches { matches } => matches
+            .capacity()
+            .saturating_mul(std::mem::size_of::<String>())
+            .saturating_add(matches.iter().map(String::capacity).sum::<usize>()),
     }
 }
 
@@ -284,6 +272,8 @@ fn entry_info_for(path: &Path) -> Option<EntryInfo> {
 
 struct HostScanSource<'a> {
     root: PathBuf,
+    shown_root: String,
+    root_error: Option<FsError>,
     cancel: Option<&'a CancellationToken>,
     visited: usize,
     check_cycles: bool,
@@ -332,7 +322,6 @@ impl HostScanSource<'_> {
         let key = dir.to_owned();
         self.charge(
             key.capacity()
-                .saturating_add(dir_id_heap_bytes(&id))
                 .saturating_add(std::mem::size_of::<(String, DirId)>()),
         )?;
         self.dir_ids.insert(key, id);
@@ -350,7 +339,12 @@ impl ScanSource for HostScanSource<'_> {
         }
         let iter = match std::fs::read_dir(&full) {
             Ok(iter) => iter,
-            Err(_) => return Ok(None),
+            Err(err) => {
+                if dir.is_empty() {
+                    self.root_error = Some(fs_ops::map_io_error("scan", &self.shown_root, err));
+                }
+                return Ok(None);
+            }
         };
         let mut children = Vec::new();
         for (scanned, item) in iter.enumerate() {
@@ -365,8 +359,22 @@ impl ScanSource for HostScanSource<'_> {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Some(info) = entry_info_for(&entry.path()) else {
+            let Ok(ft) = entry.file_type() else {
                 continue;
+            };
+            let is_symlink = ft.is_symlink();
+            let (is_dir, is_file) = if is_symlink {
+                match std::fs::metadata(entry.path()) {
+                    Ok(target) => (target.file_type().is_dir(), target.file_type().is_file()),
+                    Err(_) => (false, false),
+                }
+            } else {
+                (ft.is_dir(), ft.is_file())
+            };
+            let info = EntryInfo {
+                is_dir,
+                is_file,
+                is_symlink,
             };
             if self.visited.saturating_add(children.len()) >= MAX_SCAN_ENTRIES {
                 return Err(FsError::new(
@@ -427,7 +435,7 @@ pub(super) fn scan_dir(
     args: ScanWireArgs,
     launch: &LaunchContext,
     cancel: Option<&CancellationToken>,
-) -> Result<ScanReply, FsError> {
+) -> Result<(ScanReplyDto, Lease), FsError> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(FsError::cancelled("while scanning directory"));
     }
@@ -460,6 +468,8 @@ pub(super) fn scan_dir(
     let pool = launch.memory();
     let mut source = HostScanSource {
         root,
+        shown_root: shown_root.clone(),
+        root_error: None,
         cancel,
         visited: 0,
         check_cycles,
@@ -469,20 +479,30 @@ pub(super) fn scan_dir(
         pool_limit: pool.limit(),
     };
     if check_cycles && let Some(root_id) = dir_identity(&source.root) {
-        source.charge(
-            dir_id_heap_bytes(&root_id).saturating_add(std::mem::size_of::<(String, DirId)>()),
-        )?;
+        source.charge(std::mem::size_of::<(String, DirId)>())?;
         source.dir_ids.insert(String::new(), root_id);
     }
     match collect_scan(&scan_args, &mut source)? {
-        Some(reply) => Ok(reply),
-        None => Err(FsError::new(
-            FsErrorKind::NotFound,
-            format!(
-                "Cannot scan {shown_root}: {}.",
-                io::Error::from(io::ErrorKind::NotFound)
-            ),
-        )),
+        Some(reply) => {
+            let dto = ScanReplyDto::from(reply);
+            let retained = scan_dto_heap_bytes(&dto);
+            if !source.lease.try_resize(retained) {
+                return Err(FsError::overload(pool.limit(), "while scanning directory"));
+            }
+            Ok((dto, source.lease))
+        }
+        None => {
+            if let Some(err) = source.root_error {
+                return Err(err);
+            }
+            Err(FsError::new(
+                FsErrorKind::NotFound,
+                format!(
+                    "Cannot scan {shown_root}: {}.",
+                    io::Error::from(io::ErrorKind::NotFound)
+                ),
+            ))
+        }
     }
 }
 
@@ -550,9 +570,9 @@ pub(super) fn execute_and_encode(
     match call {
         FsCall::ReadText(args) => {
             match fs_ops::read_text(&args.path, args.encoding.as_deref(), launch, Some(cancel)) {
-                Ok(owned) => {
-                    let cap = owned.value.capacity();
-                    admit_ok(&owned.value, None, cap, launch, &delivery, cancel)
+                Ok((text, mut lease)) => {
+                    let cap = text.capacity();
+                    admit_ok(&text, Some(&mut lease), cap, launch, &delivery, cancel)
                 }
                 Err(err) => admit_fs_err(err, launch, &delivery),
             }
@@ -561,10 +581,10 @@ pub(super) fn execute_and_encode(
             // shortcut: base64-over-JSON for fs.readBytes (<= 4 MiB raw); upgrade to raw binary
             // Outcome::Bytes / WorkerToHost blob only if readBytes cap is raised above 16 MiB.
             match fs_ops::read_bytes(&args.path, launch, Some(cancel)) {
-                Ok(raw) => {
-                    let enc_len = raw.value.len().div_ceil(3).saturating_mul(4);
+                Ok((raw, raw_lease)) => {
+                    let enc_len = raw.len().div_ceil(3).saturating_mul(4);
                     let pool = launch.memory();
-                    let Some(mut lease) = pool.try_acquire(enc_len.max(16)) else {
+                    let Some(mut b64_lease) = pool.try_acquire(enc_len.max(16)) else {
                         return admit_fs_err(
                             FsError::overload(pool.limit(), "while encoding file bytes"),
                             launch,
@@ -572,10 +592,10 @@ pub(super) fn execute_and_encode(
                         );
                     };
                     let mut b64 = String::with_capacity(enc_len);
-                    base64::engine::general_purpose::STANDARD.encode_string(&raw.value, &mut b64);
-                    drop(raw);
+                    base64::engine::general_purpose::STANDARD.encode_string(&raw, &mut b64);
+                    drop((raw, raw_lease));
                     let cap = b64.capacity();
-                    admit_ok(&b64, Some(&mut lease), cap, launch, &delivery, cancel)
+                    admit_ok(&b64, Some(&mut b64_lease), cap, launch, &delivery, cancel)
                 }
                 Err(err) => admit_fs_err(err, launch, &delivery),
             }
@@ -589,7 +609,27 @@ pub(super) fn execute_and_encode(
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
         FsCall::Readdir(args) => match fs_ops::readdir(&args.path, launch, Some(cancel)) {
-            Ok(entries) => admit_ok(&entries.value, None, 0, launch, &delivery, cancel),
+            Ok((entries, mut lease)) => {
+                let retained = entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<fs_ops::DirEntry>())
+                    .saturating_add(entries.iter().map(|e| e.name.capacity()).sum::<usize>());
+                if !lease.try_resize(retained) {
+                    return admit_fs_err(
+                        FsError::overload(launch.memory().limit(), "while reading directory"),
+                        launch,
+                        &delivery,
+                    );
+                }
+                admit_ok(
+                    &entries,
+                    Some(&mut lease),
+                    retained,
+                    launch,
+                    &delivery,
+                    cancel,
+                )
+            }
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
         FsCall::Resolve(args) => match fs_ops::resolve(&args.path, args.strict, launch) {
@@ -597,9 +637,9 @@ pub(super) fn execute_and_encode(
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
         FsCall::Scan(args) => match scan_dir(args, launch, Some(cancel)) {
-            Ok(reply) => {
-                let dto = ScanReplyDto::from(reply);
-                admit_ok(&dto, None, 0, launch, &delivery, cancel)
+            Ok((dto, mut lease)) => {
+                let retained = scan_dto_heap_bytes(&dto);
+                admit_ok(&dto, Some(&mut lease), retained, launch, &delivery, cancel)
             }
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
@@ -685,7 +725,7 @@ mod tests {
         fs::write(dir.join("sub/b.rs"), "fn b() {}").unwrap();
         fs::write(dir.join("sub/c.txt"), "text").unwrap();
 
-        let tree_reply = scan_dir(
+        let (tree_dto, _tree_lease) = scan_dir(
             ScanWireArgs {
                 path: ".".into(),
                 max_depth: None,
@@ -698,7 +738,6 @@ mod tests {
             None,
         )
         .unwrap();
-        let tree_dto = ScanReplyDto::from(tree_reply);
         let json = serde_json::to_string(&tree_dto).unwrap();
         let decoded: ScanReplyDto = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, tree_dto);
@@ -710,7 +749,7 @@ mod tests {
             ScanReplyDto::Matches { .. } => panic!("expected tree reply"),
         }
 
-        let match_reply = scan_dir(
+        let (match_dto, _match_lease) = scan_dir(
             ScanWireArgs {
                 path: ".".into(),
                 max_depth: None,
@@ -723,7 +762,7 @@ mod tests {
             None,
         )
         .unwrap();
-        match ScanReplyDto::from(match_reply) {
+        match match_dto {
             ScanReplyDto::Matches { mut matches } => {
                 matches.sort();
                 assert_eq!(matches, vec!["a.rs", "sub/b.rs"]);
@@ -743,7 +782,7 @@ mod tests {
         fs::write(dir.join("a/file.txt"), "ok").unwrap();
         std::os::unix::fs::symlink(dir.join("a"), dir.join("a/loop")).unwrap();
 
-        let reply = scan_dir(
+        let (reply, _lease) = scan_dir(
             ScanWireArgs {
                 path: ".".into(),
                 max_depth: None,
@@ -757,16 +796,163 @@ mod tests {
         )
         .unwrap();
         match reply {
-            ScanReply::Tree(entries) => {
+            ScanReplyDto::Tree { entries } => {
                 assert!(entries.iter().any(|e| e.path == "a/file.txt"));
-                assert!(
-                    entries
-                        .iter()
-                        .any(|e| e.path == "a/loop" && e.info.is_symlink)
-                );
+                assert!(entries.iter().any(|e| e.path == "a/loop" && e.is_symlink));
             }
-            ScanReply::Matches(_) => panic!("expected tree reply"),
+            ScanReplyDto::Matches { .. } => panic!("expected tree reply"),
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_classifies_symlink_file_and_broken_symlink() {
+        let dir = temp_dir("scan-symlinks");
+        let launch = launch_in(&dir);
+        fs::write(dir.join("target.txt"), "ok").unwrap();
+        std::os::unix::fs::symlink(dir.join("target.txt"), dir.join("link_file")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing.txt"), dir.join("link_broken")).unwrap();
+
+        let (reply, _lease) = scan_dir(
+            ScanWireArgs {
+                path: ".".into(),
+                max_depth: None,
+                follow_symlinks: false,
+                pattern: None,
+                case_sensitive: None,
+                recurse_symlinks: false,
+            },
+            &launch,
+            None,
+        )
+        .unwrap();
+        match reply {
+            ScanReplyDto::Tree { entries } => {
+                let file_link = entries.iter().find(|e| e.path == "link_file").unwrap();
+                assert!(file_link.is_symlink);
+                assert!(file_link.is_file);
+                assert!(!file_link.is_dir);
+
+                let broken = entries.iter().find(|e| e.path == "link_broken").unwrap();
+                assert!(broken.is_symlink);
+                assert!(!broken.is_file);
+                assert!(!broken.is_dir);
+            }
+            ScanReplyDto::Matches { .. } => panic!("expected tree reply"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_propagates_root_read_dir_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("scan-root-err");
+        let pool = crate::lease::BytePool::new(1024 * 1024);
+        let launch =
+            Arc::new(LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone()));
+        // Deterministic check that root read_dir error is captured and not masked as NotFound.
+        let mut source = HostScanSource {
+            root: dir.join("does-not-exist-root"),
+            shown_root: "does-not-exist-root".into(),
+            root_error: None,
+            cancel: None,
+            visited: 0,
+            check_cycles: false,
+            dir_ids: HashMap::new(),
+            state_bytes: 0,
+            lease: Lease::empty(&pool),
+            pool_limit: pool.limit(),
+        };
+        assert!(source.list("").unwrap().is_none());
+        assert!(source.root_error.is_some());
+        drop(source);
+        assert_eq!(pool.used(), 0);
+
+        // Root (euid 0) bypasses chmod 000 DAC checks.
+        if unsafe { libc::geteuid() } != 0 {
+            let secret = dir.join("secret");
+            fs::create_dir(&secret).unwrap();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = scan_dir(
+                ScanWireArgs {
+                    path: "secret".into(),
+                    max_depth: None,
+                    follow_symlinks: false,
+                    pattern: None,
+                    case_sensitive: None,
+                    recurse_symlinks: false,
+                },
+                &launch,
+                None,
+            )
+            .unwrap_err();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(err.kind, FsErrorKind::Permission);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_releases_pool_bytes_for_read_text_readdir_and_scan() {
+        let dir = temp_dir("bridge-pool-zero");
+        fs::write(dir.join("hello.txt"), "hello world").unwrap();
+        let pool = crate::lease::BytePool::new(512 * 1024);
+        let launch =
+            Arc::new(LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone()));
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let script = BridgeHandle::new(
+            Arc::new(crate::tasks::script::ScriptControl::new(
+                std::thread::current(),
+            )),
+            sender,
+        );
+        let cancel = CancellationToken::new();
+
+        let out_text = execute_and_encode(
+            FsCall::ReadText(ReadTextArgs {
+                path: "hello.txt".into(),
+                encoding: None,
+            }),
+            &launch,
+            &script,
+            1,
+            &cancel,
+        );
+        drop(out_text);
+        assert_eq!(pool.used(), 0);
+
+        let out_dir = execute_and_encode(
+            FsCall::Readdir(PathArgs { path: ".".into() }),
+            &launch,
+            &script,
+            2,
+            &cancel,
+        );
+        drop(out_dir);
+        assert_eq!(pool.used(), 0);
+
+        let out_scan = execute_and_encode(
+            FsCall::Scan(ScanWireArgs {
+                path: ".".into(),
+                max_depth: None,
+                follow_symlinks: false,
+                pattern: None,
+                case_sensitive: None,
+                recurse_symlinks: false,
+            }),
+            &launch,
+            &script,
+            3,
+            &cancel,
+        );
+        drop(out_scan);
+        assert_eq!(pool.used(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
