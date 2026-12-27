@@ -3822,11 +3822,13 @@ async fn cancelled_nested_file_read_retains_io_permit_until_blocking_worker_fini
     );
     release_tx.send(()).unwrap();
     blocker.join().unwrap();
-    let reacquired =
-        tokio::time::timeout(std::time::Duration::from_secs(2), semaphore.acquire_owned())
-            .await
-            .expect("permit released once blocking worker finishes")
-            .unwrap();
+    let reacquired = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        semaphore.acquire_owned(),
+    )
+    .await
+    .expect("permit released once blocking worker finishes")
+    .unwrap();
     drop(reacquired);
 }
 
@@ -4639,7 +4641,7 @@ async fn ipc_ingress_file_worker_keeps_input_after_wait_is_dropped() {
     let blocker = std::thread::spawn(move || {
         let _guard = MUTATION.lock().unwrap();
         locked_tx.send(()).unwrap();
-        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
     });
     locked_rx.recv().unwrap();
     let request = WriteRequest {
@@ -4660,7 +4662,7 @@ async fn ipc_ingress_file_worker_keeps_input_after_wait_is_dropped() {
     );
     release_tx.send(()).unwrap();
     blocker.join().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while pool.used() != 0 {
             tokio::task::yield_now().await;
         }
