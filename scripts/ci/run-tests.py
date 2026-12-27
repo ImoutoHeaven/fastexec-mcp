@@ -102,7 +102,9 @@ def run(executable, args, timeout, env, sudo, log_path, handle):
     else:
         command = []
         child_env = dict(os.environ, **env)
-        if os.name == "nt" and stem_of(executable).partition("-")[0] in ("daemon", "mcp"):
+        if (os.name == "nt" or sys.platform.startswith("freebsd")) and (
+            stem_of(executable).partition("-")[0] in ("daemon", "mcp")
+        ):
             # Each case can start several native processes. Explicit libtest flags still win.
             child_env.setdefault("RUST_TEST_THREADS", "2")
     command += [executable] + args
