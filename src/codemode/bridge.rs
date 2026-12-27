@@ -833,25 +833,21 @@ impl Host {
                         })
                     }
                     ToolCall::Fs(call) => {
-                        let _permit = permit.expect("fs acquires an I/O permit");
+                        let permit = permit.expect("fs acquires an I/O permit");
                         let fs_launch = Arc::clone(&launch);
                         let fs_script = script.clone();
                         let fs_cancel = cancel.clone();
-                        let fs_owner = input_owner.clone();
-                        let joined = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return,
-                            joined = tokio::task::spawn_blocking(move || {
-                                let _keep_input = fs_owner;
-                                super::fs_bridge::execute_and_encode(
-                                    *call,
-                                    &fs_launch,
-                                    &fs_script,
-                                    id,
-                                    &fs_cancel,
-                                )
-                            }) => joined,
-                        };
+                        // Blocking I/O can outlive cancellation. Drain it before releasing the slot.
+                        let joined = tokio::task::spawn_blocking(move || {
+                            let _keep = (permit, input_owner);
+                            super::fs_bridge::execute_and_encode(
+                                *call, &fs_launch, &fs_script, id, &fs_cancel,
+                            )
+                        })
+                        .await;
+                        if cancel.is_cancelled() {
+                            return;
+                        }
                         match joined {
                             Ok(outcome) => outcome,
                             Err(_) => {

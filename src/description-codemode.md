@@ -25,8 +25,8 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   `yaml.safe_load`/`yaml.safe_load_all`. `fs.glob` and `fs.grep` honor `.gitignore` by default. `glob`
   accepts array `pattern`, `include`, `types`/`typesNot`; `grep` accepts array `path`,
   `smartCase`/`smart_case`, `word`, `types`/`typesNot`, `mode` (`content`, `files_with_matches`,
-  `files_without_match`, `count`), `maxCount`, `multiline` (`endLine`). Results include
-  `bytesRead`/`walkErrors` and sparse `truncatedReason` (snake_case in Python).
+  `files_without_match`, `count`), `maxCount`, `multiline` (`endLine`). `grep` reports `bytesRead`.
+  Both report `walkErrors`/`truncatedReason` when applicable.
 - Await tools.exec/read/write/edit with tool args (Python: dict or keywords). Results keep raw
   output/text separate from diagnostics. exec returns action, taskId, state, exitCode, output, logPath,
   truncation fields (nonzero exitCode is a result). write returns path, bytes. edit returns path,
@@ -51,8 +51,8 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   MCP image/audio/resource(blob), or base64 data URL. Outer responses include text and media blocks
   with 1-based attachment indices. Use inputless poll for overflow; reattach with bare taskId and
   deduplicate by index if uncertain.
-- waitMs/returnWhen end only the wait (use exec poll to continue, kill to stop), cancelling pending
-  calls; completed file ops stand and started tasks keep running. Uncaught errors exit 1 with
+- waitMs/returnWhen only stop waiting. Poll to continue. Script exit cancels pending calls.
+  Completed writes persist. Started tasks keep running. Uncaught errors exit 1 with
   "Script error:". Per-script limits: 256 KiB code, 256 MiB VM memory, 8 concurrent starts, 8
   file/transcript ops, 1024 pending calls, 256 MiB pending bridge data, 64 MiB output, 4096 starts,
   1024 attachments. Shared disk quota: 4 GiB. JS attach throws TypeError (unattachable) or RangeError

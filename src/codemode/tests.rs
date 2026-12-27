@@ -4397,6 +4397,50 @@ async fn cancellation_before_first_poll_skips_nested_kill() {
     complete(&target).await;
 }
 
+#[test]
+fn cancelled_fs_call_holds_permit_until_blocking_job_finishes() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fixture = Fixture::new();
+        let (control, script, _worker) = prepare_worker().unwrap();
+        let mut host = bridge_host(
+            &fixture,
+            &script,
+            &BytePool::new(1 << 20),
+            &BytePool::new(4096),
+        );
+        host.io_permits.add_permits(1);
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        started.await.unwrap();
+        unwrap_sync_ok(host.call("fs.exists", r#"{"path":"."}"#));
+        tokio::task::yield_now().await;
+        control.stop();
+        tokio::task::yield_now().await;
+        assert_eq!(host.io_permits.available_permits(), 0);
+        assert_eq!(*lock(&script.0.in_flight.0), 1);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *lock(&script.0.in_flight.0) > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(host.io_permits.available_permits(), 1);
+        assert_eq!(script.finish().value.len(), 1);
+    });
+}
+
 #[tokio::test]
 async fn cancellation_drains_dispatched_mutations_and_cancels_queued_ones() {
     let fixture = Fixture::new();
