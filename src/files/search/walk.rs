@@ -191,17 +191,8 @@ pub(super) fn build_types(
         .map_err(|err| FsError::validation(format!("Invalid file type filter: {err}")))
 }
 
-pub(super) fn build_overrides(
-    root: &Path,
-    include: &[String],
-    exclude: &[String],
-) -> Result<Override, FsError> {
+pub(super) fn build_overrides(root: &Path, exclude: &[String]) -> Result<Override, FsError> {
     let mut builder = OverrideBuilder::new(root);
-    for pat in include {
-        builder
-            .add(pat)
-            .map_err(|err| FsError::validation(format!("Invalid include glob {pat:?}: {err}")))?;
-    }
     for pat in exclude {
         builder
             .add(&format!("!{pat}"))
@@ -309,11 +300,10 @@ pub(super) fn build_parallel_walker(
     root: &Path,
     opts: &WalkOptions,
     threads: usize,
-    override_include: &[String],
     pruning_globs: &[String],
     drop_file_segment: bool,
 ) -> Result<WalkParallel, FsError> {
-    let overrides = build_overrides(root, override_include, &opts.exclude)?;
+    let overrides = build_overrides(root, &opts.exclude)?;
     let types = build_types(&opts.types, &opts.types_not)?;
     let prefixes = extract_anchored_prefixes(pruning_globs, drop_file_segment);
     let allow_dot_git = opts.hidden && !opts.gitignore;

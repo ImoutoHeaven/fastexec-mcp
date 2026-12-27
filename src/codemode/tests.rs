@@ -5927,3 +5927,206 @@ return "completed";
         snap.state
     );
 }
+
+#[tokio::test]
+async fn js_fs_glob_multi_pattern_types_and_telemetry() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.dir.join("src")).unwrap();
+    std::fs::write(fixture.dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(fixture.dir.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(fixture.dir.join("README.md"), "# readme\n").unwrap();
+    std::fs::write(fixture.dir.join("skip.txt"), "skip\n").unwrap();
+    #[cfg(unix)]
+    let has_symlink = {
+        std::os::unix::fs::symlink(fixture.dir.join("src/a.rs"), fixture.dir.join("link.rs"))
+            .unwrap();
+        true
+    };
+    #[cfg(not(unix))]
+    let has_symlink = false;
+
+    let (state, output) = fixture
+        .result(&format!(
+            r#"
+function expectTypeErr(fn, label) {{
+    let threw = false;
+    try {{ fn(); }} catch (e) {{ threw = e instanceof TypeError; }}
+    if (!threw) throw new Error("expected TypeError for " + label);
+}}
+expectTypeErr(() => fs.glob([123]), "glob([123])");
+expectTypeErr(() => fs.glob({{ pattern: [123] }}), "glob({{ pattern: [123] }})");
+expectTypeErr(() => fs.glob({{ pattern: 42 }}), "glob({{ pattern: 42 }})");
+expectTypeErr(() => fs.grep("a", {{ path: [123] }}), "grep path [123]");
+expectTypeErr(() => fs.grep({{ pattern: "a", path: 42 }}), "grep path 42");
+
+const multi = await fs.glob(["**/*.rs", "**/*.toml"]);
+if (JSON.stringify(multi.paths) !== JSON.stringify(["Cargo.toml", "src/a.rs"])) {{
+    throw new Error("multi glob unexpected: " + JSON.stringify(multi));
+}}
+const expectedKeys = ["paths", "root", "truncated"];
+if ({has_symlink}) {{
+    if (multi.skippedSymlinks !== 1) {{
+        throw new Error("expected skippedSymlinks=1: " + JSON.stringify(multi));
+    }}
+}} else if (JSON.stringify(Object.keys(multi).sort()) !== JSON.stringify(expectedKeys)) {{
+    throw new Error("unexpected glob keys: " + JSON.stringify(Object.keys(multi).sort()));
+}}
+
+const clean = await fs.glob(["**/*.rs"], {{ root: "src" }});
+if (JSON.stringify(Object.keys(clean).sort()) !== JSON.stringify(expectedKeys)) {{
+    throw new Error("expected clean glob keys: " + JSON.stringify(Object.keys(clean).sort()));
+}}
+
+const filtered = await fs.glob({{
+    pattern: ["**/*.rs"],
+    include: ["**/*.md"],
+    types: ["rust", "markdown"],
+    typesNot: ["toml"],
+}});
+if (JSON.stringify(filtered.paths) !== JSON.stringify(["README.md", "src/a.rs"])) {{
+    throw new Error("filtered glob unexpected: " + JSON.stringify(filtered));
+}}
+
+const capped = await fs.glob(["**/*.rs", "**/*.toml", "**/*.md"], {{ maxResults: 2 }});
+if (!capped.truncated || capped.truncatedReason !== "max_results" || capped.paths.length !== 2) {{
+    throw new Error("capped glob unexpected: " + JSON.stringify(capped));
+}}
+return "ok";
+"#
+        ))
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_grep_ripgrep_options_modes_and_telemetry() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.dir.join("dir_a")).unwrap();
+    std::fs::create_dir_all(fixture.dir.join("dir_b")).unwrap();
+    std::fs::write(
+        fixture.dir.join("dir_a/alpha.rs"),
+        "fn alpha() {\n    NEEDLE foo\n    foobar _foo\n    needle foo\n    needle foo\n}\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.dir.join("dir_b/beta.rs"), "fn beta() {}\n").unwrap();
+    std::fs::write(fixture.dir.join("dir_b/data.json"), "{\"k\":\"needle\"}\n").unwrap();
+    std::fs::write(fixture.dir.join("multi.txt"), "start\nalpha\nbeta\nend\n").unwrap();
+
+    let mut big = String::from("HIT_FIRST_LINE\n");
+    while big.len() < 200 * 1024 {
+        big.push_str("filler line for early exit verification\n");
+    }
+    std::fs::write(fixture.dir.join("big.txt"), big).unwrap();
+
+    #[cfg(unix)]
+    let has_broken_link = {
+        std::os::unix::fs::symlink(
+            fixture.dir.join("does_not_exist"),
+            fixture.dir.join("dir_a/broken.rs"),
+        )
+        .unwrap();
+        true
+    };
+    #[cfg(not(unix))]
+    let has_broken_link = false;
+
+    let (state, output) = fixture
+        .result(&format!(
+            r#"
+const scLower = await fs.grep("needle", {{ path: "dir_a/alpha.rs", smartCase: true }});
+if (scLower.matches.length !== 3) throw new Error("smartCase lower: " + JSON.stringify(scLower));
+
+const scUpper = await fs.grep("Needle", {{ path: "dir_a/alpha.rs", smartCase: true }});
+if (scUpper.matches.length !== 0) throw new Error("smartCase upper: " + JSON.stringify(scUpper));
+
+const scGroup = await fs.grep("(?P<name>needle)", {{ path: "dir_a/alpha.rs", smartCase: true }});
+if (scGroup.matches.length !== 3) throw new Error("smartCase group: " + JSON.stringify(scGroup));
+
+const word = await fs.grep("foo", {{ path: "dir_a/alpha.rs", word: true }});
+if (word.matches.length !== 3) throw new Error("word: " + JSON.stringify(word));
+
+const typed = await fs.grep("needle", {{
+    caseInsensitive: true,
+    types: ["rust"],
+    typesNot: ["json"],
+}});
+if (typed.filesMatched !== 1 || typed.matches.some(m => m.path.endsWith(".json"))) {{
+    throw new Error("types filter: " + JSON.stringify(typed));
+}}
+
+const fwm = await fs.grep("HIT_FIRST_LINE", {{ path: "big.txt", mode: "files_with_matches" }});
+if (fwm.files.length !== 1 || !fwm.files[0].endsWith("big.txt")) {{
+    throw new Error("files_with_matches: " + JSON.stringify(fwm));
+}}
+if (fwm.bytesRead > 8192) {{
+    throw new Error("expected early exit bytesRead <= 8192, got " + fwm.bytesRead);
+}}
+
+const fwom = await fs.grep("needle", {{
+    path: ["dir_a", "dir_b"],
+    smartCase: true,
+    types: ["rust"],
+    mode: "files_without_match",
+}});
+if (JSON.stringify(fwom.files) !== JSON.stringify(["dir_b/beta.rs"])) {{
+    throw new Error("files_without_match: " + JSON.stringify(fwom));
+}}
+
+const cnt = await fs.grep("needle", {{
+    path: "dir_a/alpha.rs",
+    smartCase: true,
+    mode: "count",
+}});
+if (!cnt.counts || cnt.counts.length !== 1 || cnt.counts[0].count !== 3) {{
+    throw new Error("count mode: " + JSON.stringify(cnt));
+}}
+
+const mc = await fs.grep("needle", {{
+    path: "dir_a/alpha.rs",
+    smartCase: true,
+    maxCount: 2,
+    context: 1,
+}});
+if (mc.matches.length !== 2 || !mc.matches[0].before || !mc.matches[1].after) {{
+    throw new Error("maxCount+context: " + JSON.stringify(mc));
+}}
+
+const ml = await fs.grep("alpha\\nbeta", {{ path: "multi.txt", multiline: true }});
+if (ml.matches.length !== 1 || ml.matches[0].line !== 2 || ml.matches[0].endLine !== 3) {{
+    throw new Error("multiline: " + JSON.stringify(ml));
+}}
+
+const multiRoot = await fs.grep("fn ", {{ path: ["dir_a", "dir_b"], types: ["rust"] }});
+if (multiRoot.filesMatched !== 2) throw new Error("multiRoot: " + JSON.stringify(multiRoot));
+
+const capped = await fs.grep("needle", {{
+    path: "dir_a/alpha.rs",
+    smartCase: true,
+    maxMatches: 1,
+}});
+if (!capped.truncated || capped.truncatedReason !== "max_matches" || capped.matches.length !== 1) {{
+    throw new Error("maxMatches truncation: " + JSON.stringify(capped));
+}}
+
+let missingCode = "";
+try {{
+    await fs.grep("x", {{ path: "missing_single.txt" }});
+}} catch (e) {{
+    if (e instanceof ToolError) missingCode = e.code;
+}}
+if (missingCode !== "NOT_FOUND") throw new Error("expected NOT_FOUND, got " + missingCode);
+
+if ({has_broken_link}) {{
+    const we = await fs.grep("needle", {{ path: "dir_a", followSymlinks: true, smartCase: true }});
+    if (we.walkErrors < 1 || typeof we.bytesRead !== "number") {{
+        throw new Error("expected walkErrors >= 1 and bytesRead: " + JSON.stringify(we));
+    }}
+}}
+return "ok";
+"#
+        ))
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}

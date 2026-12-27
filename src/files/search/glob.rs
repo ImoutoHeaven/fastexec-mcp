@@ -252,7 +252,6 @@ pub(crate) fn glob(
         &root,
         &req.walk,
         grant.count(),
-        &[],
         &pos_globs,
         req.kind == GlobKind::File,
     )?;

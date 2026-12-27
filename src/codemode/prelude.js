@@ -910,6 +910,21 @@
             throw new TypeErrorCtor("fs." + op + " path must be a string.");
         }
     }
+    function checkStringArray(arr, msg) {
+        for (let i = 0; i < arr.length; i++) {
+            if (typeof arr[i] !== "string") {
+                throw new TypeErrorCtor(msg);
+            }
+        }
+    }
+    function checkGrepPath(path) {
+        if (path === undefined || typeof path === "string") return;
+        if (isArray(path)) {
+            checkStringArray(path, "fs.grep path array elements must be strings.");
+            return;
+        }
+        throw new TypeErrorCtor("fs.grep path must be a string or array of strings.");
+    }
     function checkFsOpts(opts, op) {
         if (opts !== undefined && (opts === null || typeof opts !== "object" || isArray(opts))) {
             throw new TypeErrorCtor("fs." + op + " options must be an object.");
@@ -964,16 +979,30 @@
             if (typeof pattern === "string") {
                 return callFs("glob", buildFsArgs({ pattern }, opts, "glob"));
             }
+            if (isArray(pattern)) {
+                checkStringArray(pattern, "fs.glob pattern array elements must be strings.");
+                return callFs("glob", buildFsArgs({ pattern }, opts, "glob"));
+            }
             if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
+                if (pattern.pattern !== undefined && typeof pattern.pattern !== "string") {
+                    if (isArray(pattern.pattern)) {
+                        checkStringArray(pattern.pattern, "fs.glob pattern array elements must be strings.");
+                    } else {
+                        throw new TypeErrorCtor("fs.glob pattern must be a string or array of strings.");
+                    }
+                }
                 return callFs("glob", pattern);
             }
-            throw new TypeErrorCtor("fs.glob pattern must be a string or options object.");
+            throw new TypeErrorCtor("fs.glob pattern must be a string, array of strings, or options object.");
         },
         grep(pattern, opts) {
             if (typeof pattern === "string") {
-                return callFs("grep", buildFsArgs({ pattern }, opts, "grep"));
+                const args = buildFsArgs({ pattern }, opts, "grep");
+                checkGrepPath(args.path);
+                return callFs("grep", args);
             }
             if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
+                checkGrepPath(pattern.path);
                 return callFs("grep", pattern);
             }
             throw new TypeErrorCtor("fs.grep pattern must be a string or options object.");

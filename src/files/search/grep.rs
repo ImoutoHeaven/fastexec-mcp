@@ -1267,14 +1267,8 @@ pub(crate) fn grep(
                 } else {
                     None
                 };
-            let walker = build_parallel_walker(
-                target,
-                &req.walk,
-                worker_count,
-                &[],
-                &req.walk.include,
-                true,
-            )?;
+            let walker =
+                build_parallel_walker(target, &req.walk, worker_count, &req.walk.include, true)?;
             let mut builder = GrepBuilder {
                 ctx: &ctx,
                 root: target,
