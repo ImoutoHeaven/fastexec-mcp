@@ -1045,8 +1045,13 @@ fn return_when_auto_encoding_mid_stream_switch_and_screen_utf8_lock() {
         let (pty_handle, pty_log) = task_location(&pty_start);
         let pty_bare = pty_handle.split_once('.').unwrap().0;
         let mut pty_log_bytes = std::fs::read(&pty_log).unwrap();
-        assert!(pty_log_bytes.len() >= gbk_encoded.len());
-        pty_log_bytes[..gbk_encoded.len()].copy_from_slice(&gbk_encoded);
+        let gbk_single_line: Vec<u8> = gbk_encoded
+            .iter()
+            .copied()
+            .map(|b| if b == b'\n' { b' ' } else { b })
+            .collect();
+        assert!(pty_log_bytes.len() >= gbk_single_line.len());
+        pty_log_bytes[..gbk_single_line.len()].copy_from_slice(&gbk_single_line);
         std::fs::write(&pty_log, &pty_log_bytes).unwrap();
 
         let pty_screen = server.exec(json!({
