@@ -5,14 +5,14 @@ use super::types::{
     MAX_GLOB_RESULTS, MAX_GLOB_VISITED,
 };
 use super::walk::{
-    WalkTelemetry, WorkerGrant, build_parallel_walker, check_cancelled, rel_forward_slash,
-    validate_walk_options,
+    ERROR_SAMPLE_BYTES, WalkTelemetry, WorkerGrant, build_parallel_walker, build_positive_matcher,
+    check_cancelled, rel_forward_slash, validate_walk_options,
 };
 use crate::env::LaunchContext;
 use crate::files::fs_ops::{FsError, FsErrorKind, map_io_error, resolve_fs_path};
 use crate::files::path::{display_path, with_path_workspace};
 use crate::lease::Lease;
-use ignore::overrides::{Override, OverrideBuilder};
+use ignore::overrides::Override;
 use ignore::{DirEntry, Error as IgnoreError, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use std::path::Path;
 use std::sync::Mutex;
@@ -31,7 +31,7 @@ fn merge_positive_globs(
                     "glob pattern {pat:?} must not start with '!'; use exclude for negations."
                 )));
             }
-            if !pat.is_empty() && pat != "**/*" {
+            if !pat.is_empty() {
                 out.push(pat.clone());
             }
         }
@@ -43,7 +43,6 @@ fn merge_positive_globs(
 struct GlobShared {
     paths: Vec<String>,
     lease: Lease,
-    retained: usize,
     telemetry: WalkTelemetry,
     max_visited_hit: bool,
 }
@@ -78,8 +77,7 @@ impl GlobWorker<'_> {
         let mut shared = self.ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         let ok = shared.lease.try_grow(grant);
         if ok {
-            shared.retained = shared.retained.saturating_add(grant);
-            self.local_credit += grant - cost;
+            self.local_credit = grant - need;
         }
         ok
     }
@@ -88,13 +86,27 @@ impl GlobWorker<'_> {
 impl Drop for GlobWorker<'_> {
     fn drop(&mut self) {
         let mut shared = self.ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        shared.paths.append(&mut self.paths);
         shared.telemetry.merge(std::mem::take(&mut self.telemetry));
-        if self.local_credit > 0 {
-            shared.retained = shared.retained.saturating_sub(self.local_credit);
-            let target = shared.retained;
-            shared.lease.shrink_to(target);
+        let mut refund = self.local_credit;
+        if shared.paths.is_empty() {
+            shared.paths = std::mem::take(&mut self.paths);
+        } else if !self.paths.is_empty() {
+            let old = shared.paths.capacity();
+            let combined = shared.paths.len() + self.paths.len();
+            if combined > old {
+                if !shared.lease.try_grow(combined * size_of::<String>()) {
+                    self.ctx.overloaded.store(true, Ordering::Release);
+                    return;
+                }
+                shared.paths.reserve_exact(self.paths.len());
+                refund += old * size_of::<String>();
+            }
+            shared.paths.append(&mut self.paths);
+            refund += self.paths.capacity() * size_of::<String>();
+            self.paths = Vec::new();
         }
+        let retained = shared.lease.bytes() - refund;
+        shared.lease.shrink_to(retained);
     }
 }
 
@@ -159,12 +171,16 @@ impl ParallelVisitor for GlobWorker<'_> {
         {
             return WalkState::Continue;
         }
-        let cost = std::mem::size_of::<String>()
-            .saturating_add(rel.capacity())
-            .saturating_add(16);
-        if !self.charge(cost) {
+        let old = self.paths.capacity();
+        let grow = self.paths.len() == old;
+        let next = if grow { (old * 2).max(4) } else { 0 };
+        if !self.charge(rel.capacity() + next * size_of::<String>()) {
             self.ctx.overloaded.store(true, Ordering::Release);
             return WalkState::Quit;
+        }
+        if grow {
+            self.paths.reserve_exact(next - old);
+            self.local_credit += old * size_of::<String>();
         }
         self.paths.push(rel);
         WalkState::Continue
@@ -224,30 +240,17 @@ pub(crate) fn glob(
     let pos_globs = merge_positive_globs(req.pattern.as_deref(), &req.walk.include)?;
     // Apply positive globs via pos_matcher rather than WalkBuilder::overrides because
     // ignore crate overrides take precedence over .gitignore and hidden filters.
-    let pos_matcher: Option<Override> = if !pos_globs.is_empty() {
-        let mut ob = OverrideBuilder::new(&root);
-        for pat in &pos_globs {
-            ob.add(pat).map_err(|err| {
-                FsError::validation(format!("Invalid glob pattern {pat:?}: {err}"))
-            })?;
-        }
-        let built = ob
-            .build()
-            .map_err(|err| FsError::validation(format!("Invalid glob pattern: {err}")))?;
-        Some(built)
-    } else {
-        None
-    };
+    let pos_matcher = build_positive_matcher(&root, &pos_globs)?;
 
     let pool = launch.memory();
     let pool_limit = pool.limit();
     let mut initial_lease = Lease::empty(pool);
-    let initial_retained = shown_root.capacity();
+    let grant = WorkerGrant::acquire();
+    let initial_retained = shown_root.capacity() + (grant.count() + 1) * ERROR_SAMPLE_BYTES;
     if !initial_lease.try_resize(initial_retained) {
         return Err(FsError::overload(pool_limit, "while listing files"));
     }
 
-    let grant = WorkerGrant::acquire();
     let walker = build_parallel_walker(
         &root,
         &req.walk,
@@ -268,7 +271,6 @@ pub(crate) fn glob(
         shared: Mutex::new(GlobShared {
             paths: Vec::new(),
             lease: initial_lease,
-            retained: initial_retained,
             telemetry: WalkTelemetry::default(),
             max_visited_hit: false,
         }),
@@ -286,8 +288,7 @@ pub(crate) fn glob(
     let GlobShared {
         mut paths,
         mut lease,
-        retained,
-        mut telemetry,
+        telemetry,
         max_visited_hit,
     } = ctx.shared.into_inner().unwrap_or_else(|e| e.into_inner());
 
@@ -300,7 +301,10 @@ pub(crate) fn glob(
     } else {
         (false, None)
     };
-    telemetry.finalize_errors();
+    let retained = shown_root.capacity()
+        + paths.capacity() * size_of::<String>()
+        + paths.iter().map(String::capacity).sum::<usize>()
+        + telemetry.error_bytes();
     lease.shrink_to(retained);
 
     Ok((

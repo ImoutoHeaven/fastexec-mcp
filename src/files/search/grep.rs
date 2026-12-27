@@ -19,7 +19,7 @@ use crate::files::fs_ops::{FsError, FsErrorKind, map_io_error, resolve_fs_path};
 use crate::files::path::{display_path, open_regular, with_path_workspace};
 use crate::lease::Lease;
 use encoding_rs::Encoding;
-use ignore::overrides::{Override, OverrideBuilder};
+use ignore::overrides::Override;
 use ignore::{DirEntry, Error as IgnoreError, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -1219,20 +1219,7 @@ pub(crate) fn grep(
             worker.commit_outcome(&disp, outcome);
         } else {
             // Apply positive globs via pos_matcher after .gitignore/hidden filtering, matching glob.rs.
-            let pos_matcher: Option<Override> =
-                if !req.walk.include.is_empty() {
-                    let mut ob = OverrideBuilder::new(target);
-                    for pat in &req.walk.include {
-                        ob.add(pat).map_err(|err| {
-                            FsError::validation(format!("Invalid include glob {pat:?}: {err}"))
-                        })?;
-                    }
-                    Some(ob.build().map_err(|err| {
-                        FsError::validation(format!("Invalid glob pattern: {err}"))
-                    })?)
-                } else {
-                    None
-                };
+            let pos_matcher = super::walk::build_positive_matcher(target, &req.walk.include)?;
             let walker =
                 build_parallel_walker(target, &req.walk, worker_count, &req.walk.include, true)?;
             let mut builder = GrepBuilder {

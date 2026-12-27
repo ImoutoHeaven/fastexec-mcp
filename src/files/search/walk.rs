@@ -9,6 +9,9 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
 
+pub(super) const ERROR_SAMPLE_BYTES: usize =
+    MAX_ERROR_SAMPLES * (size_of::<String>() + MAX_ERROR_BYTES);
+
 static ACTIVE_WALK_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 fn detected_parallelism() -> usize {
@@ -88,8 +91,22 @@ pub(super) struct WalkTelemetry {
 impl WalkTelemetry {
     pub(super) fn record_error(&mut self, msg: String) {
         self.walk_errors += 1;
-        self.errors
-            .push(truncate_prefix_utf8(&msg, MAX_ERROR_BYTES));
+        self.keep_sample(truncate_prefix_utf8(&msg, MAX_ERROR_BYTES));
+    }
+
+    fn keep_sample(&mut self, sample: String) {
+        let index = self.errors.partition_point(|e| e < &sample);
+        if index < MAX_ERROR_SAMPLES {
+            if self.errors.len() == MAX_ERROR_SAMPLES {
+                self.errors.pop();
+            }
+            self.errors.insert(index, sample);
+        }
+    }
+
+    pub(super) fn error_bytes(&self) -> usize {
+        self.errors.capacity() * size_of::<String>()
+            + self.errors.iter().map(String::capacity).sum::<usize>()
     }
 
     pub(super) fn merge(&mut self, other: Self) {
@@ -99,7 +116,9 @@ impl WalkTelemetry {
         self.skipped_non_regular = self
             .skipped_non_regular
             .saturating_add(other.skipped_non_regular);
-        self.errors.extend(other.errors);
+        for sample in other.errors {
+            self.keep_sample(sample);
+        }
     }
 
     pub(super) fn finalize_errors(&mut self) {
@@ -191,11 +210,38 @@ pub(super) fn build_types(
         .map_err(|err| FsError::validation(format!("Invalid file type filter: {err}")))
 }
 
+fn rooted_glob(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if pattern.starts_with("./") {
+        format!("/{}", pattern.trim_start_matches("./")).into()
+    } else {
+        pattern.into()
+    }
+}
+
+pub(super) fn build_positive_matcher(
+    root: &Path,
+    patterns: &[String],
+) -> Result<Option<Override>, FsError> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = OverrideBuilder::new(root);
+    for pat in patterns {
+        builder
+            .add(&rooted_glob(pat))
+            .map_err(|err| FsError::validation(format!("Invalid glob pattern {pat:?}: {err}")))?;
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|err| FsError::validation(format!("Invalid glob pattern: {err}")))
+}
+
 pub(super) fn build_overrides(root: &Path, exclude: &[String]) -> Result<Override, FsError> {
     let mut builder = OverrideBuilder::new(root);
     for pat in exclude {
         builder
-            .add(&format!("!{pat}"))
+            .add(&format!("!{}", rooted_glob(pat)))
             .map_err(|err| FsError::validation(format!("Invalid exclude glob {pat:?}: {err}")))?;
     }
     builder
@@ -328,6 +374,13 @@ pub(super) fn build_parallel_walker(
             if !allow_dot_git && entry.file_name() == ".git" {
                 return false;
             }
+            // A type whitelist on WalkBuilder would override its hidden-file check.
+            if let Some(types) = &types
+                && !entry.file_type().is_some_and(|ft| ft.is_dir())
+                && types.matched(entry.path(), false).is_ignore()
+            {
+                return false;
+            }
             if let Some(ref ps) = prefixes
                 && entry.file_type().is_some_and(|ft| ft.is_dir())
                 && let Ok(rel) = entry.path().strip_prefix(&root_for_filter)
@@ -336,9 +389,6 @@ pub(super) fn build_parallel_walker(
             }
             true
         });
-    if let Some(t) = types {
-        builder.types(t);
-    }
     if let Some(depth) = opts.max_depth {
         builder.max_depth(Some(depth));
     }

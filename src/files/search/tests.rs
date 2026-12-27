@@ -80,6 +80,62 @@ fn glob_respects_gitignore_hidden_and_exclude_precedence() {
 }
 
 #[test]
+fn glob_releases_truncated_paths_and_respects_rooted_patterns() {
+    let dir = temp_dir("glob-retained");
+    let launch = launch_in(&dir);
+    fs::create_dir(dir.join("nested")).unwrap();
+    fs::write(dir.join("nested/a.rs"), "").unwrap();
+    fs::write(dir.join("a.rs"), "").unwrap();
+    for i in 0..128 {
+        fs::write(dir.join(format!("test-file-{i}.txt")), "").unwrap();
+    }
+    let mut req = GlobRequest {
+        max_results: 1,
+        ..Default::default()
+    };
+    let (res, lease) = glob(&req, &launch, None).unwrap();
+    assert_eq!(res.paths, ["a.rs"]);
+    assert!(res.truncated);
+    assert_eq!(
+        lease.bytes(),
+        res.root.capacity() + res.paths.capacity() * size_of::<String>() + res.paths[0].capacity()
+    );
+    req.pattern = Some(vec!["./*.rs".into()]);
+    let (res, _) = glob(&req, &launch, None).unwrap();
+    assert_eq!(res.paths, ["a.rs"]);
+    assert!(!res.truncated);
+    req.walk.exclude.push("./a.rs".into());
+    assert!(glob(&req, &launch, None).unwrap().0.paths.is_empty());
+    req.walk.exclude.clear();
+    req.pattern = Some(vec!["**/*".into(), "*.rs".into()]);
+    req.max_results = 200;
+    assert_eq!(glob(&req, &launch, None).unwrap().0.paths.len(), 130);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn walk_retains_only_the_first_eight_sorted_samples_across_workers() {
+    use super::walk::WalkTelemetry;
+    let mut total = WalkTelemetry::default();
+    for worker in 0..3 {
+        let mut local = WalkTelemetry::default();
+        for n in (0..60).rev() {
+            local.record_error(format!("{n:02}-{worker}"));
+            assert!(local.errors.len() <= MAX_ERROR_SAMPLES);
+        }
+        total.merge(local);
+        assert!(total.errors.len() <= MAX_ERROR_SAMPLES);
+    }
+    assert_eq!(total.walk_errors, 180);
+    assert_eq!(
+        total.errors,
+        [
+            "00-0", "00-1", "00-2", "01-0", "01-1", "01-2", "02-0", "02-1"
+        ]
+    );
+}
+
+#[test]
 fn glob_multi_pattern_types_validation_and_deterministic_truncation() {
     let dir = temp_dir("glob-det");
     let launch = launch_in(&dir);
@@ -590,6 +646,20 @@ fn grep_include_respects_gitignore_and_hidden() {
     let paths: Vec<&str> = res.matches.iter().map(|m| m.path.as_str()).collect();
     assert_eq!(paths, vec!["kept.rs"]);
 
+    req.walk.types = vec!["rust".into()];
+    let (res, _) = grep(&req, &launch, None).unwrap();
+    assert_eq!(res.matches.len(), 1);
+    let (listed, _) = glob(
+        &GlobRequest {
+            walk: req.walk.clone(),
+            ..Default::default()
+        },
+        &launch,
+        None,
+    )
+    .unwrap();
+    assert_eq!(listed.paths, ["kept.rs"]);
+
     req.walk.gitignore = false;
     req.walk.hidden = true;
     let (res_all, _) = grep(&req, &launch, None).unwrap();
@@ -683,6 +753,9 @@ fn prefix_pruning_runtime_walk_skips_sibling_and_preserves_non_pruned() {
     dot_slash_req.walk.follow_symlinks = true;
     let (dot_slash_res, _) = glob(&dot_slash_req, &launch, None).unwrap();
     assert_eq!(dot_slash_res.walk_errors, 0);
+    assert_eq!(dot_slash_res.paths, ["a/b/hit.rs"]);
+    gr_req.walk.include = vec!["././a/b/*.rs".into()];
+    assert_eq!(grep(&gr_req, &launch, None).unwrap().0.matches.len(), 1);
 
     // Unanchored `*.rs` disables pruning and still finds a/b/hit.rs.
     let unanchored_req = GlobRequest {
