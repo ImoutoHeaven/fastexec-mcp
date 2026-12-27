@@ -582,8 +582,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stat_dangling_symlink_and_fifo_protection() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
 
         let dir = temp_dir("unix");
@@ -599,14 +597,19 @@ mod tests {
         assert_eq!(link_stat.kind, "symlink");
         assert!(link_stat.is_symlink);
 
-        // Non-UTF-8 filename is skipped by readdir.
-        let bad_name = OsStr::from_bytes(b"bad-\xff-name");
-        fs::write(dir.join(bad_name), "x").unwrap();
-        fs::write(dir.join("good.txt"), "g").unwrap();
-        let entries = readdir(".", &launch, None).unwrap();
-        let names: Vec<_> = entries.value.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"good.txt"));
-        assert!(!names.iter().any(|n| n.starts_with("bad-")));
+        // APFS on macOS rejects creating invalid UTF-8 filenames with EILSEQ (os error 92).
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_name = OsStr::from_bytes(b"bad-\xff-name");
+            fs::write(dir.join(bad_name), "x").unwrap();
+            fs::write(dir.join("good.txt"), "g").unwrap();
+            let entries = readdir(".", &launch, None).unwrap();
+            let names: Vec<_> = entries.value.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains(&"good.txt"));
+            assert!(!names.iter().any(|n| n.starts_with("bad-")));
+        }
 
         // FIFO must be rejected immediately without hanging.
         let fifo = dir.join("pipe");
