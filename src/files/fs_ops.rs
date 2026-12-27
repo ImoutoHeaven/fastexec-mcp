@@ -226,14 +226,14 @@ pub(crate) fn read_bytes(
     }
 
     let pool = launch.memory();
+    let pool_limit = pool.limit();
     let reserve = (initial_len as usize).min(MAX_READ_BYTES).saturating_add(1);
-    let mut lease = pool
-        .try_acquire(reserve.saturating_add(READ_CHUNK_BYTES))
-        .ok_or_else(|| FsError::overload(pool.limit(), "while reading file bytes"))?;
+    let mut lease = Lease::empty(pool);
+    let mut retained = 0usize;
     let mut buf = Vec::new();
-    buf.try_reserve(reserve)
-        .map_err(|_| FsError::overload(pool.limit(), "while reading file bytes"))?;
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    encoding::reserve_leased(&mut buf, reserve, &mut lease, &mut retained, pool_limit)
+        .map_err(|_| FsError::overload(pool_limit, "while reading file bytes"))?;
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
 
     while buf.len() <= MAX_READ_BYTES {
         check_cancelled(cancel, "while reading file")?;
@@ -244,18 +244,14 @@ pub(crate) fn read_bytes(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(map_io_error("read", &shown_path, err)),
         };
-        let next_len = buf.len().saturating_add(read);
-        if next_len > buf.capacity() {
-            let target = next_len
-                .max(buf.capacity().saturating_mul(2))
-                .min(MAX_READ_BYTES + 1);
-            if !lease.try_resize(target.saturating_add(READ_CHUNK_BYTES)) {
-                return Err(FsError::overload(pool.limit(), "while reading file bytes"));
-            }
-            buf.try_reserve(target.saturating_sub(buf.len()))
-                .map_err(|_| FsError::overload(pool.limit(), "while reading file bytes"))?;
-        }
-        buf.extend_from_slice(&chunk[..read]);
+        encoding::extend_leased(
+            &mut buf,
+            &chunk[..read],
+            &mut lease,
+            &mut retained,
+            pool_limit,
+        )
+        .map_err(|_| FsError::overload(pool_limit, "while reading file bytes"))?;
     }
 
     if buf.len() > MAX_READ_BYTES {
@@ -267,7 +263,6 @@ pub(crate) fn read_bytes(
         ));
     }
 
-    drop(chunk);
     lease.shrink_to(buf.capacity());
     Ok(Owned::new(buf, Owner::new(lease)))
 }
@@ -621,6 +616,21 @@ mod tests {
         assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
         let err = read_bytes("pipe", &launch, None).unwrap_err();
         assert_eq!(err.kind, FsErrorKind::Io);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bytes_rejects_under_tight_pool_and_releases_lease() {
+        let dir = temp_dir("tight-pool");
+        fs::write(dir.join("data.bin"), vec![b'a'; 64]).unwrap();
+        let pool = crate::lease::BytePool::new(32);
+        let launch =
+            Arc::new(LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone()));
+
+        let err = read_bytes("data.bin", &launch, None).unwrap_err();
+        assert_eq!(err.kind, FsErrorKind::Overload);
+        assert_eq!(pool.used(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

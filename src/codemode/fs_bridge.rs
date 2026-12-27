@@ -252,6 +252,15 @@ fn dir_identity(path: &Path) -> Option<DirId> {
     }
 }
 
+fn dir_id_heap_bytes(id: &DirId) -> usize {
+    match id {
+        #[cfg(unix)]
+        DirId::Unix(_, _) => 0,
+        #[cfg(not(unix))]
+        DirId::Path(p) => p.as_os_str().len(),
+    }
+}
+
 fn entry_info_for(path: &Path) -> Option<EntryInfo> {
     let link_meta = std::fs::symlink_metadata(path).ok()?;
     let is_symlink = link_meta.file_type().is_symlink();
@@ -299,12 +308,12 @@ impl HostScanSource<'_> {
         }
     }
 
-    fn is_symlink_cycle(&mut self, dir: &str, full: &Path) -> bool {
+    fn is_symlink_cycle(&mut self, dir: &str, full: &Path) -> Result<bool, FsError> {
         if !self.check_cycles || dir.is_empty() {
-            return false;
+            return Ok(false);
         }
         let Some(id) = dir_identity(full) else {
-            return false;
+            return Ok(false);
         };
         let mut prefix = dir;
         loop {
@@ -313,15 +322,21 @@ impl HostScanSource<'_> {
                 None => "",
             };
             if self.dir_ids.get(ancestor) == Some(&id) {
-                return true;
+                return Ok(true);
             }
             if ancestor.is_empty() {
                 break;
             }
             prefix = ancestor;
         }
-        self.dir_ids.insert(dir.to_owned(), id);
-        false
+        let key = dir.to_owned();
+        self.charge(
+            key.capacity()
+                .saturating_add(dir_id_heap_bytes(&id))
+                .saturating_add(std::mem::size_of::<(String, DirId)>()),
+        )?;
+        self.dir_ids.insert(key, id);
+        Ok(false)
     }
 }
 
@@ -330,7 +345,7 @@ impl ScanSource for HostScanSource<'_> {
 
     fn list(&mut self, dir: &str) -> Result<Option<Listing>, Self::Error> {
         let full = self.resolve_rel(dir);
-        if self.is_symlink_cycle(dir, &full) {
+        if self.is_symlink_cycle(dir, &full)? {
             return Ok(None);
         }
         let iter = match std::fs::read_dir(&full) {
@@ -442,21 +457,23 @@ pub(super) fn scan_dir(
         recurse_symlinks: args.recurse_symlinks,
     };
     let check_cycles = scan_args.follow_symlinks || scan_args.recurse_symlinks;
-    let mut dir_ids = HashMap::new();
-    if check_cycles && let Some(root_id) = dir_identity(&root) {
-        dir_ids.insert(String::new(), root_id);
-    }
     let pool = launch.memory();
     let mut source = HostScanSource {
         root,
         cancel,
         visited: 0,
         check_cycles,
-        dir_ids,
+        dir_ids: HashMap::new(),
         state_bytes: 0,
         lease: Lease::empty(pool),
         pool_limit: pool.limit(),
     };
+    if check_cycles && let Some(root_id) = dir_identity(&source.root) {
+        source.charge(
+            dir_id_heap_bytes(&root_id).saturating_add(std::mem::size_of::<(String, DirId)>()),
+        )?;
+        source.dir_ids.insert(String::new(), root_id);
+    }
     match collect_scan(&scan_args, &mut source)? {
         Some(reply) => Ok(reply),
         None => Err(FsError::new(

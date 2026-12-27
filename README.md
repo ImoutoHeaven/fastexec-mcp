@@ -105,7 +105,7 @@ Pass `language: "python"` to run stateful Python turns (Monty). A successful tur
 {"language": "python", "sessionId": "<id>", "code": "sum(1 for line in lines if line.startswith('#'))"}
 ```
 
-Both engines include read-only `fs` built-ins (`glob`, `grep`, `readText`/`readBytes`, `stat`, `readdir`, `exists`, plus Python's `pathlib.Path`, `open`, `os.walk`, and `os.scandir`) and YAML 1.2 parsing (`YAML.parse`/`parseAll` in JS, `yaml.safe_load`/`safe_load_all` in Python), so `rg`, `fd`, `jq`, and `yq` are not required on `PATH`. `fs.glob` and `fs.grep` honor `.gitignore` by default; use `tools.write` or `tools.edit` for file mutations.
+JavaScript exposes read-only `fs` (`glob`, `grep`, `readText`, `readBytes`, `stat`, `readdir`, `exists`) and `YAML.parse`/`parseAll`. Python exposes `fs` (`glob`, `grep`, `read_text`), read-only `pathlib.Path`/`open`/`os.walk`/`os.scandir`, and `yaml.safe_load`/`safe_load_all`. Neither requires `rg`, `fd`, `jq`, or `yq` on `PATH`. `fs.glob` and `fs.grep` honor `.gitignore` by default; use `tools.write` or `tools.edit` for file mutations.
 
 Use `tools.exec` with `python3` when you need CPython or third-party packages. Poll or kill running scripts with `exec` using their task handle.
 
