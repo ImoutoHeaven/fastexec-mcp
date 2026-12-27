@@ -16,6 +16,14 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   sh("cmd {} {}", a, xs), sh.quote/join and shlex.quote/join. A final expression displays its value.
   Tool errors raise RuntimeError("ToolError[<code>] <tool>: <message>") with partial JSON when
   available. Use tools.exec with python3 for CPython or third-party packages.
+- Read-only `fs` and YAML built-ins cover local inspection without shell calls (use `tools.write`
+  or `tools.edit` for mutations). JS exposes `await fs.readText(path, {encoding?})`,
+  `fs.readBytes(path)` (`Uint8Array`), `fs.stat(path, {followSymlinks?})`, `fs.exists(path)`,
+  `fs.readdir(path)`, `fs.glob(pattern?, opts?)`, `fs.grep(pattern, opts?)`, and sync
+  `YAML.parse(text)` / `YAML.parseAll(text)`. Python supports read-only `open()`, `pathlib.Path`,
+  `os.walk`, `os.scandir` (`Path.glob`/`rglob`), `await fs.glob(...)`, `await fs.grep(...)`
+  (snake_case result), `await fs.read_text(path, encoding=...)`, and sync `yaml.safe_load` /
+  `yaml.safe_load_all`. `fs.glob` and `fs.grep` honor `.gitignore` by default.
 - Await tools.exec/read/write/edit with the tool's arguments (Python accepts a dict or keywords).
   Results contain raw output/text and separate diagnostics. exec returns action, taskId, state,
   exitCode, output, logPath and truncation fields. Nonzero exitCode is a result. write returns path and
