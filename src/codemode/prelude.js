@@ -1,4 +1,4 @@
-(function (__write, __call, __attach, __exit) {
+(function (__write, __call, __attach, __exit, __yaml) {
     const parse = Function.prototype.call.bind(JSON.parse, JSON);
     const stringify = Function.prototype.call.bind(JSON.stringify, JSON);
     const get = Function.prototype.call.bind(Map.prototype.get);
@@ -875,9 +875,24 @@
         enumerable: false,
         configurable: true,
     });
+    const YAML = objectFreeze({
+        parse(text) {
+            if (typeof text !== "string") {
+                throw new TypeErrorCtor("YAML.parse requires a string.");
+            }
+            return parse(__yaml(text, false));
+        },
+        parseAll(text) {
+            if (typeof text !== "string") {
+                throw new TypeErrorCtor("YAML.parseAll requires a string.");
+            }
+            return parse(__yaml(text, true));
+        },
+    });
     globalThis.ToolError = ToolError;
     globalThis.tools = tools;
     globalThis.sh = sh;
+    globalThis.YAML = YAML;
     globalThis.console = console;
     globalThis.text = text;
     globalThis.attach = attach;

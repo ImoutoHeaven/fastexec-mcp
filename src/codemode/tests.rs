@@ -5609,3 +5609,86 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     drop(_sat_p2);
     assert_eq!(tight_pool.used(), 0);
 }
+
+#[tokio::test]
+async fn js_yaml_global_parses_and_enforces_limits() {
+    let fixture = Fixture::new();
+    let (state, output) = fixture
+        .result(
+            r#"
+if (typeof __yaml !== "undefined") throw new Error("__yaml leaked");
+if (!Object.isFrozen(YAML)) throw new Error("YAML not frozen");
+const doc = YAML.parse("a: true\nb: yes\nc: no\nbase: &b\n  k: 1\nmerged:\n  <<: *b\n  m: 2\n");
+if (doc.a !== true || doc.b !== "yes" || doc.c !== "no") throw new Error("bad booleans");
+if (doc.merged.k !== 1 || doc.merged.m !== 2) throw new Error("bad merge");
+if (YAML.parse("") !== null || YAML.parse("  # comment\n") !== null) throw new Error("bad empty");
+const docs = YAML.parseAll("x: 1\n---\ny: 2\n");
+if (docs.length !== 2 || docs[0].x !== 1 || docs[1].y !== 2) throw new Error("bad parseAll");
+if (YAML.parseAll("  # only comment\n").length !== 0) throw new Error("bad empty parseAll");
+
+function expectErr(fn, Ctor) {
+    try { fn(); } catch (e) { if (e instanceof Ctor) return; throw e; }
+    throw new Error("expected " + Ctor.name);
+}
+expectErr(() => YAML.parse(123), TypeError);
+expectErr(() => YAML.parseAll(null), TypeError);
+expectErr(() => YAML.parse("a: 1\na: 2\n"), SyntaxError);
+expectErr(() => YAML.parse("x: .nan\n"), SyntaxError);
+expectErr(() => YAML.parse("a: 1\n---\nb: 2\n"), SyntaxError);
+const bomb = [
+    'a: &a ["x","x","x","x","x","x","x","x","x"]',
+    'b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]',
+    'c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]',
+    'd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]',
+    'e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]',
+].join("\n");
+expectErr(() => YAML.parse(bomb), RangeError);
+
+JSON.parse = () => { throw new Error("patched JSON.parse"); };
+if (YAML.parse("ok: true").ok !== true) throw new Error("YAML.parse used global JSON.parse");
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_yaml_tight_byte_pool_enforces_order_and_releases() {
+    let mut fixture = Fixture::new();
+    let main = BytePool::new(8);
+    let control = BytePool::new(8 << 20);
+    fixture.session = Session::new(
+        "yaml-tight".into(),
+        "yaml-tight".into(),
+        Arc::new(
+            fixture
+                .session
+                .launch
+                .for_session()
+                .with_memory(Arc::clone(&main))
+                .with_control_memory(Arc::clone(&control)),
+        ),
+    );
+    let (state, output) = fixture
+        .result(
+            r#"
+function expectRange(fn, needle) {
+    try { fn(); } catch (e) {
+        if (e instanceof RangeError && e.message.includes(needle)) return;
+        throw e;
+    }
+    throw new Error("expected RangeError containing " + needle);
+}
+expectRange(() => YAML.parse("a: 1234567890"), "Server active memory budget is full.");
+expectRange(() => YAML.parseAll("a: 1234567890"), "Server active memory budget is full.");
+expectRange(() => YAML.parse("a".repeat(4 * 1024 * 1024 + 1)), "YAML input exceeds 4194304 bytes.");
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+    assert_eq!(main.used(), 0);
+}

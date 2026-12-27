@@ -13,6 +13,7 @@ pub(crate) mod python_worker;
 mod runtime;
 #[cfg(test)]
 mod tests;
+pub(crate) mod yaml;
 
 use self::control::{BridgeHandle, Language, Request};
 use self::runtime::Work;

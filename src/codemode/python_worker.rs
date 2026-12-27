@@ -164,6 +164,7 @@ fn worker_os_policy() -> OsPolicy {
 const TOOLS_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-tools01");
 const SH_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-shobj01");
 const SHLEX_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-shlex01");
+const YAML_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-yamlm01");
 
 fn tools_module() -> MontyObject {
     MontyObject::module(
@@ -227,11 +228,29 @@ fn shlex_module() -> MontyObject {
     )
 }
 
+fn yaml_module() -> MontyObject {
+    MontyObject::module(
+        "yaml",
+        YAML_MODULE_ID,
+        [
+            (
+                MontyObject::string("safe_load"),
+                MontyObject::function("yaml.safe_load", None),
+            ),
+            (
+                MontyObject::string("safe_load_all"),
+                MontyObject::function("yaml.safe_load_all", None),
+            ),
+        ],
+    )
+}
+
 fn turn_inputs(new_session: bool) -> NamedValues {
     let mut inputs = NamedValues::new();
     inputs.push("tools", tools_module());
     if new_session {
         inputs.push("sh", sh_object());
+        inputs.push("yaml", yaml_module());
     }
     inputs.push("text", MontyObject::function("text", None));
     inputs.push("attach", MontyObject::function("attach", None));
@@ -243,6 +262,7 @@ fn resolve_builtin_name(name: &str) -> NameLookupResult {
     match name {
         "tools" => NameLookupResult::Value(tools_module()),
         "sh" => NameLookupResult::Value(sh_object()),
+        "yaml" => NameLookupResult::Value(yaml_module()),
         "text" => NameLookupResult::Value(MontyObject::function("text", None)),
         "attach" => NameLookupResult::Value(MontyObject::function("attach", None)),
         "sleep" => NameLookupResult::Value(MontyObject::async_function("sleep", None)),
@@ -723,6 +743,30 @@ fn handle_function_call(
                 .and_then(|arg| sh_join_sequence(arg, true));
             resume_string_result(call, writer, res)
         }
+        (None, "yaml.safe_load" | "yaml.safe_load_all") => {
+            let all = name == "yaml.safe_load_all";
+            let ext = match single_pos_arg(&call.args, name).and_then(|arg| {
+                if arg.type_name() != "str" {
+                    return Err(MontyException::new(
+                        ExcType::TypeError,
+                        Some(format!("{name} requires a str.")),
+                    ));
+                }
+                let text = arg.as_str().unwrap_or("");
+                let parsed = if all {
+                    super::yaml::parse_yaml_all(text).map(Value::Array)
+                } else {
+                    super::yaml::parse_yaml_one(text)
+                };
+                parsed
+                    .map(json_to_monty)
+                    .map_err(|err| MontyException::new(ExcType::ValueError, Some(err.to_string())))
+            }) {
+                Ok(obj) => ExtFunctionResult::Return(obj),
+                Err(exc) => ExtFunctionResult::Error(exc),
+            };
+            run_with_printer(writer, |pw| call.resume(ext, pw))
+        }
         (None, "tools.exec" | "tools.read" | "tools.write" | "tools.edit") => {
             let tool = name.strip_prefix("tools.").unwrap_or(name).to_owned();
             match extract_tool_args(&call.args) {
@@ -883,6 +927,9 @@ fn handle_os_call(
         }
         OsFunctionCall::Import(args) if args.module == "shlex" => {
             run_with_printer(writer, |pw| os_call.resume(shlex_module(), pw))
+        }
+        OsFunctionCall::Import(args) if args.module == "yaml" => {
+            run_with_printer(writer, |pw| os_call.resume(yaml_module(), pw))
         }
         other => {
             let exc = other.on_no_handler();
@@ -1983,6 +2030,64 @@ assert shlex.join(words) == join(words) == saved_join
 "#,
             &snap1,
             "shlex-2",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        assert_eq!(res2.unwrap().0.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn yaml_module_parses_and_persists_across_turns() {
+        let (_prints1, res1) = run_turn_with_host(
+            r#"
+import yaml as y
+def expect_err(fn, exc_type):
+    try:
+        fn()
+    except exc_type:
+        return True
+    raise AssertionError(f"expected {exc_type}")
+
+doc = yaml.safe_load("a: true\nb: yes\nc: no\nbase: &b\n  k: 1\nmerged:\n  <<: *b\n  m: 2\n")
+assert doc["a"] is True and doc["b"] == "yes" and doc["c"] == "no"
+assert doc["merged"] == {"k": 1, "m": 2}
+assert y.safe_load("") is None
+assert y.safe_load("  # comment\n") is None
+docs = y.safe_load_all("x: 1\n---\ny: 2\n")
+assert docs == [{"x": 1}, {"y": 2}]
+assert y.safe_load_all("  # only comment\n") == []
+
+expect_err(lambda: yaml.safe_load(123), TypeError)
+expect_err(lambda: yaml.safe_load_all(None), TypeError)
+expect_err(lambda: yaml.safe_load("a: 1", foo=1), TypeError)
+expect_err(lambda: yaml.safe_load("a: 1\na: 2\n"), ValueError)
+expect_err(lambda: yaml.safe_load("x: .nan\n"), ValueError)
+expect_err(lambda: yaml.safe_load("a: 1\n---\nb: 2\n"), ValueError)
+bomb = (
+    'a: &a ["x","x","x","x","x","x","x","x","x"]\n'
+    'b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n'
+    'c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n'
+    'd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n'
+    'e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n'
+)
+expect_err(lambda: yaml.safe_load(bomb), ValueError)
+"t1"
+"#,
+            &[],
+            "yaml-1",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        let (t1, snap1) = res1.unwrap();
+        assert_eq!(t1.as_deref(), Some("t1"));
+
+        let (_prints2, res2) = run_turn_with_host(
+            r#"
+assert doc["merged"]["m"] == 2
+assert y.safe_load("ok: true") == {"ok": True}
+assert yaml.safe_load("n: 42") == {"n": 42}
+"t2"
+"#,
+            &snap1,
+            "yaml-2",
             |msg, _| panic!("unexpected frame {msg:?}"),
         );
         assert_eq!(res2.unwrap().0.as_deref(), Some("t2"));

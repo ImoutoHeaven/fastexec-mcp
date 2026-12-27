@@ -81,6 +81,13 @@ pub(super) fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
     text
 }
 
+fn throw_yaml_error(ctx: &Ctx<'_>, err: super::yaml::YamlError) -> rquickjs::Error {
+    match err {
+        super::yaml::YamlError::Limit(msg) => Exception::throw_range(ctx, &msg),
+        super::yaml::YamlError::Syntax(msg) => Exception::throw_syntax(ctx, &msg),
+    }
+}
+
 fn js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     if error.is_exception() {
         describe(ctx, ctx.catch())
@@ -151,6 +158,7 @@ pub(super) fn run_vm(
             )
             .map_err(|error| js_error(&ctx, error))?;
             let launch_ctx = Arc::clone(&host.borrow().launch);
+            let yaml_launch = Arc::clone(&launch_ctx);
             let call = Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'_>,
@@ -213,8 +221,50 @@ pub(super) fn run_vm(
                 control.0.exited.store(true, Ordering::Release);
             })
             .map_err(|error| js_error(&ctx, error))?;
+            let yaml = Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      input: rquickjs::CString<'_>,
+                      all: bool|
+                      -> rquickjs::Result<String> {
+                    let raw = input.as_str();
+                    if raw.len() > super::yaml::MAX_YAML_INPUT_BYTES {
+                        return Err(Exception::throw_range(
+                            &ctx,
+                            &format!(
+                                "YAML input exceeds {} bytes.",
+                                super::yaml::MAX_YAML_INPUT_BYTES
+                            ),
+                        ));
+                    }
+                    let Some(mut lease) = yaml_launch.memory().try_acquire(raw.len()) else {
+                        return Err(Exception::throw_range(
+                            &ctx,
+                            "Server active memory budget is full.",
+                        ));
+                    };
+                    let json = if all {
+                        let docs = super::yaml::parse_yaml_all(raw)
+                            .map_err(|err| throw_yaml_error(&ctx, err))?;
+                        serde_json::to_string(&docs)
+                    } else {
+                        let doc = super::yaml::parse_yaml_one(raw)
+                            .map_err(|err| throw_yaml_error(&ctx, err))?;
+                        serde_json::to_string(&doc)
+                    }
+                    .map_err(|err| Exception::throw_syntax(&ctx, &err.to_string()))?;
+                    if !lease.try_grow(json.len()) {
+                        return Err(Exception::throw_range(
+                            &ctx,
+                            "Server active memory budget is full.",
+                        ));
+                    }
+                    Ok(json)
+                },
+            )
+            .map_err(|error| js_error(&ctx, error))?;
             let api: Object = factory
-                .call((write, call, attach, exit))
+                .call((write, call, attach, exit, yaml))
                 .map_err(|error| js_error(&ctx, error))?;
             let mut options = EvalOptions::default();
             options.filename = Some("codemode.js".into());
