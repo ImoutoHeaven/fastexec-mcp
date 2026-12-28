@@ -387,6 +387,21 @@ pub(crate) fn exists(path: &str, launch: &LaunchContext) -> Result<bool, FsError
     }
 }
 
+/// The lease covers the vector's current capacity and any retained names.
+pub(crate) fn reserve_dir_entry<T>(entries: &mut Vec<T>, lease: &mut Lease, limit: usize) -> bool {
+    let old = entries.capacity();
+    if entries.len() < old {
+        return true;
+    }
+    let next = (old * 2).clamp(4, limit);
+    let slot = size_of::<T>();
+    let retained = lease.bytes() - old * slot;
+    // A moving reallocation holds both buffers until the copy finishes.
+    lease.try_grow(next * slot)
+        && entries.try_reserve_exact(next - old).is_ok()
+        && lease.try_resize(retained + entries.capacity() * slot)
+}
+
 pub(crate) fn readdir(
     path: &str,
     launch: &LaunchContext,
@@ -425,20 +440,9 @@ pub(crate) fn readdir(
                 ),
             ));
         }
-        if entries.len() == entries.capacity() {
-            let old = entries.capacity();
-            let next = (old * 2).clamp(4, MAX_READDIR_ENTRIES);
-            let slot = size_of::<DirEntry>();
-            let names = lease.bytes() - old * slot;
-            // A moving reallocation holds both buffers until the copy finishes.
-            if !lease.try_grow(next * slot)
-                || entries.try_reserve_exact(next - old).is_err()
-                || !lease.try_resize(names + entries.capacity() * slot)
-            {
-                return Err(overload());
-            }
-        }
-        if !lease.try_grow(name.len()) {
+        if !reserve_dir_entry(&mut entries, &mut lease, MAX_READDIR_ENTRIES)
+            || !lease.try_grow(name.len())
+        {
             return Err(overload());
         }
         entries.push(DirEntry {

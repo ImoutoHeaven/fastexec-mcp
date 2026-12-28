@@ -390,6 +390,7 @@ impl ScanSource for HostScanSource<'_> {
             }
             Err(_) => return Ok(None),
         };
+        let mut scratch = self.lease.split_off(0);
         let mut children = Vec::new();
         for (scanned, item) in iter.enumerate() {
             if scanned.is_multiple_of(SCAN_CANCEL_INTERVAL) {
@@ -398,7 +399,8 @@ impl ScanSource for HostScanSource<'_> {
             let Ok(entry) = item else {
                 continue;
             };
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
             let Ok(ft) = entry.file_type() else {
@@ -424,13 +426,18 @@ impl ScanSource for HostScanSource<'_> {
                     format!("Directory scan exceeded the {MAX_SCAN_ENTRIES} entry limit."),
                 ));
             }
-            self.charge(
-                name.capacity()
-                    .saturating_add(std::mem::size_of::<(String, EntryInfo)>()),
-            )?;
-            children.push((name, info));
+            if !fs_ops::reserve_dir_entry(&mut children, &mut scratch, MAX_SCAN_ENTRIES) {
+                return Err(FsError::overload(
+                    self.pool_limit,
+                    "while scanning directory",
+                ));
+            }
+            self.charge(name.len())?;
+            children.push((name.to_owned(), info));
         }
         children.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        // The Arc slice and its two reference counts coexist with the vector during the move.
+        self.charge(std::mem::size_of_val(&children[..]) + 2 * size_of::<usize>())?;
         Ok(Some(Listing::from(children)))
     }
 
@@ -531,6 +538,15 @@ pub(super) fn scan_dir(
         Some(reply) => {
             source.check_cancelled()?;
             drop(source.dir_ids);
+            if let ScanReply::Tree(entries) = &reply {
+                // Paths move into the DTO. The conversion may need a second vector.
+                let peak = entries.capacity() * size_of::<monty_types::scan::ScanEntry>()
+                    + entries.len() * size_of::<ScanEntryDto>()
+                    + entries.iter().map(|e| e.path.capacity()).sum::<usize>();
+                if !source.lease.try_resize(peak) {
+                    return Err(FsError::overload(pool.limit(), "while scanning directory"));
+                }
+            }
             let dto = ScanReplyDto::from(reply);
             let retained = scan_dto_heap_bytes(&dto);
             if !source.lease.try_resize(retained) {
@@ -802,6 +818,43 @@ mod tests {
     }
 
     #[test]
+    fn scan_listing_reserves_vector_growth_and_the_shared_slice() {
+        let dir = temp_dir("scan-listing");
+        for name in ["a", "b", "c", "d", "e"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let slot = size_of::<(String, EntryInfo)>();
+        let retained = 5 * (slot + 1) + 2 * size_of::<usize>();
+        let peak = 8 * slot + retained;
+        for limit in [12 * slot, peak - 1, peak] {
+            let pool = crate::lease::BytePool::new(limit);
+            let mut source = HostScanSource {
+                root: dir.clone(),
+                shown_root: display_path(&dir),
+                cancel: None,
+                visited: 0,
+                max_depth: MAX_SCAN_DEPTH as usize,
+                check_cycles: false,
+                dir_ids: HashMap::new(),
+                state_bytes: 0,
+                lease: Lease::empty(&pool),
+                pool_limit: limit,
+            };
+            let result = source.list("");
+            if limit < peak {
+                assert_eq!(result.unwrap_err().kind, FsErrorKind::Overload);
+            } else {
+                let listing = result.unwrap().unwrap();
+                assert_eq!(listing.len(), 5);
+                assert_eq!(pool.used(), retained);
+            }
+            drop(source);
+            assert_eq!(pool.used(), 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scan_returns_tree_and_pruned_matches_and_roundtrips_dto() {
         let dir = temp_dir("scan-tree");
         let launch = launch_in(&dir);
@@ -810,7 +863,7 @@ mod tests {
         fs::write(dir.join("sub/b.rs"), "fn b() {}").unwrap();
         fs::write(dir.join("sub/c.txt"), "text").unwrap();
 
-        let (tree_dto, _tree_lease) = scan_dir(
+        let (tree_dto, tree_lease) = scan_dir(
             ScanWireArgs {
                 path: ".".into(),
                 max_depth: None,
@@ -823,6 +876,7 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(tree_lease.bytes(), scan_dto_heap_bytes(&tree_dto));
         let json = serde_json::to_string(&tree_dto).unwrap();
         let decoded: ScanReplyDto = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, tree_dto);
@@ -834,7 +888,7 @@ mod tests {
             ScanReplyDto::Matches { .. } => panic!("expected tree reply"),
         }
 
-        let (match_dto, _match_lease) = scan_dir(
+        let (match_dto, match_lease) = scan_dir(
             ScanWireArgs {
                 path: ".".into(),
                 max_depth: None,
@@ -847,6 +901,7 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(match_lease.bytes(), scan_dto_heap_bytes(&match_dto));
         match match_dto {
             ScanReplyDto::Matches { mut matches } => {
                 matches.sort();
