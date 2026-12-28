@@ -393,9 +393,7 @@ pub(super) fn attach_media(
             match media::compress_image(bytes, &mime, &mut lease) {
                 Ok(img) => (img.bytes, img.mime),
                 Err(CompressFailure::Overload) => {
-                    return Err(AttachError::Range(
-                        "Server active memory budget is full.".into(),
-                    ));
+                    return Err(AttachError::Range(media::COMPRESSION_OVERLOAD.into()));
                 }
                 Err(CompressFailure::Rejected(reason)) => {
                     return Err(AttachError::Type(reason));

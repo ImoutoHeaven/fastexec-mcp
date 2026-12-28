@@ -3113,6 +3113,36 @@ fn read_attaches_animated_png_by_default_and_passes_through_under_compress_mode(
 }
 
 #[test]
+fn compression_overload_suggests_the_original_when_waiting_cannot_help() {
+    let scratch = Scratch::new("compression-budget");
+    scratch.file("tiny.png", &png_bytes(4, 4));
+    let request = ReadRequest {
+        path: scratch.path("tiny.png"),
+        offset: None,
+        limit: None,
+        encoding: None,
+    };
+    let pool = BytePool::new(1 << 20);
+    let read = |compress: &str| {
+        let launch = LaunchContext::new(
+            scratch.0.clone(),
+            vec![("FASTEXEC_IMAGE_COMPRESS".into(), compress.into())],
+        )
+        .with_memory(Arc::clone(&pool));
+        read_text(&request, &launch, false, ReadPolicy::AGENT)
+    };
+    let Err(message) = read("true") else {
+        panic!("image inspection needs more than the entire pool");
+    };
+    assert!(
+        message.contains("FASTEXEC_IMAGE_COMPRESS=false"),
+        "{message}"
+    );
+    assert_eq!(pool.used(), 0);
+    assert!(read("false").unwrap().attachment.is_some());
+}
+
+#[test]
 fn media_read_keeps_capacity_charged_after_growth_and_shrink() {
     for (initial, actual) in [(8192, 100), (65536, 65537)] {
         for overhead in [None, Some(128)] {
