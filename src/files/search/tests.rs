@@ -610,11 +610,13 @@ fn grep_smart_case_word_modes_max_count_multiline_and_multi_root() {
     assert_eq!(sc_lit_res.matches.len(), 1);
 
     // smart_case with \D escape stays case-insensitive.
+    fs::write(dir.join("case.txt"), "aFoo\n0foo\nfoo\n").unwrap();
     let mut sc_esc = GrepRequest::new(r"\Dfoo");
-    sc_esc.paths = vec!["d1/code.rs".into()];
+    sc_esc.paths = vec!["case.txt".into()];
     sc_esc.smart_case = true;
     let (sc_esc_res, _) = grep(&sc_esc, &launch, None).unwrap();
-    assert!(!sc_esc_res.matches.is_empty());
+    assert_eq!(sc_esc_res.matches.len(), 1);
+    assert_eq!(sc_esc_res.matches[0].text, "aFoo");
 
     // word matching with mid-line retry and fixed_strings.
     let mut word = GrepRequest::new("foo");
