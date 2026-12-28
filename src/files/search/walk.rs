@@ -148,6 +148,15 @@ pub(super) fn rel_forward_slash(root: &Path, path: &Path) -> Option<String> {
     if rel.as_os_str().is_empty() {
         return None;
     }
+    // Keep the original path for filesystem calls, including symlink-sensitive '..'.
+    let mut depth = 0usize;
+    for component in rel.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
     let text = rel.to_str()?;
     #[cfg(windows)]
     {

@@ -819,10 +819,27 @@ fn symlink_loop_fifo_and_observability_telemetry() {
         let bad = OsStr::from_bytes(b"bad-\xff-name");
         fs::write(dir.join(bad), "x").unwrap();
         fs::create_dir(dir.join(OsStr::from_bytes(b"dir-\xff"))).unwrap();
+        symlink(dir.join("sub"), dir.join(OsStr::from_bytes(b"link-\xff"))).unwrap();
+        let pipe = dir.join(OsStr::from_bytes(b"pipe-\xff"));
+        let c_pipe = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_pipe is a live, NUL-terminated path in this fixture.
+        assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
         let (nu_res, _) = glob(&GlobRequest::default(), &launch, None).unwrap();
-        assert_eq!(nu_res.skipped_non_utf8, 2);
         let (nu_grep, _) = grep(&GrepRequest::new("needle"), &launch, None).unwrap();
-        assert_eq!(nu_grep.skipped_non_utf8, 2);
+        for (names, links, special) in [
+            (
+                nu_res.skipped_non_utf8,
+                nu_res.skipped_symlinks,
+                nu_res.skipped_non_regular,
+            ),
+            (
+                nu_grep.skipped_non_utf8,
+                nu_grep.skipped_symlinks,
+                nu_grep.skipped_non_regular,
+            ),
+        ] {
+            assert_eq!((names, links, special), (4, 3, 2));
+        }
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -1036,4 +1053,37 @@ fn grep_multiline_gbk_decodes_in_place_under_tight_byte_pool() {
     assert_eq!(pool.used(), 0);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grep_shows_external_roots_as_absolute_without_collapsing_parent_traversal() {
+    let dir = temp_dir("grep-external");
+    let cwd = dir.join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(dir.join("other")).unwrap();
+    fs::write(cwd.join("local.txt"), "hit").unwrap();
+    fs::write(dir.join("other/remote.txt"), "hit").unwrap();
+    for root in ["../other", "../other/remote.txt"] {
+        let mut req = GrepRequest::new("hit");
+        req.paths = vec![".".into(), root.into()];
+        let (res, _) = grep(&req, &launch_in(&cwd), None).unwrap();
+        assert_eq!(res.matches.len(), 2);
+        assert!(res.matches.iter().any(|m| m.path == "local.txt"));
+        assert!(
+            res.matches
+                .iter()
+                .any(|m| Path::new(&m.path).is_absolute() && m.path.ends_with("/other/remote.txt"))
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn glob_reports_an_incomplete_walk_even_when_the_result_limit_also_applies() {
+    let mut paths = vec!["b".into(), "a".into()];
+    assert_eq!(
+        super::glob::finish_paths(&mut paths, 1, true),
+        Some("max_visited")
+    );
+    assert_eq!(paths, ["a"]);
 }

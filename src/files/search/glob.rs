@@ -137,10 +137,10 @@ impl ParallelVisitor for GlobWorker<'_> {
         if entry.depth() == 0 {
             return WalkState::Continue;
         }
-        let Some(rel) = rel_forward_slash(self.ctx.root, entry.path()) else {
+        let rel = rel_forward_slash(self.ctx.root, entry.path());
+        if rel.is_none() {
             self.telemetry.skipped_non_utf8 += 1;
-            return WalkState::Continue;
-        };
+        }
         let Some(ft) = entry.file_type() else {
             return WalkState::Continue;
         };
@@ -166,6 +166,9 @@ impl ParallelVisitor for GlobWorker<'_> {
         if !kind_ok {
             return WalkState::Continue;
         }
+        let Some(rel) = rel else {
+            return WalkState::Continue;
+        };
         if let Some(matcher) = self.ctx.pos_matcher
             && !matcher.matched(&rel, is_dir).is_whitelist()
         {
@@ -199,6 +202,22 @@ impl<'s> ParallelVisitorBuilder<'s> for GlobBuilder<'s> {
             telemetry: WalkTelemetry::default(),
             local_credit: 0,
         })
+    }
+}
+
+pub(super) fn finish_paths(
+    paths: &mut Vec<String>,
+    limit: usize,
+    incomplete: bool,
+) -> Option<&'static str> {
+    paths.sort_unstable();
+    let over_limit = paths.len() > limit;
+    paths.truncate(limit);
+    // Only a complete walk guarantees the same first N paths on every run.
+    if incomplete {
+        Some("max_visited")
+    } else {
+        over_limit.then_some("max_results")
     }
 }
 
@@ -292,15 +311,8 @@ pub(crate) fn glob(
         max_visited_hit,
     } = ctx.shared.into_inner().unwrap_or_else(|e| e.into_inner());
 
-    paths.sort_unstable();
-    let (truncated, truncated_reason) = if paths.len() > req.max_results {
-        paths.truncate(req.max_results);
-        (true, Some("max_results"))
-    } else if max_visited_hit {
-        (true, Some("max_visited"))
-    } else {
-        (false, None)
-    };
+    let truncated_reason = finish_paths(&mut paths, req.max_results, max_visited_hit);
+    let truncated = truncated_reason.is_some();
     let retained = shown_root.capacity()
         + paths.capacity() * size_of::<String>()
         + paths.iter().map(String::capacity).sum::<usize>()
