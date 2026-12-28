@@ -4,7 +4,9 @@
 use crate::env::Unit;
 #[cfg(test)]
 use crate::lease::FRAME_LIMIT;
-use crate::lease::{BytePool, Lease, Owned, Owner, SHORT_INPUT, json_container_peak};
+use crate::lease::{
+    BytePool, Lease, Owned, Owner, SHORT_INPUT, endpoint_parse_peak, json_container_peak,
+};
 #[cfg(test)]
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -530,20 +532,6 @@ async fn drain_exact_bytes<R: AsyncRead + Unpin>(
         }
     }
     Ok(())
-}
-
-// from_slice borrows unescaped strings, including media blobs, through serde's
-// tagged and untagged caches. Escapes need scratch (up to twice their wire
-// length) and can leave an owned copy behind while ResourceContents decodes.
-// Allow for both ToEndpoint and its nested tagged enum during decoding, plus
-// the typed vectors and the JSON storage used by the MCP projection.
-fn endpoint_parse_peak(length: usize, shape: &crate::lease::JsonShape) -> usize {
-    length
-        .saturating_mul(2)
-        .saturating_add(256)
-        .saturating_add(shape.escaped_strings.saturating_mul(3))
-        .saturating_add(shape.tagged_cache.saturating_mul(2))
-        .saturating_add(shape.containers.saturating_mul(2))
 }
 
 /// Reads and deserializes one `ToEndpoint` frame under `main_pool` (falling back to `control_pool`
@@ -1742,7 +1730,7 @@ mod tests {
         use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
 
         let sample = "QUJD".repeat(16 << 10);
-        for (count, mib) in [(2usize, 80usize), (5, 75)] {
+        for (count, mib) in [(2usize, 80usize), (5, 75), (1, 360)] {
             let mut content = vec![ContentBlock::text("first line\nsecond line")];
             content.push(ContentBlock::image(sample.clone(), "image/png"));
             for _ in 1..count {
@@ -1760,9 +1748,12 @@ mod tests {
             let shape = crate::lease::json_shape(body).unwrap();
             assert_eq!(shape.escaped_strings, br#""first line\nsecond line""#.len());
             // Scaling the unescaped base64 leaves the JSON shape unchanged.
-            let full = body.len() - count * sample.len() + count * (mib << 20).div_ceil(3) * 4;
+            let base64 = count * (mib << 20).div_ceil(3) * 4;
+            let full = body.len() - count * sample.len() + base64;
             assert!(full * 5 > crate::lease::DEFAULT_LIMIT);
-            assert!(endpoint_parse_peak(full, &shape) <= crate::lease::DEFAULT_LIMIT);
+            let estimate = crate::lease::endpoint_media_peak(full + 4, base64, count);
+            assert!(endpoint_parse_peak(full, &shape) <= estimate);
+            assert!(estimate <= crate::lease::DEFAULT_LIMIT);
 
             let pool = BytePool::new(2 * body.len() + (64 << 10));
             let mut input = std::io::Cursor::new(wire);
@@ -1781,6 +1772,28 @@ mod tests {
             drop((decoded, lease));
             assert_eq!(pool.used(), 0);
         }
+    }
+
+    #[test]
+    fn high_count_media_batches_include_the_endpoint_container_cost() {
+        use rmcp::model::{CallToolResult, ContentBlock};
+
+        let count = 1023;
+        let mut content = vec![ContentBlock::text("summary\nAttached: ".repeat(count))];
+        content.extend((0..count).map(|_| ContentBlock::image("QUJD", "image/png")));
+        let wire = encode_frame(&ToEndpoint::Result {
+            id: 10,
+            result: CallToolResult::success(content),
+        })
+        .unwrap();
+        let shape = crate::lease::json_shape(&wire[4..]).unwrap();
+        // Scale each sample to the base64 for a 384 KiB file.
+        let base64 = count * (512 << 10);
+        let full = wire.len() - 4 - count * 4 + base64;
+        let peak = endpoint_parse_peak(full, &shape);
+        assert!(full * 2 < crate::lease::DEFAULT_LIMIT);
+        assert!(peak > crate::lease::DEFAULT_LIMIT);
+        assert!(crate::lease::endpoint_media_peak(full + 4, base64, count) >= peak);
     }
 
     #[tokio::test]

@@ -176,6 +176,46 @@ pub(crate) struct JsonShape {
     pub escaped_strings: usize,
 }
 
+fn json_array_storage_bytes(count: usize) -> usize {
+    // Vec starts with four slots and can hold both buffers as it doubles.
+    let slots = match count {
+        0 => 0,
+        1..=4 => 4,
+        _ => count
+            .checked_next_power_of_two()
+            .map_or(usize::MAX, |n| n / 2 * 3),
+    };
+    slots.saturating_mul(std::mem::size_of::<serde_json::Value>())
+}
+
+// from_slice borrows unescaped strings, including media blobs, through serde's
+// tagged and untagged caches. Escapes need scratch (up to twice their wire
+// length) and can leave an owned copy behind while ResourceContents decodes.
+// Allow for both ToEndpoint and its nested tagged enum during decoding, plus
+// the typed vectors and the JSON storage used by the MCP projection.
+pub(crate) fn endpoint_parse_peak(length: usize, shape: &JsonShape) -> usize {
+    length
+        .saturating_mul(2)
+        .saturating_add(256)
+        .saturating_add(shape.escaped_strings.saturating_mul(3))
+        .saturating_add(shape.tagged_cache.saturating_mul(2))
+        .saturating_add(shape.containers.saturating_mul(2))
+}
+
+/// Bound a daemon media reply before reading attachments. The envelope, result
+/// and summary each have one object. A resource adds up to two, and every
+/// object has at most four fields. Only the base64 is known to be escape-free.
+pub(crate) fn endpoint_media_peak(wire: usize, base64: usize, blocks: usize) -> usize {
+    let objects = blocks.saturating_mul(2).saturating_add(3);
+    let array = json_array_storage_bytes(blocks.saturating_add(1));
+    let shape = JsonShape {
+        containers: array.saturating_add(objects.saturating_mul(json_object_storage_bytes(4))),
+        tagged_cache: array.saturating_add(objects.saturating_mul(2 * json_array_storage_bytes(4))),
+        escaped_strings: wire.saturating_sub(base64),
+    };
+    endpoint_parse_peak(wire, &shape)
+}
+
 // Count entries outside strings before serde allocates the Value tree.
 pub(crate) fn json_shape(bytes: &[u8]) -> Option<JsonShape> {
     let mut stack = [(false, 0usize); MAX_JSON_DEPTH];
@@ -202,13 +242,7 @@ pub(crate) fn json_shape(bytes: &[u8]) -> Option<JsonShape> {
             b'}' | b']' if depth > 0 => {
                 depth -= 1;
                 let (object, count) = stack[depth];
-                // Vec starts with four slots and can hold both buffers as it doubles.
-                let slots = match count {
-                    0 => 0,
-                    1..=4 => 4,
-                    _ => count.checked_next_power_of_two()? / 2 * 3,
-                };
-                let array = slots.saturating_mul(std::mem::size_of::<serde_json::Value>());
+                let array = json_array_storage_bytes(count);
                 // Internally tagged enums stage a Vec of Content values (the size
                 // of a JSON Value) or a Vec of key/value pairs for objects.
                 let (storage, tagged) = if object {

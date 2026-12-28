@@ -460,6 +460,21 @@ async fn render_window_agent(
     let mut packed_blocks = Vec::new();
     let total_unseen = unseen.len();
     let require_progress = action != Action::Kill && !had_new_text;
+    // Each endpoint has its own pool. Split batches that cannot fit even when
+    // that pool is idle, before advancing this reader's attachment watermark.
+    let endpoint_fits = |wire, base64, blocks| {
+        delivery.daemon_ipc.is_none()
+            || blocks == 0
+            || crate::lease::endpoint_media_peak(wire, base64, blocks)
+                <= pool.limit().min(crate::lease::DEFAULT_LIMIT)
+    };
+    let attachment_overload = || {
+        let meta = TaskMeta {
+            bare_task_id: task.id.clone(),
+            log_path: crate::files::path::display_path(&task.log_path),
+        };
+        ServiceError::Overload(overload_task_message(pool.limit(), &meta), Some(meta))
+    };
     if total_unseen > 0 {
         let base_candidate =
             build_candidate(&window_val, &bundle, "", active_max_bytes, Vec::new());
@@ -472,6 +487,8 @@ async fn render_window_agent(
             raw_base_wire
         };
         let mut running_wire = raw_base_wire;
+        let mut planned_base64 = 0usize;
+        let mut planned_blocks = 0usize;
         let mut payload = 0usize;
         let mut pack_lease = Lease::empty(&pool);
         let mut planned = Vec::new();
@@ -530,6 +547,14 @@ async fn render_window_agent(
             } else {
                 local_base_wire.saturating_add(next_wire.saturating_sub(raw_base_wire))
             };
+            if let PlannedAttachment::Select(att) = &step {
+                planned_base64 = planned_base64.saturating_add(att.meta().base64_len);
+                planned_blocks += 1;
+                if !measure_first && !endpoint_fits(wire, planned_base64, planned_blocks) {
+                    stopped_on_memory = true;
+                    break;
+                }
+            }
             // Only earlier blocks coexist with this file's raw and encoded bytes.
             let read_peak = payload.saturating_add(read_delta);
             let output_peak = base_payload
@@ -553,14 +578,7 @@ async fn render_window_agent(
         }
 
         if planned.is_empty() && stopped_on_memory && require_progress {
-            let m = TaskMeta {
-                bare_task_id: task.id.clone(),
-                log_path: crate::files::path::display_path(&task.log_path),
-            };
-            return Err(ServiceError::Overload(
-                overload_task_message(pool.limit(), &m),
-                Some(m),
-            ));
+            return Err(attachment_overload());
         }
 
         if !planned.is_empty() {
@@ -699,12 +717,21 @@ async fn render_window_agent(
     );
 
     if total_unseen > 0 {
+        let mut base64 = bundle
+            .steps
+            .iter()
+            .fold(0usize, |bytes, (step, _)| match step {
+                PackStep::Delivered { base64_len, .. } => bytes.saturating_add(*base64_len),
+                PackStep::Degraded { .. } => bytes,
+            });
         while !bundle.steps.is_empty() {
             let (frame, wire) = frame_lengths(delivery, &candidate)?;
+            let decodable = endpoint_fits(wire, base64, candidate.content.len() - 1);
             let available = pool
                 .available()
                 .saturating_add(bundle.lease.as_ref().map_or(0, Lease::bytes));
             if frame <= effective_cap
+                && decodable
                 && (action == Action::Kill
                     || result_payload_capacity(&candidate).saturating_add(wire) <= available)
             {
@@ -724,6 +751,9 @@ async fn render_window_agent(
             } else if last_required && footer.is_empty() {
                 if frame <= effective_cap {
                     // Memory pressure alone must never turn a queued item into a skip.
+                    if !decodable {
+                        return Err(attachment_overload());
+                    }
                     break;
                 }
                 let PackStep::Delivered {
@@ -747,8 +777,22 @@ async fn render_window_agent(
                 candidate.content.truncate(1);
                 bundle.lease = None;
             } else {
-                if matches!(bundle.steps.pop(), Some((PackStep::Delivered { .. }, _))) {
-                    candidate.content.pop();
+                // The footer or a warning can grow after planning. Remove the
+                // excess in one pass without remeasuring every base64 prefix.
+                // Keep the old receipts in the estimate plus a queue reminder.
+                let mut remaining_wire = wire.saturating_add(256);
+                loop {
+                    if let Some((PackStep::Delivered { base64_len, .. }, _)) = bundle.steps.pop() {
+                        candidate.content.pop();
+                        base64 -= base64_len;
+                        remaining_wire = remaining_wire.saturating_sub(base64_len);
+                    }
+                    if decodable
+                        || bundle.steps.len() <= 1
+                        || endpoint_fits(remaining_wire, base64, candidate.content.len() - 1)
+                    {
+                        break;
+                    }
                 }
                 if bundle.steps.is_empty() {
                     bundle.lease = None;

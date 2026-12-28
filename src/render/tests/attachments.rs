@@ -276,6 +276,74 @@ async fn a_temporary_footer_cannot_permanently_skip_a_fitting_attachment() {
 }
 
 #[tokio::test]
+async fn daemon_batches_leave_room_for_the_queue_notice_at_the_endpoint() {
+    let (service, tasks, session, entry) = finished_script("return undefined;").await;
+    let task = tasks.all().pop().unwrap();
+    let png = medium_png();
+    let add = || {
+        tasks
+            .store_attachment(&task, crate::media::MediaKind::Image, "image/png", &png)
+            .unwrap()
+    };
+    let count = 128;
+    for _ in 0..count {
+        add();
+    }
+    let slots = Arc::new(Semaphore::new(1));
+    let overhead = crate::ipc::result_body_overhead(1);
+    let poll = async |suffix: &str, launch: &Arc<LaunchContext>, daemon: bool| {
+        let mut ctx = script_ctx(&session);
+        ctx.launch = Some(launch);
+        let slot = RenderSlot::new(&slots);
+        let delivery = AgentDelivery {
+            daemon_ipc: daemon.then_some(DaemonDelivery {
+                slot: &slot,
+                ipc_body_overhead: overhead,
+            }),
+            ..Default::default()
+        };
+        exec_agent_json(
+            &service,
+            json!({"action":"poll", "taskId":format!("{}.{suffix}", task.id), "waitMs":0, "maxBytes":100}),
+            ctx, delivery,
+        ).await
+    };
+    let estimate = |result: &CallToolResult| {
+        let wire = crate::lease::json_len(result).unwrap() + overhead + 4;
+        let blocks = image_count(result);
+        let base64 = blocks * base64::encoded_len(png.len(), true).unwrap();
+        crate::lease::endpoint_media_peak(wire, base64, blocks)
+    };
+    let baseline = poll("7777", &session.launch, true).await;
+    assert_eq!(image_count(&baseline.result), count);
+    let pool = crate::lease::BytePool::new(estimate(&baseline.result));
+    drop(baseline);
+    let launch = Arc::new(session.launch.for_session().with_memory(Arc::clone(&pool)));
+    // With one more image, the old prefix now needs a queue warning.
+    add();
+    let direct = poll("8888", &launch, false).await;
+    assert_eq!(image_count(&direct.result), count + 1);
+    drop(direct);
+    let reader = entry.reader(Some("9999")).unwrap();
+    let mut seen = 0;
+    for attempt in 0..2 {
+        let reply = poll("9999", &launch, true).await;
+        let text = text_of(&reply.result);
+        let delivered = image_count(&reply.result);
+        assert!(delivered > 0 && delivered < count, "{text}");
+        assert!(estimate(&reply.result) <= pool.limit());
+        assert!(text.contains(&format!("Attached: #{} ", seen + 1)));
+        assert_eq!(text.contains("remain queued"), attempt == 0);
+        assert!(!text.contains("skipped"));
+        seen += delivered;
+        assert_eq!(reader.read_gate().lock_owned().await.attachments_seen, seen);
+    }
+    assert_eq!(seen, count + 1);
+    assert_eq!(pool.used(), 0);
+    tasks.shutdown();
+}
+
+#[tokio::test]
 async fn http_polls_deliver_a_contiguous_prefix_under_the_same_attachment_budget() {
     for show_notice in [false, true] {
         check_http_prefix(show_notice).await;
