@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 /// Hard raw-byte cap for `read_text` and `read_bytes` (4 MiB).
@@ -329,6 +329,13 @@ pub(crate) fn read_text(
     }
 }
 
+fn unix_millis(time: SystemTime) -> f64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs_f64() * 1000.0,
+        Err(err) => -err.duration().as_secs_f64() * 1000.0,
+    }
+}
+
 pub(crate) fn stat(
     path: &str,
     follow_symlinks: bool,
@@ -352,11 +359,7 @@ pub(crate) fn stat(
     };
 
     let readonly = meta.permissions().readonly();
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64() * 1000.0);
+    let mtime_ms = meta.modified().ok().map(unix_millis);
 
     Ok(FsStat {
         kind: file_type_kind(meta.file_type()),
@@ -402,15 +405,16 @@ pub(crate) fn readdir(
         .map_err(|err| map_io_error("read directory", &shown_path, err))?;
     let pool = launch.memory();
     let mut lease = Lease::empty(pool);
-    let mut retained = 0usize;
     let mut entries = Vec::new();
+    let overload = || FsError::overload(pool.limit(), "while reading directory");
 
     for (seen, item) in iter.enumerate() {
         if seen.is_multiple_of(CANCEL_CHECK_INTERVAL) {
             check_cancelled(cancel, "while reading directory")?;
         }
         let entry = item.map_err(|err| map_io_error("read directory", &shown_path, err))?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
         if entries.len() >= MAX_READDIR_ENTRIES {
@@ -421,20 +425,29 @@ pub(crate) fn readdir(
                 ),
             ));
         }
-        let kind = entry.file_type().map(file_type_kind).unwrap_or("other");
-        let cost = std::mem::size_of::<DirEntry>()
-            .saturating_add(name.capacity())
-            .saturating_add(16);
-        let next = retained.saturating_add(cost);
-        if !lease.try_resize(next) {
-            return Err(FsError::overload(pool.limit(), "while reading directory"));
+        if entries.len() == entries.capacity() {
+            let old = entries.capacity();
+            let next = (old * 2).clamp(4, MAX_READDIR_ENTRIES);
+            let slot = size_of::<DirEntry>();
+            let names = lease.bytes() - old * slot;
+            // A moving reallocation holds both buffers until the copy finishes.
+            if !lease.try_grow(next * slot)
+                || entries.try_reserve_exact(next - old).is_err()
+                || !lease.try_resize(names + entries.capacity() * slot)
+            {
+                return Err(overload());
+            }
         }
-        retained = next;
-        entries.push(DirEntry { name, kind });
+        if !lease.try_grow(name.len()) {
+            return Err(overload());
+        }
+        entries.push(DirEntry {
+            name: name.to_owned(),
+            kind: entry.file_type().map(file_type_kind).unwrap_or("other"),
+        });
     }
 
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    lease.shrink_to(retained);
     Ok((entries, lease))
 }
 
@@ -573,6 +586,39 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readdir_reserves_reallocation_peak_and_returns_exact_lease() {
+        let dir = temp_dir("readdir-lease");
+        for name in ["a", "b", "c", "d", "e"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let launch = launch_in(&dir);
+        let (entries, lease) = readdir(".", &launch, None).unwrap();
+        let names: usize = entries.iter().map(|entry| entry.name.capacity()).sum();
+        assert_eq!(
+            lease.bytes(),
+            entries.capacity() * size_of::<DirEntry>() + names
+        );
+        drop((entries, lease));
+
+        let workspace = crate::files::path::path_workspace_bytes(".", &launch, 0);
+        let pool = crate::lease::BytePool::new(workspace + 12 * size_of::<DirEntry>());
+        let tight = launch.for_session().with_memory(pool.clone());
+        assert_eq!(
+            readdir(".", &tight, None).unwrap_err().kind,
+            FsErrorKind::Overload
+        );
+        assert_eq!(pool.used(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_preserves_pre_epoch_timestamps() {
+        let delta = std::time::Duration::from_millis(1250);
+        assert_eq!(unix_millis(UNIX_EPOCH - delta), -1250.0);
+        assert_eq!(unix_millis(UNIX_EPOCH + delta), 1250.0);
     }
 
     #[test]

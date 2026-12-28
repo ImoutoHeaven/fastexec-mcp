@@ -10,10 +10,8 @@
 //! - `fs.scan`: `{ path, max_depth?, follow_symlinks?, pattern?, case_sensitive?, recurse_symlinks? }`
 //!   -> `{ type: "tree", entries: Array<{ path, is_dir, is_file, is_symlink }> }`
 //!   | `{ type: "matches", matches: string[] }`
-//! - `fs.glob`: `{ pattern?, root?, gitignore?, hidden?, followSymlinks?, maxDepth?, exclude?, kind?, maxResults? }`
-//!   -> `{ root, paths, truncated }`
-//! - `fs.grep`: `{ pattern, path?, fixedStrings?, caseInsensitive?, include?, exclude?, gitignore?, hidden?, followSymlinks?, maxDepth?, encoding?, context?, maxMatches?, maxFileBytes? }`
-//!   -> `{ matches, filesMatched, filesScanned, truncated, skippedBinary, skippedLarge, skippedEncoding }`
+//! - `fs.glob` and `fs.grep` accept `GlobWireArgs` and `GrepWireArgs`. See `files::search`
+//!   for the `GlobResult` and `GrepResult` fields, including traversal statistics.
 
 use super::control::{BridgeHandle, ProgramDelivery};
 use super::encode::{self, ErrEnvelope, OkEnvelope, ProgramOutcome};
@@ -311,6 +309,7 @@ struct HostScanSource<'a> {
     shown_root: String,
     cancel: Option<&'a CancellationToken>,
     visited: usize,
+    max_depth: usize,
     check_cycles: bool,
     dir_ids: HashMap<String, DirId>,
     state_bytes: usize,
@@ -319,6 +318,13 @@ struct HostScanSource<'a> {
 }
 
 impl HostScanSource<'_> {
+    fn check_cancelled(&self) -> Result<(), FsError> {
+        if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(FsError::cancelled("while scanning directory"));
+        }
+        Ok(())
+    }
+
     fn resolve_rel(&self, rel: &str) -> PathBuf {
         if rel.is_empty() {
             self.root.clone()
@@ -368,6 +374,11 @@ impl ScanSource for HostScanSource<'_> {
     type Error = FsError;
 
     fn list(&mut self, dir: &str) -> Result<Option<Listing>, Self::Error> {
+        self.check_cancelled()?;
+        // Monty applies max_depth only to tree scans. Glob selectors call the source directly.
+        if dir.split_terminator('/').count() >= self.max_depth {
+            return Ok(None);
+        }
         let full = self.resolve_rel(dir);
         if self.is_symlink_cycle(dir, &full)? {
             return Ok(None);
@@ -381,10 +392,8 @@ impl ScanSource for HostScanSource<'_> {
         };
         let mut children = Vec::new();
         for (scanned, item) in iter.enumerate() {
-            if scanned.is_multiple_of(SCAN_CANCEL_INTERVAL)
-                && self.cancel.is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(FsError::cancelled("while scanning directory"));
+            if scanned.is_multiple_of(SCAN_CANCEL_INTERVAL) {
+                self.check_cancelled()?;
             }
             let Ok(entry) = item else {
                 continue;
@@ -426,14 +435,16 @@ impl ScanSource for HostScanSource<'_> {
     }
 
     fn lookup(&mut self, path: &str) -> Result<Option<EntryInfo>, Self::Error> {
+        self.check_cancelled()?;
+        if path.split_terminator('/').count() > self.max_depth {
+            return Ok(None);
+        }
         Ok(entry_info_for(&self.resolve_rel(path)))
     }
 
     fn visit(&mut self) -> Result<(), Self::Error> {
-        if self.visited.is_multiple_of(SCAN_CANCEL_INTERVAL)
-            && self.cancel.is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(FsError::cancelled("while scanning directory"));
+        if self.visited.is_multiple_of(SCAN_CANCEL_INTERVAL) {
+            self.check_cancelled()?;
         }
         self.visited += 1;
         if self.visited > MAX_SCAN_ENTRIES {
@@ -489,9 +500,10 @@ pub(super) fn scan_dir(
         ));
     }
 
+    let max_depth = args.max_depth.unwrap_or(MAX_SCAN_DEPTH).min(MAX_SCAN_DEPTH);
     let scan_args = ScanArgs {
         path: MontyPath::new(args.path),
-        max_depth: Some(args.max_depth.unwrap_or(MAX_SCAN_DEPTH).min(MAX_SCAN_DEPTH)),
+        max_depth: Some(max_depth),
         follow_symlinks: args.follow_symlinks,
         pattern: args.pattern,
         case_sensitive: args.case_sensitive,
@@ -504,6 +516,7 @@ pub(super) fn scan_dir(
         shown_root: shown_root.clone(),
         cancel,
         visited: 0,
+        max_depth: max_depth as usize,
         check_cycles,
         dir_ids: HashMap::new(),
         state_bytes: 0,
@@ -516,6 +529,8 @@ pub(super) fn scan_dir(
     }
     match collect_scan(&scan_args, &mut source)? {
         Some(reply) => {
+            source.check_cancelled()?;
+            drop(source.dir_ids);
             let dto = ScanReplyDto::from(reply);
             let retained = scan_dto_heap_bytes(&dto);
             if !source.lease.try_resize(retained) {
@@ -534,15 +549,18 @@ pub(super) fn scan_dir(
 }
 
 fn admit_ok<T: Serialize>(
-    value: &T,
+    value: T,
     held: Option<&mut Lease>,
     retained_data: usize,
     launch: &LaunchContext,
     delivery: &ProgramDelivery<'_>,
     cancel: &CancellationToken,
 ) -> ProgramOutcome {
-    let envelope = OkEnvelope { ok: true, value };
-    match encode::admit_bridge_result(
+    let envelope = OkEnvelope {
+        ok: true,
+        value: &value,
+    };
+    let admitted = encode::admit_bridge_result(
         &envelope,
         held,
         retained_data,
@@ -550,7 +568,9 @@ fn admit_ok<T: Serialize>(
         delivery,
         Some(cancel),
         None,
-    ) {
+    );
+    drop(value);
+    match admitted {
         Ok((text, mut lease)) => {
             lease.shrink_to(text.capacity());
             ProgramOutcome::value(text, lease)
@@ -573,7 +593,17 @@ fn admit_fs_err(
         error: &err.message,
         result: None,
     };
-    match encode::admit_bridge_result(&envelope, None, 0, launch, delivery, None, None) {
+    let admitted = encode::admit_bridge_result(
+        &envelope,
+        None,
+        err.message.capacity(),
+        launch,
+        delivery,
+        None,
+        None,
+    );
+    drop(err);
+    match admitted {
         Ok((text, mut lease)) => {
             lease.shrink_to(text.capacity());
             ProgramOutcome::value(text, lease)
@@ -599,7 +629,7 @@ pub(super) fn execute_and_encode(
             match fs_ops::read_text(&args.path, args.encoding.as_deref(), launch, Some(cancel)) {
                 Ok((text, mut lease)) => {
                     let cap = text.capacity();
-                    admit_ok(&text, Some(&mut lease), cap, launch, &delivery, cancel)
+                    admit_ok(text, Some(&mut lease), cap, launch, &delivery, cancel)
                 }
                 Err(err) => admit_fs_err(err, launch, &delivery),
             }
@@ -622,34 +652,24 @@ pub(super) fn execute_and_encode(
                     base64::engine::general_purpose::STANDARD.encode_string(&raw, &mut b64);
                     drop((raw, raw_lease));
                     let cap = b64.capacity();
-                    admit_ok(&b64, Some(&mut b64_lease), cap, launch, &delivery, cancel)
+                    admit_ok(b64, Some(&mut b64_lease), cap, launch, &delivery, cancel)
                 }
                 Err(err) => admit_fs_err(err, launch, &delivery),
             }
         }
         FsCall::Stat(args) => match fs_ops::stat(&args.path, args.follow_symlinks, launch) {
-            Ok(stat) => admit_ok(&stat, None, 0, launch, &delivery, cancel),
+            Ok(stat) => admit_ok(stat, None, 0, launch, &delivery, cancel),
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
         FsCall::Exists(args) => match fs_ops::exists(&args.path, launch) {
-            Ok(exists) => admit_ok(&exists, None, 0, launch, &delivery, cancel),
+            Ok(exists) => admit_ok(exists, None, 0, launch, &delivery, cancel),
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
         FsCall::Readdir(args) => match fs_ops::readdir(&args.path, launch, Some(cancel)) {
             Ok((entries, mut lease)) => {
-                let retained = entries
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<fs_ops::DirEntry>())
-                    .saturating_add(entries.iter().map(|e| e.name.capacity()).sum::<usize>());
-                if !lease.try_resize(retained) {
-                    return admit_fs_err(
-                        FsError::overload(launch.memory().limit(), "while reading directory"),
-                        launch,
-                        &delivery,
-                    );
-                }
+                let retained = lease.bytes();
                 admit_ok(
-                    &entries,
+                    entries,
                     Some(&mut lease),
                     retained,
                     launch,
@@ -660,13 +680,16 @@ pub(super) fn execute_and_encode(
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
         FsCall::Resolve(args) => match fs_ops::resolve(&args.path, args.strict, launch) {
-            Ok(resolved) => admit_ok(&resolved, None, 0, launch, &delivery, cancel),
+            Ok(resolved) => {
+                let retained = resolved.capacity();
+                admit_ok(resolved, None, retained, launch, &delivery, cancel)
+            }
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
         FsCall::Scan(args) => match scan_dir(args, launch, Some(cancel)) {
             Ok((dto, mut lease)) => {
-                let retained = scan_dto_heap_bytes(&dto);
-                admit_ok(&dto, Some(&mut lease), retained, launch, &delivery, cancel)
+                let retained = lease.bytes();
+                admit_ok(dto, Some(&mut lease), retained, launch, &delivery, cancel)
             }
             Err(err) => admit_fs_err(err, launch, &delivery),
         },
@@ -695,7 +718,7 @@ pub(super) fn execute_and_encode(
                 Ok((result, mut lease)) => {
                     let retained = lease.bytes();
                     admit_ok(
-                        &result,
+                        result,
                         Some(&mut lease),
                         retained,
                         launch,
@@ -740,7 +763,7 @@ pub(super) fn execute_and_encode(
                 Ok((result, mut lease)) => {
                     let retained = lease.bytes();
                     admit_ok(
-                        &result,
+                        result,
                         Some(&mut lease),
                         retained,
                         launch,
@@ -868,6 +891,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn scan_limits_recursive_globs_and_literal_lookups_to_the_requested_depth() {
+        let dir = temp_dir("scan-glob-depth");
+        let launch = launch_in(&dir);
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("top.rs"), "").unwrap();
+        fs::write(dir.join("sub/deep.rs"), "").unwrap();
+        for (pattern, expected) in [
+            (vec!["**".into(), "*.rs".into()], vec!["top.rs"]),
+            (vec!["sub".into(), "deep.rs".into()], vec![]),
+        ] {
+            let (reply, _lease) = scan_dir(
+                ScanWireArgs {
+                    path: ".".into(),
+                    max_depth: Some(1),
+                    follow_symlinks: false,
+                    pattern: Some(pattern),
+                    case_sensitive: None,
+                    recurse_symlinks: false,
+                },
+                &launch,
+                None,
+            )
+            .unwrap();
+            let ScanReplyDto::Matches { matches } = reply else {
+                panic!("expected matches")
+            };
+            assert_eq!(matches, expected);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn scan_classifies_symlink_file_and_broken_symlink() {
@@ -923,6 +978,7 @@ mod tests {
             shown_root: "does-not-exist-root".into(),
             cancel: None,
             visited: 0,
+            max_depth: MAX_SCAN_DEPTH as usize,
             check_cycles: false,
             dir_ids: HashMap::new(),
             state_bytes: 0,
@@ -930,6 +986,11 @@ mod tests {
             pool_limit: pool.limit(),
         };
         assert_eq!(source.list("").unwrap_err().kind, FsErrorKind::NotFound);
+        let cancel = CancellationToken::new();
+        source.cancel = Some(&cancel);
+        cancel.cancel();
+        assert_eq!(source.list("").unwrap_err().kind, FsErrorKind::Cancelled);
+        assert_eq!(source.lookup("").unwrap_err().kind, FsErrorKind::Cancelled);
         drop(source);
         assert_eq!(pool.used(), 0);
 
@@ -975,6 +1036,9 @@ mod tests {
             sender,
         );
         let cancel = CancellationToken::new();
+        for id in 1..=4 {
+            script.test_pending_result(id, 0, pool.limit());
+        }
 
         let out_text = execute_and_encode(
             FsCall::ReadText(ReadTextArgs {
@@ -986,6 +1050,10 @@ mod tests {
             1,
             &cancel,
         );
+        assert!(matches!(
+            out_text.outcome,
+            crate::codemode::control::Outcome::Value(_)
+        ));
         drop(out_text);
         assert_eq!(pool.used(), 0);
 
@@ -996,6 +1064,10 @@ mod tests {
             2,
             &cancel,
         );
+        assert!(matches!(
+            out_dir.outcome,
+            crate::codemode::control::Outcome::Value(_)
+        ));
         drop(out_dir);
         assert_eq!(pool.used(), 0);
 
@@ -1013,7 +1085,39 @@ mod tests {
             3,
             &cancel,
         );
+        assert!(matches!(
+            out_scan.outcome,
+            crate::codemode::control::Outcome::Value(_)
+        ));
         drop(out_scan);
+        assert_eq!(pool.used(), 0);
+
+        #[derive(Serialize)]
+        struct DropProbe<'a> {
+            #[serde(skip)]
+            pool: &'a crate::lease::BytePool,
+        }
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) {
+                assert!(self.pool.used() > 4096);
+            }
+        }
+        let delivery = ProgramDelivery {
+            script: &script,
+            pending_id: 4,
+            is_control: false,
+        };
+        let mut lease = pool.try_acquire(4096).unwrap();
+        let result = admit_ok(
+            DropProbe { pool: &pool },
+            Some(&mut lease),
+            4096,
+            &launch,
+            &delivery,
+            &cancel,
+        );
+        assert!(pool.used() < 4096);
+        drop(result);
         assert_eq!(pool.used(), 0);
 
         let _ = fs::remove_dir_all(&dir);

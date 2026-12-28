@@ -9,7 +9,7 @@ use monty_types::scan::{EntryInfo, ScanEntry, ScanReply};
 use monty_types::unstable::{self, MontyNode};
 use monty_types::{
     CallArgs, ExcType, ExtFunctionResult, FileMode, MontyException, MontyFileHandle, MontyObject,
-    MontyUuid, ObjectRef, OsFunctionCall, dir_stat, file_stat, stat_result, symlink_stat,
+    MontyUuid, ObjectRef, OsFunctionCall, stat_result,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -97,8 +97,14 @@ pub(super) fn virtual_cwd(host_cwd: &str) -> String {
 
 /// Reverses Monty's `posix_join(virtual_cwd, path)` for Windows drive and UNC paths.
 pub(super) fn translate_os_path(virtual_path: &str, host_cwd: &str) -> String {
-    if host_cwd.is_empty() || host_cwd == "/" {
+    if !is_windows_drive_path(host_cwd) && !host_cwd.starts_with("//") {
         return virtual_path.to_owned();
+    }
+    // Monty strips the trailing slash when the working directory is a drive root.
+    if let [b'/', drive, b':'] = virtual_path.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return format!("{}:/", char::from(*drive));
     }
     let is_win_drive = virtual_path
         .strip_prefix('/')
@@ -243,8 +249,10 @@ fn expect_opt_str<'a>(obj: ObjectRef<'a>, field: &str) -> Result<Option<&'a str>
     expect_str(obj, field).map(Some)
 }
 
-fn expect_path<'a>(obj: ObjectRef<'a>, field: &str) -> Result<&'a str, MontyException> {
-    as_path_str(obj).ok_or_else(|| type_error(format!("{field} must be a str or Path.")))
+fn expect_path(obj: ObjectRef<'_>, field: &str, host_cwd: &str) -> Result<String, MontyException> {
+    as_path_str(obj)
+        .map(|path| translate_os_path(path, host_cwd))
+        .ok_or_else(|| type_error(format!("{field} must be a str or Path.")))
 }
 
 fn expect_bool(obj: ObjectRef<'_>, field: &str) -> Result<bool, MontyException> {
@@ -324,21 +332,21 @@ fn expect_opt_str_or_list(
 fn expect_opt_path_or_list(
     obj: ObjectRef<'_>,
     field: &str,
+    host_cwd: &str,
 ) -> Result<Option<Value>, MontyException> {
     if obj.type_name() == "NoneType" {
         return Ok(None);
     }
     if let Some(p) = as_path_str(obj) {
-        return Ok(Some(Value::String(p.to_owned())));
+        return Ok(Some(Value::String(translate_os_path(p, host_cwd))));
     }
     if matches!(obj.type_name(), "list" | "tuple") {
         let items = obj.items().unwrap_or_default();
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            let p = expect_path(item, field)?;
-            out.push(p.to_owned());
+            out.push(Value::String(expect_path(item, field, host_cwd)?));
         }
-        return Ok(Some(json!(out)));
+        return Ok(Some(Value::Array(out)));
     }
     Err(type_error(format!(
         "{field} must be a str, Path, or list/tuple of str or Path."
@@ -349,11 +357,12 @@ fn expect_opt_path_or_list(
 pub(super) fn build_fs_async_call(
     name: &str,
     args: &CallArgs,
+    host_cwd: &str,
 ) -> Result<(String, String), MontyException> {
     let (tool, map) = match name {
-        "fs.glob" => ("fs.glob", parse_glob_args(args)?),
-        "fs.grep" => ("fs.grep", parse_grep_args(args)?),
-        "fs.read_text" => ("fs.readText", parse_read_text_args(args)?),
+        "fs.glob" => ("fs.glob", parse_glob_args(args, host_cwd)?),
+        "fs.grep" => ("fs.grep", parse_grep_args(args, host_cwd)?),
+        "fs.read_text" => ("fs.readText", parse_read_text_args(args, host_cwd)?),
         _ => return Err(type_error(format!("Unknown fs function: {name}"))),
     };
     let json =
@@ -361,7 +370,7 @@ pub(super) fn build_fs_async_call(
     Ok((tool.to_owned(), json))
 }
 
-fn parse_glob_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+fn parse_glob_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>, MontyException> {
     if args.args().len() > 1 {
         return Err(type_error(
             "fs.glob() takes at most 1 positional argument (pattern).",
@@ -390,10 +399,7 @@ fn parse_glob_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
                 }
             }
             "root" => {
-                map.insert(
-                    "root".into(),
-                    Value::String(expect_path(v, key)?.to_owned()),
-                );
+                map.insert("root".into(), Value::String(expect_path(v, key, host_cwd)?));
             }
             "gitignore" => {
                 map.insert("gitignore".into(), Value::Bool(expect_bool(v, key)?));
@@ -445,7 +451,7 @@ fn parse_glob_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
     Ok(map)
 }
 
-fn parse_grep_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+fn parse_grep_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>, MontyException> {
     if args.args().len() > 1 {
         return Err(type_error(
             "fs.grep() takes at most 1 positional argument (pattern).",
@@ -476,7 +482,7 @@ fn parse_grep_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
                 );
             }
             "path" => {
-                if let Some(p) = expect_opt_path_or_list(v, key)? {
+                if let Some(p) = expect_opt_path_or_list(v, key, host_cwd)? {
                     map.insert("path".into(), p);
                 }
             }
@@ -566,7 +572,10 @@ fn parse_grep_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException
     Ok(map)
 }
 
-fn parse_read_text_args(args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+fn parse_read_text_args(
+    args: &CallArgs,
+    host_cwd: &str,
+) -> Result<Map<String, Value>, MontyException> {
     if args.args().len() > 1 {
         return Err(type_error(
             "fs.read_text() takes at most 1 positional argument (path).",
@@ -578,7 +587,7 @@ fn parse_read_text_args(args: &CallArgs) -> Result<Map<String, Value>, MontyExce
         has_path = true;
         map.insert(
             "path".into(),
-            Value::String(expect_path(first, "path")?.to_owned()),
+            Value::String(expect_path(first, "path", host_cwd)?),
         );
     }
     for (k, v) in args.kwargs() {
@@ -591,10 +600,7 @@ fn parse_read_text_args(args: &CallArgs) -> Result<Map<String, Value>, MontyExce
                     ));
                 }
                 has_path = true;
-                map.insert(
-                    "path".into(),
-                    Value::String(expect_path(v, key)?.to_owned()),
-                );
+                map.insert("path".into(), Value::String(expect_path(v, key, host_cwd)?));
             }
             "encoding" => {
                 if let Some(enc) = expect_opt_str(v, key)? {
@@ -784,12 +790,8 @@ fn stat_to_monty(s: FsStatWire) -> MontyObject {
     let mtime = s.mtime_ms.unwrap_or(0.0) / 1000.0;
     let mode = i64::from(s.mode);
     let size = i64::try_from(s.size).unwrap_or(i64::MAX);
-    match s.kind.as_str() {
-        "file" => file_stat(mode, size, mtime),
-        "dir" => dir_stat(mode, mtime),
-        "symlink" => symlink_stat(mode, mtime),
-        _ => stat_result(mode, 0, 0, 1, 0, 0, size, mtime, mtime, mtime),
-    }
+    let links = if s.kind == "dir" { 2 } else { 1 };
+    stat_result(mode, 0, 0, links, 0, 0, size, mtime, mtime, mtime)
 }
 
 fn join_child(parent: &str, name: &str) -> String {
@@ -1125,6 +1127,7 @@ assert Path("nope").is_symlink() is False
 st = Path("a.txt").stat()
 assert st.st_size == 2
 assert st.st_mtime == 1.5
+assert Path("adir").stat().st_size == 8192
 
 entries = sorted(str(p) for p in Path("adir").iterdir())
 assert entries == ["adir/one.txt", "adir/sub"]
@@ -1162,7 +1165,7 @@ assert sc == ["src"]
                                 ),
                                 "adir" => ok_envelope(
                                     call_id,
-                                    json!({"kind": "dir", "size": 4096, "mtimeMs": 2000.0, "readonly": false, "isSymlink": false, "mode": 0o040755}),
+                                    json!({"kind": "dir", "size": 8192, "mtimeMs": 2000.0, "readonly": false, "isSymlink": false, "mode": 0o040755}),
                                 ),
                                 "link" => {
                                     assert_eq!(args["followSymlinks"], false);
@@ -1266,6 +1269,8 @@ assert m["skipped_large"] == 0
 assert m["skipped_encoding"] == 1
 assert m["matches"][0]["line_truncated"] is True
 assert m["matches"][0]["before"] == ["// prev"]
+assert (await fs.grep("absent", mode="count"))["counts"] == []
+assert (await fs.grep("absent", mode="files"))["files"] == []
 
 txt = await fs.read_text(Path("gbk.txt"), encoding="gbk")
 assert txt == "你好"
@@ -1291,6 +1296,12 @@ saved_path = Path("src")
                                 call_id,
                                 json!({"root": "/work/src", "paths": ["main.rs"], "truncated": false}),
                             )
+                        }
+                        "fs.grep" if args["mode"] == "count" => {
+                            ok_envelope(call_id, json!({"matches": [], "counts": []}))
+                        }
+                        "fs.grep" if args["mode"] == "files" => {
+                            ok_envelope(call_id, json!({"matches": [], "files": []}))
                         }
                         "fs.grep" => {
                             assert_eq!(args["pattern"], "TODO");
@@ -1442,6 +1453,34 @@ await expect_err(lambda: fs.glob(exclude="not-a-list"), TypeError)
     }
 
     #[test]
+    fn async_fs_translates_monty_paths_for_windows() {
+        for cwd in ["C:/repo", "//server/share/repo"] {
+            let root = virtual_cwd(cwd);
+            let mut glob = CallArgs::new();
+            glob.push_kwarg("root", MontyObject::path(&root));
+            assert_eq!(parse_glob_args(&glob, cwd).unwrap()["root"], cwd);
+
+            let mut grep = CallArgs::new();
+            grep.push_arg(MontyObject::string("needle"));
+            grep.push_kwarg(
+                "path",
+                MontyObject::list([MontyObject::path(&root), MontyObject::string("src")]),
+            );
+            assert_eq!(
+                parse_grep_args(&grep, cwd).unwrap()["path"],
+                json!([cwd, "src"])
+            );
+
+            let mut read = CallArgs::new();
+            read.push_arg(MontyObject::path(format!("{root}/file.txt")));
+            assert_eq!(
+                parse_read_text_args(&read, cwd).unwrap()["path"],
+                format!("{cwd}/file.txt")
+            );
+        }
+    }
+
+    #[test]
     fn virtual_cwd_and_translate_os_path_cover_unix_windows_and_unc() {
         // Empty or root cwd leaves paths untouched.
         assert_eq!(virtual_cwd(""), "/");
@@ -1455,9 +1494,15 @@ await expect_err(lambda: fs.glob(exclude="not-a-list"), TypeError)
             "/tmp/proj/a.txt"
         );
         assert_eq!(translate_os_path("/etc/hosts", "/tmp/proj"), "/etc/hosts");
+        assert_eq!(translate_os_path("/C:/data", "/tmp/proj"), "/C:/data");
+        assert_eq!(
+            translate_os_path("/__fastexec_unc__/dir", "/tmp/proj"),
+            "/__fastexec_unc__/dir"
+        );
 
         // Windows drive cwd.
         assert_eq!(virtual_cwd("C:/Users/Eden/proj"), "/C:/Users/Eden/proj");
+        assert_eq!(translate_os_path("/C:", "C:/"), "C:/");
         assert_eq!(
             translate_os_path("/C:/Users/Eden/proj/a.txt", "C:/Users/Eden/proj"),
             "C:/Users/Eden/proj/a.txt"

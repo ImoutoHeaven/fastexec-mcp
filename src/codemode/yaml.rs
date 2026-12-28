@@ -55,7 +55,7 @@ fn yaml_options(max_documents: usize) -> Options {
     }
 }
 
-fn check_size(input: &str) -> Result<(), YamlError> {
+pub(super) fn check_size(input: &str) -> Result<(), YamlError> {
     if input.len() > MAX_YAML_INPUT_BYTES {
         return Err(YamlError::Limit(format!(
             "YAML input exceeds {MAX_YAML_INPUT_BYTES} bytes."

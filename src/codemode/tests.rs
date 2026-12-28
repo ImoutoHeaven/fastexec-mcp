@@ -5727,6 +5727,9 @@ function expectRange(fn, needle) {
 }
 expectRange(() => YAML.parse("a: 1234567890"), "Server active memory budget is full.");
 expectRange(() => YAML.parseAll("a: 1234567890"), "Server active memory budget is full.");
+expectRange(() => YAML.parse("abcd"), "Server active memory budget is full.");
+expectRange(() => YAML.parseAll("abc"), "Server active memory budget is full.");
+if (YAML.parse("abc") !== "abc" || YAML.parseAll("ab")[0] !== "ab") throw new Error("exact fit");
 expectRange(() => YAML.parse("a".repeat(4 * 1024 * 1024 + 1)), "YAML input exceeds 4194304 bytes.");
 return "ok";
 "#,

@@ -796,7 +796,7 @@ fn handle_function_call(
             }
         }
         (None, "fs.glob" | "fs.grep" | "fs.read_text") => {
-            match python_fs::build_fs_async_call(name, &call.args) {
+            match python_fs::build_fs_async_call(name, &call.args, &state.host_cwd) {
                 Ok((tool, args_json)) => {
                     let call_id = call.call_id;
                     state.call_tools.insert(call_id, tool.clone());
