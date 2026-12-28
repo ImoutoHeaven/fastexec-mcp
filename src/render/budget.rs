@@ -192,9 +192,6 @@ pub(super) fn admit_mcp_frame(
             Some(m),
         ));
     }
-    if delivery.daemon_ipc.is_some() && matches!(action, Action::Kill | Action::List) {
-        return Ok(held_lease.take());
-    }
     let overload = || {
         let m = meta();
         ServiceError::Overload(overload_task_message(pool.limit(), &m), Some(m))

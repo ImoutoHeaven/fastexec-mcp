@@ -194,7 +194,9 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
         _ => 0,
     };
     let peak = payload_bytes.saturating_add(length);
-    if (management || overload) && peak <= RESERVED {
+    // List and kill reserve the wire bytes before committing reader state. Use that
+    // lease directly, even if another connection is holding the fallback permits.
+    if lease.is_none() && (management || overload) && peak <= RESERVED {
         let want = u32::try_from(peak).unwrap_or(u32::MAX);
         let mut permit = tokio::select! {
             biased;
