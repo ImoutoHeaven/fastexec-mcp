@@ -840,6 +840,11 @@ impl Host {
                         // Blocking I/O can outlive cancellation. Drain it before releasing the slot.
                         let joined = tokio::task::spawn_blocking(move || {
                             let _keep = (permit, input_owner);
+                            if fs_cancel.is_cancelled() {
+                                return ProgramOutcome::cancelled(
+                                    "Cancelled before filesystem dispatch.",
+                                );
+                            }
                             super::fs_bridge::execute_and_encode(
                                 *call, &fs_launch, &fs_script, id, &fs_cancel,
                             )
