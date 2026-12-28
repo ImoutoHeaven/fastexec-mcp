@@ -217,7 +217,7 @@ impl LineBlockState<'_> {
             return Ok(!self.needs_context() || eof);
         }
         // A later read can still disqualify this file as binary or malformed.
-        if self.file.matches.len() == req.max_matches {
+        if self.file.matches.len() == req.max_matches && req.max_count.is_none() {
             return Ok(false);
         }
         let mut cursor = MatchCursor::new(self.ctx.matcher, lines, req, self.ctx.cancel);
@@ -254,7 +254,7 @@ impl LineBlockState<'_> {
             };
             let last_nl = memchr::memchr(b'\n', &lines.as_bytes()[inner_end..])
                 .map_or(lines.len(), |off| inner_end + off);
-            if req.mode == GrepMode::Content {
+            if req.mode == GrepMode::Content && self.file.matches.len() < req.max_matches {
                 line_num +=
                     memchr::memchr_iter(b'\n', &lines.as_bytes()[line_num_pos..start]).count();
                 line_num_pos = start;
@@ -263,7 +263,9 @@ impl LineBlockState<'_> {
             if req.max_count == Some(self.file.count) {
                 return Ok(!self.needs_context() || eof);
             }
-            if self.file.matches.len() == req.max_matches || last_nl == lines.len() {
+            if (self.file.matches.len() == req.max_matches && req.max_count.is_none())
+                || last_nl == lines.len()
+            {
                 break;
             }
             reported_until = last_nl + 1;

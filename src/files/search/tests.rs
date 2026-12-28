@@ -460,6 +460,13 @@ fn grep_bounds_staging_and_discards_late_binary_or_invalid_matches() {
         assert_eq!(lease.bytes(), 0);
         assert_eq!(pool.used(), 0);
     }
+    // Count the second hit for early exit even when the first fills the output.
+    req.max_count = Some(2);
+    let (res, _) = grep(&req, &launch, None).unwrap();
+    assert_eq!(res.matches.len(), 1);
+    assert_eq!(res.matches[0].after, ["x", "x"]);
+    assert_eq!(res.bytes_read, INITIAL_SNIFF_BYTES as u64);
+    assert_eq!(res.files_scanned, 1);
     let _ = fs::remove_dir_all(dir);
 }
 
