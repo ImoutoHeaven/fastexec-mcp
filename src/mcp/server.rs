@@ -851,7 +851,7 @@ async fn forward_progress(
     while latest.changed().await.is_ok() {
         let notification = {
             let latest = latest.borrow_and_update();
-            let Some((seconds, message)) = latest.as_ref() else {
+            let Some((seconds, message, _)) = latest.as_ref() else {
                 continue;
             };
             progress_notification(&token, *seconds, message, &owner, &pool, &control)

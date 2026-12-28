@@ -30,7 +30,7 @@ const WRITE_CHUNK: usize = 64 * 1024;
 
 pub(crate) struct EncodedFrame {
     pub bytes: Vec<u8>,
-    _lease: Lease,
+    pub(crate) _lease: Lease,
 }
 
 pub(crate) fn input_budget_error() -> std::io::Error {

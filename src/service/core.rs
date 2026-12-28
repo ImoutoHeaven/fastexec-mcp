@@ -34,7 +34,7 @@ pub struct ExecContext<'a> {
     pub launch: Option<&'a Arc<LaunchContext>>,
     pub cancel: CancellationToken,
     /// The call replaces this with its latest progress message; a forwarder sends them.
-    pub progress: Option<watch::Sender<Option<(f64, String)>>>,
+    pub progress: Option<watch::Sender<Option<crate::wait::Progress>>>,
     /// The daemon's call ID, kept on a task a start creates so `list` can name the call that
     /// started it. The stdio adapter has no call IDs, so it passes `None`.
     pub call_id: Option<u64>,
@@ -48,6 +48,10 @@ pub struct ExecContext<'a> {
 }
 
 impl<'a> ExecContext<'a> {
+    pub(super) fn progress(&self) -> Option<crate::wait::ProgressSink<'_>> {
+        Some((self.progress.as_ref()?, self.launch().control_memory()))
+    }
+
     pub(crate) fn launch(&self) -> &'a Arc<LaunchContext> {
         self.launch.unwrap_or(&self.session.launch)
     }

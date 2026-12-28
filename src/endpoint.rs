@@ -966,11 +966,12 @@ async fn read_loop(
                     seconds,
                     message,
                 },
-                _lease,
+                lease,
             )) => {
+                let update = (seconds, message, lease);
                 let pending = lock(&link.pending);
                 if let Some(progress) = pending.get(&id).and_then(|entry| entry.progress.as_ref()) {
-                    progress.send_replace(Some((seconds, message)));
+                    progress.send_replace(Some(update));
                 }
             }
             Some(ipc::LeasedEndpointFrame::Frame(ToEndpoint::Result { id, result }, lease)) => {
@@ -1490,6 +1491,70 @@ mod tests {
             .await
             .expect("the peer finished")
             .expect("the peer did not panic");
+    }
+
+    #[tokio::test]
+    async fn progress_keeps_the_decoded_frame_lease_after_the_result() {
+        let (identity, paths, mut listener, _target) = test_daemon("progress");
+        let hello = welcome(&identity);
+        let update = ToEndpoint::Progress {
+            id: 1,
+            seconds: 20.0,
+            message: "running".into(),
+        };
+        let charged = ipc::frame_len(&update).unwrap() - ipc::FRAME_HEADER_LEN;
+        let peer = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            let _ = ipc::read_frame::<_, ToDaemon>(&mut conn, ipc::REQUEST_LIMIT)
+                .await
+                .unwrap();
+            ipc::write_frame(&mut conn, &hello).await.unwrap();
+            assert!(matches!(
+                ipc::read_frame::<_, ToDaemon>(&mut conn, ipc::REQUEST_LIMIT)
+                    .await
+                    .unwrap(),
+                Some(ToDaemon::Call { id: 1, .. })
+            ));
+            ipc::write_frame(&mut conn, &update).await.unwrap();
+            ipc::write_frame(
+                &mut conn,
+                &ToEndpoint::Result {
+                    id: 1,
+                    result: CallToolResult::success(Vec::new()),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = ipc::read_frame::<_, ToDaemon>(&mut conn, ipc::REQUEST_LIMIT)
+                .await
+                .unwrap();
+        });
+        let pool = crate::lease::BytePool::new(64 << 10);
+        let mut endpoint = Endpoint::for_test(identity, paths);
+        endpoint.launch = Arc::new(
+            LaunchContext::new(std::env::temp_dir(), Vec::new()).with_memory(Arc::clone(&pool)),
+        );
+        let (sender, latest) = watch::channel(None);
+        let result = timeout(
+            Duration::from_secs(10),
+            endpoint.call(
+                "exec",
+                serde_json::json!({"action":"poll"}),
+                "1".into(),
+                "test",
+                CancellationToken::new(),
+                Some(sender),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(latest.borrow().as_ref().unwrap().1, "running");
+        assert_eq!(pool.used(), charged);
+        drop(latest);
+        assert_eq!(pool.used(), 0);
+        endpoint.bye().await;
+        finish(peer).await;
     }
 
     async fn failed_event_rpc(

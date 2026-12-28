@@ -1250,7 +1250,11 @@ mod event_notification_tests {
             sender
                 .as_ref()
                 .unwrap()
-                .send(Some((1.0, "dropped-progress".to_owned())))
+                .send(Some((
+                    1.0,
+                    "dropped-progress".to_owned(),
+                    lease::BytePool::new(16).try_acquire(16).unwrap(),
+                )))
                 .unwrap();
             tokio::task::yield_now().await;
             drop(sender);
@@ -1329,16 +1333,22 @@ mod event_notification_tests {
             sender
                 .as_ref()
                 .unwrap()
-                .send(Some((2.0, msg.to_owned())))
+                .send(Some((
+                    2.0,
+                    msg.to_owned(),
+                    control.try_acquire(msg.len()).unwrap(),
+                )))
                 .unwrap();
             let pending = tokio::time::timeout(std::time::Duration::from_secs(5), queued.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(pool.used(), 0);
-            assert_eq!(control.used(), msg.len());
+            assert_eq!(control.used(), 2 * msg.len());
             assert_eq!(lease::process_pool().used(), 0);
             assert_eq!(lease::control_pool().used(), 0);
+            sender.as_ref().unwrap().send_replace(None);
+            assert_eq!(control.used(), msg.len());
             drop(pending.message);
             assert_eq!(control.used(), 0);
             pending.complete.send(()).unwrap();

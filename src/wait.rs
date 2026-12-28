@@ -22,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 const PROGRESS_EVERY: Duration = Duration::from_secs(20);
 const CANCELLED: &str = "Cancelled; the task keeps running.";
-/// The latest progress message: elapsed seconds and its text.
-pub type Progress = (f64, String);
+/// The watch retains the latest message until replacement or shutdown.
+pub type Progress = (f64, String, Lease);
+pub(crate) type ProgressSink<'a> = (&'a watch::Sender<Option<Progress>>, &'a Arc<BytePool>);
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_TEXTS: usize = 16;
 const QUIET_MS: std::ops::RangeInclusive<u64> = 10..=60_000;
@@ -560,6 +561,28 @@ fn quiet_status(
     )
 }
 
+fn progress_message(
+    id: &str,
+    elapsed: Duration,
+    duration: Option<Duration>,
+    pool: &Arc<BytePool>,
+    control: &Arc<BytePool>,
+) -> Option<Progress> {
+    use std::fmt::Write;
+    // Both second counts fit in 20 decimal digits each.
+    let capacity = id.len().checked_add(64)?;
+    let lease = pool
+        .try_acquire(capacity)
+        .or_else(|| control.try_acquire(capacity))?;
+    let seconds = elapsed.as_secs_f64();
+    let mut message = String::with_capacity(capacity);
+    write!(message, "{id} running, waited {seconds:.0}s").ok()?;
+    if let Some(duration) = duration {
+        write!(message, " of {}s", duration.as_secs()).ok()?;
+    }
+    Some((seconds, message, lease))
+}
+
 pub(crate) struct Output {
     pub explicit_encoding: Option<&'static Encoding>,
     pub keep_nul: bool,
@@ -575,7 +598,7 @@ pub async fn wait(
     mark: Mark,
     output: Output,
     cancel: &CancellationToken,
-    progress: Option<&watch::Sender<Option<Progress>>>,
+    progress: Option<ProgressSink<'_>>,
 ) -> Result<WaitEnd, TaskError> {
     let started = Instant::now();
     let deadline = wait_duration.and_then(|d| tokio::time::Instant::now().checked_add(d));
@@ -682,13 +705,12 @@ pub async fn wait(
             _ = tree_done.changed() => {}
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
             _ = ticks.tick(), if progress.is_some() => {
-                let seconds = started.elapsed().as_secs_f64();
-                let message = match wait_duration {
-                    Some(d) => format!("{} running, waited {seconds:.0}s of {}s", task.id, d.as_secs()),
-                    None => format!("{} running, waited {seconds:.0}s", task.id),
-                };
-                if let Some(progress) = progress {
-                    progress.send_replace(Some((seconds, message)));
+                if let Some((sender, control)) = progress
+                    && let Some(update) = progress_message(
+                        &task.id, started.elapsed(), wait_duration, &mark.memory, control,
+                    )
+                {
+                    sender.send_replace(Some(update));
                 }
             }
             _ = activity.changed() => {}
@@ -1269,6 +1291,22 @@ mod tests {
     }
 
     #[test]
+    fn progress_reserves_the_message_before_formatting_or_skips_the_tick() {
+        let main = BytePool::new(0);
+        let control = BytePool::new(68);
+        let (_, message, lease) =
+            progress_message("task", Duration::MAX, Some(Duration::MAX), &main, &control).unwrap();
+        assert_eq!(message.capacity(), lease.bytes());
+        assert!(message.ends_with(" of 18446744073709551615s"));
+        assert!(progress_message("task", Duration::ZERO, None, &main, &control).is_none());
+        drop((message, lease));
+        let update = progress_message("task", Duration::ZERO, None, &main, &control).unwrap();
+        assert_eq!(update.1, "task running, waited 0s");
+        drop(update);
+        assert_eq!(control.used(), 0);
+    }
+
+    #[test]
     fn due_progress_precedes_the_next_output_scan() {
         use crate::tasks::ScriptPublishArgs;
         use crate::tasks::script::ScriptControl;
@@ -1322,7 +1360,7 @@ mod tests {
                 mark,
                 SCRIPT_OUTPUT,
                 &cancel,
-                Some(&progress),
+                Some((&progress, launch.control_memory())),
             ));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(pending.as_mut().poll(&mut cx).is_pending());
