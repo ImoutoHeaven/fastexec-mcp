@@ -921,8 +921,31 @@ fn unix_paths(selected_root: &Path, namespace: &str, short_dir: &Path) -> io::Re
     })
 }
 
-/// A held file lock: dropping it releases the lock, and the file it holds is what keeps it.
-pub struct Lock(#[expect(dead_code, reason = "the file is the lock")] std::fs::File);
+/// The owner holds the file lock for the lifetime of this guard.
+pub struct Lock(
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "closing the file releases the lock")
+    )]
+    std::fs::File,
+);
+
+#[cfg(unix)]
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        // Release the lock when its owner finishes, even if that copy is still open.
+        #[cfg(not(target_os = "android"))]
+        let _ = self.0.unlock();
+        #[cfg(target_os = "android")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // SAFETY: the guard still owns the descriptor used to take this flock.
+            unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
 
 impl Lock {
     /// Takes the lock at `path`, or returns `None` when another process holds it. The file is
@@ -2092,6 +2115,9 @@ mod tests {
         let path = dir.join(DAEMON_LOCK);
         let held = Lock::try_lock(&path).unwrap();
         assert!(held.is_some(), "the first lock was refused");
+        // Keep a fork-equivalent duplicate open across both checks.
+        #[cfg(unix)]
+        let inherited = held.as_ref().unwrap().0.try_clone().unwrap();
         assert!(
             Lock::try_lock(&path).unwrap().is_none(),
             "a second lock was granted"
@@ -2101,6 +2127,8 @@ mod tests {
             Lock::try_lock(&path).unwrap().is_some(),
             "the lock was not released"
         );
+        #[cfg(unix)]
+        drop(inherited);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
