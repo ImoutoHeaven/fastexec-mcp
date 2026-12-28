@@ -43,6 +43,10 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
         rpc_id_bytes,
         input_owner,
     } = call;
+    if connection.is_cancelled() {
+        lock(&in_flight).remove(&id);
+        return;
+    }
     let render_pool = match (
         tool.as_str(),
         arguments.get("action").and_then(|action| action.as_str()),
@@ -157,6 +161,12 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
     // inside an encode or a send could still queue a frame after the result, so this waits for
     // it to be gone.
     forwarder.stop().await;
+    // An admitted reply can go straight to the writer without waiting for a permit.
+    // Recheck the connection after dispatch even on that path.
+    if connection.is_cancelled() {
+        lock(&in_flight).remove(&id);
+        return;
+    }
 
     let task_meta = tracked.task_meta.take();
     let mut overload = tracked.overload;

@@ -536,12 +536,13 @@ async fn a_call_on_a_closed_connection_queues_nothing() {
     for id in 1..=32 {
         let connection = CancellationToken::new();
         connection.cancel();
-        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let token = CancellationToken::new();
+        let in_flight = Arc::new(Mutex::new(HashMap::from([(id, token.clone())])));
         run_call(
             Arc::clone(daemon),
             Arc::clone(&session),
             connection,
-            CancellationToken::new(),
+            token,
             id,
             "exec".to_owned(),
             json!({"action": "list"}),
@@ -551,6 +552,7 @@ async fn a_call_on_a_closed_connection_queues_nothing() {
             Default::default(),
         )
         .await;
+        assert!(lock(&in_flight).is_empty());
         assert!(
             queued.try_recv().is_err(),
             "call {id} queued a result on a closed connection"
