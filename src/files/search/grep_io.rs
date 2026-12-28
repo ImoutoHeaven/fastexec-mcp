@@ -1,6 +1,9 @@
 //! Matcher compilation, smart-case analysis, physical I/O budget, and leased worker scratches.
 
-use super::types::{GrepRequest, MAX_REGEX_BYTES, MAX_SCAN_BYTES};
+use super::types::{
+    GrepRequest, MAX_LINE_BYTES, MAX_REGEX_BYTES, MAX_SCAN_BYTES, READ_CHUNK_BYTES,
+};
+use super::walk::check_cancelled;
 use crate::files::encoding;
 use crate::files::fs_ops::FsError;
 use crate::lease::{BytePool, Lease};
@@ -154,7 +157,7 @@ pub(super) fn regex_has_literal_uppercase(pattern: &str) -> bool {
 pub(super) enum CompiledMatcher {
     FixedLiteral(Box<Finder<'static>>),
     NeverMatch,
-    Regex(Regex),
+    Regex { re: Regex, line_anchors: bool },
 }
 
 impl CompiledMatcher {
@@ -174,10 +177,10 @@ impl CompiledMatcher {
             false
         };
 
+        if req.fixed_strings && !req.multiline && req.pattern.contains(['\r', '\n']) {
+            return Ok(Self::NeverMatch);
+        }
         if req.fixed_strings && !effective_ci && !req.multiline {
-            if req.pattern.contains(['\r', '\n']) {
-                return Ok(Self::NeverMatch);
-            }
             let finder = Finder::new(req.pattern.as_bytes()).into_owned();
             return Ok(Self::FixedLiteral(Box::new(finder)));
         }
@@ -199,24 +202,23 @@ impl CompiledMatcher {
             .multi_line(true)
             .crlf(true)
             .dot_matches_new_line(false);
+        let hir = syntax::parse_with(&source, &syn)
+            .map_err(|err| FsError::validation(format!("Invalid regex pattern: {err}")))?;
+        let line_anchors = !req.multiline && hir.properties().look_set().contains_anchor_haystack();
         let re = Regex::builder()
             .configure(config)
-            .syntax(syn)
-            .build(&source)
+            .build_from_hir(&hir)
             .map_err(|err| FsError::validation(format!("Invalid regex pattern: {err}")))?;
-        Ok(Self::Regex(re))
+        Ok(Self::Regex { re, line_anchors })
     }
 
-    pub(super) fn find_at(&self, haystack: &str, start: usize) -> Option<(usize, usize)> {
-        if start > haystack.len() {
-            return None;
-        }
+    fn find_at(&self, haystack: &str, start: usize) -> Option<(usize, usize)> {
         match self {
             Self::NeverMatch => None,
             Self::FixedLiteral(finder) => finder
                 .find(&haystack.as_bytes()[start..])
                 .map(|off| (start + off, start + off + finder.needle().len())),
-            Self::Regex(re) => {
+            Self::Regex { re, .. } => {
                 let input = Input::new(haystack).span(start..haystack.len());
                 re.find(input).map(|m| (m.start(), m.end()))
             }
@@ -224,11 +226,102 @@ impl CompiledMatcher {
     }
 }
 
+pub(super) struct MatchCursor<'a> {
+    matcher: &'a CompiledMatcher,
+    text: &'a str,
+    req: &'a GrepRequest,
+    cancel: Option<&'a CancellationToken>,
+    checked: usize,
+    line: Option<(usize, usize)>,
+}
+
+impl<'a> MatchCursor<'a> {
+    pub(super) fn new(
+        matcher: &'a CompiledMatcher,
+        text: &'a str,
+        req: &'a GrepRequest,
+        cancel: Option<&'a CancellationToken>,
+    ) -> Self {
+        let mut cursor = Self {
+            matcher,
+            text,
+            req,
+            cancel,
+            checked: 0,
+            line: None,
+        };
+        if matches!(
+            matcher,
+            CompiledMatcher::Regex {
+                line_anchors: true,
+                ..
+            }
+        ) {
+            cursor.select_line(0);
+        }
+        cursor
+    }
+
+    fn select_line(&mut self, start: usize) {
+        let end = memchr::memchr(b'\n', &self.text.as_bytes()[start..])
+            .map_or(self.text.len(), |n| start + n);
+        self.line = Some((start, end));
+    }
+
+    pub(super) fn find(&mut self, mut pos: usize) -> Result<Option<(usize, usize)>, FsError> {
+        while pos <= self.text.len() {
+            if pos.saturating_sub(self.checked) >= READ_CHUNK_BYTES {
+                check_cancelled(self.cancel, "while searching files")?;
+                self.checked = pos;
+            }
+            let (start, end) = if let Some((offset, end)) = self.line {
+                if pos > end {
+                    self.select_line(pos);
+                    continue;
+                }
+                let raw = &self.text[offset..end];
+                let line = raw.strip_suffix('\r').unwrap_or(raw);
+                let start = pos - offset;
+                if start <= line.len()
+                    && let Some((a, b)) = self.matcher.find_at(line, start)
+                {
+                    (offset + a, offset + b)
+                } else {
+                    pos = end + 1;
+                    continue;
+                }
+            } else {
+                let Some((a, b)) = self.matcher.find_at(self.text, pos) else {
+                    break;
+                };
+                // A regex can consume newlines via character classes. Retry the whole
+                // candidate line so a shorter alternative at the same offset can win.
+                if !self.req.multiline
+                    && matches!(self.matcher, CompiledMatcher::Regex { .. })
+                    && memchr::memchr2(b'\r', b'\n', &self.text.as_bytes()[a..b]).is_some()
+                {
+                    let start =
+                        memchr::memrchr(b'\n', &self.text.as_bytes()[..a]).map_or(0, |n| n + 1);
+                    self.select_line(start);
+                    pos = pos.max(start);
+                    continue;
+                }
+                (a, b)
+            };
+            if !self.req.word || is_word_match(self.text, start, end) {
+                return Ok(Some((start, end)));
+            }
+            pos = next_char_boundary(self.text, start);
+        }
+        Ok(None)
+    }
+}
+
 fn is_word_char(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 
-pub(super) fn is_word_match(haystack: &str, start: usize, end: usize) -> bool {
+fn is_word_match(haystack: &str, start: usize, end: usize) -> bool {
     let before_ok = match haystack[..start].chars().next_back() {
         None | Some('\r' | '\n') => true,
         Some(c) => !is_word_char(c),
@@ -253,9 +346,9 @@ pub(super) fn window_match_line(
     start: usize,
     end: usize,
     max_bytes: usize,
-) -> (String, bool) {
+) -> (&str, bool) {
     if line.len() <= max_bytes {
-        return (line.to_owned(), false);
+        return (line, false);
     }
     let center = start.saturating_add(end) / 2;
     let half = max_bytes / 2;
@@ -271,7 +364,7 @@ pub(super) fn window_match_line(
     while w_end > w_start && !line.is_char_boundary(w_end) {
         w_end -= 1;
     }
-    (line[w_start..w_end].to_owned(), true)
+    (&line[w_start..w_end], true)
 }
 
 struct IoBudgetInner {
@@ -412,13 +505,14 @@ pub(super) fn read_chunk_with_budget(
 }
 
 pub(super) struct WorkerScratch {
-    lease: Lease,
+    ring_bytes: usize,
     retained: usize,
     pool_limit: usize,
     pub(super) raw_buf: Vec<u8>,
     pub(super) decode_buf: Vec<u8>,
     pub(super) before_ring: VecDeque<String>,
     needs_decode_buf: bool,
+    lease: Lease,
 }
 
 impl WorkerScratch {
@@ -456,9 +550,14 @@ impl WorkerScratch {
             }
             decode_buf.resize(SCRATCH_BASE_BYTES, 0);
         }
+        let ring_bytes = context * (MAX_LINE_BYTES + size_of::<String>());
+        if !lease.try_grow(ring_bytes) {
+            return None;
+        }
         Some(Self {
             lease,
-            retained,
+            ring_bytes,
+            retained: retained + ring_bytes,
             pool_limit,
             raw_buf,
             decode_buf,
@@ -468,34 +567,28 @@ impl WorkerScratch {
     }
 
     pub(super) fn reserve_raw(&mut self, exact_cap: usize) -> Result<(), FsError> {
-        let decode_cap = self.decode_buf.capacity();
-        let mut raw_retained = self.retained.saturating_sub(decode_cap);
         encoding::reserve_leased(
             &mut self.raw_buf,
             exact_cap,
             &mut self.lease,
-            &mut raw_retained,
+            &mut self.retained,
             self.pool_limit,
         )
         .map_err(|_| FsError::overload(self.pool_limit, "while searching files"))?;
         self.raw_buf.resize(exact_cap, 0);
-        self.retained = raw_retained.saturating_add(decode_cap);
         Ok(())
     }
 
     pub(super) fn reserve_decode(&mut self, exact_cap: usize) -> Result<(), FsError> {
-        let raw_cap = self.raw_buf.capacity();
-        let mut decode_retained = self.retained.saturating_sub(raw_cap);
         encoding::reserve_leased(
             &mut self.decode_buf,
             exact_cap,
             &mut self.lease,
-            &mut decode_retained,
+            &mut self.retained,
             self.pool_limit,
         )
         .map_err(|_| FsError::overload(self.pool_limit, "while decoding file during grep"))?;
         self.decode_buf.resize(exact_cap, 0);
-        self.retained = raw_cap.saturating_add(decode_retained);
         Ok(())
     }
 
@@ -552,7 +645,8 @@ impl WorkerScratch {
         self.retained = self
             .raw_buf
             .capacity()
-            .saturating_add(self.decode_buf.capacity());
+            .saturating_add(self.decode_buf.capacity())
+            .saturating_add(self.ring_bytes);
         self.lease.shrink_to(self.retained);
     }
 }

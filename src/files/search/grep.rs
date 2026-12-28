@@ -1,31 +1,31 @@
 //! Streaming roll-buffer SIMD `grep` engine with physical I/O budgeting.
 
 use super::grep_io::{
-    ChunkRead, CompiledMatcher, IoBudget, SCRATCH_BASE_BYTES, WorkerScratch, is_word_match,
+    ChunkRead, CompiledMatcher, IoBudget, MatchCursor, SCRATCH_BASE_BYTES, WorkerScratch,
     next_char_boundary, read_chunk_with_budget, window_match_line,
 };
 use super::types::{
     CANCEL_VISITED_INTERVAL, GrepFileCount, GrepMatch, GrepMode, GrepRequest, GrepResult,
-    INITIAL_SNIFF_BYTES, LEASE_BATCH_BYTES, MAX_GREP_CONTEXT, MAX_GREP_FILE_BYTES,
-    MAX_GREP_MATCHES, MAX_GREP_MAX_COUNT, MAX_GREP_VISITED, MAX_LINE_BYTES, READ_CHUNK_BYTES,
+    INITIAL_SNIFF_BYTES, MAX_GREP_CONTEXT, MAX_GREP_FILE_BYTES, MAX_GREP_MATCHES,
+    MAX_GREP_MAX_COUNT, MAX_GREP_VISITED, MAX_LINE_BYTES, READ_CHUNK_BYTES,
 };
 use super::walk::{
-    WalkTelemetry, WorkerGrant, build_parallel_walker, check_cancelled, rel_forward_slash,
-    truncate_prefix_utf8, validate_walk_options,
+    WalkTelemetry, WorkerGrant, build_parallel_walker, build_types, check_cancelled,
+    rel_forward_slash, truncate_prefix_utf8, validate_walk_options,
 };
 use crate::env::LaunchContext;
 use crate::files::encoding;
 use crate::files::fs_ops::{FsError, FsErrorKind, map_io_error, resolve_fs_path};
 use crate::files::path::{display_path, open_regular, with_path_workspace};
-use crate::lease::Lease;
+use crate::lease::{BytePool, Lease};
 use encoding_rs::Encoding;
 use ignore::overrides::Override;
 use ignore::{DirEntry, Error as IgnoreError, ParallelVisitor, ParallelVisitorBuilder, WalkState};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 struct FileScanOutcome {
@@ -37,10 +37,11 @@ struct FileScanOutcome {
     skipped_large: bool,
     skipped_encoding: bool,
     budget_exhausted: bool,
+    lease: Lease,
 }
 
 impl FileScanOutcome {
-    fn empty() -> Self {
+    fn empty(pool: &Arc<BytePool>) -> Self {
         Self {
             matches: Vec::new(),
             count: 0,
@@ -50,243 +51,239 @@ impl FileScanOutcome {
             skipped_large: false,
             skipped_encoding: false,
             budget_exhausted: false,
+            lease: Lease::empty(pool),
         }
     }
 }
 
-fn match_cost(m: &GrepMatch) -> usize {
-    std::mem::size_of::<GrepMatch>()
-        .saturating_add(m.path.capacity())
-        .saturating_add(m.text.capacity())
-        .saturating_add(m.before.iter().map(|s| s.capacity() + 24).sum::<usize>())
-        .saturating_add(m.after.iter().map(|s| s.capacity() + 24).sum::<usize>())
+fn reserve_items<T>(items: &mut Vec<T>, additional: usize, lease: &mut Lease) -> bool {
+    let old = items.capacity();
+    let needed = items.len() + additional;
+    if needed <= old {
+        return true;
+    }
+    let cap = (old * 2).max(needed).max(4);
+    let retained = lease.bytes();
+    if !lease.try_grow(cap * size_of::<T>()) || items.try_reserve_exact(cap - items.len()).is_err()
+    {
+        return false;
+    }
+    lease.try_resize(retained + (items.capacity() - old) * size_of::<T>())
+}
+
+fn push_context<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    dst: &mut Vec<String>,
+    lease: &mut Lease,
+    limit: usize,
+) -> Result<(), FsError> {
+    for raw in lines.take(dst.capacity() - dst.len()) {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let text = &line[..line.floor_char_boundary(MAX_LINE_BYTES)];
+        if !lease.try_grow(text.len()) {
+            return Err(FsError::overload(limit, "while collecting search context"));
+        }
+        dst.push(text.to_owned());
+    }
+    Ok(())
 }
 
 struct LineBlockState<'a> {
     ctx: &'a GrepContext<'a>,
     display_path: &'a str,
     base_line: usize,
-    pending_after: Vec<(usize, usize, usize)>,
-    file_matches: Vec<GrepMatch>,
-    file_match_count: usize,
-    file_matched: bool,
-    max_count_reached: bool,
+    file: FileScanOutcome,
 }
 
 impl LineBlockState<'_> {
-    fn drain_pending_after(&mut self, line_block: &str) {
-        if self.pending_after.is_empty() {
-            return;
-        }
-        let max_needed = self
-            .pending_after
-            .iter()
-            .map(|(_, next_ln, rem)| next_ln.saturating_add(rem.saturating_sub(1)))
-            .max()
-            .unwrap_or(0);
-        for (line_num, raw_line) in (self.base_line..).zip(line_block.split('\n')) {
-            if line_num > max_needed {
-                break;
-            }
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            for (match_idx, next_ln, rem) in &mut self.pending_after {
-                if *rem > 0 && line_num == *next_ln {
-                    self.file_matches[*match_idx]
-                        .after
-                        .push(truncate_prefix_utf8(line, MAX_LINE_BYTES));
-                    *next_ln += 1;
-                    *rem -= 1;
-                }
-            }
-        }
-        self.pending_after.retain(|(_, _, rem)| *rem > 0);
+    fn needs_context(&self) -> bool {
+        self.file
+            .matches
+            .last()
+            .is_some_and(|m| m.after.len() < self.ctx.req.context)
     }
 
-    fn push_before_ring(&mut self, before_ring: &mut VecDeque<String>, line_block: &str) {
+    fn drain_pending_after(&mut self, line_block: &str) -> Result<(), FsError> {
+        for m in self.file.matches.iter_mut().rev() {
+            if m.after.len() == self.ctx.req.context {
+                break;
+            }
+            push_context(
+                line_block.split('\n'),
+                &mut m.after,
+                &mut self.file.lease,
+                self.ctx.pool.limit(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn push_before_ring(&self, before_ring: &mut VecDeque<String>, line_block: &str) {
         let ctx_lines = self.ctx.req.context;
         if ctx_lines == 0 {
             return;
         }
-        let mut lines: Vec<&str> = line_block
-            .rsplit('\n')
-            .take(ctx_lines)
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect();
-        lines.reverse();
-        for l in lines {
+        let mut tail = [""; MAX_GREP_CONTEXT];
+        let mut count = 0;
+        for line in line_block.rsplit('\n').take(ctx_lines) {
+            tail[count] = line;
+            count += 1;
+        }
+        for &raw in tail[..count].iter().rev() {
             if before_ring.len() == ctx_lines {
                 before_ring.pop_front();
             }
-            before_ring.push_back(truncate_prefix_utf8(l, MAX_LINE_BYTES));
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            before_ring.push_back(truncate_prefix_utf8(line, MAX_LINE_BYTES));
         }
     }
 
-    /// Processes a complete `\n`-delimited block without its trailing `\n`.
-    /// Returns `Ok(true)` if the caller should early-exit reading the file.
+    fn stage_match(
+        &mut self,
+        lines: &str,
+        before_ring: &VecDeque<String>,
+        span: std::ops::Range<usize>,
+        line_num: usize,
+        last_nl: usize,
+    ) -> Result<(), FsError> {
+        let line_start =
+            memchr::memrchr(b'\n', &lines.as_bytes()[..span.start]).map_or(0, |off| off + 1);
+        let first_nl = memchr::memchr(b'\n', &lines.as_bytes()[span.start..])
+            .map_or(lines.len(), |off| span.start + off);
+        let raw_line = &lines[line_start..first_nl];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let col_byte = (span.start - line_start).min(line.len());
+        let (windowed, line_truncated) = window_match_line(
+            line,
+            col_byte,
+            (span.end - line_start).min(line.len()),
+            MAX_LINE_BYTES,
+        );
+        let context = self.ctx.req.context;
+        let limit = self.ctx.pool.limit();
+        let lease = &mut self.file.lease;
+        let cost = self.display_path.len() + windowed.len() + 2 * context * size_of::<String>();
+        if !reserve_items(&mut self.file.matches, 1, lease) || !lease.try_grow(cost) {
+            return Err(FsError::overload(limit, "while collecting search matches"));
+        }
+        let mut before = Vec::with_capacity(context);
+        let mut after = Vec::with_capacity(context);
+        if context > 0 {
+            let preceding = lines[..line_start]
+                .split_terminator('\n')
+                .rev()
+                .chain(before_ring.iter().rev().map(String::as_str));
+            push_context(preceding, &mut before, lease, limit)?;
+            before.reverse();
+            if last_nl < lines.len() {
+                let tail = &lines[last_nl + 1..];
+                if self.ctx.req.multiline {
+                    push_context(tail.split_terminator('\n'), &mut after, lease, limit)?;
+                } else {
+                    push_context(tail.split('\n'), &mut after, lease, limit)?;
+                }
+            }
+        }
+        let end_line = if self.ctx.req.multiline {
+            let inner = &lines[span.clone()];
+            let inner = inner.strip_suffix('\n').unwrap_or(inner);
+            let n = memchr::memchr_iter(b'\n', inner.as_bytes()).count();
+            (n > 0).then_some(line_num + n)
+        } else {
+            None
+        };
+        self.file.matches.push(GrepMatch {
+            path: self.display_path.to_owned(),
+            line: line_num,
+            column: line[..col_byte].chars().count() + 1,
+            text: windowed.to_owned(),
+            end_line,
+            before,
+            after,
+            line_truncated,
+        });
+        Ok(())
+    }
+
     fn process_block(
         &mut self,
         before_ring: &mut VecDeque<String>,
-        line_block: &str,
+        lines: &str,
         eof: bool,
     ) -> Result<bool, FsError> {
-        self.drain_pending_after(line_block);
-        if self.max_count_reached {
-            return Ok(self.pending_after.is_empty() || eof);
+        let req = self.ctx.req;
+        self.drain_pending_after(lines)?;
+        if req.max_count == Some(self.file.count) {
+            return Ok(!self.needs_context() || eof);
         }
+        // A later read can still disqualify this file as binary or malformed.
+        if self.file.matches.len() == req.max_matches {
+            return Ok(false);
+        }
+        let mut cursor = MatchCursor::new(self.ctx.matcher, lines, req, self.ctx.cancel);
+        let mut search_pos = 0;
+        let mut line_num = self.base_line;
+        let mut line_num_pos = 0;
+        let mut reported_until = 0;
 
-        let mut search_pos = 0usize;
-        let mut bytes_since_check = 0usize;
-        let mut line_num_cursor = self.base_line;
-        let mut line_num_pos = 0usize;
-
-        while let Some((m_start, m_end)) = self.ctx.matcher.find_at(line_block, search_pos) {
-            bytes_since_check =
-                bytes_since_check.saturating_add(m_start.saturating_sub(search_pos));
-            if bytes_since_check >= READ_CHUNK_BYTES {
-                check_cancelled(self.ctx.cancel, "while searching files")?;
-                bytes_since_check = 0;
+        while let Some((start, end)) = cursor.find(search_pos)? {
+            if req.multiline && start == lines.len() && (lines.is_empty() || lines.ends_with('\n'))
+            {
+                break;
             }
-            if self.ctx.req.word && !is_word_match(line_block, m_start, m_end) {
-                search_pos = next_char_boundary(line_block, m_start);
-                if search_pos > line_block.len() {
-                    break;
-                }
+            if start < reported_until {
+                search_pos = if start == end {
+                    next_char_boundary(lines, end)
+                } else {
+                    reported_until
+                };
                 continue;
             }
-            self.file_matched = true;
-
-            match self.ctx.req.mode {
-                GrepMode::FilesWithMatches | GrepMode::FilesWithoutMatch => return Ok(true),
-                GrepMode::Count => {
-                    self.file_match_count += 1;
-                    if self.ctx.req.max_count == Some(self.file_match_count) {
-                        return Ok(true);
-                    }
-                    let line_end_nl = memchr::memchr(b'\n', &line_block.as_bytes()[m_start..])
-                        .map_or(line_block.len(), |off| m_start + off);
-                    if line_end_nl >= line_block.len() {
-                        break;
-                    }
-                    search_pos = line_end_nl + 1;
-                }
-                GrepMode::Content => {
-                    let line_start = memchr::memrchr(b'\n', &line_block.as_bytes()[..m_start])
-                        .map_or(0, |off| off + 1);
-                    let line_end_nl = memchr::memchr(b'\n', &line_block.as_bytes()[m_start..])
-                        .map_or(line_block.len(), |off| m_start + off);
-                    line_num_cursor += memchr::memchr_iter(
-                        b'\n',
-                        &line_block.as_bytes()[line_num_pos..line_start],
-                    )
-                    .count();
-                    line_num_pos = line_start;
-                    let line_num = line_num_cursor;
-
-                    let raw_line = &line_block[line_start..line_end_nl];
-                    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                    let col_byte = m_start.saturating_sub(line_start).min(line.len());
-                    let column = line[..col_byte].chars().count() + 1;
-                    let (windowed, line_truncated) = window_match_line(
-                        line,
-                        col_byte,
-                        m_end.saturating_sub(line_start).min(line.len()),
-                        MAX_LINE_BYTES,
-                    );
-
-                    let ctx_lines = self.ctx.req.context;
-                    let before = if ctx_lines > 0 {
-                        let mut prev_in_block: Vec<&str> = Vec::new();
-                        let mut scan_end = line_start;
-                        while prev_in_block.len() < ctx_lines && scan_end > 0 {
-                            let prev_nl = scan_end - 1;
-                            let prev_start =
-                                memchr::memrchr(b'\n', &line_block.as_bytes()[..prev_nl])
-                                    .map_or(0, |off| off + 1);
-                            let pl = line_block[prev_start..prev_nl]
-                                .strip_suffix('\r')
-                                .unwrap_or(&line_block[prev_start..prev_nl]);
-                            prev_in_block.push(pl);
-                            scan_end = prev_start;
-                        }
-                        let mut b = Vec::with_capacity(ctx_lines);
-                        let need_from_ring = ctx_lines.saturating_sub(prev_in_block.len());
-                        if need_from_ring > 0 {
-                            let ring_skip = before_ring.len().saturating_sub(need_from_ring);
-                            b.extend(before_ring.iter().skip(ring_skip).cloned());
-                        }
-                        for pl in prev_in_block.into_iter().rev() {
-                            b.push(truncate_prefix_utf8(pl, MAX_LINE_BYTES));
-                        }
-                        b
-                    } else {
-                        Vec::new()
-                    };
-
-                    let mut after = Vec::new();
-                    let mut remaining_after = 0usize;
-                    if ctx_lines > 0 {
-                        let mut taken = 0usize;
-                        let mut a_pos = line_end_nl;
-                        while taken < ctx_lines && a_pos < line_block.len() {
-                            let a_start = a_pos + 1;
-                            let a_end = memchr::memchr(b'\n', &line_block.as_bytes()[a_start..])
-                                .map_or(line_block.len(), |off| a_start + off);
-                            let al = line_block[a_start..a_end]
-                                .strip_suffix('\r')
-                                .unwrap_or(&line_block[a_start..a_end]);
-                            after.push(truncate_prefix_utf8(al, MAX_LINE_BYTES));
-                            taken += 1;
-                            a_pos = a_end;
-                        }
-                        remaining_after = ctx_lines - taken;
-                    }
-
-                    let match_idx = self.file_matches.len();
-                    self.file_matches.push(GrepMatch {
-                        path: self.display_path.to_owned(),
-                        line: line_num,
-                        column,
-                        text: windowed,
-                        end_line: None,
-                        before,
-                        after,
-                        line_truncated,
-                    });
-                    if remaining_after > 0 && !eof {
-                        let first_needed = line_num + self.file_matches[match_idx].after.len() + 1;
-                        self.pending_after
-                            .push((match_idx, first_needed, remaining_after));
-                    }
-
-                    if self.ctx.req.max_count == Some(self.file_matches.len()) {
-                        self.max_count_reached = true;
-                        return Ok(self.pending_after.is_empty() || eof);
-                    }
-                    if line_end_nl >= line_block.len() {
-                        break;
-                    }
-                    search_pos = line_end_nl + 1;
-                }
+            self.file.matched = true;
+            if matches!(
+                req.mode,
+                GrepMode::FilesWithMatches | GrepMode::FilesWithoutMatch
+            ) {
+                return Ok(true);
             }
+            self.file.count += 1;
+            let inner_end = if req.multiline && lines[start..end].ends_with('\n') {
+                end - 1
+            } else {
+                end
+            };
+            let last_nl = memchr::memchr(b'\n', &lines.as_bytes()[inner_end..])
+                .map_or(lines.len(), |off| inner_end + off);
+            if req.mode == GrepMode::Content {
+                line_num +=
+                    memchr::memchr_iter(b'\n', &lines.as_bytes()[line_num_pos..start]).count();
+                line_num_pos = start;
+                self.stage_match(lines, before_ring, start..end, line_num, last_nl)?;
+            }
+            if req.max_count == Some(self.file.count) {
+                return Ok(!self.needs_context() || eof);
+            }
+            if self.file.matches.len() == req.max_matches || last_nl == lines.len() {
+                break;
+            }
+            reported_until = last_nl + 1;
+            search_pos = if req.multiline && start == end {
+                next_char_boundary(lines, end)
+            } else {
+                reported_until
+            };
         }
 
-        if !eof {
-            self.push_before_ring(before_ring, line_block);
+        check_cancelled(self.ctx.cancel, "while searching files")?;
+        if !eof && req.mode == GrepMode::Content && self.file.matches.len() < req.max_matches {
+            self.push_before_ring(before_ring, lines);
         }
         Ok(false)
     }
 
-    fn finish(self) -> FileScanOutcome {
-        FileScanOutcome {
-            matches: self.file_matches,
-            count: self.file_match_count,
-            matched: self.file_matched,
-            scanned: true,
-            skipped_binary: false,
-            skipped_large: false,
-            skipped_encoding: false,
-            budget_exhausted: false,
-        }
+    fn finish(mut self) -> FileScanOutcome {
+        self.file.scanned = true;
+        self.file
     }
 }
 
@@ -323,11 +320,11 @@ struct GrepShared {
     skipped_encoding: usize,
     telemetry: WalkTelemetry,
     lease: Lease,
-    retained: usize,
     truncated_reason: Option<&'static str>,
 }
 
 struct GrepContext<'a> {
+    pool: &'a Arc<BytePool>,
     matcher: &'a CompiledMatcher,
     enc: &'static Encoding,
     req: &'a GrepRequest,
@@ -348,11 +345,7 @@ impl GrepContext<'_> {
             ctx: self,
             display_path,
             base_line: 1,
-            pending_after: Vec::new(),
-            file_matches: Vec::new(),
-            file_match_count: 0,
-            file_matched: false,
-            max_count_reached: false,
+            file: FileScanOutcome::empty(self.pool),
         }
     }
 
@@ -444,7 +437,7 @@ impl GrepContext<'_> {
         scratch: &mut WorkerScratch,
         display_path: &str,
     ) -> Result<FileScanOutcome, FsError> {
-        let mut outcome = FileScanOutcome::empty();
+        let mut outcome = FileScanOutcome::empty(self.pool);
         let mut file_bytes_read = 0usize;
         let mut filled = 0usize;
         let mut first_read = true;
@@ -508,7 +501,7 @@ impl GrepContext<'_> {
         scratch: &mut WorkerScratch,
         display_path: &str,
     ) -> Result<FileScanOutcome, FsError> {
-        let mut outcome = FileScanOutcome::empty();
+        let mut outcome = FileScanOutcome::empty(self.pool);
         let mut decoder = self.enc.new_decoder_without_bom_handling();
         let mut file_bytes_read = 0usize;
         let mut decode_filled = 0usize;
@@ -560,10 +553,11 @@ impl GrepContext<'_> {
     fn scan_multiline(
         &self,
         file: &mut std::fs::File,
+        expected_len: usize,
         scratch: &mut WorkerScratch,
         display_path: &str,
     ) -> Result<FileScanOutcome, FsError> {
-        let mut outcome = FileScanOutcome::empty();
+        let mut outcome = FileScanOutcome::empty(self.pool);
         let mut file_bytes_read = 0usize;
         let mut filled = 0usize;
         let mut first_read = true;
@@ -573,7 +567,11 @@ impl GrepContext<'_> {
                     outcome.skipped_large = true;
                     return Ok(outcome);
                 }
-                let next_cap = (scratch.raw_buf.len() * 2).min(self.req.max_file_bytes + 1);
+                let next_cap = if expected_len >= filled {
+                    expected_len + 1
+                } else {
+                    (filled * 2).min(self.req.max_file_bytes + 1)
+                };
                 scratch.reserve_raw(next_cap)?;
             }
             let Some(n) = self.read_next_chunk(
@@ -612,86 +610,9 @@ impl GrepContext<'_> {
                 .expect("decoder emits valid UTF-8")
         };
 
-        let mut search_pos = 0usize;
-        let mut bytes_since_check = 0usize;
-        while let Some((m_start, m_end)) = self.matcher.find_at(text, search_pos) {
-            bytes_since_check =
-                bytes_since_check.saturating_add(m_start.saturating_sub(search_pos));
-            if bytes_since_check >= READ_CHUNK_BYTES {
-                check_cancelled(self.cancel, "while searching files")?;
-                bytes_since_check = 0;
-            }
-            if self.req.word && !is_word_match(text, m_start, m_end) {
-                search_pos = next_char_boundary(text, m_start);
-                if search_pos > text.len() {
-                    break;
-                }
-                continue;
-            }
-            outcome.matched = true;
-            match self.req.mode {
-                GrepMode::FilesWithMatches | GrepMode::FilesWithoutMatch => break,
-                GrepMode::Count => {
-                    outcome.count += 1;
-                    if self.req.max_count == Some(outcome.count) {
-                        break;
-                    }
-                }
-                GrepMode::Content => {
-                    let inner = text[m_start..m_end]
-                        .strip_suffix('\n')
-                        .unwrap_or(&text[m_start..m_end]);
-                    let line_num =
-                        1 + memchr::memchr_iter(b'\n', &text.as_bytes()[..m_start]).count();
-                    let end_line_num =
-                        line_num + memchr::memchr_iter(b'\n', inner.as_bytes()).count();
-                    let line_start = memchr::memrchr(b'\n', &text.as_bytes()[..m_start])
-                        .map_or(0, |off| off + 1);
-                    let line_end_nl = memchr::memchr(b'\n', &text.as_bytes()[m_start..])
-                        .map_or(text.len(), |off| m_start + off);
-                    let raw_line = &text[line_start..line_end_nl];
-                    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                    let col_byte = m_start.saturating_sub(line_start).min(line.len());
-                    let column = line[..col_byte].chars().count() + 1;
-                    let (windowed, line_truncated) = window_match_line(
-                        line,
-                        col_byte,
-                        m_end.saturating_sub(line_start).min(line.len()),
-                        MAX_LINE_BYTES,
-                    );
-                    outcome.matches.push(GrepMatch {
-                        path: display_path.to_owned(),
-                        line: line_num,
-                        column,
-                        text: windowed,
-                        end_line: (end_line_num > line_num).then_some(end_line_num),
-                        before: Vec::new(),
-                        after: Vec::new(),
-                        line_truncated,
-                    });
-                    if self.req.max_count == Some(outcome.matches.len()) {
-                        break;
-                    }
-                }
-            }
-            let inner_end = text[m_start..m_end]
-                .strip_suffix('\n')
-                .map_or(m_end, |s| m_start + s.len());
-            let end_nl = memchr::memchr(b'\n', &text.as_bytes()[inner_end..])
-                .map_or(text.len(), |off| inner_end + off);
-            if m_start == m_end {
-                search_pos = next_char_boundary(text, m_end);
-            } else if end_nl < text.len() {
-                search_pos = end_nl + 1;
-            } else {
-                break;
-            }
-            if search_pos > text.len() {
-                break;
-            }
-        }
-        outcome.scanned = true;
-        Ok(outcome)
+        let mut lb = self.new_line_block(display_path);
+        lb.process_block(&mut scratch.before_ring, text, true)?;
+        Ok(lb.finish())
     }
 
     fn scan_one_file(
@@ -717,17 +638,17 @@ impl GrepContext<'_> {
                 } else {
                     telemetry.record_error(format!("{display_path}: {err}"));
                 }
-                return Ok(FileScanOutcome::empty());
+                return Ok(FileScanOutcome::empty(self.pool));
             }
         };
         if meta.len() > self.req.max_file_bytes as u64 {
-            let mut o = FileScanOutcome::empty();
+            let mut o = FileScanOutcome::empty(self.pool);
             o.skipped_large = true;
             return Ok(o);
         }
 
         let res = if self.req.multiline {
-            self.scan_multiline(&mut file, scratch, display_path)
+            self.scan_multiline(&mut file, meta.len() as usize, scratch, display_path)
         } else if self.enc == encoding_rs::UTF_8 {
             self.scan_utf8_streaming(&mut file, scratch, display_path)
         } else {
@@ -744,7 +665,7 @@ impl GrepContext<'_> {
                     Err(err)
                 } else {
                     telemetry.record_error(err.message);
-                    Ok(FileScanOutcome::empty())
+                    Ok(FileScanOutcome::empty(self.pool))
                 }
             }
         }
@@ -757,42 +678,21 @@ struct GrepWorker<'a> {
     format_cwd: Option<&'a Path>,
     pos_matcher: Option<&'a Override>,
     scratch: Option<WorkerScratch>,
-    matches: Vec<GrepMatch>,
-    files: Vec<String>,
-    counts: Vec<GrepFileCount>,
     files_matched: usize,
     files_scanned: usize,
     skipped_binary: usize,
     skipped_large: usize,
     skipped_encoding: usize,
     telemetry: WalkTelemetry,
-    local_credit: usize,
 }
 
 impl GrepWorker<'_> {
-    fn charge(&mut self, cost: usize) -> bool {
-        if self.local_credit >= cost {
-            self.local_credit -= cost;
-            return true;
-        }
-        let grant = cost
-            .saturating_sub(self.local_credit)
-            .max(LEASE_BATCH_BYTES);
-        let mut shared = self.ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let ok = shared.lease.try_grow(grant);
-        if ok {
-            shared.retained = shared.retained.saturating_add(grant);
-            self.local_credit += grant - cost;
-        }
-        ok
-    }
-
     fn set_truncated(&self, reason: &'static str) {
         let mut shared = self.ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         shared.truncated_reason.get_or_insert(reason);
     }
 
-    fn commit_outcome(&mut self, disp: &str, outcome: FileScanOutcome) -> bool {
+    fn commit_outcome(&mut self, disp: &str, mut outcome: FileScanOutcome) -> bool {
         if outcome.skipped_binary {
             self.skipped_binary += 1;
             return true;
@@ -812,67 +712,62 @@ impl GrepWorker<'_> {
         if outcome.matched {
             self.files_matched += 1;
         }
-        match self.ctx.req.mode {
+        let mode = self.ctx.req.mode;
+        let emit = match mode {
+            GrepMode::FilesWithoutMatch => !outcome.matched,
+            _ => outcome.matched,
+        };
+        if !emit {
+            return true;
+        }
+        let mut shared = self.ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let GrepShared {
+            matches,
+            files,
+            counts,
+            lease,
+            ..
+        } = &mut *shared;
+        let n = match mode {
             GrepMode::Content => {
                 let n = outcome.matches.len();
-                if n > 0 {
-                    let cost: usize = outcome.matches.iter().map(match_cost).sum();
-                    if !self.charge(cost) {
+                if matches.is_empty() {
+                    *matches = outcome.matches;
+                } else {
+                    if !reserve_items(matches, n, lease) {
                         self.ctx.overloaded.store(true, Ordering::Release);
                         return false;
                     }
-                    self.matches.extend(outcome.matches);
-                    if self.ctx.committed_items.fetch_add(n, Ordering::Relaxed) + n
-                        >= self.ctx.req.max_matches
-                    {
-                        self.set_truncated("max_matches");
-                        return false;
-                    }
+                    let bytes = outcome.matches.capacity() * size_of::<GrepMatch>();
+                    matches.extend(outcome.matches);
+                    outcome.lease.shrink_to(outcome.lease.bytes() - bytes);
                 }
+                lease.absorb(outcome.lease);
+                n
             }
-            GrepMode::FilesWithMatches if outcome.matched => {
-                return self.push_file(disp.to_owned());
-            }
-            GrepMode::FilesWithoutMatch if !outcome.matched => {
-                return self.push_file(disp.to_owned());
-            }
-            GrepMode::Count if outcome.count > 0 => {
-                let s = disp.to_owned();
-                let cost = std::mem::size_of::<GrepFileCount>()
-                    .saturating_add(s.capacity())
-                    .saturating_add(16);
-                if !self.charge(cost) {
+            GrepMode::FilesWithMatches | GrepMode::FilesWithoutMatch => {
+                if !reserve_items(files, 1, lease) || !lease.try_grow(disp.len()) {
                     self.ctx.overloaded.store(true, Ordering::Release);
                     return false;
                 }
-                self.counts.push(GrepFileCount {
-                    path: s,
-                    count: outcome.count,
-                });
-                if self.ctx.committed_items.fetch_add(1, Ordering::Relaxed) + 1
-                    >= self.ctx.req.max_matches
-                {
-                    self.set_truncated("max_matches");
+                files.push(disp.to_owned());
+                1
+            }
+            GrepMode::Count => {
+                if !reserve_items(counts, 1, lease) || !lease.try_grow(disp.len()) {
+                    self.ctx.overloaded.store(true, Ordering::Release);
                     return false;
                 }
+                counts.push(GrepFileCount {
+                    path: disp.to_owned(),
+                    count: outcome.count,
+                });
+                1
             }
-            _ => {}
-        }
-        true
-    }
-
-    fn push_file(&mut self, s: String) -> bool {
-        let cost = std::mem::size_of::<String>()
-            .saturating_add(s.capacity())
-            .saturating_add(16);
-        if !self.charge(cost) {
-            self.ctx.overloaded.store(true, Ordering::Release);
-            return false;
-        }
-        self.files.push(s);
-        if self.ctx.committed_items.fetch_add(1, Ordering::Relaxed) + 1 >= self.ctx.req.max_matches
+        };
+        if self.ctx.committed_items.fetch_add(n, Ordering::Relaxed) + n >= self.ctx.req.max_matches
         {
-            self.set_truncated("max_matches");
+            shared.truncated_reason.get_or_insert("max_matches");
             return false;
         }
         true
@@ -882,9 +777,6 @@ impl GrepWorker<'_> {
 impl Drop for GrepWorker<'_> {
     fn drop(&mut self) {
         let mut shared = self.ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        shared.matches.append(&mut self.matches);
-        shared.files.append(&mut self.files);
-        shared.counts.append(&mut self.counts);
         shared.files_matched = shared.files_matched.saturating_add(self.files_matched);
         shared.files_scanned = shared.files_scanned.saturating_add(self.files_scanned);
         shared.skipped_binary = shared.skipped_binary.saturating_add(self.skipped_binary);
@@ -893,11 +785,6 @@ impl Drop for GrepWorker<'_> {
             .skipped_encoding
             .saturating_add(self.skipped_encoding);
         shared.telemetry.merge(std::mem::take(&mut self.telemetry));
-        if self.local_credit > 0 {
-            shared.retained = shared.retained.saturating_sub(self.local_credit);
-            let target = shared.retained;
-            shared.lease.shrink_to(target);
-        }
         drop(shared);
         if let Some(scratch) = self.scratch.take() {
             for slot in &self.ctx.scratches {
@@ -1033,16 +920,12 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
             format_cwd: self.format_cwd,
             pos_matcher: self.pos_matcher,
             scratch,
-            matches: Vec::new(),
-            files: Vec::new(),
-            counts: Vec::new(),
             files_matched: 0,
             files_scanned: 0,
             skipped_binary: 0,
             skipped_large: 0,
             skipped_encoding: 0,
             telemetry: WalkTelemetry::default(),
-            local_credit: 0,
         })
     }
 }
@@ -1087,11 +970,29 @@ pub(crate) fn grep(
     let enc = encoding::resolve_text_encoding(req.encoding.as_deref())
         .map_err(|err| FsError::validation(err.into_message()))?;
 
-    let mut targets: Vec<(PathBuf, String, bool)> = Vec::with_capacity(req.paths.len());
+    let pool = launch.memory();
+    let pool_limit = pool.limit();
+    let mut target_lease = Lease::empty(pool);
+    let mut targets: Vec<(PathBuf, String, bool)> = Vec::new();
+    if !reserve_items(&mut targets, req.paths.len(), &mut target_lease) {
+        return Err(FsError::overload(
+            pool_limit,
+            "while preparing search paths",
+        ));
+    }
     for raw_target in &req.paths {
-        let prepared = with_path_workspace(raw_target, launch, 0, |_| {
+        check_cancelled(cancel, "while preparing search paths")?;
+        let prepared = with_path_workspace(raw_target, launch, 0, |workspace| {
             let resolved = resolve_fs_path(raw_target, launch)?;
             let shown = display_path(&resolved);
+            let retained = resolved.capacity() + shown.capacity();
+            if !workspace.try_resize(retained) {
+                return Err(FsError::overload(
+                    pool_limit,
+                    "while preparing search paths",
+                ));
+            }
+            target_lease.absorb(workspace.split_off(retained));
             Ok::<_, FsError>((resolved, shown))
         })
         .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))?;
@@ -1107,10 +1008,11 @@ pub(crate) fn grep(
         targets.push((target, shown_target, meta.is_dir()));
     }
 
+    if targets.iter().any(|(_, _, is_dir)| !is_dir) {
+        build_types(&req.walk.types, &req.walk.types_not)?;
+    }
     let multi_root = targets.len() > 1;
     let has_dir = targets.iter().any(|(_, _, is_dir)| *is_dir);
-    let pool = launch.memory();
-    let pool_limit = pool.limit();
     let grant = if has_dir {
         Some(WorkerGrant::acquire())
     } else {
@@ -1118,7 +1020,12 @@ pub(crate) fn grep(
     };
     let max_workers = grant.as_ref().map_or(1, WorkerGrant::count);
 
-    let first_scratch = WorkerScratch::acquire(pool, enc, req.context)
+    let context = if !req.multiline && req.mode == GrepMode::Content {
+        req.context
+    } else {
+        0
+    };
+    let first_scratch = WorkerScratch::acquire(pool, enc, context)
         .ok_or_else(|| FsError::overload(pool_limit, "while searching files"))?;
     let mut scratches = Vec::with_capacity(max_workers);
     scratches.push(Mutex::new(Some(first_scratch)));
@@ -1126,7 +1033,7 @@ pub(crate) fn grep(
     let headroom = pool.try_acquire(SCRATCH_BASE_BYTES);
     if headroom.is_some() {
         for _ in 1..max_workers {
-            match WorkerScratch::acquire(pool, enc, req.context) {
+            match WorkerScratch::acquire(pool, enc, context) {
                 Some(s) => scratches.push(Mutex::new(Some(s))),
                 None => break,
             }
@@ -1138,6 +1045,7 @@ pub(crate) fn grep(
     let budget = IoBudget::new();
 
     let ctx = GrepContext {
+        pool,
         matcher: &matcher,
         enc,
         req,
@@ -1160,12 +1068,12 @@ pub(crate) fn grep(
             skipped_encoding: 0,
             telemetry: WalkTelemetry::default(),
             lease: Lease::empty(pool),
-            retained: 0,
             truncated_reason: None,
         }),
     };
 
     for (target, shown_target, is_dir) in &targets {
+        check_cancelled(cancel, "while searching files")?;
         if ctx.cancelled.load(Ordering::Acquire) {
             return Err(FsError::cancelled("while searching files"));
         }
@@ -1201,16 +1109,12 @@ pub(crate) fn grep(
                 format_cwd: None,
                 pos_matcher: None,
                 scratch: None,
-                matches: Vec::new(),
-                files: Vec::new(),
-                counts: Vec::new(),
                 files_matched: 0,
                 files_scanned: 0,
                 skipped_binary: 0,
                 skipped_large: 0,
                 skipped_encoding: 0,
                 telemetry,
-                local_credit: 0,
             };
             if outcome.budget_exhausted {
                 worker.set_truncated("max_scan_bytes");
@@ -1234,13 +1138,14 @@ pub(crate) fn grep(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .truncated_reason
-                == Some("max_scan_bytes")
+                .is_some()
             {
                 break;
             }
         }
     }
 
+    check_cancelled(cancel, "while searching files")?;
     if ctx.cancelled.load(Ordering::Acquire) {
         return Err(FsError::cancelled("while searching files"));
     }
@@ -1259,7 +1164,6 @@ pub(crate) fn grep(
         skipped_encoding,
         mut telemetry,
         mut lease,
-        retained,
         mut truncated_reason,
     } = ctx.shared.into_inner().unwrap_or_else(|e| e.into_inner());
 
@@ -1274,8 +1178,7 @@ pub(crate) fn grep(
                 matches.truncate(req.max_matches);
                 truncated_reason.get_or_insert("max_matches");
             }
-            let distinct: HashSet<&str> = matches.iter().map(|m| m.path.as_str()).collect();
-            files_matched = distinct.len();
+            files_matched = matches.chunk_by(|a, b| a.path == b.path).count();
         }
         GrepMode::FilesWithMatches => {
             files.sort_unstable();
@@ -1303,6 +1206,24 @@ pub(crate) fn grep(
     }
 
     telemetry.finalize_errors();
+    let retained = matches.capacity() * size_of::<GrepMatch>()
+        + matches
+            .iter()
+            .map(|m| {
+                m.path.capacity()
+                    + m.text.capacity()
+                    + (m.before.capacity() + m.after.capacity()) * size_of::<String>()
+                    + m.before
+                        .iter()
+                        .chain(&m.after)
+                        .map(String::capacity)
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+        + files.capacity() * size_of::<String>()
+        + files.iter().map(String::capacity).sum::<usize>()
+        + counts.capacity() * size_of::<GrepFileCount>()
+        + counts.iter().map(|c| c.path.capacity()).sum::<usize>();
     lease.shrink_to(retained);
 
     Ok((
@@ -1321,8 +1242,12 @@ pub(crate) fn grep(
             skipped_symlinks: telemetry.skipped_symlinks,
             skipped_non_regular: telemetry.skipped_non_regular,
             errors: telemetry.errors,
-            files,
-            counts,
+            files: matches!(
+                req.mode,
+                GrepMode::FilesWithMatches | GrepMode::FilesWithoutMatch
+            )
+            .then_some(files),
+            counts: (req.mode == GrepMode::Count).then_some(counts),
         },
         lease,
     ))

@@ -377,6 +377,12 @@ impl Lease {
         }
     }
 
+    /// Transfers another lease from the same pool without releasing its bytes.
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.pool, &other.pool));
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+
     /// Transfers `amount` already-reserved bytes into a separate lease without recounting them.
     pub fn split_off(&mut self, amount: usize) -> Self {
         assert!(

@@ -358,6 +358,179 @@ fn grep_roll_buffer_chunk_boundaries_crlf_anchors_and_overlapping_context() {
 }
 
 #[test]
+fn grep_single_line_regex_scope_and_explicit_type_validation() {
+    let dir = temp_dir("grep-scope");
+    let launch = launch_in(&dir);
+    fs::write(dir.join("text"), "foo\r\nbar\r\nfoo bar\r\nfoo\nbar\n").unwrap();
+    let mut req = GrepRequest::new("");
+    req.paths = vec!["text".into()];
+    for (pattern, lines) in [
+        (r"foo\s+bar", vec![3]),
+        (r"foo\s+bar|foo", vec![1, 3, 4]),
+        (r"(?s:foo.bar)", vec![3]),
+        (r"\Afoo\z", vec![1, 4]),
+        (r"(?-m:^foo$)", vec![1, 4]),
+        (r"foo\nbar", vec![]),
+    ] {
+        req.pattern = pattern.into();
+        let (res, _) = grep(&req, &launch, None).unwrap();
+        assert_eq!(
+            res.matches.iter().map(|m| m.line).collect::<Vec<_>>(),
+            lines,
+            "{pattern}"
+        );
+    }
+    req.pattern = "FOO\nBAR".into();
+    req.fixed_strings = true;
+    req.case_insensitive = true;
+    assert!(grep(&req, &launch, None).unwrap().0.matches.is_empty());
+    req.walk.types_not = vec!["not_a_builtin_file_type".into()];
+    assert_eq!(
+        grep(&req, &launch, None).unwrap_err().kind,
+        FsErrorKind::Validation
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn grep_multiline_context_and_matching_line_counts() {
+    let dir = temp_dir("grep-multiline-context");
+    let launch = launch_in(&dir);
+    fs::write(
+        dir.join("text"),
+        "before\r\nα start\r\nend\r\nmiddle\r\nstart\r\nend\r\nafter\r\n",
+    )
+    .unwrap();
+    let mut req = GrepRequest::new("start\r\nend\r\n");
+    req.paths = vec!["text".into()];
+    req.multiline = true;
+    req.context = 1;
+    let (res, _) = grep(&req, &launch, None).unwrap();
+    let [first, second] = res.matches.as_slice() else {
+        panic!("{res:?}")
+    };
+    assert_eq!((first.line, first.column, first.end_line), (2, 3, Some(3)));
+    assert_eq!(first.before, ["before"]);
+    assert_eq!(first.after, ["middle"]);
+    assert_eq!((second.line, second.end_line), (5, Some(6)));
+    assert_eq!(second.before, ["middle"]);
+    assert_eq!(second.after, ["after"]);
+
+    req.pattern = r"\b".into();
+    req.mode = GrepMode::Count;
+    assert_eq!(
+        grep(&req, &launch, None).unwrap().0.counts.unwrap()[0].count,
+        7
+    );
+    req.pattern = "^".into();
+    req.mode = GrepMode::Content;
+    assert_eq!(grep(&req, &launch, None).unwrap().0.matches.len(), 7);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn grep_bounds_staging_and_discards_late_binary_or_invalid_matches() {
+    let dir = temp_dir("grep-bounded-stage");
+    let pool = BytePool::new(256 * 1024);
+    let launch = LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone());
+    let mut data = "x\n".repeat(20_000).into_bytes();
+    let mut req = GrepRequest::new("x");
+    req.paths = vec!["text".into()];
+    req.context = 2;
+    req.max_matches = 1;
+    fs::write(dir.join("text"), &data).unwrap();
+    let (res, lease) = grep(&req, &launch, None).unwrap();
+    assert_eq!(res.matches.len(), 1);
+    assert_eq!(res.matches[0].after, ["x", "x"]);
+    assert_eq!(res.bytes_read, data.len() as u64);
+    assert_eq!(res.truncated_reason, Some("max_matches"));
+    assert!(lease.bytes() < 4096);
+    assert_eq!(pool.used(), lease.bytes());
+    drop((res, lease));
+    assert_eq!(pool.used(), 0);
+    for tail in [0, 0xff] {
+        *data.last_mut().unwrap() = tail;
+        fs::write(dir.join("text"), &data).unwrap();
+        let (res, lease) = grep(&req, &launch, None).unwrap();
+        assert!(res.matches.is_empty());
+        assert!(!res.truncated);
+        assert_eq!(res.skipped_binary + res.skipped_encoding, 1);
+        assert_eq!(res.files_scanned, 0);
+        assert_eq!(res.bytes_read, data.len() as u64);
+        assert_eq!(lease.bytes(), 0);
+        assert_eq!(pool.used(), 0);
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn grep_worker_scratch_charges_both_buffers_and_context_during_growth() {
+    use super::grep_io::{SCRATCH_BASE_BYTES, WorkerScratch};
+    let pool = BytePool::new(2 * 1024 * 1024);
+    let mut scratch = WorkerScratch::acquire(&pool, encoding_rs::GBK, 2).unwrap();
+    let ring = 2 * (size_of::<String>() + MAX_LINE_BYTES);
+    assert_eq!(pool.used(), 2 * SCRATCH_BASE_BYTES + ring);
+    scratch.reserve_raw(2 * SCRATCH_BASE_BYTES).unwrap();
+    assert_eq!(pool.used(), 3 * SCRATCH_BASE_BYTES + ring);
+    scratch.reserve_decode(4 * SCRATCH_BASE_BYTES).unwrap();
+    assert_eq!(pool.used(), 6 * SCRATCH_BASE_BYTES + ring);
+    scratch.reset_after_file();
+    assert_eq!(pool.used(), 3 * SCRATCH_BASE_BYTES + ring);
+    drop(scratch);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn grep_active_mode_includes_its_empty_collection() {
+    let dir = temp_dir("grep-empty-modes");
+    let launch = launch_in(&dir);
+    let mut req = GrepRequest::new("x");
+    for mode in [
+        GrepMode::Count,
+        GrepMode::FilesWithMatches,
+        GrepMode::FilesWithoutMatch,
+        GrepMode::Content,
+    ] {
+        req.mode = mode;
+        let (res, _) = grep(&req, &launch, None).unwrap();
+        let wire = serde_json::to_value(res).unwrap();
+        let empty = serde_json::json!([]);
+        assert_eq!(
+            wire.get("counts"),
+            (mode == GrepMode::Count).then_some(&empty)
+        );
+        assert_eq!(
+            wire.get("files"),
+            (matches!(
+                mode,
+                GrepMode::FilesWithMatches | GrepMode::FilesWithoutMatch
+            ))
+            .then_some(&empty)
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn grep_word_retry_preserves_anchors_and_polls_dense_candidates() {
+    use super::grep_io::{CompiledMatcher, MatchCursor};
+    let mut req = GrepRequest::new("^foo");
+    req.word = true;
+    let re = CompiledMatcher::compile(&req, 1).unwrap();
+    let mut cursor = MatchCursor::new(&re, "foobar foo\nfoo", &req, None);
+    assert_eq!(cursor.find(0).unwrap(), Some((11, 14)));
+
+    req.pattern = "x".into();
+    req.fixed_strings = true;
+    let re = CompiledMatcher::compile(&req, 1).unwrap();
+    let text = "x".repeat(2 * READ_CHUNK_BYTES);
+    let cancel = CancellationToken::new();
+    let mut cursor = MatchCursor::new(&re, &text, &req, Some(&cancel));
+    cancel.cancel();
+    assert_eq!(cursor.find(0).unwrap_err().kind, FsErrorKind::Cancelled);
+}
+
+#[test]
 fn grep_binary_fast_abort_and_midfile_nul_discard() {
     let dir = temp_dir("grep-bin");
     let launch = launch_in(&dir);
@@ -458,7 +631,7 @@ fn grep_smart_case_word_modes_max_count_multiline_and_multi_root() {
     fwm.paths = vec!["big_hit.txt".into()];
     fwm.mode = GrepMode::FilesWithMatches;
     let (fwm_res, _) = grep(&fwm, &launch, None).unwrap();
-    assert_eq!(fwm_res.files.len(), 1);
+    assert_eq!(fwm_res.files.unwrap().len(), 1);
     assert_eq!(fwm_res.files_scanned, 1);
     assert!(fwm_res.bytes_read <= INITIAL_SNIFF_BYTES as u64);
 
@@ -466,7 +639,7 @@ fn grep_smart_case_word_modes_max_count_multiline_and_multi_root() {
     let mut fwo = GrepRequest::new("EARLY_HIT");
     fwo.mode = GrepMode::FilesWithoutMatch;
     let (fwo_res, _) = grep(&fwo, &launch, None).unwrap();
-    assert!(fwo_res.files.iter().any(|p| p == "d1/code.rs"));
+    assert!(fwo_res.files.unwrap().iter().any(|p| p == "d1/code.rs"));
 
     // count + max_count
     let mut cnt = GrepRequest::new("foo");
@@ -474,7 +647,7 @@ fn grep_smart_case_word_modes_max_count_multiline_and_multi_root() {
     cnt.mode = GrepMode::Count;
     cnt.max_count = Some(2);
     let (cnt_res, _) = grep(&cnt, &launch, None).unwrap();
-    assert_eq!(cnt_res.counts[0].count, 2);
+    assert_eq!(cnt_res.counts.unwrap()[0].count, 2);
 
     // multiline end_line omits trailing \n off-by-one.
     fs::write(dir.join("ml.txt"), "start\nend\nother\n").unwrap();
@@ -820,7 +993,7 @@ fn grep_multiline_gbk_decodes_in_place_under_tight_byte_pool() {
     gbk_bytes.extend_from_slice(&[0xD6, 0xD0, b'\n', 0xCE, 0xC4, b'_', b'H', b'I', b'T', b'\n']);
     fs::write(dir.join("big.gbk"), &gbk_bytes).unwrap();
 
-    // raw_buf grows to 256 KiB + 1 (512 KiB doubling cap) and decode_buf grows to ~512 KiB.
+    // The raw buffer fits the file plus an EOF probe. The decoded buffer grows to 512 KiB.
     // A 1.25 MiB pool fits both leased buffers plus match result lease cleanly with zero leaks.
     let pool = BytePool::new(1280 * 1024);
     let launch = LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone());
