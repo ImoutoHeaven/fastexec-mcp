@@ -771,6 +771,20 @@ fn symlink_loop_fifo_and_observability_telemetry() {
     assert_eq!(res.matches[0].path, "sub/ok.txt");
     assert!(res.walk_errors >= 1);
 
+    req.pattern = "absent".into();
+    let (errors_only, lease) = grep(&req, &launch, None).unwrap();
+    assert!(!errors_only.errors.is_empty());
+    assert_eq!(
+        lease.bytes(),
+        errors_only.errors.capacity() * size_of::<String>()
+            + errors_only
+                .errors
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+    );
+    drop((errors_only, lease));
+
     let single_fifo = GrepRequest {
         paths: vec!["pipe".into()],
         ..GrepRequest::new("needle")

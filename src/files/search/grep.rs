@@ -1041,6 +1041,13 @@ pub(crate) fn grep(
     }
     drop(headroom);
     let worker_count = scratches.len();
+    let mut result_lease = Lease::empty(pool);
+    if has_dir && !result_lease.try_grow((worker_count + 1) * super::walk::ERROR_SAMPLE_BYTES) {
+        return Err(FsError::overload(
+            pool_limit,
+            "while collecting walk errors",
+        ));
+    }
     let matcher = CompiledMatcher::compile(req, worker_count)?;
     let budget = IoBudget::new();
 
@@ -1067,7 +1074,7 @@ pub(crate) fn grep(
             skipped_large: 0,
             skipped_encoding: 0,
             telemetry: WalkTelemetry::default(),
-            lease: Lease::empty(pool),
+            lease: result_lease,
             truncated_reason: None,
         }),
     };
@@ -1162,7 +1169,7 @@ pub(crate) fn grep(
         skipped_binary,
         skipped_large,
         skipped_encoding,
-        mut telemetry,
+        telemetry,
         mut lease,
         mut truncated_reason,
     } = ctx.shared.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -1205,7 +1212,6 @@ pub(crate) fn grep(
         }
     }
 
-    telemetry.finalize_errors();
     let retained = matches.capacity() * size_of::<GrepMatch>()
         + matches
             .iter()
@@ -1223,7 +1229,8 @@ pub(crate) fn grep(
         + files.capacity() * size_of::<String>()
         + files.iter().map(String::capacity).sum::<usize>()
         + counts.capacity() * size_of::<GrepFileCount>()
-        + counts.iter().map(|c| c.path.capacity()).sum::<usize>();
+        + counts.iter().map(|c| c.path.capacity()).sum::<usize>()
+        + telemetry.error_bytes();
     lease.shrink_to(retained);
 
     Ok((

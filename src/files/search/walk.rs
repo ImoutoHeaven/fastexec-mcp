@@ -120,11 +120,6 @@ impl WalkTelemetry {
             self.keep_sample(sample);
         }
     }
-
-    pub(super) fn finalize_errors(&mut self) {
-        self.errors.sort_unstable();
-        self.errors.truncate(MAX_ERROR_SAMPLES);
-    }
 }
 
 pub(super) fn check_cancelled(
