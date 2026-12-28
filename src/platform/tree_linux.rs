@@ -293,7 +293,7 @@ fn kill_pinned(host: i32, batch: usize) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     for _ in 0..200 {
-        let (host_present, mut entries) =
+        let (host_present, entries) =
             snapshot_reserved(host, false, &mut MemberBudget::unlimited())?;
         // An empty scan can overlap an orphan's adoption. The host itself exits only after
         // waitpid confirms ECHILD; wait for its pidfd rather than killing a still-owning reaper.
@@ -307,18 +307,37 @@ fn kill_pinned(host: i32, batch: usize) -> io::Result<()> {
         if entries.is_empty() && reaper_exited {
             return Ok(());
         }
-        // Direct children and session members can prove ownership even when only one
-        // pidfd fits. The subreaper adopts their children for the next pass.
-        entries.sort_unstable_by_key(|e| (e.parent != host, e.session != host && e.group != host));
+        signal_batches(host, entries, batch, |handle| handle.signal(libc::SIGKILL))?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "descendants remain after SIGKILL; the task host stays alive",
+    ))
+}
+
+fn signal_batches(
+    host: i32,
+    mut entries: Vec<Entry>,
+    batch: usize,
+    mut signal: impl FnMut(&Pinned) -> io::Result<()>,
+) -> io::Result<()> {
+    // Pop direct children and session members first. Each can prove ownership with
+    // one pidfd, and the host will adopt their children for the next scan.
+    entries.sort_unstable_by_key(|e| (e.parent == host, e.session == host || e.group == host));
+    let mut denied = None;
+    while !entries.is_empty() {
         let mut pinned = Vec::with_capacity(batch.min(entries.len()));
-        for old in entries {
-            if pinned.len() == batch {
-                break;
-            }
+        while pinned.len() < batch
+            && let Some(old) = entries.pop()
+        {
             match Pinned::open(old.pid) {
                 Ok(handle) => pinned.push((old, handle)),
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(error) if descriptor_limit(&error) && !pinned.is_empty() => break,
+                Err(error) if descriptor_limit(&error) && !pinned.is_empty() => {
+                    entries.push(old);
+                    break;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -327,7 +346,10 @@ fn kill_pinned(host: i32, batch: usize) -> io::Result<()> {
         let mut current = Vec::with_capacity(pinned.len());
         while let Some((old, handle)) = pinned.pop() {
             let observed = match entry(old.pid) {
-                Err(error) if descriptor_limit(&error) && !pinned.is_empty() => continue,
+                Err(error) if descriptor_limit(&error) && !pinned.is_empty() => {
+                    entries.push(old);
+                    continue;
+                }
                 result => result?,
             };
             if let Some(entry) = observed
@@ -339,24 +361,16 @@ fn kill_pinned(host: i32, batch: usize) -> io::Result<()> {
             }
         }
         let inside = owned(host, current.iter().map(|(entry, _)| entry));
-        let mut denied = None;
         for (entry, handle) in current {
             if inside.contains(&entry.pid)
-                && let Err(error) = handle.signal(libc::SIGKILL)
+                && let Err(error) = signal(&handle)
                 && error.raw_os_error() != Some(libc::ESRCH)
             {
                 denied = Some(error);
             }
         }
-        if let Some(error) = denied {
-            return Err(error);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "descendants remain after SIGKILL; the task host stays alive",
-    ))
+    denied.map_or(Ok(()), Err)
 }
 
 #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
@@ -515,6 +529,47 @@ mod tests {
         );
         kill_pinned(pid, 1).unwrap();
         host.wait().unwrap();
+    }
+
+    #[test]
+    fn denial_in_the_first_batch_still_attempts_every_other_worker() {
+        #[cfg(target_os = "android")]
+        if require_android_pidfd_api().is_err() {
+            return;
+        }
+        #[cfg(all(target_os = "linux", feature = "legacy-linux"))]
+        if !pidfd_available(probe_pidfd()).unwrap() {
+            return;
+        }
+        use std::process::{Command, Stdio};
+        let workers: Vec<_> = (0..3)
+            .map(|_| {
+                Command::new(crate::platform::TEST_SH)
+                    .args(["-c", "read -r line"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for batch in [1, 64] {
+            let entries = workers
+                .iter()
+                .map(|child| entry(child.id() as i32).unwrap().unwrap())
+                .collect();
+            let mut attempts = 0;
+            let result = signal_batches(std::process::id() as i32, entries, batch, |handle| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                handle.signal(0)
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(attempts, workers.len());
+        }
+        for mut worker in workers {
+            worker.wait().unwrap();
+        }
     }
 
     #[test]
