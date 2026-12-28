@@ -4397,6 +4397,50 @@ async fn cancellation_before_first_poll_skips_nested_kill() {
     complete(&target).await;
 }
 
+#[test]
+fn cancelled_fs_call_holds_permit_until_blocking_job_finishes() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fixture = Fixture::new();
+        let (control, script, _worker) = prepare_worker().unwrap();
+        let mut host = bridge_host(
+            &fixture,
+            &script,
+            &BytePool::new(1 << 20),
+            &BytePool::new(4096),
+        );
+        host.io_permits.add_permits(1);
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        started.await.unwrap();
+        unwrap_sync_ok(host.call("fs.exists", r#"{"path":"."}"#));
+        tokio::task::yield_now().await;
+        control.stop();
+        tokio::task::yield_now().await;
+        assert_eq!(host.io_permits.available_permits(), 0);
+        assert_eq!(*lock(&script.0.in_flight.0), 1);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *lock(&script.0.in_flight.0) > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(host.io_permits.available_permits(), 1);
+        assert_eq!(script.finish().value.len(), 1);
+    });
+}
+
 #[tokio::test]
 async fn cancellation_drains_dispatched_mutations_and_cancels_queued_ones() {
     let fixture = Fixture::new();
@@ -5608,4 +5652,528 @@ text({"r1": r1, "err_msg": err_msg, "r3": r3})
     drop(p2_val);
     drop(_sat_p2);
     assert_eq!(tight_pool.used(), 0);
+}
+
+#[tokio::test]
+async fn js_yaml_global_parses_and_enforces_limits() {
+    let fixture = Fixture::new();
+    let (state, output) = fixture
+        .result(
+            r#"
+if (typeof __yaml !== "undefined") throw new Error("__yaml leaked");
+if (!Object.isFrozen(YAML)) throw new Error("YAML not frozen");
+const doc = YAML.parse("a: true\nb: yes\nc: no\nbase: &b\n  k: 1\nmerged:\n  <<: *b\n  m: 2\n");
+if (doc.a !== true || doc.b !== "yes" || doc.c !== "no") throw new Error("bad booleans");
+if (doc.merged.k !== 1 || doc.merged.m !== 2) throw new Error("bad merge");
+if (YAML.parse("") !== null || YAML.parse("  # comment\n") !== null) throw new Error("bad empty");
+const docs = YAML.parseAll("x: 1\n---\ny: 2\n");
+if (docs.length !== 2 || docs[0].x !== 1 || docs[1].y !== 2) throw new Error("bad parseAll");
+if (YAML.parseAll("  # only comment\n").length !== 0) throw new Error("bad empty parseAll");
+
+function expectErr(fn, Ctor) {
+    try { fn(); } catch (e) { if (e instanceof Ctor) return; throw e; }
+    throw new Error("expected " + Ctor.name);
+}
+expectErr(() => YAML.parse(123), TypeError);
+expectErr(() => YAML.parseAll(null), TypeError);
+expectErr(() => YAML.parse("a: 1\na: 2\n"), SyntaxError);
+expectErr(() => YAML.parse("x: .nan\n"), SyntaxError);
+expectErr(() => YAML.parse("a: 1\n---\nb: 2\n"), SyntaxError);
+const bomb = [
+    'a: &a ["x","x","x","x","x","x","x","x","x"]',
+    'b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]',
+    'c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]',
+    'd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]',
+    'e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]',
+].join("\n");
+expectErr(() => YAML.parse(bomb), RangeError);
+
+JSON.parse = () => { throw new Error("patched JSON.parse"); };
+if (YAML.parse("ok: true").ok !== true) throw new Error("YAML.parse used global JSON.parse");
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_yaml_tight_byte_pool_enforces_order_and_releases() {
+    let mut fixture = Fixture::new();
+    let main = BytePool::new(8);
+    let control = BytePool::new(8 << 20);
+    fixture.session = Session::new(
+        "yaml-tight".into(),
+        "yaml-tight".into(),
+        Arc::new(
+            fixture
+                .session
+                .launch
+                .for_session()
+                .with_memory(Arc::clone(&main))
+                .with_control_memory(Arc::clone(&control)),
+        ),
+    );
+    let (state, output) = fixture
+        .result(
+            r#"
+function expectRange(fn, needle) {
+    try { fn(); } catch (e) {
+        if (e instanceof RangeError && e.message.includes(needle)) return;
+        throw e;
+    }
+    throw new Error("expected RangeError containing " + needle);
+}
+expectRange(() => YAML.parse("a: 1234567890"), "Server active memory budget is full.");
+expectRange(() => YAML.parseAll("a: 1234567890"), "Server active memory budget is full.");
+expectRange(() => YAML.parse("abcd"), "Server active memory budget is full.");
+expectRange(() => YAML.parseAll("abc"), "Server active memory budget is full.");
+if (YAML.parse("abc") !== "abc" || YAML.parseAll("ab")[0] !== "ab") throw new Error("exact fit");
+expectRange(() => YAML.parse("a".repeat(4 * 1024 * 1024 + 1)), "YAML input exceeds 4194304 bytes.");
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+    assert_eq!(main.used(), 0);
+}
+
+#[tokio::test]
+async fn js_fs_parallel_read_glob_grep() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.dir.join("src")).unwrap();
+    std::fs::write(fixture.dir.join("src/a.rs"), "// TODO: alpha\nfn a() {}\n").unwrap();
+    std::fs::write(fixture.dir.join("src/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(fixture.dir.join("notes.txt"), "hello fs\n").unwrap();
+
+    let (state, output) = fixture
+        .result(
+            r#"
+const [txt, files, hits] = await Promise.all([
+    fs.readText("notes.txt"),
+    fs.glob("*.rs", { root: "src" }),
+    fs.grep("TODO", { path: "src", context: 1 }),
+]);
+if (txt !== "hello fs\n") throw new Error("unexpected text: " + txt);
+if (JSON.stringify(files.paths) !== JSON.stringify(["a.rs", "b.rs"])) {
+    throw new Error("unexpected glob: " + JSON.stringify(files));
+}
+if (hits.filesMatched !== 1 || hits.matches.length !== 1) {
+    throw new Error("unexpected grep: " + JSON.stringify(hits));
+}
+if (hits.matches[0].path !== "a.rs" || hits.matches[0].line !== 1 || hits.matches[0].after[0] !== "fn a() {}") {
+    throw new Error("unexpected match: " + JSON.stringify(hits.matches[0]));
+}
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_read_text_encoding_and_error_codes() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.dir.join("dir")).unwrap();
+    std::fs::write(fixture.dir.join("gbk.txt"), [0xD6, 0xD0, 0xCE, 0xC4]).unwrap();
+    std::fs::write(fixture.dir.join("file.txt"), "ok").unwrap();
+    std::fs::write(
+        fixture.dir.join("big.bin"),
+        vec![b'x'; crate::files::fs_ops::MAX_READ_BYTES + 1],
+    )
+    .unwrap();
+
+    let (state, output) = fixture
+        .result(
+            r#"
+async function expectToolErr(fn, tool, code) {
+    try {
+        await fn();
+    } catch (e) {
+        if (e instanceof ToolError && e.tool === tool && e.code === code) return;
+        throw new Error(`expected ToolError(${tool}, ${code}), got ${e.name}(${e.tool}, ${e.code}): ${e.message}`);
+    }
+    throw new Error(`expected ToolError(${tool}, ${code}) to throw`);
+}
+const decoded = await fs.readText("gbk.txt", { encoding: "gbk" });
+if (decoded !== "中文") throw new Error("unexpected gbk: " + decoded);
+await expectToolErr(() => fs.readText("gbk.txt"), "fs.readText", "ENCODING");
+await expectToolErr(() => fs.readText("missing.txt"), "fs.readText", "NOT_FOUND");
+await expectToolErr(() => fs.readText("dir"), "fs.readText", "IS_DIR");
+await expectToolErr(() => fs.readdir("file.txt"), "fs.readdir", "NOT_DIR");
+await expectToolErr(() => fs.readBytes("big.bin"), "fs.readBytes", "LIMIT");
+await expectToolErr(() => fs.readText("bad\0path"), "fs.readText", "VALIDATION");
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_read_bytes_survives_atob_hijack() {
+    let fixture = Fixture::new();
+    let payload: Vec<u8> = (0u8..=255).collect();
+    std::fs::write(fixture.dir.join("bytes.bin"), &payload).unwrap();
+
+    let (state, output) = fixture
+        .result(
+            r#"
+globalThis.atob = () => { throw new Error("hijacked"); };
+const buf = await fs.readBytes("bytes.bin");
+if (!(buf instanceof Uint8Array)) throw new Error("expected Uint8Array");
+if (buf.length !== 256) throw new Error("unexpected len: " + buf.length);
+for (let i = 0; i < 256; i++) {
+    if (buf[i] !== i) throw new Error(`mismatch at ${i}: ${buf[i]}`);
+}
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_stat_exists_readdir_and_symlinks() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.dir.join("b.txt"), "hello").unwrap();
+    std::fs::write(fixture.dir.join("a.txt"), "hi").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(fixture.dir.join("a.txt"), fixture.dir.join("link.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(fixture.dir.join("nowhere"), fixture.dir.join("dangling"))
+            .unwrap();
+    }
+
+    let check_symlinks = cfg!(unix);
+    let (state, output) = fixture
+        .result(&format!(
+            r#"
+const st = await fs.stat("b.txt");
+if (st.kind !== "file" || st.size !== 5 || st.isSymlink !== false || typeof st.readonly !== "boolean") {{
+    throw new Error("bad stat: " + JSON.stringify(st));
+}}
+if ("mode" in st) throw new Error("mode must be stripped in JS fs.stat");
+if (!(await fs.exists("a.txt"))) throw new Error("expected exists(a.txt) true");
+if (await fs.exists("missing.txt")) throw new Error("expected exists(missing.txt) false");
+const entries = await fs.readdir(".");
+const names = entries.map(e => e.name);
+if (names.indexOf("a.txt") > names.indexOf("b.txt")) {{
+    throw new Error("readdir not sorted: " + JSON.stringify(names));
+}}
+if ({check_symlinks}) {{
+    const lFollow = await fs.stat("link.txt", {{ followSymlinks: true }});
+    const lNoFollow = await fs.stat("link.txt", {{ followSymlinks: false }});
+    if (lFollow.kind !== "file" || lFollow.isSymlink !== true) throw new Error("bad follow stat");
+    if (lNoFollow.kind !== "symlink" || lNoFollow.isSymlink !== true) throw new Error("bad nofollow stat");
+    const dNoFollow = await fs.stat("dangling", {{ followSymlinks: false }});
+    if (dNoFollow.kind !== "symlink" || dNoFollow.isSymlink !== true) throw new Error("bad dangling nofollow");
+    if (await fs.exists("dangling")) throw new Error("expected exists(dangling) false");
+    let sawNotFound = false;
+    try {{ await fs.stat("dangling"); }} catch (e) {{
+        sawNotFound = e instanceof ToolError && e.code === "NOT_FOUND";
+    }}
+    if (!sawNotFound) throw new Error("expected NOT_FOUND on dangling followSymlinks:true");
+}}
+return "ok";
+"#
+        ))
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_glob_and_grep_overloads_and_gitignore() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.dir.join(".git")).unwrap();
+    std::fs::create_dir_all(fixture.dir.join("sub")).unwrap();
+    std::fs::write(fixture.dir.join(".gitignore"), "ignored.tmp\n").unwrap();
+    std::fs::write(fixture.dir.join("ignored.tmp"), "NEEDLE ignored\n").unwrap();
+    std::fs::write(fixture.dir.join("keep.rs"), "NEEDLE keep\n").unwrap();
+    std::fs::write(fixture.dir.join("sub/other.rs"), "NEEDLE other\n").unwrap();
+
+    let (state, output) = fixture
+        .result(
+            r#"
+const all = await fs.glob();
+if (all.paths.includes("ignored.tmp")) throw new Error("gitignore not honored in glob()");
+const rs1 = await fs.glob("*.rs");
+if (rs1.paths.length !== 2) throw new Error("glob('*.rs') unexpected: " + JSON.stringify(rs1));
+const rs2 = await fs.glob("*.rs", { root: "sub" });
+if (JSON.stringify(rs2.paths) !== JSON.stringify(["other.rs"])) throw new Error("glob(pat, opts)");
+const rs3 = await fs.glob({ pattern: "*.tmp", gitignore: false });
+if (JSON.stringify(rs3.paths) !== JSON.stringify(["ignored.tmp"])) throw new Error("glob(opts): " + JSON.stringify(rs3));
+const g1 = await fs.grep("NEEDLE");
+if (g1.filesMatched !== 2) throw new Error("grep(pat) unexpected: " + JSON.stringify(g1));
+const g2 = await fs.grep("NEEDLE", { path: "sub" });
+if (g2.filesMatched !== 1) throw new Error("grep(pat, opts) unexpected: " + JSON.stringify(g2));
+const g3 = await fs.grep({ pattern: "NEEDLE", gitignore: false });
+if (g3.filesMatched !== 3) throw new Error("grep(opts) unexpected: " + JSON.stringify(g3));
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_is_frozen_and_validates_args() {
+    let fixture = Fixture::new();
+    let (state, output) = fixture
+        .result(
+            r#"
+if (!Object.isFrozen(fs)) throw new Error("fs is not frozen");
+for (const bad of [
+    () => fs.readText(123),
+    () => fs.readBytes(null),
+    () => fs.stat("a", "bad"),
+    () => fs.exists({}),
+    () => fs.readdir([]),
+    () => fs.glob(42),
+    () => fs.grep(null),
+]) {
+    let threw = false;
+    try { bad(); } catch (e) { threw = e instanceof TypeError; }
+    if (!threw) throw new Error("expected TypeError for invalid fs arg");
+}
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_cancel_via_kill_after_ms() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.dir.join("seed.txt"), "hello\n").unwrap();
+    let ((task, _, _), _) = fixture.start(
+        r#"
+for (let i = 0; i < 10000; i++) {
+    await fs.readText("seed.txt");
+    await sleep(5);
+}
+return "completed";
+"#,
+        Some(120),
+    );
+    complete(&task).await;
+    let snap = task.snapshot();
+    assert_ne!(
+        snap.state, "exited",
+        "expected cancellation, got state={}",
+        snap.state
+    );
+}
+
+#[tokio::test]
+async fn js_fs_glob_multi_pattern_types_and_telemetry() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.dir.join("src")).unwrap();
+    std::fs::write(fixture.dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(fixture.dir.join("Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(fixture.dir.join("README.md"), "# readme\n").unwrap();
+    std::fs::write(fixture.dir.join("skip.txt"), "skip\n").unwrap();
+    #[cfg(unix)]
+    let has_symlink = {
+        std::os::unix::fs::symlink(fixture.dir.join("src/a.rs"), fixture.dir.join("link.rs"))
+            .unwrap();
+        true
+    };
+    #[cfg(not(unix))]
+    let has_symlink = false;
+
+    let (state, output) = fixture
+        .result(&format!(
+            r#"
+function expectTypeErr(fn, label) {{
+    let threw = false;
+    try {{ fn(); }} catch (e) {{ threw = e instanceof TypeError; }}
+    if (!threw) throw new Error("expected TypeError for " + label);
+}}
+expectTypeErr(() => fs.glob([123]), "glob([123])");
+expectTypeErr(() => fs.glob({{ pattern: [123] }}), "glob({{ pattern: [123] }})");
+expectTypeErr(() => fs.glob({{ pattern: 42 }}), "glob({{ pattern: 42 }})");
+expectTypeErr(() => fs.grep("a", {{ path: [123] }}), "grep path [123]");
+expectTypeErr(() => fs.grep({{ pattern: "a", path: 42 }}), "grep path 42");
+
+const multi = await fs.glob(["**/*.rs", "**/*.toml"]);
+if (JSON.stringify(multi.paths) !== JSON.stringify(["Cargo.toml", "src/a.rs"])) {{
+    throw new Error("multi glob unexpected: " + JSON.stringify(multi));
+}}
+const expectedKeys = ["paths", "root", "truncated"];
+if ({has_symlink}) {{
+    if (multi.skippedSymlinks !== 1) {{
+        throw new Error("expected skippedSymlinks=1: " + JSON.stringify(multi));
+    }}
+}} else if (JSON.stringify(Object.keys(multi).sort()) !== JSON.stringify(expectedKeys)) {{
+    throw new Error("unexpected glob keys: " + JSON.stringify(Object.keys(multi).sort()));
+}}
+
+const clean = await fs.glob(["**/*.rs"], {{ root: "src" }});
+if (JSON.stringify(Object.keys(clean).sort()) !== JSON.stringify(expectedKeys)) {{
+    throw new Error("expected clean glob keys: " + JSON.stringify(Object.keys(clean).sort()));
+}}
+
+const filtered = await fs.glob({{
+    pattern: ["**/*.rs"],
+    include: ["**/*.md"],
+    types: ["rust", "markdown"],
+    typesNot: ["toml"],
+}});
+if (JSON.stringify(filtered.paths) !== JSON.stringify(["README.md", "src/a.rs"])) {{
+    throw new Error("filtered glob unexpected: " + JSON.stringify(filtered));
+}}
+
+const capped = await fs.glob(["**/*.rs", "**/*.toml", "**/*.md"], {{ maxResults: 2 }});
+if (!capped.truncated || capped.truncatedReason !== "max_results" || capped.paths.length !== 2) {{
+    throw new Error("capped glob unexpected: " + JSON.stringify(capped));
+}}
+return "ok";
+"#
+        ))
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_grep_ripgrep_options_modes_and_telemetry() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.dir.join("dir_a")).unwrap();
+    std::fs::create_dir_all(fixture.dir.join("dir_b")).unwrap();
+    std::fs::write(
+        fixture.dir.join("dir_a/alpha.rs"),
+        "fn alpha() {\n    NEEDLE foo\n    foobar _foo\n    needle foo\n    needle foo\n}\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.dir.join("dir_b/beta.rs"), "fn beta() {}\n").unwrap();
+    std::fs::write(fixture.dir.join("dir_b/data.json"), "{\"k\":\"needle\"}\n").unwrap();
+    std::fs::write(fixture.dir.join("multi.txt"), "start\nalpha\nbeta\nend\n").unwrap();
+
+    let mut big = String::from("HIT_FIRST_LINE\n");
+    while big.len() < 200 * 1024 {
+        big.push_str("filler line for early exit verification\n");
+    }
+    std::fs::write(fixture.dir.join("big.txt"), big).unwrap();
+
+    #[cfg(unix)]
+    let has_broken_link = {
+        std::os::unix::fs::symlink(
+            fixture.dir.join("does_not_exist"),
+            fixture.dir.join("dir_a/broken.rs"),
+        )
+        .unwrap();
+        true
+    };
+    #[cfg(not(unix))]
+    let has_broken_link = false;
+
+    let (state, output) = fixture
+        .result(&format!(
+            r#"
+const scLower = await fs.grep("needle", {{ path: "dir_a/alpha.rs", smartCase: true }});
+if (scLower.matches.length !== 3) throw new Error("smartCase lower: " + JSON.stringify(scLower));
+
+const scUpper = await fs.grep("Needle", {{ path: "dir_a/alpha.rs", smartCase: true }});
+if (scUpper.matches.length !== 0) throw new Error("smartCase upper: " + JSON.stringify(scUpper));
+
+const scGroup = await fs.grep("(?P<name>needle)", {{ path: "dir_a/alpha.rs", smartCase: true }});
+if (scGroup.matches.length !== 3) throw new Error("smartCase group: " + JSON.stringify(scGroup));
+
+const word = await fs.grep("foo", {{ path: "dir_a/alpha.rs", word: true }});
+if (word.matches.length !== 3) throw new Error("word: " + JSON.stringify(word));
+
+const typed = await fs.grep("needle", {{
+    caseInsensitive: true,
+    types: ["rust"],
+    typesNot: ["json"],
+}});
+if (typed.filesMatched !== 1 || typed.matches.some(m => m.path.endsWith(".json"))) {{
+    throw new Error("types filter: " + JSON.stringify(typed));
+}}
+
+const fwm = await fs.grep("HIT_FIRST_LINE", {{ path: "big.txt", mode: "files_with_matches" }});
+if (fwm.files.length !== 1 || !fwm.files[0].endsWith("big.txt")) {{
+    throw new Error("files_with_matches: " + JSON.stringify(fwm));
+}}
+if (fwm.bytesRead > 8192) {{
+    throw new Error("expected early exit bytesRead <= 8192, got " + fwm.bytesRead);
+}}
+
+const fwom = await fs.grep("needle", {{
+    path: ["dir_a", "dir_b"],
+    smartCase: true,
+    types: ["rust"],
+    mode: "files_without_match",
+}});
+if (JSON.stringify(fwom.files) !== JSON.stringify(["dir_b/beta.rs"])) {{
+    throw new Error("files_without_match: " + JSON.stringify(fwom));
+}}
+
+const cnt = await fs.grep("needle", {{
+    path: "dir_a/alpha.rs",
+    smartCase: true,
+    mode: "count",
+}});
+if (!cnt.counts || cnt.counts.length !== 1 || cnt.counts[0].count !== 3) {{
+    throw new Error("count mode: " + JSON.stringify(cnt));
+}}
+
+const mc = await fs.grep("needle", {{
+    path: "dir_a/alpha.rs",
+    smartCase: true,
+    maxCount: 2,
+    context: 1,
+}});
+if (mc.matches.length !== 2 || !mc.matches[0].before || !mc.matches[1].after) {{
+    throw new Error("maxCount+context: " + JSON.stringify(mc));
+}}
+
+const ml = await fs.grep("alpha\\nbeta", {{ path: "multi.txt", multiline: true }});
+if (ml.matches.length !== 1 || ml.matches[0].line !== 2 || ml.matches[0].endLine !== 3) {{
+    throw new Error("multiline: " + JSON.stringify(ml));
+}}
+
+const multiRoot = await fs.grep("fn ", {{ path: ["dir_a", "dir_b"], types: ["rust"] }});
+if (multiRoot.filesMatched !== 2) throw new Error("multiRoot: " + JSON.stringify(multiRoot));
+
+const capped = await fs.grep("needle", {{
+    path: "dir_a/alpha.rs",
+    smartCase: true,
+    maxMatches: 1,
+}});
+if (!capped.truncated || capped.truncatedReason !== "max_matches" || capped.matches.length !== 1) {{
+    throw new Error("maxMatches truncation: " + JSON.stringify(capped));
+}}
+
+let missingCode = "";
+try {{
+    await fs.grep("x", {{ path: "missing_single.txt" }});
+}} catch (e) {{
+    if (e instanceof ToolError) missingCode = e.code;
+}}
+if (missingCode !== "NOT_FOUND") throw new Error("expected NOT_FOUND, got " + missingCode);
+
+if ({has_broken_link}) {{
+    const we = await fs.grep("needle", {{ path: "dir_a", followSymlinks: true, smartCase: true }});
+    if (we.walkErrors < 1 || typeof we.bytesRead !== "number") {{
+        throw new Error("expected walkErrors >= 1 and bytesRead: " + JSON.stringify(we));
+    }}
+}}
+return "ok";
+"#
+        ))
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
 }

@@ -48,10 +48,9 @@ pub fn is_alive(pid: u32) -> bool {
 /// Default deadline budget for a daemon control exchange.
 pub const START_WAIT: Duration = Duration::from_secs(10);
 
-/// Windows integration tests launch a fresh copy of the debug executable in each
-/// private runtime. Hosted runners can hit the deadline during process creation.
+/// Windows process creation and fresh test runtimes can exceed ten seconds on slow hosts.
 pub fn startup_wait() -> Duration {
-    if cfg!(windows) && test_root().is_some() {
+    if cfg!(windows) || test_root().is_some() {
         Duration::from_secs(30)
     } else {
         START_WAIT

@@ -199,7 +199,7 @@ const MONTY_ALLOWED: &[&str] = &["codemode"];
 const ALACRITTY_ALLOWED: &[&str] = &["term"];
 const HYPER_ALLOWED: &[&str] = &["http_wire", "http"];
 const RMCP_ALLOWED: &[&str] = &["render", "ipc", "endpoint", "daemon", "mcp", "http", "cli"];
-const SERDE_SAPHYR_ALLOWED: &[&str] = &["skills"];
+const SERDE_SAPHYR_ALLOWED: &[&str] = &["skills", "codemode"];
 const MAX_PROD_LINES: usize = 1500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

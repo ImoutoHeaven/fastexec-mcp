@@ -3802,3 +3802,132 @@ return {"ok": ok, "io_err": io_err, "text": r["text"]}
     );
     assert_eq!(py_json["text"], "乙\n");
 }
+
+#[test]
+fn codemode_fs_search_and_yaml_e2e_js_and_python() {
+    let dir = Scratch::new("cm-fs-yaml-e2e");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/app.rs"), "pub fn run() { /* NEEDLE */ }\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "skip.rs\n").unwrap();
+    std::fs::write(dir.join("skip.rs"), "// NEEDLE\n").unwrap();
+    std::fs::write(dir.join("config.yaml"), "env: prod\nreplicas: 3\n").unwrap();
+
+    let mut server = Server::start_with(|command| {
+        command.current_dir(&*dir).env("FASTEXEC_CODEMODE", "true");
+    });
+
+    let js = code_result(
+        &mut server,
+        json!({
+            "language": "js",
+            "code": r#"
+const g = await fs.glob("**/*.rs");
+const m = await fs.grep("NEEDLE", { fixedStrings: true });
+const cfg = YAML.parse(await fs.readText("config.yaml"));
+return { paths: g.paths, matched: m.filesMatched, hit: m.matches[0].path, cfg };
+"#
+        }),
+    );
+    let js_text = code_text(&js);
+    assert!(js_text.contains("[exited 0]"), "{js}");
+    let js_json: Value = serde_json::from_str(body_of(js_text)).unwrap();
+    assert_eq!(js_json["paths"], json!(["src/app.rs"]));
+    assert_eq!(js_json["matched"], 1);
+    assert_eq!(js_json["hit"], "src/app.rs");
+    assert_eq!(js_json["cfg"], json!({"env": "prod", "replicas": 3}));
+
+    let py = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "code": r#"
+from pathlib import Path
+import fs
+import yaml
+
+cfg = yaml.safe_load(Path("config.yaml").read_text())
+m = await fs.grep("NEEDLE", fixed_strings=True)
+assert m["files_matched"] == 1
+assert m["matches"][0]["path"] == "src/app.rs"
+assert Path("nope.txt").exists() is False
+{"cfg": cfg, "hit": m["matches"][0]["path"]}
+"#
+        }),
+    );
+    let py_text = code_text(&py);
+    assert!(py_text.contains("[exited 0]"), "{py}");
+    let py_json: Value = serde_json::from_str(body_of(py_text)).unwrap();
+    assert_eq!(py_json["cfg"], json!({"env": "prod", "replicas": 3}));
+    assert_eq!(py_json["hit"], "src/app.rs");
+}
+
+#[test]
+fn codemode_python_ripgrep_options_and_daemon_cwd_gitignore() {
+    // Start the server in a separate working directory from the target project
+    // so the test validates WalkBuilder::current_dir(&root) for daemon-mode .gitignore.
+    let server_cwd = Scratch::new("cm-py-rg-server");
+    let proj_dir = Scratch::new("cm-py-rg-proj");
+    std::fs::create_dir_all(&*server_cwd).unwrap();
+    std::fs::create_dir_all(proj_dir.join(".git")).unwrap();
+    std::fs::create_dir_all(proj_dir.join("dir_a")).unwrap();
+    std::fs::create_dir_all(proj_dir.join("dir_b")).unwrap();
+    std::fs::write(proj_dir.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::write(proj_dir.join("ignored.rs"), "// TOKEN\n").unwrap();
+    std::fs::write(proj_dir.join("dir_a/lib.rs"), "pub fn TOKEN() {}\n").unwrap();
+    std::fs::write(proj_dir.join("dir_a/multi.rs"), "HEAD\nBODY\nTAIL\n").unwrap();
+    std::fs::write(proj_dir.join("dir_a/meta.json"), "{\"TOKEN\": 1}\n").unwrap();
+    std::fs::write(proj_dir.join("dir_b/cfg.toml"), "key = \"token\"\n").unwrap();
+    std::fs::write(proj_dir.join("dir_b/note.md"), "# note\n").unwrap();
+
+    let mut server = Server::start_with(|command| {
+        command
+            .current_dir(&*server_cwd)
+            .env("FASTEXEC_CODEMODE", "true");
+    });
+
+    let proj_str = proj_dir.to_str().unwrap();
+    let py = code_result(
+        &mut server,
+        json!({
+            "language": "python",
+            "cwd": proj_str,
+            "code": r#"
+from pathlib import Path
+import fs
+
+g = await fs.glob(["**/*.rs", "**/*.toml"], include=["**/*.md"], types=["rust", "toml", "markdown"])
+assert set(g.keys()) == {"root", "paths", "truncated"}, g
+assert "ignored.rs" not in g["paths"], g
+assert "dir_a/lib.rs" in g["paths"], g
+assert "dir_b/cfg.toml" in g["paths"], g
+assert "dir_b/note.md" in g["paths"], g
+
+# Daemon-safe .gitignore + multi-path + smart_case + word + types_not
+m = await fs.grep("token", path=[Path("dir_a"), "dir_b"], smart_case=True, word=True, types_not=["json"])
+paths = sorted(hit["path"] for hit in m["matches"])
+assert paths == ["dir_a/lib.rs", "dir_b/cfg.toml"], m
+assert m["walk_errors"] == 0, m
+assert m["bytes_read"] > 0, m
+
+# Multiline end_line
+ml = await fs.grep("HEAD\nBODY\nTAIL", path="dir_a/multi.rs", multiline=True)
+assert ml["matches"][0]["end_line"] == 3, ml
+
+# Mode variants
+fwm = await fs.grep("TOKEN", mode="files_with_matches", types=["rust"])
+assert fwm["files"] == ["dir_a/lib.rs"], fwm
+cnt = await fs.grep("TOKEN", mode="count", max_count=1, types=["rust"])
+assert cnt["counts"] == [{"path": "dir_a/lib.rs", "count": 1}], cnt
+
+{"glob_count": len(g["paths"]), "matched": m["files_matched"], "bytes_read": m["bytes_read"]}
+"#
+        }),
+    );
+    let py_text = code_text(&py);
+    assert!(py_text.contains("[exited 0]"), "{py}");
+    let py_json: Value = serde_json::from_str(body_of(py_text)).unwrap();
+    assert_eq!(py_json["glob_count"], 4);
+    assert_eq!(py_json["matched"], 2);
+    assert!(py_json["bytes_read"].as_u64().unwrap() > 0);
+}

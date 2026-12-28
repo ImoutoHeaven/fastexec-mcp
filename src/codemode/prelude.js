@@ -1,6 +1,7 @@
-(function (__write, __call, __attach, __exit) {
+(function (__write, __call, __attach, __exit, __yaml) {
     const parse = Function.prototype.call.bind(JSON.parse, JSON);
     const stringify = Function.prototype.call.bind(JSON.stringify, JSON);
+    const nativeAtob = globalThis.atob;
     const get = Function.prototype.call.bind(Map.prototype.get);
     const set = Function.prototype.call.bind(Map.prototype.set);
     const remove = Function.prototype.call.bind(Map.prototype.delete);
@@ -875,9 +876,157 @@
         enumerable: false,
         configurable: true,
     });
+    function decodeBase64ToBytes(b64) {
+        const binary = nativeAtob(b64);
+        const len = binary.length;
+        const out = new Uint8ArrayCtor(len);
+        for (let i = 0; i < len; i++) {
+            out[i] = charCodeAt(binary, i);
+        }
+        return out;
+    }
+    function callFs(op, args, transform) {
+        const tool = "fs." + op;
+        const callStack = captureCallStack();
+        const p = new PromiseCtor((resolve, reject) => {
+            try {
+                const res = __call(tool, stringify(args));
+                if (charCodeAt(res, 0) === 123) {
+                    const err = parse(res);
+                    reject(withCallStack(new ToolError(tool, err.code, err.message, undefined), callStack));
+                } else {
+                    const id = +res;
+                    set(pending, id, { resolve, reject, tool, stack: callStack });
+                    waiting++;
+                }
+            } catch (error) {
+                reject(withCallStack(error, callStack));
+            }
+        });
+        return transform ? then(p, transform) : p;
+    }
+    function checkFsPath(path, op) {
+        if (typeof path !== "string") {
+            throw new TypeErrorCtor("fs." + op + " path must be a string.");
+        }
+    }
+    function checkStringArray(arr, msg) {
+        for (let i = 0; i < arr.length; i++) {
+            if (typeof arr[i] !== "string") {
+                throw new TypeErrorCtor(msg);
+            }
+        }
+    }
+    function checkGrepPath(path) {
+        if (path === undefined || typeof path === "string") return;
+        if (isArray(path)) {
+            checkStringArray(path, "fs.grep path array elements must be strings.");
+            return;
+        }
+        throw new TypeErrorCtor("fs.grep path must be a string or array of strings.");
+    }
+    function checkFsOpts(opts, op) {
+        if (opts !== undefined && (opts === null || typeof opts !== "object" || isArray(opts))) {
+            throw new TypeErrorCtor("fs." + op + " options must be an object.");
+        }
+    }
+    function buildFsArgs(base, opts, op) {
+        checkFsOpts(opts, op);
+        if (opts === undefined) return base;
+        const out = Object.create(null);
+        for (const k in opts) {
+            if (hasOwn(opts, k)) out[k] = opts[k];
+        }
+        for (const k in base) {
+            if (hasOwn(base, k)) out[k] = base[k];
+        }
+        return out;
+    }
+    function stripStatMode(s) {
+        return {
+            kind: s.kind,
+            size: s.size,
+            mtimeMs: s.mtimeMs,
+            readonly: s.readonly,
+            isSymlink: s.isSymlink,
+        };
+    }
+    const fs = objectFreeze({
+        readText(path, opts) {
+            checkFsPath(path, "readText");
+            return callFs("readText", buildFsArgs({ path }, opts, "readText"));
+        },
+        readBytes(path) {
+            checkFsPath(path, "readBytes");
+            return callFs("readBytes", { path }, decodeBase64ToBytes);
+        },
+        stat(path, opts) {
+            checkFsPath(path, "stat");
+            return callFs("stat", buildFsArgs({ path }, opts, "stat"), stripStatMode);
+        },
+        exists(path) {
+            checkFsPath(path, "exists");
+            return callFs("exists", { path });
+        },
+        readdir(path) {
+            checkFsPath(path, "readdir");
+            return callFs("readdir", { path });
+        },
+        glob(pattern, opts) {
+            if (pattern === undefined) {
+                return callFs("glob", {});
+            }
+            if (typeof pattern === "string") {
+                return callFs("glob", buildFsArgs({ pattern }, opts, "glob"));
+            }
+            if (isArray(pattern)) {
+                checkStringArray(pattern, "fs.glob pattern array elements must be strings.");
+                return callFs("glob", buildFsArgs({ pattern }, opts, "glob"));
+            }
+            if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
+                if (pattern.pattern !== undefined && typeof pattern.pattern !== "string") {
+                    if (isArray(pattern.pattern)) {
+                        checkStringArray(pattern.pattern, "fs.glob pattern array elements must be strings.");
+                    } else {
+                        throw new TypeErrorCtor("fs.glob pattern must be a string or array of strings.");
+                    }
+                }
+                return callFs("glob", pattern);
+            }
+            throw new TypeErrorCtor("fs.glob pattern must be a string, array of strings, or options object.");
+        },
+        grep(pattern, opts) {
+            if (typeof pattern === "string") {
+                const args = buildFsArgs({ pattern }, opts, "grep");
+                checkGrepPath(args.path);
+                return callFs("grep", args);
+            }
+            if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
+                checkGrepPath(pattern.path);
+                return callFs("grep", pattern);
+            }
+            throw new TypeErrorCtor("fs.grep pattern must be a string or options object.");
+        },
+    });
+    const YAML = objectFreeze({
+        parse(text) {
+            if (typeof text !== "string") {
+                throw new TypeErrorCtor("YAML.parse requires a string.");
+            }
+            return parse(__yaml(text, false));
+        },
+        parseAll(text) {
+            if (typeof text !== "string") {
+                throw new TypeErrorCtor("YAML.parseAll requires a string.");
+            }
+            return parse(__yaml(text, true));
+        },
+    });
     globalThis.ToolError = ToolError;
     globalThis.tools = tools;
+    globalThis.fs = fs;
     globalThis.sh = sh;
+    globalThis.YAML = YAML;
     globalThis.console = console;
     globalThis.text = text;
     globalThis.attach = attach;

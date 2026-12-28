@@ -393,9 +393,7 @@ pub(super) fn attach_media(
             match media::compress_image(bytes, &mime, &mut lease) {
                 Ok(img) => (img.bytes, img.mime),
                 Err(CompressFailure::Overload) => {
-                    return Err(AttachError::Range(
-                        "Server active memory budget is full.".into(),
-                    ));
+                    return Err(AttachError::Range(media::COMPRESSION_OVERLOAD.into()));
                 }
                 Err(CompressFailure::Rejected(reason)) => {
                     return Err(AttachError::Type(reason));
@@ -439,6 +437,7 @@ enum ToolCall {
     Read(files::ReadRequest),
     Write(files::WriteRequest),
     Edit(files::EditInput),
+    Fs(Box<super::fs_bridge::FsCall>),
     Sleep(f64),
 }
 
@@ -471,6 +470,9 @@ impl ToolCall {
                         .map(|req| Self::Edit(files::EditInput::Targeted(req)))
                         .map_err(invalid)
                 }
+            }
+            t if t.starts_with("fs.") => {
+                super::fs_bridge::FsCall::parse(t, value).map(|call| Self::Fs(Box::new(call)))
             }
             _ => Err("Available tools: exec, read, write, edit.".into()),
         }
@@ -693,7 +695,7 @@ impl Host {
                 Action::Transcript => Some(Arc::clone(&self.io_permits)),
                 Action::Poll | Action::Kill | Action::List => None,
             },
-            ToolCall::Read(_) | ToolCall::Write(_) | ToolCall::Edit(_) => {
+            ToolCall::Read(_) | ToolCall::Write(_) | ToolCall::Edit(_) | ToolCall::Fs(_) => {
                 Some(Arc::clone(&self.io_permits))
             }
             ToolCall::Sleep(_) => None,
@@ -827,6 +829,34 @@ impl Host {
                         result.run(|res| {
                             encode::encode_patch_program(res, &launch, &delivery, &cancel)
                         })
+                    }
+                    ToolCall::Fs(call) => {
+                        let permit = permit.expect("fs acquires an I/O permit");
+                        let fs_launch = Arc::clone(&launch);
+                        let fs_script = script.clone();
+                        let fs_cancel = cancel.clone();
+                        // Blocking I/O can outlive cancellation. Drain it before releasing the slot.
+                        let joined = tokio::task::spawn_blocking(move || {
+                            let _keep = (permit, input_owner);
+                            if fs_cancel.is_cancelled() {
+                                return ProgramOutcome::cancelled(
+                                    "Cancelled before filesystem dispatch.",
+                                );
+                            }
+                            super::fs_bridge::execute_and_encode(
+                                *call, &fs_launch, &fs_script, id, &fs_cancel,
+                            )
+                        })
+                        .await;
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        match joined {
+                            Ok(outcome) => outcome,
+                            Err(_) => {
+                                ProgramOutcome::error("fs worker failed unexpectedly.", false)
+                            }
+                        }
                     }
                 };
                 if matches!(outcome, Outcome::Cancelled(_)) {

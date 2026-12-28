@@ -12,3 +12,6 @@ pub use detect::{
     DetectedMedia, MediaKind, SNIFF, detect_file, detect_inline, detect_path, extension_for_mime,
 };
 pub use uri::file_uri;
+
+/// Decoder workspace can exceed the entire pool even when no other calls are running.
+pub(crate) const COMPRESSION_OVERLOAD: &str = "Image compression exceeds the available active memory budget. Try a smaller image or set FASTEXEC_IMAGE_COMPRESS=false to use the original.";

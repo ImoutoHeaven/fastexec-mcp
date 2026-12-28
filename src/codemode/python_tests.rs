@@ -61,11 +61,21 @@ impl PyFixture {
     }
 
     async fn run_py(&self, code: &str, session_id: Option<&str>, wait_ms: Option<u64>) -> String {
+        self.run_py_in(code, session_id, None, wait_ms).await
+    }
+
+    async fn run_py_in(
+        &self,
+        code: &str,
+        session_id: Option<&str>,
+        cwd: Option<&str>,
+        wait_ms: Option<u64>,
+    ) -> String {
         let req = Request {
             code: code.into(),
             language: Some(Language::Python),
             session_id: session_id.map(str::to_owned),
-            cwd: None,
+            cwd: cwd.map(str::to_owned),
             wait_ms,
             return_when: None,
             kill_after_ms: Some(15_000),
@@ -740,4 +750,230 @@ s = sh
             "round-trip mismatch for {key}: {cmd}"
         );
     }
+}
+
+#[tokio::test]
+async fn python_real_fs_bridge_read_only_os_calls_cwd_and_async_fs() {
+    let f = PyFixture::new();
+    std::fs::create_dir_all(f.dir.join(".git")).unwrap();
+    std::fs::create_dir_all(f.dir.join("sub")).unwrap();
+    std::fs::write(f.dir.join("a.txt"), "alpha-line\nTODO: fix\n").unwrap();
+    std::fs::write(f.dir.join("main.rs"), "fn main() {} // TODO: root\n").unwrap();
+    std::fs::write(f.dir.join("sub/b.bin"), [0x01u8, 0x02, 0x03, 0xff]).unwrap();
+    std::fs::write(f.dir.join("sub/b.txt"), "inside-sub\n").unwrap();
+    std::fs::write(f.dir.join("sub/lib.rs"), "pub fn sub() {}\n").unwrap();
+    std::fs::write(f.dir.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::write(f.dir.join("ignored.rs"), "// TODO: hidden\n").unwrap();
+    std::fs::write(
+        f.dir.join("long.txt"),
+        format!("{} TODO: trunc {}\n", "x".repeat(3000), "y".repeat(3000)),
+    )
+    .unwrap();
+    std::fs::write(f.dir.join("gbk.txt"), encoding_rs::GBK.encode("你好世界").0).unwrap();
+    std::fs::write(
+        f.dir.join("cfg.yaml"),
+        "name: fastexec\nport: 8080\nenabled: true\n",
+    )
+    .unwrap();
+
+    let abs_a = crate::files::path::display_path(&f.dir.join("a.txt"));
+
+    // Turn 1: real host-to-worker open, Path, os.walk/scandir, fs.glob/grep/read_text, yaml, write rejections.
+    let t1 = f
+        .run_py(
+            &format!(
+                r#"
+import os
+from pathlib import Path
+import fs
+import yaml
+
+with open("a.txt") as fp:
+    a_text = fp.read()
+assert a_text == "alpha-line\nTODO: fix\n"
+
+with open({abs_a:?}) as fp:
+    assert fp.read() == a_text
+
+with open("sub/b.bin", "rb") as fp:
+    assert fp.read() == b"\x01\x02\x03\xff"
+
+def expect_perm(fn):
+    try:
+        fn()
+    except PermissionError as e:
+        assert "Read-only filesystem" in str(e)
+        return
+    raise AssertionError("expected PermissionError")
+
+expect_perm(lambda: open("a.txt", "w"))
+expect_perm(lambda: open("new_file.txt", "wb"))
+expect_perm(lambda: Path("nope.txt").write_text("x"))
+assert not Path("new_file.txt").exists()
+assert not Path("nope.txt").exists()
+assert Path("a.txt").read_text() == a_text
+
+assert sorted(p.name for p in Path("sub").iterdir()) == ["b.bin", "b.txt", "lib.rs"]
+rglob_rs = sorted(str(p) for p in Path(".").rglob("*.rs"))
+assert "main.rs" in rglob_rs and "sub/lib.rs" in rglob_rs, rglob_rs
+walk_entries = list(os.walk("."))
+assert "sub" in walk_entries[0][1]
+assert "a.txt" in walk_entries[0][2]
+sc_names = sorted(e.name for e in os.scandir("."))
+assert "sub" in sc_names and "a.txt" in sc_names
+
+resolved_a = Path("a.txt").resolve()
+assert resolved_a.read_text() == a_text
+
+g = await fs.glob("**/*.rs")
+assert "main.rs" in g["paths"]
+assert "sub/lib.rs" in g["paths"]
+assert "ignored.rs" not in g["paths"]
+
+m = await fs.grep("TODO", fixed_strings=True)
+assert m["files_matched"] == 3, m
+assert m["truncated"] is False
+assert any(hit["path"] == "long.txt" and hit.get("line_truncated") is True for hit in m["matches"]), m
+assert all("line_truncated" not in hit for hit in m["matches"] if hit["path"] != "long.txt"), m
+assert all(hit["path"] != "ignored.rs" for hit in m["matches"])
+
+assert await fs.read_text("gbk.txt", encoding="gbk") == "你好世界"
+cfg = yaml.safe_load(Path("cfg.yaml").read_text())
+assert cfg == {{"name": "fastexec", "port": 8080, "enabled": True}}
+
+"turn1-ok"
+"#
+            ),
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    assert!(t1.contains("turn1-ok"), "{t1}");
+    let sid = extract_session_id(&t1);
+
+    // Turn 2: custom `cwd: "sub"` applies to BOTH Path(...) and await fs.glob/grep.
+    let t2 = f
+        .run_py_in(
+            r#"
+assert Path("b.txt").read_text() == "inside-sub\n"
+sub_g = await fs.glob("*.rs")
+assert sub_g["paths"] == ["lib.rs"], sub_g
+sub_m = await fs.grep("pub fn", fixed_strings=True)
+assert sub_m["files_matched"] == 1 and sub_m["matches"][0]["path"] == "lib.rs", sub_m
+"turn2-ok"
+"#,
+            Some(&sid),
+            Some("sub"),
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 0] "), "{t2}");
+    assert!(t2.contains("turn2-ok"), "{t2}");
+}
+
+#[tokio::test]
+async fn python_ripgrep_glob_and_grep_options_and_telemetry() {
+    let f = PyFixture::new();
+    std::fs::create_dir_all(f.dir.join(".git")).unwrap();
+    std::fs::create_dir_all(f.dir.join("dir_a")).unwrap();
+    std::fs::create_dir_all(f.dir.join("dir_b")).unwrap();
+    std::fs::write(f.dir.join("dir_a/one.rs"), "pub fn alpha() {}\n").unwrap();
+    std::fs::write(f.dir.join("dir_a/two.rs"), "alpha\nalpha_word\n").unwrap();
+    std::fs::write(f.dir.join("dir_a/multi.rs"), "START\nMIDDLE\nEND\n").unwrap();
+    std::fs::write(f.dir.join("dir_a/data.json"), "{\"alpha\": 1}\n").unwrap();
+    std::fs::write(f.dir.join("dir_b/cfg.toml"), "name = \"demo\"\n").unwrap();
+    std::fs::write(f.dir.join("dir_b/notes.md"), "# notes\n").unwrap();
+    std::fs::write(f.dir.join("dir_b/nohit.rs"), "pub fn other() {}\n").unwrap();
+    std::fs::write(
+        f.dir.join("dir_b/big_hit.rs"),
+        format!("FIRST_HIT\n{}", "padding line here\n".repeat(4000)),
+    )
+    .unwrap();
+    std::fs::write(f.dir.join("dir_b/broken.json"), "{\"bad\": true}\n").unwrap();
+
+    #[cfg(unix)]
+    let expect_symlink = {
+        std::os::unix::fs::symlink(f.dir.join("dir_a/one.rs"), f.dir.join("dir_a/link.rs"))
+            .unwrap();
+        true
+    };
+    #[cfg(not(unix))]
+    let expect_symlink = false;
+
+    let out = f
+        .run_py(
+            &format!(
+                r#"
+from pathlib import Path
+import fs
+
+# Invalid pattern element raises TypeError before IPC.
+try:
+    await fs.glob([123])
+    raise AssertionError("expected TypeError")
+except TypeError:
+    pass
+
+# Multi-pattern + include + types (clean key set when no symlink in dir_b).
+clean = await fs.glob(["**/*.toml"], root=Path("dir_b"), include=["**/*.md"], types=["toml", "markdown"])
+assert set(clean.keys()) == {{"root", "paths", "truncated"}}, clean
+assert clean["paths"] == ["cfg.toml", "notes.md"], clean
+assert clean["truncated"] is False
+
+# Truncation telemetry uses snake_case.
+trunc = await fs.glob(["**/*.rs", "**/*.toml"], include=["**/*.md"], types=["rust", "toml", "markdown"], max_results=2)
+assert trunc["truncated"] is True, trunc
+assert trunc["truncated_reason"] == "max_results", trunc
+assert len(trunc["paths"]) == 2, trunc
+if {expect_sym}:
+    assert trunc.get("skipped_symlinks", 0) >= 1, trunc
+
+# Multi-path grep with smart_case, word, types, types_not.
+w = await fs.grep("alpha", path=[Path("dir_a"), "dir_b"], smart_case=True, word=True, types=["rust"], types_not=["json"])
+assert all(m["path"].endswith(".rs") for m in w["matches"]), w
+assert any(m["path"] == "dir_a/one.rs" for m in w["matches"]), w
+assert any(m["path"] == "dir_a/two.rs" and m["text"] == "alpha" for m in w["matches"]), w
+assert not any(m["text"] == "alpha_word" for m in w["matches"]), w
+assert w["walk_errors"] == 0, w
+assert w["bytes_read"] > 0, w
+
+# Uppercase pattern with smart_case stays case-sensitive.
+sc = await fs.grep("ALPHA", path="dir_a", smart_case=True)
+assert sc["files_matched"] == 0, sc
+
+# Multiline match populates snake_case end_line.
+ml = await fs.grep("START\\nMIDDLE\\nEND", path="dir_a/multi.rs", multiline=True)
+assert ml["files_matched"] == 1, ml
+assert ml["matches"][0]["line"] == 1, ml
+assert ml["matches"][0]["end_line"] == 3, ml
+
+# files_with_matches early exits on first 8 KiB chunk.
+fwm = await fs.grep("FIRST_HIT", path="dir_b/big_hit.rs", mode="files_with_matches")
+assert len(fwm["files"]) == 1 and fwm["files"][0].endswith("dir_b/big_hit.rs"), fwm
+assert fwm["bytes_read"] <= 8192, fwm
+
+# files_without_match lists non-matching files.
+fwom = await fs.grep("FIRST_HIT", path="dir_b", mode="files_without_match", types=["rust"])
+assert fwom["files"] == ["nohit.rs"], fwom
+
+# count mode + max_count cap.
+cnt = await fs.grep("a", path="dir_a/two.rs", mode="count", max_count=1)
+assert len(cnt["counts"]) == 1 and cnt["counts"][0]["path"].endswith("dir_a/two.rs") and cnt["counts"][0]["count"] == 1, cnt
+
+# max_matches truncation telemetry.
+mm = await fs.grep("alpha", path="dir_a", max_matches=1)
+assert mm["truncated"] is True, mm
+assert mm["truncated_reason"] == "max_matches", mm
+
+"ripgrep-py-ok"
+"#,
+                expect_sym = if expect_symlink { "True" } else { "False" },
+            ),
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&out).starts_with("[exited 0] "), "{out}");
+    assert!(out.contains("ripgrep-py-ok"), "{out}");
 }

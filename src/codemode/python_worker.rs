@@ -1,5 +1,6 @@
 //! Isolated child worker process executing stateful Python turns via Monty 1.7.0.
 
+use super::python_fs;
 use super::python_proto::{
     AsyncResult, AttachArgs, HostToWorker, WorkerToHost, read_frame_sync, write_frame_sync,
 };
@@ -164,6 +165,7 @@ fn worker_os_policy() -> OsPolicy {
 const TOOLS_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-tools01");
 const SH_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-shobj01");
 const SHLEX_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-shlex01");
+const YAML_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-yamlm01");
 
 fn tools_module() -> MontyObject {
     MontyObject::module(
@@ -227,11 +229,30 @@ fn shlex_module() -> MontyObject {
     )
 }
 
+fn yaml_module() -> MontyObject {
+    MontyObject::module(
+        "yaml",
+        YAML_MODULE_ID,
+        [
+            (
+                MontyObject::string("safe_load"),
+                MontyObject::function("yaml.safe_load", None),
+            ),
+            (
+                MontyObject::string("safe_load_all"),
+                MontyObject::function("yaml.safe_load_all", None),
+            ),
+        ],
+    )
+}
+
 fn turn_inputs(new_session: bool) -> NamedValues {
     let mut inputs = NamedValues::new();
     inputs.push("tools", tools_module());
     if new_session {
         inputs.push("sh", sh_object());
+        inputs.push("fs", python_fs::fs_module());
+        inputs.push("yaml", yaml_module());
     }
     inputs.push("text", MontyObject::function("text", None));
     inputs.push("attach", MontyObject::function("attach", None));
@@ -243,6 +264,8 @@ fn resolve_builtin_name(name: &str) -> NameLookupResult {
     match name {
         "tools" => NameLookupResult::Value(tools_module()),
         "sh" => NameLookupResult::Value(sh_object()),
+        "fs" => NameLookupResult::Value(python_fs::fs_module()),
+        "yaml" => NameLookupResult::Value(yaml_module()),
         "text" => NameLookupResult::Value(MontyObject::function("text", None)),
         "attach" => NameLookupResult::Value(MontyObject::function("attach", None)),
         "sleep" => NameLookupResult::Value(MontyObject::async_function("sleep", None)),
@@ -335,15 +358,17 @@ impl<W: Write> PrintWriterCallback for FramePrinter<'_, W> {
 
 struct TurnState {
     turn_nonce: String,
+    host_cwd: String,
     next_handle_seq: u64,
     attachment_handles: HashMap<String, u64>,
     call_tools: HashMap<u32, String>,
 }
 
 impl TurnState {
-    fn new(turn_nonce: String) -> Self {
+    fn new(turn_nonce: String, host_cwd: String) -> Self {
         Self {
             turn_nonce,
+            host_cwd,
             next_handle_seq: 1,
             attachment_handles: HashMap::new(),
             call_tools: HashMap::new(),
@@ -406,6 +431,7 @@ pub(crate) fn run_worker(
         max_suspensions,
         max_feed_duration_ms,
         turn_nonce,
+        cwd,
     } = frame
     else {
         return write_error(writer, "Expected Init frame as first message.", false);
@@ -430,7 +456,7 @@ pub(crate) fn run_worker(
     }
 
     let new_session = snapshot_blob.is_empty();
-    let repl = if new_session {
+    let mut repl = if new_session {
         MontyRepl::new(
             SCRIPT_NAME,
             ResourceTracker::new(limits),
@@ -462,9 +488,11 @@ pub(crate) fn run_worker(
         repl.set_os_policy(worker_os_policy());
         repl
     };
+    let vcwd = python_fs::virtual_cwd(&cwd);
+    repl.set_cwd(&vcwd);
     drop(snapshot_blob);
 
-    let mut state = TurnState::new(turn_nonce);
+    let mut state = TurnState::new(turn_nonce, cwd);
     let mut suspensions: usize = 0;
 
     let step = {
@@ -723,10 +751,53 @@ fn handle_function_call(
                 .and_then(|arg| sh_join_sequence(arg, true));
             resume_string_result(call, writer, res)
         }
+        (None, "yaml.safe_load" | "yaml.safe_load_all") => {
+            let all = name == "yaml.safe_load_all";
+            let ext = match single_pos_arg(&call.args, name).and_then(|arg| {
+                if arg.type_name() != "str" {
+                    return Err(MontyException::new(
+                        ExcType::TypeError,
+                        Some(format!("{name} requires a str.")),
+                    ));
+                }
+                let text = arg.as_str().unwrap_or("");
+                let parsed = if all {
+                    super::yaml::parse_yaml_all(text).map(Value::Array)
+                } else {
+                    super::yaml::parse_yaml_one(text)
+                };
+                parsed
+                    .map(python_fs::json_to_monty)
+                    .map_err(|err| MontyException::new(ExcType::ValueError, Some(err.to_string())))
+            }) {
+                Ok(obj) => ExtFunctionResult::Return(obj),
+                Err(exc) => ExtFunctionResult::Error(exc),
+            };
+            run_with_printer(writer, |pw| call.resume(ext, pw))
+        }
         (None, "tools.exec" | "tools.read" | "tools.write" | "tools.edit") => {
             let tool = name.strip_prefix("tools.").unwrap_or(name).to_owned();
             match extract_tool_args(&call.args) {
                 Ok(args_json) => {
+                    let call_id = call.call_id;
+                    state.call_tools.insert(call_id, tool.clone());
+                    write_frame_sync(
+                        writer,
+                        &WorkerToHost::StartCall {
+                            call_id: u64::from(call_id),
+                            tool,
+                            args_json,
+                        },
+                        &[],
+                    )?;
+                    run_with_printer(writer, |pw| call.resume_pending(pw))
+                }
+                Err(exc) => run_with_printer(writer, |pw| call.resume(exc, pw)),
+            }
+        }
+        (None, "fs.glob" | "fs.grep" | "fs.read_text") => {
+            match python_fs::build_fs_async_call(name, &call.args, &state.host_cwd) {
+                Ok((tool, args_json)) => {
                     let call_id = call.call_id;
                     state.call_tools.insert(call_id, tool.clone());
                     write_frame_sync(
@@ -797,7 +868,7 @@ fn handle_function_call(
                 };
                 let ext = if sync_res.0 {
                     match serde_json::from_str::<Value>(&sync_res.1) {
-                        Ok(val) => ExtFunctionResult::Return(json_to_monty(val)),
+                        Ok(val) => ExtFunctionResult::Return(python_fs::json_to_monty(val)),
                         Err(error) => ExtFunctionResult::Error(MontyException::new(
                             ExcType::RuntimeError,
                             Some(format!("Invalid attach response: {error}")),
@@ -838,6 +909,15 @@ fn handle_os_call(
     writer: &mut impl Write,
     state: &mut TurnState,
 ) -> io::Result<Result<ReplProgress, Box<ReplStartError>>> {
+    if let Some(ext) = python_fs::handle_os_fs_call(
+        os_call.call_id,
+        &os_call.function_call,
+        &state.host_cwd,
+        reader,
+        writer,
+    )? {
+        return run_with_printer(writer, |pw| os_call.resume(ext, pw));
+    }
     match &os_call.function_call {
         OsFunctionCall::AsyncSleep(dur) | OsFunctionCall::AsyncSystemSleep(dur) => {
             let ms_str = duration_to_ms_string(*dur);
@@ -883,6 +963,12 @@ fn handle_os_call(
         }
         OsFunctionCall::Import(args) if args.module == "shlex" => {
             run_with_printer(writer, |pw| os_call.resume(shlex_module(), pw))
+        }
+        OsFunctionCall::Import(args) if args.module == "fs" => {
+            run_with_printer(writer, |pw| os_call.resume(python_fs::fs_module(), pw))
+        }
+        OsFunctionCall::Import(args) if args.module == "yaml" => {
+            run_with_printer(writer, |pw| os_call.resume(yaml_module(), pw))
         }
         other => {
             let exc = other.on_no_handler();
@@ -1133,6 +1219,9 @@ fn parse_data_url(value: &str) -> Result<Option<(&str, &str)>, MontyException> {
 }
 
 fn convert_async_result(tool: &str, item: AsyncResult, state: &mut TurnState) -> ExtFunctionResult {
+    if python_fs::is_fs_tool(tool) {
+        return python_fs::convert_fs_async_result(tool, item);
+    }
     if !item.ok {
         let code = item.error_code.as_deref().unwrap_or("IO");
         let msg = item
@@ -1172,7 +1261,7 @@ fn convert_async_result(tool: &str, item: AsyncResult, state: &mut TurnState) ->
             .map(Value::take)
             .unwrap_or(Value::Null);
         state.seal_nested_attachments(&mut val);
-        ExtFunctionResult::Return(json_to_monty(val))
+        ExtFunctionResult::Return(python_fs::json_to_monty(val))
     } else {
         let code = envelope.get("code").and_then(Value::as_str).unwrap_or("IO");
         let msg = envelope
@@ -1254,30 +1343,8 @@ fn monty_to_json(obj: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
     }
 }
 
-fn json_to_monty(value: Value) -> MontyObject {
-    match value {
-        Value::Null => MontyObject::none(),
-        Value::Bool(b) => MontyObject::bool(b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                MontyObject::int(i)
-            } else if let Some(u) = n.as_u64() {
-                MontyObject::bigint(u.into())
-            } else {
-                MontyObject::float(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        Value::String(s) => MontyObject::string(s),
-        Value::Array(items) => MontyObject::list(items.into_iter().map(json_to_monty)),
-        Value::Object(map) => MontyObject::dict(
-            map.into_iter()
-                .map(|(k, v)| (MontyObject::string(k), json_to_monty(v))),
-        ),
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::codemode::python_proto::{
         MAX_SUSPENSIONS, MEMORY_LIMIT, read_frame_async, write_frame_async,
@@ -1289,7 +1356,7 @@ mod tests {
     type TurnResult = Result<(Option<String>, Vec<u8>), (String, bool)>;
 
     /// In-memory bidirectional pipe between a test host and `run_worker`.
-    fn run_turn_with_host(
+    pub(in crate::codemode) fn run_turn_with_host(
         code: &str,
         snapshot: &[u8],
         turn_nonce: &str,
@@ -1305,6 +1372,7 @@ mod tests {
             max_suspensions: MAX_SUSPENSIONS,
             max_feed_duration_ms: None,
             turn_nonce: turn_nonce.to_owned(),
+            cwd: String::new(),
         };
         let snap = snapshot.to_vec();
         let worker_thread = std::thread::spawn(move || {
@@ -1396,6 +1464,7 @@ mod tests {
             max_suspensions: 100,
             max_feed_duration_ms: Some(5000),
             turn_nonce: "nonce123".into(),
+            cwd: "/work".into(),
         };
         let blob = b"snapshot-bytes".to_vec();
         let mut wire = Vec::new();
@@ -1815,7 +1884,7 @@ expect_err(lambda: sh.join(xs=[]), TypeError)
             json!(i64::MAX as u64 + 2),
             json!(u64::MAX),
         ] {
-            let python = json_to_monty(value.clone());
+            let python = python_fs::json_to_monty(value.clone());
             assert_eq!(python.as_ref().type_name(), "int");
             assert_eq!(monty_to_json(python.as_ref(), 0).unwrap(), value);
         }
@@ -1983,6 +2052,64 @@ assert shlex.join(words) == join(words) == saved_join
 "#,
             &snap1,
             "shlex-2",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        assert_eq!(res2.unwrap().0.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn yaml_module_parses_and_persists_across_turns() {
+        let (_prints1, res1) = run_turn_with_host(
+            r#"
+import yaml as y
+def expect_err(fn, exc_type):
+    try:
+        fn()
+    except exc_type:
+        return True
+    raise AssertionError(f"expected {exc_type}")
+
+doc = yaml.safe_load("a: true\nb: yes\nc: no\nbase: &b\n  k: 1\nmerged:\n  <<: *b\n  m: 2\n")
+assert doc["a"] is True and doc["b"] == "yes" and doc["c"] == "no"
+assert doc["merged"] == {"k": 1, "m": 2}
+assert y.safe_load("") is None
+assert y.safe_load("  # comment\n") is None
+docs = y.safe_load_all("x: 1\n---\ny: 2\n")
+assert docs == [{"x": 1}, {"y": 2}]
+assert y.safe_load_all("  # only comment\n") == []
+
+expect_err(lambda: yaml.safe_load(123), TypeError)
+expect_err(lambda: yaml.safe_load_all(None), TypeError)
+expect_err(lambda: yaml.safe_load("a: 1", foo=1), TypeError)
+expect_err(lambda: yaml.safe_load("a: 1\na: 2\n"), ValueError)
+expect_err(lambda: yaml.safe_load("x: .nan\n"), ValueError)
+expect_err(lambda: yaml.safe_load("a: 1\n---\nb: 2\n"), ValueError)
+bomb = (
+    'a: &a ["x","x","x","x","x","x","x","x","x"]\n'
+    'b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n'
+    'c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n'
+    'd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n'
+    'e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n'
+)
+expect_err(lambda: yaml.safe_load(bomb), ValueError)
+"t1"
+"#,
+            &[],
+            "yaml-1",
+            |msg, _| panic!("unexpected frame {msg:?}"),
+        );
+        let (t1, snap1) = res1.unwrap();
+        assert_eq!(t1.as_deref(), Some("t1"));
+
+        let (_prints2, res2) = run_turn_with_host(
+            r#"
+assert doc["merged"]["m"] == 2
+assert y.safe_load("ok: true") == {"ok": True}
+assert yaml.safe_load("n: 42") == {"n": 42}
+"t2"
+"#,
+            &snap1,
+            "yaml-2",
             |msg, _| panic!("unexpected frame {msg:?}"),
         );
         assert_eq!(res2.unwrap().0.as_deref(), Some("t2"));

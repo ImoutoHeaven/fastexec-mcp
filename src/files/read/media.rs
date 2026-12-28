@@ -377,8 +377,9 @@ pub(super) fn read_media_core(
             Err(CompressFailure::Overload) => {
                 drop(lease);
                 return Err(FileError::Overload(format!(
-                    "Cannot read {shown_path}: server active memory budget ({} bytes) is full; retry once in-flight transfers complete.",
-                    launch.memory().limit()
+                    "Cannot read {shown_path}. {}{}",
+                    media::COMPRESSION_OVERLOAD,
+                    action_hint(transfer)
                 )));
             }
             Err(CompressFailure::Rejected(reason)) => {

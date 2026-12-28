@@ -81,6 +81,45 @@ pub(super) fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
     text
 }
 
+fn throw_yaml_error(ctx: &Ctx<'_>, err: super::yaml::YamlError) -> rquickjs::Error {
+    match err {
+        super::yaml::YamlError::Limit(msg) => Exception::throw_range(ctx, &msg),
+        super::yaml::YamlError::Syntax(msg) => Exception::throw_syntax(ctx, &msg),
+    }
+}
+
+fn yaml_binding<'js>(
+    ctx: Ctx<'js>,
+    pool: Arc<crate::lease::BytePool>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx,
+        move |ctx: Ctx<'js>, input: rquickjs::CString<'js>, all: bool| {
+            let raw = input.as_str();
+            let yaml_error = |err| throw_yaml_error(&ctx, err);
+            let overload = || Exception::throw_range(&ctx, "Server active memory budget is full.");
+            super::yaml::check_size(raw).map_err(yaml_error)?;
+            let mut lease = pool.try_acquire(raw.len()).ok_or_else(overload)?;
+            let value = if all {
+                super::yaml::parse_yaml_all(raw).map(serde_json::Value::Array)
+            } else {
+                super::yaml::parse_yaml_one(raw)
+            }
+            .map_err(yaml_error)?;
+            let len = crate::lease::json_len(&value)
+                .map_err(|err| Exception::throw_syntax(&ctx, &err.to_string()))?;
+            if !lease.try_grow(len) {
+                return Err(overload());
+            }
+            let mut bytes = Vec::with_capacity(len);
+            serde_json::to_writer(&mut bytes, &value)
+                .map_err(|err| Exception::throw_syntax(&ctx, &err.to_string()))?;
+            let json = std::str::from_utf8(&bytes).expect("JSON serialization emits UTF-8");
+            rquickjs::String::from_str(ctx, json)
+        },
+    )
+}
+
 fn js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     if error.is_exception() {
         describe(ctx, ctx.catch())
@@ -151,6 +190,8 @@ pub(super) fn run_vm(
             )
             .map_err(|error| js_error(&ctx, error))?;
             let launch_ctx = Arc::clone(&host.borrow().launch);
+            let yaml = yaml_binding(ctx.clone(), Arc::clone(launch_ctx.memory()))
+                .map_err(|error| js_error(&ctx, error))?;
             let call = Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'_>,
@@ -214,7 +255,7 @@ pub(super) fn run_vm(
             })
             .map_err(|error| js_error(&ctx, error))?;
             let api: Object = factory
-                .call((write, call, attach, exit))
+                .call((write, call, attach, exit, yaml))
                 .map_err(|error| js_error(&ctx, error))?;
             let mut options = EvalOptions::default();
             options.filename = Some("codemode.js".into());

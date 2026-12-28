@@ -3,8 +3,10 @@
 pub(crate) mod bridge;
 pub(crate) mod control;
 pub(crate) mod encode;
+pub(crate) mod fs_bridge;
 mod js;
 mod python;
+mod python_fs;
 pub(crate) mod python_proto;
 mod python_sh;
 #[cfg(test)]
@@ -13,6 +15,7 @@ pub(crate) mod python_worker;
 mod runtime;
 #[cfg(test)]
 mod tests;
+pub(crate) mod yaml;
 
 use self::control::{BridgeHandle, Language, Request};
 use self::runtime::Work;

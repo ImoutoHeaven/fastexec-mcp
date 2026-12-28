@@ -141,7 +141,7 @@ impl Service {
             mark,
             wait_output(&view, &task),
             &ctx.cancel,
-            ctx.progress.as_ref(),
+            ctx.progress(),
         )
         .await
         .map_err(|error| task_error(error, &task))?;
@@ -308,7 +308,7 @@ impl Service {
                     mark,
                     wait_output(&view, &target.task),
                     &ctx.cancel,
-                    ctx.progress.as_ref(),
+                    ctx.progress(),
                 )
                 .await
                 .map_err(|error| task_error(error, &target.task))?;

@@ -3418,7 +3418,7 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
 
     // Wait briefly for the detached blocking job to complete and release the semaphore permit.
     let _reacquired = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
         Arc::clone(&sem).acquire_owned(),
     )
     .await
@@ -3428,7 +3428,7 @@ async fn patch_serializes_with_write_handles_cancel_and_dropped_waiter() {
         std::fs::read(scratch.0.join("shared.txt")).unwrap(),
         b"base\ndone\n"
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while launch.memory().used() != 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }

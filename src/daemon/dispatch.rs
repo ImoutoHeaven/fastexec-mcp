@@ -43,6 +43,10 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
         rpc_id_bytes,
         input_owner,
     } = call;
+    if connection.is_cancelled() {
+        lock(&in_flight).remove(&id);
+        return;
+    }
     let render_pool = match (
         tool.as_str(),
         arguments.get("action").and_then(|action| action.as_str()),
@@ -67,7 +71,12 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
         false
     };
     let (progress, latest) = watch::channel(None);
-    let forwarder = Forwarder(tokio::spawn(forward_progress(id, latest, outgoing.clone())));
+    let forwarder = Forwarder(tokio::spawn(forward_progress(
+        id,
+        latest,
+        outgoing.clone(),
+        Arc::clone(&session.launch),
+    )));
     let ctx = ExecContext {
         session: &session,
         launch: None,
@@ -152,6 +161,12 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
     // inside an encode or a send could still queue a frame after the result, so this waits for
     // it to be gone.
     forwarder.stop().await;
+    // An admitted reply can go straight to the writer without waiting for a permit.
+    // Recheck the connection after dispatch even on that path.
+    if connection.is_cancelled() {
+        lock(&in_flight).remove(&id);
+        return;
+    }
 
     let task_meta = tracked.task_meta.take();
     let mut overload = tracked.overload;
@@ -194,7 +209,9 @@ pub(super) async fn dispatch_call(call: CallDispatch) {
         _ => 0,
     };
     let peak = payload_bytes.saturating_add(length);
-    if (management || overload) && peak <= RESERVED {
+    // List and kill reserve the wire bytes before committing reader state. Use that
+    // lease directly, even if another connection is holding the fallback permits.
+    if lease.is_none() && (management || overload) && peak <= RESERVED {
         let want = u32::try_from(peak).unwrap_or(u32::MAX);
         let mut permit = tokio::select! {
             biased;
@@ -324,26 +341,38 @@ fn measure(message: &ToEndpoint) -> Option<usize> {
 /// last was written, so a slow connection sees the latest and skips the rest.
 async fn forward_progress(
     id: u64,
-    mut latest: watch::Receiver<Option<(f64, String)>>,
+    mut latest: watch::Receiver<Option<(f64, String, lease::Lease)>>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
+    launch: Arc<crate::env::LaunchContext>,
 ) {
     while latest.changed().await.is_ok() {
-        let next = latest.borrow_and_update().clone();
-        let Some((seconds, message)) = next else {
-            continue;
+        let frame = {
+            let update = latest.borrow_and_update();
+            let Some((seconds, message, _)) = update.as_ref() else {
+                continue;
+            };
+            let Some(_copy) = launch
+                .memory()
+                .try_acquire(message.len())
+                .or_else(|| launch.control_memory().try_acquire(message.len()))
+            else {
+                continue;
+            };
+            let progress = ToEndpoint::Progress {
+                id,
+                seconds: *seconds,
+                message: message.clone(),
+            };
+            ipc::encode_frame_leased(&progress, launch.memory(), launch.control_memory(), true)
         };
-        let Ok(bytes) = ipc::encode_frame(&ToEndpoint::Progress {
-            id,
-            seconds,
-            message,
-        }) else {
-            return;
+        let Ok(frame) = frame else {
+            continue;
         };
         let (written, wait) = oneshot::channel();
         if outgoing
             .send(Outgoing {
-                bytes,
-                _permit: None,
+                bytes: frame.bytes,
+                _permit: Some(OutgoingPermit::Main(frame._lease)),
                 written: Some(written),
             })
             .is_err()
@@ -354,6 +383,54 @@ async fn forward_progress(
             return;
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn progress_coalesces_while_the_previous_frame_is_charged() {
+    let text = "progress";
+    let frame_len = ipc::frame_len(&ToEndpoint::Progress {
+        id: 1,
+        seconds: 1.0,
+        message: text.into(),
+    })
+    .unwrap();
+    let control = lease::BytePool::new(frame_len + 2 * text.len());
+    let launch = crate::env::LaunchContext::new(std::env::temp_dir(), Vec::new())
+        .with_memory(lease::BytePool::new(0))
+        .with_control_memory(Arc::clone(&control));
+    let (send, latest) = watch::channel(None);
+    let (outgoing, mut queue) = mpsc::unbounded_channel();
+    let mut worker = std::pin::pin!(forward_progress(1, latest, outgoing, Arc::new(launch)));
+    let publish = |seconds| {
+        let owner = control.try_acquire(text.len()).unwrap();
+        send.send_replace(Some((seconds, text.to_owned(), owner)));
+    };
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let short = control.try_acquire(1).unwrap();
+    publish(0.0);
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(queue.try_recv().is_err());
+    assert_eq!(control.used(), text.len() + 1);
+    drop(short);
+    publish(1.0);
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    let mut first = queue.try_recv().unwrap();
+    assert_eq!(control.used(), frame_len + text.len());
+    publish(2.0);
+    publish(3.0);
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(queue.try_recv().is_err());
+    first.written.take().unwrap().send(()).unwrap();
+    drop(first);
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    let last = queue.try_recv().unwrap();
+    let decoded: ToEndpoint = serde_json::from_slice(&last.bytes[4..]).unwrap();
+    assert!(matches!(decoded, ToEndpoint::Progress { seconds: 3.0, .. }));
+    drop(send);
+    drop(last);
+    worker.await;
+    assert_eq!(control.used(), 0);
 }
 
 /// Aborts a progress forwarder however the call returns, and ends it before the result is

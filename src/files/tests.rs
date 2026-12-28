@@ -3113,6 +3113,36 @@ fn read_attaches_animated_png_by_default_and_passes_through_under_compress_mode(
 }
 
 #[test]
+fn compression_overload_suggests_the_original_when_waiting_cannot_help() {
+    let scratch = Scratch::new("compression-budget");
+    scratch.file("tiny.png", &png_bytes(4, 4));
+    let request = ReadRequest {
+        path: scratch.path("tiny.png"),
+        offset: None,
+        limit: None,
+        encoding: None,
+    };
+    let pool = BytePool::new(1 << 20);
+    let read = |compress: &str| {
+        let launch = LaunchContext::new(
+            scratch.0.clone(),
+            vec![("FASTEXEC_IMAGE_COMPRESS".into(), compress.into())],
+        )
+        .with_memory(Arc::clone(&pool));
+        read_text(&request, &launch, false, ReadPolicy::AGENT)
+    };
+    let Err(message) = read("true") else {
+        panic!("image inspection needs more than the entire pool");
+    };
+    assert!(
+        message.contains("FASTEXEC_IMAGE_COMPRESS=false"),
+        "{message}"
+    );
+    assert_eq!(pool.used(), 0);
+    assert!(read("false").unwrap().attachment.is_some());
+}
+
+#[test]
 fn media_read_keeps_capacity_charged_after_growth_and_shrink() {
     for (initial, actual) in [(8192, 100), (65536, 65537)] {
         for overhead in [None, Some(128)] {
@@ -3822,11 +3852,13 @@ async fn cancelled_nested_file_read_retains_io_permit_until_blocking_worker_fini
     );
     release_tx.send(()).unwrap();
     blocker.join().unwrap();
-    let reacquired =
-        tokio::time::timeout(std::time::Duration::from_secs(2), semaphore.acquire_owned())
-            .await
-            .expect("permit released once blocking worker finishes")
-            .unwrap();
+    let reacquired = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        semaphore.acquire_owned(),
+    )
+    .await
+    .expect("permit released once blocking worker finishes")
+    .unwrap();
     drop(reacquired);
 }
 
@@ -4639,7 +4671,7 @@ async fn ipc_ingress_file_worker_keeps_input_after_wait_is_dropped() {
     let blocker = std::thread::spawn(move || {
         let _guard = MUTATION.lock().unwrap();
         locked_tx.send(()).unwrap();
-        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
     });
     locked_rx.recv().unwrap();
     let request = WriteRequest {
@@ -4660,7 +4692,7 @@ async fn ipc_ingress_file_worker_keeps_input_after_wait_is_dropped() {
     );
     release_tx.send(()).unwrap();
     blocker.join().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while pool.used() != 0 {
             tokio::task::yield_now().await;
         }

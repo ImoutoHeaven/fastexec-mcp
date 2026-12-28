@@ -811,13 +811,18 @@ impl<'a> WindowBuilder<'a> {
     }
 
     fn place(&mut self, cand: Candidate) {
+        if self.head.capacity() == 0 {
+            return;
+        }
         self.total_lines += 1;
         let separator = usize::from(!self.spec.raw || self.spec.include_markers);
         let total = self.spec.budget.saturating_add(separator);
         if self.head_open {
             if cand.dropped == 0 {
                 let cost = cand.prefix.len().saturating_add(separator);
-                if self.head_bytes.saturating_add(cost) <= total {
+                if self.head_bytes.saturating_add(cost) <= total
+                    && self.head.len() < self.head.capacity()
+                {
                     self.head_bytes += cost;
                     debug_assert!(self.head.len() < self.head.capacity());
                     self.head.push(cand);
@@ -847,7 +852,10 @@ impl<'a> WindowBuilder<'a> {
             self.tail_bytes = 0;
         }
         let cost = cand.prefix.len().saturating_add(separator);
-        while !self.tail.is_empty() && self.tail_bytes.saturating_add(cost) > total {
+        while !self.tail.is_empty()
+            && (self.tail_bytes.saturating_add(cost) > total
+                || self.tail.len() == self.tail.capacity())
+        {
             let dropped = self.tail.pop_front().expect("tail is nonempty");
             self.tail_bytes -= dropped.prefix.len().saturating_add(separator);
         }
@@ -3025,5 +3033,37 @@ mod tests {
         assert_eq!(body, "top-1\ntop-2\nbottom");
         assert_eq!(omitted, 0);
         assert!(!line_cut);
+    }
+
+    #[test]
+    fn window_builder_stays_within_reserved_line_capacity_when_log_adds_newlines() {
+        for truncate in [Truncate::Head, Truncate::Tail, Truncate::HeadTail] {
+            for max_lines in [0, 1, 2] {
+                let mut cleaner = Cleaner::default();
+                let spec = WindowSpec {
+                    truncate,
+                    budget: 256,
+                    raw: false,
+                    clean: true,
+                    keep_nul: false,
+                    include_markers: true,
+                    encoding: encoding_rs::UTF_8,
+                    source: "log",
+                };
+                let mut builder = WindowBuilder::new(spec, &mut cleaner, 1, max_lines);
+                let head_cap = builder.head.capacity();
+                let tail_cap = builder.tail.capacity();
+                builder.push(b"alpha\nbeta\ngamma\ndelta\n");
+                assert!(builder.head.capacity() == head_cap);
+                assert!(builder.tail.capacity() == tail_cap);
+                let out = builder.finish();
+                assert_eq!(out.newlines, 4);
+                if max_lines == 0 {
+                    assert!(out.text.is_empty());
+                } else {
+                    assert!(!out.text.is_empty());
+                }
+            }
+        }
     }
 }

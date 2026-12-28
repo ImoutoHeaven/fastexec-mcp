@@ -536,12 +536,13 @@ async fn a_call_on_a_closed_connection_queues_nothing() {
     for id in 1..=32 {
         let connection = CancellationToken::new();
         connection.cancel();
-        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let token = CancellationToken::new();
+        let in_flight = Arc::new(Mutex::new(HashMap::from([(id, token.clone())])));
         run_call(
             Arc::clone(daemon),
             Arc::clone(&session),
             connection,
-            CancellationToken::new(),
+            token,
             id,
             "exec".to_owned(),
             json!({"action": "list"}),
@@ -551,6 +552,7 @@ async fn a_call_on_a_closed_connection_queues_nothing() {
             Default::default(),
         )
         .await;
+        assert!(lock(&in_flight).is_empty());
         assert!(
             queued.try_recv().is_err(),
             "call {id} queued a result on a closed connection"
@@ -727,7 +729,7 @@ async fn the_connection_runs_at_most_32_calls_and_refuses_a_duplicate_id() {
 }
 
 #[tokio::test]
-async fn a_kill_or_list_or_overload_receipt_uses_reserved_when_main_memory_is_full() {
+async fn control_calls_succeed_under_pressure_without_readmitting_committed_output() {
     // A normal poll needs room for the text workspace once pressure lifts.
     let pool = BytePool::new(1 << 20);
     let fixture = fixture_with_config(Config {
@@ -789,17 +791,30 @@ async fn a_kill_or_list_or_overload_receipt_uses_reserved_when_main_memory_is_fu
         text_of(&overloaded)
     );
 
-    // 2. `list` succeeds via RESERVED despite 0 bytes in main pool.
+    // A slow connection already holds every outbound fallback permit. Both list and
+    // kill must carry their pre-commit lease through dispatch without waiting again.
+    let blocked = daemon
+        .reserved
+        .clone()
+        .acquire_many_owned(super::state::RESERVED as u32)
+        .await
+        .unwrap();
+    // 2. List succeeds despite an exhausted main pool.
     client.send(&call(3, json!({"action": "list"}))).await;
-    let listed = client.result(3).await;
+    let listed = timeout(Duration::from_secs(5), client.result(3))
+        .await
+        .unwrap();
     assert_eq!(listed.is_error, Some(false));
 
     // 3. `kill` on a fresh reader with an unseen attachment terminates the script, defers
-    //    the attachment so it stays unread, and returns its short receipt via RESERVED.
+    //    the attachment so it stays unread, and returns its short receipt.
     client
         .send(&call(4, json!({"action": "kill", "taskId": task.id})))
         .await;
-    let killed = client.result(4).await;
+    let killed = timeout(Duration::from_secs(5), client.result(4))
+        .await
+        .unwrap();
+    drop(blocked);
     assert_eq!(pool.available(), 0, "kill must leave the main pool full");
     assert_eq!(killed.is_error, Some(false), "{killed:?}");
     let killed_text = text_of(&killed);

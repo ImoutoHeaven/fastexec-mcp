@@ -772,12 +772,29 @@ pub(super) fn read_target_link(
 pub(super) type FileId = (u64, u64, u64);
 
 pub(super) fn dir_identity(dir: &Path) -> io::Result<FileId> {
+    dir_identity_inner(dir, false)
+}
+
+/// Returns the identity of a directory, following symlinks and junctions to their target.
+pub(crate) fn target_dir_identity(path: &Path) -> io::Result<FileId> {
+    dir_identity_inner(path, true)
+}
+
+fn dir_identity_inner(dir: &Path, follow_symlinks: bool) -> io::Result<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::other("the parent is not a directory"));
+        let meta = if follow_symlinks {
+            std::fs::metadata(dir)?
+        } else {
+            std::fs::symlink_metadata(dir)?
+        };
+        if (!follow_symlinks && meta.file_type().is_symlink()) || !meta.is_dir() {
+            return Err(if follow_symlinks {
+                io::Error::new(io::ErrorKind::NotADirectory, "not a directory")
+            } else {
+                io::Error::other("the parent is not a directory")
+            });
         }
         Ok((meta.dev(), meta.ino(), 0))
     }
@@ -790,10 +807,15 @@ pub(super) fn dir_identity(dir: &Path) -> io::Result<FileId> {
             FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandle,
             GetFileInformationByHandleEx,
         };
+        let flags = if follow_symlinks {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        };
         let handle = OpenOptions::new()
             .read(true)
             .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(flags)
             .open(dir)?;
         // SAFETY: `handle` owns the open directory handle and `info` is a writable output buffer.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -801,9 +823,13 @@ pub(super) fn dir_identity(dir: &Path) -> io::Result<FileId> {
             return Err(io::Error::last_os_error());
         }
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(io::Error::other("the parent is not a directory"));
+            return Err(if follow_symlinks {
+                io::Error::new(io::ErrorKind::NotADirectory, "not a directory")
+            } else {
+                io::Error::other("the parent is not a directory")
+            });
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if !follow_symlinks && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             // Allow OneDrive/Cloud Files non-surrogate reparse points; reject symlinks/junctions.
             // SAFETY: `handle` owns the open directory handle and `tag` receives FILE_ATTRIBUTE_TAG_INFO.
             let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
@@ -824,5 +850,36 @@ pub(super) fn dir_identity(dir: &Path) -> io::Result<FileId> {
             u64::from(info.nFileIndexHigh),
             u64::from(info.nFileIndexLow),
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn target_dir_identity_follows_symlink_while_dir_identity_rejects_it() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fastexec-path-target-id-{}-{nanos}",
+            std::process::id()
+        ));
+        let target = dir.join("real");
+        let link = dir.join("link");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(
+            target_dir_identity(&link).unwrap(),
+            target_dir_identity(&target).unwrap()
+        );
+        assert!(dir_identity(&link).is_err());
+        assert!(dir_identity(&target).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
