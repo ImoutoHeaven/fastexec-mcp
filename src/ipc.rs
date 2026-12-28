@@ -532,12 +532,18 @@ async fn drain_exact_bytes<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-// Exact raw bytes plus decoded strings, JSON escape scratch (up to 2R), and
-// the extra owned copy required by untagged ResourceContents. Internal-tagged
-// ToEndpoint/ContentBlock caches move their strings. The allowance is payload
-// storage, not Rust object metadata or allocator RSS.
-fn endpoint_parse_peak(length: usize) -> Option<usize> {
-    length.checked_mul(5)?.checked_add(256)
+// from_slice borrows unescaped strings, including media blobs, through serde's
+// tagged and untagged caches. Escapes need scratch (up to twice their wire
+// length) and can leave an owned copy behind while ResourceContents decodes.
+// Allow for both ToEndpoint and its nested tagged enum during decoding, plus
+// the typed vectors and the JSON storage used by the MCP projection.
+fn endpoint_parse_peak(length: usize, shape: &crate::lease::JsonShape) -> usize {
+    length
+        .saturating_mul(2)
+        .saturating_add(256)
+        .saturating_add(shape.escaped_strings.saturating_mul(3))
+        .saturating_add(shape.tagged_cache.saturating_mul(2))
+        .saturating_add(shape.containers.saturating_mul(2))
 }
 
 /// Reads and deserializes one `ToEndpoint` frame under `main_pool` (falling back to `control_pool`
@@ -577,82 +583,69 @@ where
             format!("a frame of {length} bytes is over the {max} byte limit"),
         ));
     }
-    let parse_peak = endpoint_parse_peak(length);
-    if let Some(mut lease) = parse_peak.and_then(|peak| main_pool.try_acquire(peak)) {
-        let mut body = vec![0u8; length];
-        read_exact_slice(reader, &mut body).await?;
-        let decoded: ToEndpoint = serde_json::from_slice(&body)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        drop(body);
-        lease.shrink_to(length);
-        return Ok(LeasedEndpointFrame::Frame(decoded, lease));
-    }
-    if let Some(parse_peak) = parse_peak.filter(|&peak| peak <= crate::lease::CONTROL_LIMIT) {
-        let prefix_len = length.min(256);
-        let mut head = [0u8; 256];
-        read_exact_slice(reader, &mut head[..prefix_len]).await?;
-        let sniffed = sniff_endpoint_overload(&head[..prefix_len]);
-        let skip_control_pool = length > 64 * 1024
-            && match sniffed {
-                LeasedEndpointFrame::OverloadResult { id } => !id.is_some_and(&is_control_call),
-                LeasedEndpointFrame::OverloadEvent { .. } => true,
-                _ => false,
-            };
-        if !skip_control_pool && let Some(mut clease) = control_pool.try_acquire(parse_peak) {
-            let mut body = vec![0u8; length];
-            body[..prefix_len].copy_from_slice(&head[..prefix_len]);
-            read_exact_slice(reader, &mut body[prefix_len..]).await?;
-            let decoded: ToEndpoint = serde_json::from_slice(&body)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            drop(body);
-            match &decoded {
-                ToEndpoint::Progress { .. } => {
-                    clease.shrink_to(length);
-                    return Ok(LeasedEndpointFrame::Frame(decoded, clease));
-                }
-                ToEndpoint::Result { id, result }
-                    if result.is_error == Some(true) || is_control_call(*id) =>
-                {
-                    clease.shrink_to(length);
-                    return Ok(LeasedEndpointFrame::Frame(decoded, clease));
-                }
-                ToEndpoint::Result { id, .. } => {
-                    let id = *id;
-                    drop(decoded);
-                    drop(clease);
-                    return Ok(LeasedEndpointFrame::OverloadResult { id: Some(id) });
-                }
-                ToEndpoint::EventFrame {
-                    frame:
-                        EventWireFrame::Error(_)
-                        | EventWireFrame::Terminated(_)
-                        | EventWireFrame::Complete
-                        | EventWireFrame::Heartbeat { .. },
-                    ..
-                } => {
-                    clease.shrink_to(length);
-                    return Ok(LeasedEndpointFrame::Frame(decoded, clease));
-                }
-                ToEndpoint::EventFrame { id, .. } => {
-                    let id = *id;
-                    drop(decoded);
-                    drop(clease);
-                    return Ok(LeasedEndpointFrame::OverloadEvent { id: Some(id) });
-                }
-                _ => {
-                    clease.shrink_to(length);
-                    return Ok(LeasedEndpointFrame::Frame(decoded, clease));
-                }
-            }
-        }
-        drain_exact_bytes(reader, length - prefix_len, length).await?;
-        return Ok(sniffed);
-    }
     let prefix_len = length.min(256);
     let mut head = [0u8; 256];
     read_exact_slice(reader, &mut head[..prefix_len]).await?;
-    drain_exact_bytes(reader, length - prefix_len, length).await?;
-    Ok(sniff_endpoint_overload(&head[..prefix_len]))
+    let sniffed = sniff_endpoint_overload(&head[..prefix_len]);
+    let allow_control = length <= SHORT_INPUT
+        || match sniffed {
+            LeasedEndpointFrame::OverloadResult { id } => id.is_some_and(&is_control_call),
+            LeasedEndpointFrame::OverloadEvent { .. } => false,
+            _ => true,
+        };
+    let control =
+        |peak| (allow_control && peak <= crate::lease::CONTROL_LIMIT).then_some(control_pool);
+    let base = endpoint_parse_peak(length, &Default::default());
+    let Some((mut lease, mut in_control)) = input_lease(base, main_pool, control(base)) else {
+        drain_exact_bytes(reader, length - prefix_len, length).await?;
+        return Ok(sniffed);
+    };
+    let mut body = vec![0u8; length];
+    body[..prefix_len].copy_from_slice(&head[..prefix_len]);
+    read_exact_slice(reader, &mut body[prefix_len..]).await?;
+    let shape = crate::lease::json_shape(&body).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid JSON frame")
+    })?;
+    let peak = endpoint_parse_peak(length, &shape);
+    if (in_control && control(peak).is_none()) || !lease.try_resize(peak) {
+        let Some((next, fallback)) = input_lease(peak, main_pool, control(peak)) else {
+            return Ok(sniffed);
+        };
+        lease = next;
+        in_control = fallback;
+    }
+    let decoded: ToEndpoint = serde_json::from_slice(&body)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    drop(body);
+    if in_control {
+        match &decoded {
+            ToEndpoint::Result { id, result }
+                if result.is_error != Some(true) && !is_control_call(*id) =>
+            {
+                return Ok(LeasedEndpointFrame::OverloadResult { id: Some(*id) });
+            }
+            ToEndpoint::EventFrame {
+                id,
+                frame:
+                    EventWireFrame::ListResult(_)
+                    | EventWireFrame::PollResult(_)
+                    | EventWireFrame::Active(_)
+                    | EventWireFrame::Event(_),
+            } => {
+                return Ok(LeasedEndpointFrame::OverloadEvent { id: Some(*id) });
+            }
+            _ => {}
+        }
+    }
+    // Event projection moves strings and data into MCP Values while the typed
+    // event vector is still live. The channel transfers this lease with them.
+    let retained = match decoded {
+        ToEndpoint::EventFrame { .. } => shape.containers.saturating_mul(2),
+        ToEndpoint::Result { .. } | ToEndpoint::EmitAck { .. } => shape.containers,
+        _ => 0,
+    };
+    lease.shrink_to(length.saturating_add(retained));
+    Ok(LeasedEndpointFrame::Frame(decoded, lease))
 }
 
 fn sniff_endpoint_overload(head: &[u8]) -> LeasedEndpointFrame {
@@ -1696,7 +1689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endpoint_parse_reserves_scratch_before_reading_and_releases_it_after_decode() {
+    async fn endpoint_parse_reserves_scratch_before_decoding_and_releases_it_afterwards() {
         let message = ToEndpoint::Result {
             id: 7,
             result: rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
@@ -1705,7 +1698,9 @@ mod tests {
         };
         let wire = encode_frame(&message).unwrap();
         let length = wire.len() - 4;
-        let peak = endpoint_parse_peak(length).unwrap();
+        let shape = crate::lease::json_shape(&wire[4..]).unwrap();
+        assert!(shape.escaped_strings > 0);
+        let peak = endpoint_parse_peak(length, &shape);
         let pool = crate::lease::BytePool::new(peak);
         let control = crate::lease::BytePool::new(0);
         let occupied = pool.try_acquire(1).unwrap();
@@ -1734,7 +1729,7 @@ mod tests {
         assert_eq!(decoded, message);
         assert_eq!(
             pool.used(),
-            length,
+            length + shape.containers,
             "the parser scratch and raw frame are gone"
         );
         drop(decoded);
@@ -1743,9 +1738,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn endpoint_media_packs_pay_escape_scratch_only_for_the_summary() {
+        use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+
+        let sample = "QUJD".repeat(16 << 10);
+        for (count, mib) in [(2usize, 80usize), (5, 75)] {
+            let mut content = vec![ContentBlock::text("first line\nsecond line")];
+            content.push(ContentBlock::image(sample.clone(), "image/png"));
+            for _ in 1..count {
+                content.push(ContentBlock::resource(ResourceContents::blob(
+                    sample.clone(),
+                    "file:///sample.pdf",
+                )));
+            }
+            let message = ToEndpoint::Result {
+                id: 8,
+                result: CallToolResult::success(content),
+            };
+            let wire = encode_frame(&message).unwrap();
+            let body = &wire[4..];
+            let shape = crate::lease::json_shape(body).unwrap();
+            assert_eq!(shape.escaped_strings, br#""first line\nsecond line""#.len());
+            // Scaling the unescaped base64 leaves the JSON shape unchanged.
+            let full = body.len() - count * sample.len() + count * (mib << 20).div_ceil(3) * 4;
+            assert!(full * 5 > crate::lease::DEFAULT_LIMIT);
+            assert!(endpoint_parse_peak(full, &shape) <= crate::lease::DEFAULT_LIMIT);
+
+            let pool = BytePool::new(2 * body.len() + (64 << 10));
+            let mut input = std::io::Cursor::new(wire);
+            let LeasedEndpointFrame::Frame(decoded, lease) = read_endpoint_frame_leased(
+                &mut input,
+                FRAME_LIMIT,
+                &pool,
+                &BytePool::new(0),
+                |_| false,
+            )
+            .await
+            .unwrap() else {
+                panic!("the scaled pack must fit")
+            };
+            assert_eq!(decoded, message);
+            drop((decoded, lease));
+            assert_eq!(pool.used(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_event_container_overload_preserves_the_next_frame() {
+        let event = ToEndpoint::EventFrame {
+            id: 9,
+            frame: EventWireFrame::Event(crate::events::StreamEvent {
+                event_id: "e:1".into(),
+                name: "external.event".into(),
+                timestamp: "2026-12-01T00:00:00Z".into(),
+                data: json!({"readings": vec![0; 1000]}),
+                cursor: "e:1".into(),
+            }),
+        };
+        let mut wire = encode_frame(&event).unwrap();
+        let pool = BytePool::new(5 * wire.len() + 256);
+        let control = BytePool::new(0);
+        let next = ToEndpoint::EventFrame {
+            id: 10,
+            frame: EventWireFrame::Complete,
+        };
+        wire.extend(encode_frame(&next).unwrap());
+        let mut input = std::io::Cursor::new(wire);
+        assert!(matches!(
+            read_endpoint_frame_leased(&mut input, FRAME_LIMIT, &pool, &control, |_| false)
+                .await
+                .unwrap(),
+            LeasedEndpointFrame::OverloadEvent { id: Some(9) }
+        ));
+        assert_eq!(pool.used(), 0);
+        assert!(matches!(
+            read_endpoint_frame_leased(&mut input, FRAME_LIMIT, &pool, &control, |_| false).await.unwrap(),
+            LeasedEndpointFrame::Frame(decoded, _) if decoded == next
+        ));
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[tokio::test]
     async fn read_endpoint_frame_leased_routes_control_and_handles_split_utf8_or_progress() {
-        let main_pool = crate::lease::BytePool::new(1024);
-        let control_pool = crate::lease::BytePool::new(2048);
+        let main_pool = crate::lease::BytePool::new(16 << 10);
+        let control_pool = crate::lease::BytePool::new(16 << 10);
 
         // 1. Ordinary non-error result when `main_pool` cannot fit the complete parse peak must NOT steal `control_pool`.
         let big = ToEndpoint::Result {
@@ -1755,7 +1831,7 @@ mod tests {
             )]),
         };
         // 2. Control result (`is_control_call(78) == true`) succeeds via `control_pool` even with `main_pool` full.
-        let held_main = main_pool.try_acquire(1024).unwrap();
+        let held_main = main_pool.try_acquire(main_pool.limit()).unwrap();
         let control_res = ToEndpoint::Result {
             id: 78,
             result: rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
@@ -1804,7 +1880,10 @@ mod tests {
         {
             LeasedEndpointFrame::Frame(ToEndpoint::Result { id, .. }, lease) => {
                 assert_eq!(id, 78);
-                assert_eq!(lease.bytes(), control_wire.len() - 4);
+                assert_eq!(
+                    lease.bytes(),
+                    control_wire.len() - 4 + json_container_peak(&control_wire[4..]).unwrap()
+                );
                 assert_eq!(control_pool.used(), lease.bytes());
                 drop(lease);
                 assert_eq!(control_pool.used(), 0);
@@ -1832,7 +1911,7 @@ mod tests {
 
         // 4. When both pools are full, draining a `Progress` frame yields `OverloadProgress` and
         // draining a `Result` frame whose multibyte UTF-8 text is cut at byte 256 still extracts `id`.
-        let _held_ctrl = control_pool.try_acquire(2048).unwrap();
+        let _held_ctrl = control_pool.try_acquire(control_pool.limit()).unwrap();
         let progress = ToEndpoint::Progress {
             id: 98,
             seconds: 1.5,
@@ -1859,7 +1938,7 @@ mod tests {
         };
         drain_wire.extend_from_slice(&encode_frame(&tail_ok).unwrap());
 
-        let rem_main = main_pool.try_acquire(1024).unwrap();
+        let rem_main = main_pool.try_acquire(main_pool.limit()).unwrap();
         let mut drain_cursor = std::io::Cursor::new(drain_wire);
         assert!(matches!(
             read_endpoint_frame_leased(
@@ -1903,7 +1982,7 @@ mod tests {
 
         // 5. Non-control `Result` frames larger than 64 KiB under `main_pool` overload drain on the
         // stack without borrowing `control_pool` or parsing the oversized body.
-        let full_main = main_pool.try_acquire(1024).unwrap();
+        let full_main = main_pool.try_acquire(main_pool.limit()).unwrap();
         let roomy_control = crate::lease::BytePool::new(crate::lease::CONTROL_LIMIT);
         let mut over_64k_body = br#"{"type":"result","id":101,"result":"#.to_vec();
         over_64k_body.resize(70 * 1024, b'!');

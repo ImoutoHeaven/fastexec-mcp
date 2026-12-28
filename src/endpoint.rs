@@ -2131,7 +2131,7 @@ mod tests {
                                 event_id: "eeeeeeee-1".to_owned(),
                                 name: "external.event".to_owned(),
                                 timestamp: "2026-11-22T00:00:00.000Z".to_owned(),
-                                data: serde_json::Value::String("x".repeat(4096)),
+                                data: serde_json::json!({"readings": vec![0; 1000]}),
                             }],
                             cursor: "eeeeeeee:1".to_owned(),
                             truncated: false,
@@ -2211,7 +2211,7 @@ mod tests {
             .as_str()
             .unwrap()
             .as_ptr();
-        let outputs = [
+        let mut outputs = [
             list.map(serde_json::Value::from),
             poll.map(serde_json::Value::from),
             active.map(serde_json::Value::from),
@@ -2222,8 +2222,12 @@ mod tests {
             data_ptr
         );
         let bytes: usize = outputs
-            .iter()
-            .map(|output| output.owner.get::<crate::lease::Lease>().unwrap().bytes())
+            .iter_mut()
+            .map(|output| {
+                let held = output.owner.get::<crate::lease::Lease>().unwrap().bytes();
+                assert!(held >= crate::lease::json_metadata_bytes(&mut output.value));
+                held
+            })
             .sum();
         assert!(bytes > 8192);
         endpoint.bye().await;

@@ -145,11 +145,19 @@ pub(crate) fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 }
 
 pub(crate) fn scan_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    scan_string(bytes, start_quote).map(|(end, _)| end)
+}
+
+fn scan_string(bytes: &[u8], start_quote: usize) -> Option<(usize, bool)> {
     let mut i = start_quote + 1;
+    let mut escaped = false;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => return Some(i + 1),
+            b'\\' => {
+                escaped = true;
+                i += 2;
+            }
+            b'"' => return Some((i + 1, escaped)),
             0x00..=0x1f => return None,
             _ => i += 1,
         }
@@ -157,16 +165,31 @@ pub(crate) fn scan_string_end(bytes: &[u8], start_quote: usize) -> Option<usize>
     None
 }
 
-// Count entries outside strings before serde allocates the Value tree.
 pub(crate) fn json_container_peak(bytes: &[u8]) -> Option<usize> {
+    Some(json_shape(bytes)?.containers)
+}
+
+#[derive(Default)]
+pub(crate) struct JsonShape {
+    pub containers: usize,
+    pub tagged_cache: usize,
+    pub escaped_strings: usize,
+}
+
+// Count entries outside strings before serde allocates the Value tree.
+pub(crate) fn json_shape(bytes: &[u8]) -> Option<JsonShape> {
     let mut stack = [(false, 0usize); MAX_JSON_DEPTH];
     let mut depth = 0;
-    let mut total = 0usize;
+    let mut shape = JsonShape::default();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                i = scan_string_end(bytes, i)?;
+                let (end, escaped) = scan_string(bytes, i)?;
+                if escaped {
+                    shape.escaped_strings += end - i;
+                }
+                i = end;
                 continue;
             }
             b'{' | b'[' => {
@@ -179,18 +202,22 @@ pub(crate) fn json_container_peak(bytes: &[u8]) -> Option<usize> {
             b'}' | b']' if depth > 0 => {
                 depth -= 1;
                 let (object, count) = stack[depth];
-                let storage = if object {
-                    json_object_storage_bytes(count)
-                } else {
-                    // Vec starts with four slots and can hold both buffers as it doubles.
-                    let slots = match count {
-                        0 => 0,
-                        1..=4 => 4,
-                        _ => count.next_power_of_two() / 2 * 3,
-                    };
-                    slots.saturating_mul(std::mem::size_of::<serde_json::Value>())
+                // Vec starts with four slots and can hold both buffers as it doubles.
+                let slots = match count {
+                    0 => 0,
+                    1..=4 => 4,
+                    _ => count.checked_next_power_of_two()? / 2 * 3,
                 };
-                total = total.saturating_add(storage);
+                let array = slots.saturating_mul(std::mem::size_of::<serde_json::Value>());
+                // Internally tagged enums stage a Vec of Content values (the size
+                // of a JSON Value) or a Vec of key/value pairs for objects.
+                let (storage, tagged) = if object {
+                    (json_object_storage_bytes(count), array.saturating_mul(2))
+                } else {
+                    (array, array)
+                };
+                shape.containers = shape.containers.saturating_add(storage);
+                shape.tagged_cache = shape.tagged_cache.saturating_add(tagged);
             }
             _ => {}
         }
@@ -199,7 +226,7 @@ pub(crate) fn json_container_peak(bytes: &[u8]) -> Option<usize> {
     if depth != 0 {
         return None;
     }
-    Some(total)
+    Some(shape)
 }
 
 pub const fn json_object_storage_bytes(entries: usize) -> usize {
