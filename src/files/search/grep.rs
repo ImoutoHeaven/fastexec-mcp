@@ -830,6 +830,10 @@ impl ParallelVisitor for GrepWorker<'_> {
         if entry.depth() == 0 {
             return WalkState::Continue;
         }
+        let Some(rel) = rel_forward_slash(self.root, entry.path()) else {
+            self.telemetry.skipped_non_utf8 += 1;
+            return WalkState::Continue;
+        };
         let Some(ft) = entry.file_type() else {
             return WalkState::Continue;
         };
@@ -843,10 +847,6 @@ impl ParallelVisitor for GrepWorker<'_> {
             }
             return WalkState::Continue;
         }
-        let Some(rel) = rel_forward_slash(self.root, entry.path()) else {
-            self.telemetry.skipped_non_utf8 += 1;
-            return WalkState::Continue;
-        };
         if let Some(matcher) = self.pos_matcher
             && !matcher.matched(&rel, false).is_whitelist()
         {

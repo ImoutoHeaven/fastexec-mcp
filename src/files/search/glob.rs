@@ -137,6 +137,10 @@ impl ParallelVisitor for GlobWorker<'_> {
         if entry.depth() == 0 {
             return WalkState::Continue;
         }
+        let Some(rel) = rel_forward_slash(self.ctx.root, entry.path()) else {
+            self.telemetry.skipped_non_utf8 += 1;
+            return WalkState::Continue;
+        };
         let Some(ft) = entry.file_type() else {
             return WalkState::Continue;
         };
@@ -162,10 +166,6 @@ impl ParallelVisitor for GlobWorker<'_> {
         if !kind_ok {
             return WalkState::Continue;
         }
-        let Some(rel) = rel_forward_slash(self.ctx.root, entry.path()) else {
-            self.telemetry.skipped_non_utf8 += 1;
-            return WalkState::Continue;
-        };
         if let Some(matcher) = self.ctx.pos_matcher
             && !matcher.matched(&rel, is_dir).is_whitelist()
         {

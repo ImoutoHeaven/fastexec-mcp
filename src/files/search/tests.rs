@@ -818,8 +818,11 @@ fn symlink_loop_fifo_and_observability_telemetry() {
         use std::os::unix::ffi::OsStrExt;
         let bad = OsStr::from_bytes(b"bad-\xff-name");
         fs::write(dir.join(bad), "x").unwrap();
+        fs::create_dir(dir.join(OsStr::from_bytes(b"dir-\xff"))).unwrap();
         let (nu_res, _) = glob(&GlobRequest::default(), &launch, None).unwrap();
-        assert!(nu_res.skipped_non_utf8 >= 1);
+        assert_eq!(nu_res.skipped_non_utf8, 2);
+        let (nu_grep, _) = grep(&GrepRequest::new("needle"), &launch, None).unwrap();
+        assert_eq!(nu_grep.skipped_non_utf8, 2);
     }
 
     let _ = fs::remove_dir_all(&dir);
