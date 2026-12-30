@@ -668,7 +668,7 @@ pub(super) fn execute_and_encode(
             }
         }
         FsCall::ReadBytes(args) => {
-            // shortcut: base64-over-JSON for fs.readBytes (<= 4 MiB raw); upgrade to raw binary
+            // shortcut: base64-over-JSON for fs.readBytes (<= 4 MiB raw), upgrade to raw binary
             // Outcome::Bytes / WorkerToHost blob only if readBytes cap is raised above 16 MiB.
             match fs_ops::read_bytes(&args.path, launch, Some(cancel)) {
                 Ok((raw, raw_lease)) => {

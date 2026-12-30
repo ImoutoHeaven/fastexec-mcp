@@ -211,7 +211,7 @@ fn sh_object() -> MontyObject {
     )
 }
 
-// shortcut: transitional worker-side OsFunctionCall::Import("shlex") shim exposing str-only quote and join on Monty 1.7.0; delete the shim when bumping monty to >= 1.8.0 (where Monty resolves vendored stdlib shlex.py before suspending to Import).
+// shortcut: transitional worker-side OsFunctionCall::Import("shlex") shim exposing str-only quote and join on Monty 1.7.0, delete the shim when bumping monty to >= 1.8.0 (where Monty resolves vendored stdlib shlex.py before suspending to Import).
 fn shlex_module() -> MontyObject {
     MontyObject::module(
         "shlex",
@@ -1019,12 +1019,6 @@ fn handle_os_call(
         OsFunctionCall::Import(args) if args.module == "shlex" => {
             run_with_printer(writer, |pw| os_call.resume(shlex_module(), pw))
         }
-        OsFunctionCall::Import(args) if args.module == "fs" => run_with_printer(writer, |pw| {
-            os_call.resume(
-                ExtFunctionResult::ModuleFile(python_fs::fs_module_file()),
-                pw,
-            )
-        }),
         OsFunctionCall::Import(args) if args.module == "yaml" => {
             run_with_printer(writer, |pw| os_call.resume(yaml_module(), pw))
         }

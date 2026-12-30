@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 pub(super) const FS_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-fsmod01");
 const READ_ONLY_MSG: &str = "Read-only filesystem in codemode; use tools.write or tools.edit.";
 
-// shortcut: <fastexec:fs> adds one stack frame to tracebacks raised inside fs.glob/fs.grep/fs.read_text; switch to direct native ReplFunctionCall cwd inspection if monty exposes a zero-copy ReplFunctionCall::cwd() getter in a future monty release.
+// shortcut: <fastexec:fs> adds one stack frame to tracebacks raised inside fs.glob/fs.grep/fs.read_text, switch to direct native ReplFunctionCall cwd inspection if monty exposes a zero-copy ReplFunctionCall::cwd() getter in a future monty release.
 const FS_MODULE_SOURCE: &str = r#"def _make_fs():
     import os
     import _fastexec_fs

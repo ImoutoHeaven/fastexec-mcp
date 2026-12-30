@@ -48,7 +48,7 @@ impl Listener {
             let identity = ProcessIdentity::current()?;
             let attributes = SecurityAttributes::build(&identity.sid, false, identity.elevated)?;
             // A second listener cannot join this name.
-            // shortcut: names are public and can be occupied before bind; a private rendezvous
+            // shortcut: names are public and can be occupied before bind, a private rendezvous
             // would require a change to endpoint discovery.
             let options = server_options(true);
             let current = attributes.with_raw(|raw| {

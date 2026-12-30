@@ -413,7 +413,7 @@ fn kill_legacy(host: i32) -> io::Result<()> {
             }
         }
         let inside = owned(host, current.iter());
-        // shortcut: /proc and kill(2) cannot pin a PID between the last read and signal;
+        // shortcut: /proc and kill(2) cannot pin a PID between the last read and signal,
         // use Linux 5.3+ with pidfds for atomic identity.
         let mut denied = None;
         for entry in current {

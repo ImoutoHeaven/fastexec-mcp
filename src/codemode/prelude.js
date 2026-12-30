@@ -991,7 +991,6 @@
             if (pattern === undefined) {
                 args = buildFsArgs({}, opts, "glob");
             } else if (typeof pattern === "string" || isArray(pattern)) {
-                checkGlobPattern(pattern);
                 args = buildFsArgs({ pattern }, opts, "glob");
             } else if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
                 if (opts !== undefined) {
