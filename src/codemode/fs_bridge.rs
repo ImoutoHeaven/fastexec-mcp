@@ -628,16 +628,6 @@ fn admit_fs_err(
 
 pub(super) fn execute_and_encode(
     call: FsCall,
-    launch: &LaunchContext,
-    script: &BridgeHandle,
-    pending_id: u64,
-    cancel: &CancellationToken,
-) -> ProgramOutcome {
-    execute_and_encode_with_cwd(call, None, launch, script, pending_id, cancel)
-}
-
-pub(super) fn execute_and_encode_with_cwd(
-    call: FsCall,
     cwd_override: Option<&str>,
     launch: &LaunchContext,
     script: &BridgeHandle,
@@ -1126,6 +1116,7 @@ mod tests {
                 path: "hello.txt".into(),
                 encoding: None,
             }),
+            None,
             &launch,
             &script,
             1,
@@ -1140,6 +1131,7 @@ mod tests {
 
         let out_dir = execute_and_encode(
             FsCall::Readdir(PathArgs { path: ".".into() }),
+            None,
             &launch,
             &script,
             2,
@@ -1161,6 +1153,7 @@ mod tests {
                 case_sensitive: None,
                 recurse_symlinks: false,
             }),
+            None,
             &launch,
             &script,
             3,
@@ -1272,8 +1265,7 @@ mod tests {
         }
 
         let ok_call = FsCall::parse("fs.glob", serde_json::json!({ "pattern": "*.rs" })).unwrap();
-        let ok_out =
-            execute_and_encode_with_cwd(ok_call, Some("sub"), &launch, &script, 1, &cancel);
+        let ok_out = execute_and_encode(ok_call, Some("sub"), &launch, &script, 1, &cancel);
         let crate::codemode::control::Outcome::Value(ok_json) = &ok_out.outcome else {
             panic!("expected value outcome for valid cwd_override");
         };
@@ -1284,8 +1276,7 @@ mod tests {
         assert_eq!(pool.used(), 0);
 
         let bad_call = FsCall::parse("fs.glob", serde_json::json!({ "pattern": "*.rs" })).unwrap();
-        let bad_out =
-            execute_and_encode_with_cwd(bad_call, Some("bad\0"), &launch, &script, 2, &cancel);
+        let bad_out = execute_and_encode(bad_call, Some("bad\0"), &launch, &script, 2, &cancel);
         let crate::codemode::control::Outcome::Value(bad_json) = &bad_out.outcome else {
             panic!("expected envelope error outcome for invalid cwd_override");
         };

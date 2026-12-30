@@ -8,8 +8,8 @@ use base64::engine::general_purpose::STANDARD;
 use monty_types::scan::{EntryInfo, ScanEntry, ScanReply};
 use monty_types::unstable::{self, MontyNode};
 use monty_types::{
-    CallArgs, ExcType, ExtFunctionResult, FileMode, MontyException, MontyFileHandle, MontyObject,
-    MontyUuid, ObjectRef, OsFunctionCall, stat_result,
+    CallArgs, ExcType, ExtFunctionResult, FileMode, ModuleFile, MontyException, MontyFileHandle,
+    MontyObject, MontyUuid, ObjectRef, OsFunctionCall, stat_result,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -17,6 +17,30 @@ use std::io::{self, Read, Write};
 
 pub(super) const FS_MODULE_ID: MontyUuid = MontyUuid::from_bytes(*b"fastexec-fsmod01");
 const READ_ONLY_MSG: &str = "Read-only filesystem in codemode; use tools.write or tools.edit.";
+
+// shortcut: <fastexec:fs> adds one stack frame to tracebacks raised inside fs.glob/fs.grep/fs.read_text; switch to direct native ReplFunctionCall cwd inspection if monty exposes a zero-copy ReplFunctionCall::cwd() getter in a future monty release.
+const FS_MODULE_SOURCE: &str = r#"def _make_fs():
+    import os
+    import _fastexec_fs
+    _getcwd = os.getcwd
+    _glob = _fastexec_fs.glob
+    _grep = _fastexec_fs.grep
+    _read_text = _fastexec_fs.read_text
+
+    async def glob(*args, **kwargs):
+        return await _glob(_getcwd(), *args, **kwargs)
+
+    async def grep(*args, **kwargs):
+        return await _grep(_getcwd(), *args, **kwargs)
+
+    async def read_text(*args, **kwargs):
+        return await _read_text(_getcwd(), *args, **kwargs)
+
+    return (glob, grep, read_text)
+
+glob, grep, read_text = _make_fs()
+_make_fs = None
+"#;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,9 +155,16 @@ pub(super) fn translate_os_path(virtual_path: &str, host_cwd: &str) -> String {
     }
 }
 
-pub(super) fn fs_module() -> MontyObject {
+pub(super) fn fs_module_file() -> ModuleFile {
+    ModuleFile {
+        path: "<fastexec:fs>".into(),
+        source: FS_MODULE_SOURCE.into(),
+    }
+}
+
+pub(super) fn native_fs_module() -> MontyObject {
     MontyObject::module(
-        "fs",
+        "_fastexec_fs",
         FS_MODULE_ID,
         [
             (
@@ -255,9 +286,27 @@ fn expect_path(obj: ObjectRef<'_>, field: &str, host_cwd: &str) -> Result<String
         .ok_or_else(|| type_error(format!("{field} must be a str or Path.")))
 }
 
+fn expect_opt_path(
+    obj: ObjectRef<'_>,
+    field: &str,
+    host_cwd: &str,
+) -> Result<Option<String>, MontyException> {
+    if obj.type_name() == "NoneType" {
+        return Ok(None);
+    }
+    expect_path(obj, field, host_cwd).map(Some)
+}
+
 fn expect_bool(obj: ObjectRef<'_>, field: &str) -> Result<bool, MontyException> {
     obj.as_bool()
         .ok_or_else(|| type_error(format!("{field} must be a bool.")))
+}
+
+fn expect_opt_bool(obj: ObjectRef<'_>, field: &str) -> Result<Option<bool>, MontyException> {
+    if obj.type_name() == "NoneType" {
+        return Ok(None);
+    }
+    expect_bool(obj, field).map(Some)
 }
 
 fn expect_usize(obj: ObjectRef<'_>, field: &str) -> Result<usize, MontyException> {
@@ -353,34 +402,49 @@ fn expect_opt_path_or_list(
     )))
 }
 
-/// Parses Python arguments for `fs.glob`, `fs.grep`, and `fs.read_text` into `(wire_tool, args_json)`.
+/// Parses Python arguments for `fs.glob`, `fs.grep`, and `fs.read_text` into `(wire_tool, args_json, cwd_override)`.
 pub(super) fn build_fs_async_call(
     name: &str,
     args: &CallArgs,
+    initial_vcwd: &str,
     host_cwd: &str,
-) -> Result<(String, String), MontyException> {
+) -> Result<(String, String, Option<String>), MontyException> {
+    let mut iter = args.args();
+    let vcwd_obj = iter
+        .next()
+        .ok_or_else(|| type_error(format!("{name}() missing internal virtual cwd argument.")))?;
+    let vcwd = expect_str(vcwd_obj, "virtual cwd")?;
+    let pos_args: Vec<_> = iter.collect();
     let (tool, map) = match name {
-        "fs.glob" => ("fs.glob", parse_glob_args(args, host_cwd)?),
-        "fs.grep" => ("fs.grep", parse_grep_args(args, host_cwd)?),
-        "fs.read_text" => ("fs.readText", parse_read_text_args(args, host_cwd)?),
+        "fs.glob" => ("fs.glob", parse_glob_args(&pos_args, args, host_cwd)?),
+        "fs.grep" => ("fs.grep", parse_grep_args(&pos_args, args, host_cwd)?),
+        "fs.read_text" => (
+            "fs.readText",
+            parse_read_text_args(&pos_args, args, host_cwd)?,
+        ),
         _ => return Err(type_error(format!("Unknown fs function: {name}"))),
     };
+    let cwd_override = (vcwd != initial_vcwd).then(|| translate_os_path(vcwd, host_cwd));
     let json =
         serde_json::to_string(&Value::Object(map)).map_err(|err| value_error(err.to_string()))?;
-    Ok((tool.to_owned(), json))
+    Ok((tool.to_owned(), json, cwd_override))
 }
 
-fn parse_glob_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>, MontyException> {
-    if args.args().len() > 1 {
+fn parse_glob_args(
+    pos_args: &[ObjectRef<'_>],
+    args: &CallArgs,
+    host_cwd: &str,
+) -> Result<Map<String, Value>, MontyException> {
+    if pos_args.len() > 1 {
         return Err(type_error(
             "fs.glob() takes at most 1 positional argument (pattern).",
         ));
     }
     let mut map = Map::new();
     let mut has_pattern = false;
-    if let Some(first) = args.arg(0) {
+    if let Some(first) = pos_args.first() {
         has_pattern = true;
-        if let Some(pat) = expect_opt_str_or_list(first, "pattern")? {
+        if let Some(pat) = expect_opt_str_or_list(*first, "pattern")? {
             map.insert("pattern".into(), pat);
         }
     }
@@ -398,26 +462,29 @@ fn parse_glob_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
                     map.insert("pattern".into(), pat);
                 }
             }
-            "root" => {
-                map.insert("root".into(), Value::String(expect_path(v, key, host_cwd)?));
+            "path" => {
+                if let Some(p) = expect_opt_path(v, key, host_cwd)? {
+                    map.insert("path".into(), Value::String(p));
+                }
             }
             "gitignore" => {
-                map.insert("gitignore".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("gitignore".into(), Value::Bool(b));
+                }
             }
             "hidden" => {
-                map.insert("hidden".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("hidden".into(), Value::Bool(b));
+                }
             }
             "follow_symlinks" => {
-                map.insert("followSymlinks".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("followSymlinks".into(), Value::Bool(b));
+                }
             }
             "max_depth" => {
                 if let Some(n) = expect_opt_usize(v, key)? {
                     map.insert("maxDepth".into(), json!(n));
-                }
-            }
-            "include" => {
-                if let Some(list) = expect_opt_str_list(v, key)? {
-                    map.insert("include".into(), json!(list));
                 }
             }
             "exclude" => {
@@ -436,14 +503,18 @@ fn parse_glob_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
                 }
             }
             "kind" => {
-                map.insert("kind".into(), Value::String(expect_str(v, key)?.to_owned()));
+                if let Some(s) = expect_opt_str(v, key)? {
+                    map.insert("kind".into(), Value::String(s.to_owned()));
+                }
             }
             "max_results" => {
-                map.insert("maxResults".into(), json!(expect_usize(v, key)?));
+                if let Some(n) = expect_opt_usize(v, key)? {
+                    map.insert("maxResults".into(), json!(n));
+                }
             }
             other => {
                 return Err(type_error(format!(
-                    "fs.glob() got an unexpected keyword argument '{other}'."
+                    "fs.glob() got an unexpected keyword argument '{other}'. Valid keyword arguments: pattern, path, gitignore, hidden, follow_symlinks, max_depth, exclude, types, types_not, kind, max_results."
                 )));
             }
         }
@@ -451,19 +522,23 @@ fn parse_glob_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
     Ok(map)
 }
 
-fn parse_grep_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>, MontyException> {
-    if args.args().len() > 1 {
+fn parse_grep_args(
+    pos_args: &[ObjectRef<'_>],
+    args: &CallArgs,
+    host_cwd: &str,
+) -> Result<Map<String, Value>, MontyException> {
+    if pos_args.len() > 1 {
         return Err(type_error(
             "fs.grep() takes at most 1 positional argument (pattern).",
         ));
     }
     let mut map = Map::new();
     let mut has_pattern = false;
-    if let Some(first) = args.arg(0) {
+    if let Some(first) = pos_args.first() {
         has_pattern = true;
         map.insert(
             "pattern".into(),
-            Value::String(expect_str(first, "pattern")?.to_owned()),
+            Value::String(expect_str(*first, "pattern")?.to_owned()),
         );
     }
     for (k, v) in args.kwargs() {
@@ -487,22 +562,34 @@ fn parse_grep_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
                 }
             }
             "fixed_strings" => {
-                map.insert("fixedStrings".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("fixedStrings".into(), Value::Bool(b));
+                }
             }
             "case_insensitive" => {
-                map.insert("caseInsensitive".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("caseInsensitive".into(), Value::Bool(b));
+                }
             }
             "smart_case" => {
-                map.insert("smartCase".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("smartCase".into(), Value::Bool(b));
+                }
             }
             "word" => {
-                map.insert("word".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("word".into(), Value::Bool(b));
+                }
             }
             "multiline" => {
-                map.insert("multiline".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("multiline".into(), Value::Bool(b));
+                }
             }
             "mode" => {
-                map.insert("mode".into(), Value::String(expect_str(v, key)?.to_owned()));
+                if let Some(s) = expect_opt_str(v, key)? {
+                    map.insert("mode".into(), Value::String(s.to_owned()));
+                }
             }
             "include" => {
                 if let Some(list) = expect_opt_str_list(v, key)? {
@@ -525,13 +612,19 @@ fn parse_grep_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
                 }
             }
             "gitignore" => {
-                map.insert("gitignore".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("gitignore".into(), Value::Bool(b));
+                }
             }
             "hidden" => {
-                map.insert("hidden".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("hidden".into(), Value::Bool(b));
+                }
             }
             "follow_symlinks" => {
-                map.insert("followSymlinks".into(), Value::Bool(expect_bool(v, key)?));
+                if let Some(b) = expect_opt_bool(v, key)? {
+                    map.insert("followSymlinks".into(), Value::Bool(b));
+                }
             }
             "max_depth" => {
                 if let Some(n) = expect_opt_usize(v, key)? {
@@ -544,10 +637,14 @@ fn parse_grep_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
                 }
             }
             "context" => {
-                map.insert("context".into(), json!(expect_usize(v, key)?));
+                if let Some(n) = expect_opt_usize(v, key)? {
+                    map.insert("context".into(), json!(n));
+                }
             }
             "max_matches" => {
-                map.insert("maxMatches".into(), json!(expect_usize(v, key)?));
+                if let Some(n) = expect_opt_usize(v, key)? {
+                    map.insert("maxMatches".into(), json!(n));
+                }
             }
             "max_count" => {
                 if let Some(n) = expect_opt_usize(v, key)? {
@@ -555,11 +652,13 @@ fn parse_grep_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
                 }
             }
             "max_file_bytes" => {
-                map.insert("maxFileBytes".into(), json!(expect_usize(v, key)?));
+                if let Some(n) = expect_opt_usize(v, key)? {
+                    map.insert("maxFileBytes".into(), json!(n));
+                }
             }
             other => {
                 return Err(type_error(format!(
-                    "fs.grep() got an unexpected keyword argument '{other}'."
+                    "fs.grep() got an unexpected keyword argument '{other}'. Valid keyword arguments: pattern, path, fixed_strings, case_insensitive, smart_case, word, multiline, mode, include, exclude, types, types_not, gitignore, hidden, follow_symlinks, max_depth, encoding, context, max_matches, max_count, max_file_bytes."
                 )));
             }
         }
@@ -573,21 +672,22 @@ fn parse_grep_args(args: &CallArgs, host_cwd: &str) -> Result<Map<String, Value>
 }
 
 fn parse_read_text_args(
+    pos_args: &[ObjectRef<'_>],
     args: &CallArgs,
     host_cwd: &str,
 ) -> Result<Map<String, Value>, MontyException> {
-    if args.args().len() > 1 {
+    if pos_args.len() > 1 {
         return Err(type_error(
             "fs.read_text() takes at most 1 positional argument (path).",
         ));
     }
     let mut map = Map::new();
     let mut has_path = false;
-    if let Some(first) = args.arg(0) {
+    if let Some(first) = pos_args.first() {
         has_path = true;
         map.insert(
             "path".into(),
-            Value::String(expect_path(first, "path", host_cwd)?),
+            Value::String(expect_path(*first, "path", host_cwd)?),
         );
     }
     for (k, v) in args.kwargs() {
@@ -609,7 +709,7 @@ fn parse_read_text_args(
             }
             other => {
                 return Err(type_error(format!(
-                    "fs.read_text() got an unexpected keyword argument '{other}'."
+                    "fs.read_text() got an unexpected keyword argument '{other}'. Valid keyword arguments: path, encoding."
                 )));
             }
         }
@@ -760,6 +860,7 @@ fn call_host_fs(
             call_id: u64::from(call_id),
             tool: tool.to_owned(),
             args_json,
+            cwd: None,
         },
         &[],
     )?;
@@ -1072,6 +1173,7 @@ expect_err(lambda: open("adir"), IsADirectoryError)
                     call_id,
                     tool,
                     args_json,
+                    ..
                 } => {
                     let args: Value = serde_json::from_str(&args_json).unwrap();
                     let rel = args["path"].as_str().unwrap_or("").trim_start_matches('/');
@@ -1150,6 +1252,7 @@ assert sc == ["src"]
                     call_id,
                     tool,
                     args_json,
+                    ..
                 } => {
                     let args: Value = serde_json::from_str(&args_json).unwrap();
                     let res = match tool.as_str() {
@@ -1257,7 +1360,7 @@ expect_perm(lambda: p.rename("y.txt"))
 from pathlib import Path
 import fs
 
-g = await fs.glob("*.rs", root=Path("src"), max_depth=2, exclude=["**/tests/**"])
+g = await fs.glob("*.rs", path=Path("src"), max_depth=2, exclude=["**/tests/**"])
 assert g == {"root": "/work/src", "paths": ["main.rs"], "truncated": False}
 
 m = await fs.grep("TODO", path=Path("src"), fixed_strings=True, context=1)
@@ -1284,12 +1387,13 @@ saved_path = Path("src")
                     call_id,
                     tool,
                     args_json,
+                    ..
                 } => {
                     let args: Value = serde_json::from_str(&args_json).unwrap();
                     let res = match tool.as_str() {
                         "fs.glob" => {
                             assert_eq!(args["pattern"], "*.rs");
-                            assert_eq!(args["root"], "src");
+                            assert_eq!(args["path"], "src");
                             assert_eq!(args["maxDepth"], 2);
                             assert_eq!(args["exclude"], json!(["**/tests/**"]));
                             ok_envelope(
@@ -1361,6 +1465,7 @@ res
                     call_id,
                     tool,
                     args_json,
+                    ..
                 } => {
                     assert_eq!(tool, "fs.readText");
                     let args: Value = serde_json::from_str(&args_json).unwrap();
@@ -1430,15 +1535,32 @@ import fs
 async def expect_err(fn, exc_type):
     try:
         await fn()
-    except exc_type:
-        return
+    except exc_type as e:
+        return str(e)
     raise AssertionError(f"expected {exc_type}")
 
 await expect_err(lambda: fs.grep(), TypeError)
 await expect_err(lambda: fs.read_text(), TypeError)
-await expect_err(lambda: fs.glob(unknown=1), TypeError)
-await expect_err(lambda: fs.grep("a", unknown=1), TypeError)
-await expect_err(lambda: fs.read_text("a", unknown=1), TypeError)
+await expect_err(lambda: fs.grep(None), TypeError)
+await expect_err(lambda: fs.read_text(None), TypeError)
+for bad_kw in ["root", "cwd", "include", "unknown"]:
+    if bad_kw == "root":
+        msg = await expect_err(lambda: fs.glob(root="src"), TypeError)
+    elif bad_kw == "cwd":
+        msg = await expect_err(lambda: fs.glob(cwd="src"), TypeError)
+    elif bad_kw == "include":
+        msg = await expect_err(lambda: fs.glob(include=["*.rs"]), TypeError)
+    else:
+        msg = await expect_err(lambda: fs.glob(unknown=1), TypeError)
+    assert f"unexpected keyword argument '{bad_kw}'" in msg, msg
+    assert "Valid keyword arguments: pattern, path, gitignore, hidden, follow_symlinks, max_depth, exclude, types, types_not, kind, max_results." in msg, msg
+
+msg = await expect_err(lambda: fs.grep("a", unknown=1), TypeError)
+assert "Valid keyword arguments: pattern, path, fixed_strings, case_insensitive, smart_case, word, multiline, mode, include, exclude, types, types_not, gitignore, hidden, follow_symlinks, max_depth, encoding, context, max_matches, max_count, max_file_bytes." in msg, msg
+
+msg = await expect_err(lambda: fs.read_text("a", unknown=1), TypeError)
+assert "Valid keyword arguments: path, encoding." in msg, msg
+
 await expect_err(lambda: fs.glob(max_depth=-1), ValueError)
 await expect_err(lambda: fs.grep("a", context=True), TypeError)
 await expect_err(lambda: fs.grep("a", context=-2), ValueError)
@@ -1453,12 +1575,176 @@ await expect_err(lambda: fs.glob(exclude="not-a-list"), TypeError)
     }
 
     #[test]
+    fn fs_optional_args_accept_none_as_omitted() {
+        let mut pending = VecDeque::new();
+        let (_prints, res) = run_turn_with_host(
+            r#"
+import fs
+
+await fs.glob(
+    None,
+    path=None,
+    gitignore=None,
+    hidden=None,
+    follow_symlinks=None,
+    max_depth=None,
+    exclude=None,
+    types=None,
+    types_not=None,
+    kind=None,
+    max_results=None,
+)
+await fs.grep(
+    "needle",
+    path=None,
+    fixed_strings=None,
+    case_insensitive=None,
+    smart_case=None,
+    word=None,
+    multiline=None,
+    mode=None,
+    include=None,
+    exclude=None,
+    types=None,
+    types_not=None,
+    gitignore=None,
+    hidden=None,
+    follow_symlinks=None,
+    max_depth=None,
+    encoding=None,
+    context=None,
+    max_matches=None,
+    max_count=None,
+    max_file_bytes=None,
+)
+await fs.read_text("a.txt", encoding=None)
+"ok"
+"#,
+            &[],
+            "fs-none-args",
+            |msg, _| match msg {
+                WorkerToHost::StartCall {
+                    call_id,
+                    tool,
+                    args_json,
+                    cwd,
+                } => {
+                    assert!(cwd.is_none(), "unexpected cwd override: {cwd:?}");
+                    let args: Value = serde_json::from_str(&args_json).unwrap();
+                    match tool.as_str() {
+                        "fs.glob" => assert_eq!(args, json!({})),
+                        "fs.grep" => assert_eq!(args, json!({"pattern": "needle"})),
+                        "fs.readText" => assert_eq!(args, json!({"path": "a.txt"})),
+                        other => panic!("unexpected tool: {other}"),
+                    }
+                    let payload = match tool.as_str() {
+                        "fs.glob" => json!({"root": "/work", "paths": [], "truncated": false}),
+                        "fs.grep" => json!({"matches": []}),
+                        _ => json!("hello"),
+                    };
+                    pending.push_back(ok_envelope(call_id, payload));
+                    None
+                }
+                WorkerToHost::WaitFutures => Some(HostToWorker::FuturesResolved {
+                    results: pending.drain(..).collect(),
+                }),
+                other => panic!("unexpected frame: {other:?}"),
+            },
+        );
+        assert_eq!(res.unwrap().0.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn fs_wrapper_hides_native_module_and_tracks_os_chdir() {
+        let mut pending = VecDeque::new();
+        let mut seen = Vec::new();
+        let (_prints, res) = run_turn_with_host(
+            r#"
+import os
+import fs
+from fs import glob, grep, read_text
+
+try:
+    import _fastexec_fs
+    raise AssertionError("expected ModuleNotFoundError")
+except ModuleNotFoundError:
+    pass
+
+assert not hasattr(fs, "_os")
+assert not hasattr(fs, "_native")
+assert fs._make_fs is None
+
+await glob("*.rs")
+os.chdir("sub")
+await glob("*.rs")
+await grep("needle")
+await read_text("a.txt")
+os.chdir("..")
+await read_text("root.txt")
+"ok"
+"#,
+            &[],
+            "fs-chdir",
+            |msg, _| match msg {
+                WorkerToHost::StartCall {
+                    call_id,
+                    tool,
+                    args_json,
+                    cwd,
+                } => {
+                    let args: Value = serde_json::from_str(&args_json).unwrap();
+                    let payload = match tool.as_str() {
+                        "fs.stat" => {
+                            json!({"kind": "dir", "size": 0, "mtimeMs": null, "readonly": false, "isSymlink": false, "mode": 0o040755})
+                        }
+                        "fs.glob" => json!({"root": "/work", "paths": [], "truncated": false}),
+                        "fs.grep" => json!({"matches": []}),
+                        _ => json!("ok"),
+                    };
+                    if tool != "fs.stat" {
+                        seen.push((tool.clone(), cwd.clone(), args));
+                    }
+                    pending.push_back(ok_envelope(call_id, payload));
+                    None
+                }
+                WorkerToHost::WaitFutures => Some(HostToWorker::FuturesResolved {
+                    results: pending.drain(..).collect(),
+                }),
+                other => panic!("unexpected frame: {other:?}"),
+            },
+        );
+        assert_eq!(res.unwrap().0.as_deref(), Some("ok"));
+        assert_eq!(
+            seen,
+            vec![
+                ("fs.glob".into(), None, json!({"pattern": "*.rs"})),
+                (
+                    "fs.glob".into(),
+                    Some("/sub".into()),
+                    json!({"pattern": "*.rs"})
+                ),
+                (
+                    "fs.grep".into(),
+                    Some("/sub".into()),
+                    json!({"pattern": "needle"})
+                ),
+                (
+                    "fs.readText".into(),
+                    Some("/sub".into()),
+                    json!({"path": "a.txt"})
+                ),
+                ("fs.readText".into(), None, json!({"path": "root.txt"})),
+            ]
+        );
+    }
+
+    #[test]
     fn async_fs_translates_monty_paths_for_windows() {
         for cwd in ["C:/repo", "//server/share/repo"] {
             let root = virtual_cwd(cwd);
             let mut glob = CallArgs::new();
-            glob.push_kwarg("root", MontyObject::path(&root));
-            assert_eq!(parse_glob_args(&glob, cwd).unwrap()["root"], cwd);
+            glob.push_kwarg("path", MontyObject::path(&root));
+            assert_eq!(parse_glob_args(&[], &glob, cwd).unwrap()["path"], cwd);
 
             let mut grep = CallArgs::new();
             grep.push_arg(MontyObject::string("needle"));
@@ -1466,18 +1752,37 @@ await expect_err(lambda: fs.glob(exclude="not-a-list"), TypeError)
                 "path",
                 MontyObject::list([MontyObject::path(&root), MontyObject::string("src")]),
             );
+            let grep_pos: Vec<_> = grep.args().collect();
             assert_eq!(
-                parse_grep_args(&grep, cwd).unwrap()["path"],
+                parse_grep_args(&grep_pos, &grep, cwd).unwrap()["path"],
                 json!([cwd, "src"])
             );
 
             let mut read = CallArgs::new();
             read.push_arg(MontyObject::path(format!("{root}/file.txt")));
+            let read_pos: Vec<_> = read.args().collect();
             assert_eq!(
-                parse_read_text_args(&read, cwd).unwrap()["path"],
+                parse_read_text_args(&read_pos, &read, cwd).unwrap()["path"],
                 format!("{cwd}/file.txt")
             );
         }
+        // Windows drive root normalizes identically between initial_vcwd and os.getcwd().
+        let vcwd = virtual_cwd("C:/");
+        assert_eq!(monty_types::normalize_virtual_path(&vcwd), "/C:");
+        assert_eq!(translate_os_path("/C:", "C:/"), "C:/");
+        let mut drive_call = CallArgs::new();
+        drive_call.push_arg(MontyObject::string("/C:"));
+        drive_call.push_arg(MontyObject::string("*.rs"));
+        let (_, _, override_root) =
+            build_fs_async_call("fs.glob", &drive_call, "/C:", "C:/").unwrap();
+        assert_eq!(override_root, None);
+        // Embedded Windows drive after os.chdir translates to the target drive path.
+        let mut embedded_call = CallArgs::new();
+        embedded_call.push_arg(MontyObject::string("/C:/sub/D:/other"));
+        embedded_call.push_arg(MontyObject::string("*.rs"));
+        let (_, _, override_embedded) =
+            build_fs_async_call("fs.glob", &embedded_call, "/C:", "C:/").unwrap();
+        assert_eq!(override_embedded.as_deref(), Some("D:/other"));
     }
 
     #[test]

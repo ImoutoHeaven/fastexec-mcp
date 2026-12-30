@@ -251,7 +251,6 @@ fn turn_inputs(new_session: bool) -> NamedValues {
     inputs.push("tools", tools_module());
     if new_session {
         inputs.push("sh", sh_object());
-        inputs.push("fs", python_fs::fs_module());
         inputs.push("yaml", yaml_module());
     }
     inputs.push("text", MontyObject::function("text", None));
@@ -264,7 +263,6 @@ fn resolve_builtin_name(name: &str) -> NameLookupResult {
     match name {
         "tools" => NameLookupResult::Value(tools_module()),
         "sh" => NameLookupResult::Value(sh_object()),
-        "fs" => NameLookupResult::Value(python_fs::fs_module()),
         "yaml" => NameLookupResult::Value(yaml_module()),
         "text" => NameLookupResult::Value(MontyObject::function("text", None)),
         "attach" => NameLookupResult::Value(MontyObject::function("attach", None)),
@@ -358,6 +356,7 @@ impl<W: Write> PrintWriterCallback for FramePrinter<'_, W> {
 
 struct TurnState {
     turn_nonce: String,
+    initial_vcwd: String,
     host_cwd: String,
     next_handle_seq: u64,
     attachment_handles: HashMap<String, u64>,
@@ -365,9 +364,10 @@ struct TurnState {
 }
 
 impl TurnState {
-    fn new(turn_nonce: String, host_cwd: String) -> Self {
+    fn new(turn_nonce: String, initial_vcwd: String, host_cwd: String) -> Self {
         Self {
             turn_nonce,
+            initial_vcwd,
             host_cwd,
             next_handle_seq: 1,
             attachment_handles: HashMap::new(),
@@ -459,7 +459,7 @@ pub(crate) fn run_worker(
     let mut repl = if new_session {
         MontyRepl::new(
             SCRIPT_NAME,
-            ResourceTracker::new(limits),
+            ResourceTracker::new(ResourceLimits::default()),
             CompileOptions::default(),
         )
         .with_os_policy(worker_os_policy())
@@ -490,9 +490,17 @@ pub(crate) fn run_worker(
     };
     let vcwd = python_fs::virtual_cwd(&cwd);
     repl.set_cwd(&vcwd);
+    if new_session {
+        repl = match bootstrap_fs_module(repl) {
+            Ok(repl) => repl,
+            Err(err) => return emit_start_error(writer, *err),
+        };
+        repl.tracker_mut().tighten_limits(&limits);
+    }
+    let initial_vcwd = monty_types::normalize_virtual_path(&vcwd).into_owned();
     drop(snapshot_blob);
 
-    let mut state = TurnState::new(turn_nonce, cwd);
+    let mut state = TurnState::new(turn_nonce, initial_vcwd, cwd);
     let mut suspensions: usize = 0;
 
     let step = {
@@ -625,6 +633,43 @@ pub(crate) fn run_worker(
                 progress = match step {
                     Ok(next) => next,
                     Err(err) => return emit_start_error(writer, *err),
+                };
+            }
+        }
+    }
+}
+
+fn bootstrap_fs_module(repl: MontyRepl) -> Result<MontyRepl, Box<ReplStartError>> {
+    let mut progress = repl.feed_start("import fs", NamedValues::new(), PrintWriter::Disabled)?;
+    loop {
+        match progress {
+            ReplProgress::Complete { repl, .. } => return Ok(repl),
+            ReplProgress::OsCall(os_call) => match &os_call.function_call {
+                OsFunctionCall::Import(args) if args.module == "fs" => {
+                    progress = os_call.resume(
+                        ExtFunctionResult::ModuleFile(python_fs::fs_module_file()),
+                        PrintWriter::Disabled,
+                    )?;
+                }
+                OsFunctionCall::Import(args) if args.module == "_fastexec_fs" => {
+                    progress =
+                        os_call.resume(python_fs::native_fs_module(), PrintWriter::Disabled)?;
+                }
+                other => {
+                    let exc = other.on_no_handler();
+                    progress = os_call.resume(exc, PrintWriter::Disabled)?;
+                }
+            },
+            other => {
+                let exc = MontyException::new(
+                    ExcType::RuntimeError,
+                    Some("Unexpected suspension during fs bootstrap.".into()),
+                );
+                progress = match other {
+                    ReplProgress::NameLookup(l) => l.abort(exc, PrintWriter::Disabled)?,
+                    ReplProgress::FunctionCall(c) => c.abort(exc, PrintWriter::Disabled)?,
+                    ReplProgress::ResolveFutures(r) => r.abort(exc, PrintWriter::Disabled)?,
+                    ReplProgress::Complete { .. } | ReplProgress::OsCall(_) => unreachable!(),
                 };
             }
         }
@@ -787,6 +832,7 @@ fn handle_function_call(
                             call_id: u64::from(call_id),
                             tool,
                             args_json,
+                            cwd: None,
                         },
                         &[],
                     )?;
@@ -796,8 +842,13 @@ fn handle_function_call(
             }
         }
         (None, "fs.glob" | "fs.grep" | "fs.read_text") => {
-            match python_fs::build_fs_async_call(name, &call.args, &state.host_cwd) {
-                Ok((tool, args_json)) => {
+            match python_fs::build_fs_async_call(
+                name,
+                &call.args,
+                &state.initial_vcwd,
+                &state.host_cwd,
+            ) {
+                Ok((tool, args_json, cwd)) => {
                     let call_id = call.call_id;
                     state.call_tools.insert(call_id, tool.clone());
                     write_frame_sync(
@@ -806,6 +857,7 @@ fn handle_function_call(
                             call_id: u64::from(call_id),
                             tool,
                             args_json,
+                            cwd,
                         },
                         &[],
                     )?;
@@ -824,6 +876,7 @@ fn handle_function_call(
                         call_id: u64::from(call_id),
                         tool: "sleep".into(),
                         args_json: ms_str,
+                        cwd: None,
                     },
                     &[],
                 )?;
@@ -929,6 +982,7 @@ fn handle_os_call(
                     call_id: u64::from(call_id),
                     tool: "sleep".into(),
                     args_json: ms_str,
+                    cwd: None,
                 },
                 &[],
             )?;
@@ -946,6 +1000,7 @@ fn handle_os_call(
                     call_id: u64::from(call_id),
                     tool: "sleep".into(),
                     args_json: ms_str,
+                    cwd: None,
                 },
                 &[],
             )?;
@@ -964,9 +1019,12 @@ fn handle_os_call(
         OsFunctionCall::Import(args) if args.module == "shlex" => {
             run_with_printer(writer, |pw| os_call.resume(shlex_module(), pw))
         }
-        OsFunctionCall::Import(args) if args.module == "fs" => {
-            run_with_printer(writer, |pw| os_call.resume(python_fs::fs_module(), pw))
-        }
+        OsFunctionCall::Import(args) if args.module == "fs" => run_with_printer(writer, |pw| {
+            os_call.resume(
+                ExtFunctionResult::ModuleFile(python_fs::fs_module_file()),
+                pw,
+            )
+        }),
         OsFunctionCall::Import(args) if args.module == "yaml" => {
             run_with_printer(writer, |pw| os_call.resume(yaml_module(), pw))
         }
@@ -1532,6 +1590,7 @@ print("b")
                     call_id,
                     tool,
                     args_json,
+                    ..
                 } => {
                     assert_eq!(tool, "read");
                     let args: Value = serde_json::from_str(&args_json).unwrap();
@@ -1576,6 +1635,7 @@ text({"sum": add5(item.count), "out": out["output"]})
                     call_id,
                     tool,
                     args_json,
+                    ..
                 } => {
                     assert_eq!(tool, "exec");
                     let args: Value = serde_json::from_str(&args_json).unwrap();
@@ -1714,6 +1774,7 @@ r1, r2, r3 = await asyncio.gather(
                     call_id,
                     tool,
                     args_json,
+                    ..
                 } => {
                     events.push(format!("start:{tool}:{args_json}"));
                     let _ = call_id;

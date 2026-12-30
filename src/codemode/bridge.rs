@@ -538,6 +538,15 @@ impl Host {
         tool: &str,
         arguments: &str,
     ) -> Result<u64, crate::lease::Owned<SyncCallError>> {
+        self.call_with_cwd(tool, arguments, None)
+    }
+
+    pub(super) fn call_with_cwd(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+        cwd_override: Option<&str>,
+    ) -> Result<u64, crate::lease::Owned<SyncCallError>> {
         if self.script.interrupted() || self.script.control().cancel_token().is_cancelled() {
             return Err(crate::lease::Owned::new(
                 SyncCallError::Type("The script is ending; no new tool calls can start.".into()),
@@ -546,7 +555,12 @@ impl Host {
         }
         // QuickJS owns the borrowed UTF-8 input. Reserve before creating Rust
         // Value strings, escape scratch, typed arguments and worker copies.
-        let bytes = arguments.len().saturating_add(tool.len()).saturating_mul(4);
+        let cwd_len = cwd_override.map_or(0, str::len);
+        let raw_len = arguments
+            .len()
+            .saturating_add(tool.len())
+            .saturating_add(cwd_len);
+        let bytes = raw_len.saturating_mul(4);
         let containers = if tool == "sleep" {
             0
         } else {
@@ -560,7 +574,7 @@ impl Host {
         let peak = bytes.saturating_add(containers);
         let (mut lease, control) = if let Some(lease) = self.launch.memory().try_acquire(peak) {
             (lease, false)
-        } else if arguments.len().saturating_add(tool.len()) <= crate::lease::SHORT_INPUT {
+        } else if raw_len <= crate::lease::SHORT_INPUT {
             (
                 self.launch
                     .control_memory()
@@ -591,7 +605,7 @@ impl Host {
                     action: None,
                     task_id: None,
                 },
-                arguments.len(),
+                arguments.len().saturating_add(cwd_len),
                 input_owner.clone(),
             )
             .map_err(|error| {
@@ -637,6 +651,14 @@ impl Host {
                 ));
             }
         };
+        if cwd_override.is_some() && !matches!(&request, ToolCall::Fs(_)) {
+            lock(&self.script.0.report).remove(id);
+            return Err(crate::lease::Owned::new(
+                SyncCallError::Type("cwd override is only supported for filesystem calls.".into()),
+                input_owner,
+            ));
+        }
+        let fs_cwd_override = cwd_override.map(str::to_owned);
         let (is_control, slots) = match &request {
             ToolCall::Exec(request) => (
                 matches!(request.action, Action::Kill | Action::List),
@@ -844,7 +866,12 @@ impl Host {
                                 );
                             }
                             super::fs_bridge::execute_and_encode(
-                                *call, &fs_launch, &fs_script, id, &fs_cancel,
+                                *call,
+                                fs_cwd_override.as_deref(),
+                                &fs_launch,
+                                &fs_script,
+                                id,
+                                &fs_cancel,
                             )
                         })
                         .await;

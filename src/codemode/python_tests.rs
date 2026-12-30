@@ -915,14 +915,14 @@ try:
 except TypeError:
     pass
 
-# Multi-pattern + include + types (clean key set when no symlink in dir_b).
-clean = await fs.glob(["**/*.toml"], root=Path("dir_b"), include=["**/*.md"], types=["toml", "markdown"])
+# Multi-pattern + path + types (clean key set when no symlink in dir_b).
+clean = await fs.glob(["**/*.toml", "**/*.md"], path=Path("dir_b"), types=["toml", "markdown"])
 assert set(clean.keys()) == {{"root", "paths", "truncated"}}, clean
-assert clean["paths"] == ["cfg.toml", "notes.md"], clean
+assert clean["paths"] == ["dir_b/cfg.toml", "dir_b/notes.md"], clean
 assert clean["truncated"] is False
 
 # Truncation telemetry uses snake_case.
-trunc = await fs.glob(["**/*.rs", "**/*.toml"], include=["**/*.md"], types=["rust", "toml", "markdown"], max_results=2)
+trunc = await fs.glob(["**/*.rs", "**/*.toml", "**/*.md"], types=["rust", "toml", "markdown"], max_results=2)
 assert trunc["truncated"] is True, trunc
 assert trunc["truncated_reason"] == "max_results", trunc
 assert len(trunc["paths"]) == 2, trunc
@@ -955,7 +955,7 @@ assert fwm["bytes_read"] <= 8192, fwm
 
 # files_without_match lists non-matching files.
 fwom = await fs.grep("FIRST_HIT", path="dir_b", mode="files_without_match", types=["rust"])
-assert fwom["files"] == ["nohit.rs"], fwom
+assert fwom["files"] == ["dir_b/nohit.rs"], fwom
 
 # count mode + max_count cap.
 cnt = await fs.grep("a", path="dir_a/two.rs", mode="count", max_count=1)
@@ -976,4 +976,73 @@ assert mm["truncated_reason"] == "max_matches", mm
         .await;
     assert!(status_line(&out).starts_with("[exited 0] "), "{out}");
     assert!(out.contains("ripgrep-py-ok"), "{out}");
+}
+
+#[tokio::test]
+async fn python_os_chdir_syncs_fs_calls_and_resets_next_turn() {
+    let f = PyFixture::new();
+    std::fs::create_dir_all(f.dir.join("sub/nested")).unwrap();
+    std::fs::create_dir_all(f.dir.join("other")).unwrap();
+    std::fs::write(f.dir.join("root.txt"), "at-root\n").unwrap();
+    std::fs::write(f.dir.join("sub/a.rs"), "pub fn alpha() {}\n").unwrap();
+    std::fs::write(f.dir.join("sub/nested/b.rs"), "pub fn beta() {}\n").unwrap();
+    std::fs::write(f.dir.join("other/ext.txt"), "outside-sub\n").unwrap();
+    let other_abs = crate::files::path::display_path(&f.dir.join("other"));
+
+    let t1 = f
+        .run_py(
+            &format!(
+                r#"
+import os
+from pathlib import Path
+import fs
+from fs import glob, grep, read_text
+
+os.chdir("sub")
+g = await fs.glob("**/*.rs")
+assert g["paths"] == ["a.rs", "nested/b.rs"], g
+assert await read_text(g["paths"][0]) == "pub fn alpha() {{}}\n"
+with open(g["paths"][1]) as fp:
+    assert fp.read() == "pub fn beta() {{}}\n"
+
+m = await grep("beta", path=Path("nested"))
+assert m["matches"][0]["path"] == "nested/b.rs", m
+assert await fs.read_text(m["matches"][0]["path"]) == "pub fn beta() {{}}\n"
+
+g_rel = await glob("*.rs", path="nested")
+assert g_rel["paths"] == ["nested/b.rs"], g_rel
+
+# Absolute chdir to sibling directory
+os.chdir({other_abs:?})
+assert await read_text("ext.txt") == "outside-sub\n"
+
+# Return to root via relative path
+os.chdir("..")
+assert await read_text("root.txt") == "at-root\n"
+
+# Leave cwd inside sub to verify next-turn reset.
+os.chdir("sub")
+"turn1-ok"
+"#
+            ),
+            None,
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t1).starts_with("[exited 0] "), "{t1}");
+    assert!(t1.contains("turn1-ok"), "{t1}");
+    let sid = extract_session_id(&t1);
+
+    let t2 = f
+        .run_py(
+            r#"
+assert await fs.read_text("root.txt") == "at-root\n"
+"turn2-reset-ok"
+"#,
+            Some(&sid),
+            Some(15_000),
+        )
+        .await;
+    assert!(status_line(&t2).starts_with("[exited 0] "), "{t2}");
+    assert!(t2.contains("turn2-reset-ok"), "{t2}");
 }

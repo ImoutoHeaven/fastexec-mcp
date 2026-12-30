@@ -3896,7 +3896,7 @@ fn codemode_python_ripgrep_options_and_daemon_cwd_gitignore() {
 from pathlib import Path
 import fs
 
-g = await fs.glob(["**/*.rs", "**/*.toml"], include=["**/*.md"], types=["rust", "toml", "markdown"])
+g = await fs.glob(["**/*.rs", "**/*.toml", "**/*.md"], types=["rust", "toml", "markdown"])
 assert set(g.keys()) == {"root", "paths", "truncated"}, g
 assert "ignored.rs" not in g["paths"], g
 assert "dir_a/lib.rs" in g["paths"], g

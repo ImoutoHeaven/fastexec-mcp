@@ -631,8 +631,8 @@ pub(super) fn run_vm(
                                     }
                                     read_fut = Some(Box::pin(read_next_frame(stdout, Arc::clone(&launch))));
                                 }
-                                WorkerToHost::StartCall { call_id, tool, args_json } => {
-                                    let call_res = host.borrow_mut().call(&tool, &args_json);
+                                WorkerToHost::StartCall { call_id, tool, args_json, cwd } => {
+                                    let call_res = host.borrow_mut().call_with_cwd(&tool, &args_json, cwd.as_deref());
                                     match call_res {
                                         Ok(host_id) => {
                                             worker_to_host.insert(call_id, host_id);

@@ -79,6 +79,8 @@ pub(crate) enum WorkerToHost {
         call_id: u64,
         tool: String,
         args_json: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     Attach {
         call_id: u64,
@@ -124,8 +126,11 @@ impl WorkerToHost {
         match self {
             Self::WaitFutures => blob_len <= SHORT_INPUT,
             Self::StartCall {
-                tool, args_json, ..
-            } if tool == "exec" && blob_len == 0 => {
+                tool,
+                args_json,
+                cwd,
+                ..
+            } if tool == "exec" && cwd.is_none() && blob_len == 0 => {
                 serde_json::from_str::<ExecAction<'_>>(args_json)
                     .is_ok_and(|args| matches!(args.action, "list" | "kill"))
             }
@@ -386,6 +391,7 @@ mod tests {
             call_id: 1,
             tool: "exec".into(),
             args_json: serde_json::json!({"action": action}).to_string(),
+            cwd: None,
         };
         for (msg, blob, allowed) in [
             (exec("list"), vec![], true),
