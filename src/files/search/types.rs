@@ -31,7 +31,6 @@ pub(crate) struct WalkOptions {
     pub(crate) hidden: bool,
     pub(crate) follow_symlinks: bool,
     pub(crate) max_depth: Option<usize>,
-    pub(crate) include: Vec<String>,
     pub(crate) exclude: Vec<String>,
     pub(crate) types: Vec<String>,
     pub(crate) types_not: Vec<String>,
@@ -44,7 +43,6 @@ impl Default for WalkOptions {
             hidden: false,
             follow_symlinks: false,
             max_depth: None,
-            include: Vec::new(),
             exclude: Vec::new(),
             types: Vec::new(),
             types_not: Vec::new(),
@@ -75,7 +73,7 @@ impl GlobKind {
 #[derive(Debug, Clone)]
 pub(crate) struct GlobRequest {
     pub(crate) pattern: Option<Vec<String>>,
-    pub(crate) root: Option<String>,
+    pub(crate) path: Option<String>,
     pub(crate) kind: GlobKind,
     pub(crate) max_results: usize,
     pub(crate) walk: WalkOptions,
@@ -85,7 +83,7 @@ impl Default for GlobRequest {
     fn default() -> Self {
         Self {
             pattern: None,
-            root: None,
+            path: None,
             kind: GlobKind::File,
             max_results: DEFAULT_GLOB_MAX_RESULTS,
             walk: WalkOptions::default(),
@@ -154,6 +152,7 @@ pub(crate) struct GrepRequest {
     pub(crate) word: bool,
     pub(crate) multiline: bool,
     pub(crate) mode: GrepMode,
+    pub(crate) include: Vec<String>,
     pub(crate) walk: WalkOptions,
     pub(crate) encoding: Option<String>,
     pub(crate) context: usize,
@@ -173,6 +172,7 @@ impl GrepRequest {
             word: false,
             multiline: false,
             mode: GrepMode::Content,
+            include: Vec::new(),
             walk: WalkOptions::default(),
             encoding: None,
             context: 0,

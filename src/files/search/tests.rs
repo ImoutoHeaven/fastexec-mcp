@@ -712,10 +712,19 @@ fn validation_and_cancellation() {
     let launch = launch_in(&dir);
     fs::write(dir.join("a.txt"), "hit\n").unwrap();
 
-    let mut bad_inc = GlobRequest::default();
-    bad_inc.walk.include = vec!["!foo".into()];
+    let mut bad_inc = GrepRequest::new("hit");
+    bad_inc.include = vec!["!*.rs".into()];
     assert_eq!(
-        glob(&bad_inc, &launch, None).unwrap_err().kind,
+        grep(&bad_inc, &launch, None).unwrap_err().kind,
+        FsErrorKind::Validation
+    );
+
+    let bad_glob = GlobRequest {
+        pattern: Some(vec!["!*.rs".into()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        glob(&bad_glob, &launch, None).unwrap_err().kind,
         FsErrorKind::Validation
     );
 
@@ -857,7 +866,7 @@ fn grep_include_respects_gitignore_and_hidden() {
     fs::write(dir.join("other.txt"), "needle\n").unwrap();
 
     let mut req = GrepRequest::new("needle");
-    req.walk.include = vec!["**/*.rs".into()];
+    req.include = vec!["**/*.rs".into()];
     let (res, _) = grep(&req, &launch, None).unwrap();
     let paths: Vec<&str> = res.matches.iter().map(|m| m.path.as_str()).collect();
     assert_eq!(paths, vec!["kept.rs"]);
@@ -867,6 +876,7 @@ fn grep_include_respects_gitignore_and_hidden() {
     assert_eq!(res.matches.len(), 1);
     let (listed, _) = glob(
         &GlobRequest {
+            pattern: Some(req.include.clone()),
             walk: req.walk.clone(),
             ..Default::default()
         },
@@ -945,7 +955,7 @@ fn prefix_pruning_runtime_walk_skips_sibling_and_preserves_non_pruned() {
     assert_eq!(g_res.walk_errors, 0);
 
     let mut gr_req = GrepRequest::new("needle");
-    gr_req.walk.include = vec!["a/b/*.rs".into()];
+    gr_req.include = vec!["a/b/*.rs".into()];
     gr_req.walk.follow_symlinks = true;
     let (gr_res, _) = grep(&gr_req, &launch, None).unwrap();
     assert_eq!(gr_res.matches.len(), 1);
@@ -970,7 +980,7 @@ fn prefix_pruning_runtime_walk_skips_sibling_and_preserves_non_pruned() {
     let (dot_slash_res, _) = glob(&dot_slash_req, &launch, None).unwrap();
     assert_eq!(dot_slash_res.walk_errors, 0);
     assert_eq!(dot_slash_res.paths, ["a/b/hit.rs"]);
-    gr_req.walk.include = vec!["././a/b/*.rs".into()];
+    gr_req.include = vec!["././a/b/*.rs".into()];
     assert_eq!(grep(&gr_req, &launch, None).unwrap().0.matches.len(), 1);
 
     // Unanchored `*.rs` disables pruning and still finds a/b/hit.rs.
@@ -1086,4 +1096,76 @@ fn glob_reports_an_incomplete_walk_even_when_the_result_limit_also_applies() {
         Some("max_visited")
     );
     assert_eq!(paths, ["a"]);
+}
+
+#[test]
+fn trim_shown_dir_preserves_roots_and_trims_non_root_dirs() {
+    use super::walk::trim_shown_dir;
+    assert_eq!(trim_shown_dir("/".into()), "/");
+    assert_eq!(trim_shown_dir("C:/".into()), "C:/");
+    assert_eq!(trim_shown_dir("C:/repo/".into()), "C:/repo");
+    assert_eq!(
+        trim_shown_dir("//?/Volume{1234}/".into()),
+        "//?/Volume{1234}/"
+    );
+    assert_eq!(
+        trim_shown_dir("//?/Volume{1234}/dir/".into()),
+        "//?/Volume{1234}/dir"
+    );
+    assert_eq!(trim_shown_dir("//srv/share/".into()), "//srv/share");
+}
+
+#[test]
+fn glob_and_grep_emit_cwd_relative_paths_and_fallback_outside_cwd() {
+    let dir = temp_dir("cwd-relative");
+    let cwd = dir.join("workspace");
+    let sub = cwd.join("sub");
+    let ext = dir.join("external");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(sub.join("a.rs"), "needle\n").unwrap();
+    fs::write(ext.join("b.rs"), "needle\n").unwrap();
+    let launch = launch_in(&cwd);
+
+    let (sub_glob, _) = glob(
+        &GlobRequest {
+            pattern: Some(vec!["*.rs".into()]),
+            path: Some("sub".into()),
+            ..Default::default()
+        },
+        &launch,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sub_glob.paths, vec!["sub/a.rs"]);
+    assert!(!sub_glob.root.ends_with('/'));
+
+    let (ext_glob, _) = glob(
+        &GlobRequest {
+            pattern: Some(vec!["*.rs".into()]),
+            path: Some("../external".into()),
+            ..Default::default()
+        },
+        &launch,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ext_glob.paths.len(), 1);
+    assert!(Path::new(&ext_glob.paths[0]).is_absolute());
+    assert!(ext_glob.paths[0].ends_with("/external/b.rs"));
+    assert!(!ext_glob.root.ends_with('/'));
+
+    let mut sub_grep = GrepRequest::new("needle");
+    sub_grep.paths = vec!["sub".into()];
+    let (sub_grep_res, _) = grep(&sub_grep, &launch, None).unwrap();
+    assert_eq!(sub_grep_res.matches.len(), 1);
+    assert_eq!(sub_grep_res.matches[0].path, "sub/a.rs");
+
+    let mut file_grep = GrepRequest::new("needle");
+    file_grep.paths = vec!["sub/a.rs".into()];
+    let (file_grep_res, _) = grep(&file_grep, &launch, None).unwrap();
+    assert_eq!(file_grep_res.matches.len(), 1);
+    assert_eq!(file_grep_res.matches[0].path, "sub/a.rs");
+
+    let _ = fs::remove_dir_all(&dir);
 }

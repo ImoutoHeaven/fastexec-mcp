@@ -68,6 +68,7 @@
     const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
     const defineProperty = Object.defineProperty;
     const objectFreeze = Object.freeze;
+    const objectCreate = Object.create;
     const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     const numberIsFinite = Number.isFinite;
     const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
@@ -237,7 +238,7 @@
             });
         }
     }
-    const members = Object.create(null);
+    const members = objectCreate(null);
     for (const name of ["exec", "read", "write", "edit"]) {
         members[name] = args => {
             const callStack = captureCallStack();
@@ -925,6 +926,18 @@
         }
         throw new TypeErrorCtor("fs.grep path must be a string or array of strings.");
     }
+    function checkGlobPattern(pattern) {
+        if (pattern === undefined || typeof pattern === "string") return;
+        if (isArray(pattern)) {
+            checkStringArray(pattern, "fs.glob pattern array elements must be strings.");
+            return;
+        }
+        throw new TypeErrorCtor("fs.glob pattern must be a string or array of strings.");
+    }
+    function checkGlobPath(path) {
+        if (path === undefined || typeof path === "string") return;
+        throw new TypeErrorCtor("fs.glob path must be a string.");
+    }
     function checkFsOpts(opts, op) {
         if (opts !== undefined && (opts === null || typeof opts !== "object" || isArray(opts))) {
             throw new TypeErrorCtor("fs." + op + " options must be an object.");
@@ -932,10 +945,11 @@
     }
     function buildFsArgs(base, opts, op) {
         checkFsOpts(opts, op);
-        if (opts === undefined) return base;
-        const out = Object.create(null);
-        for (const k in opts) {
-            if (hasOwn(opts, k)) out[k] = opts[k];
+        const out = objectCreate(null);
+        if (opts !== undefined) {
+            for (const k in opts) {
+                if (hasOwn(opts, k)) out[k] = opts[k];
+            }
         }
         for (const k in base) {
             if (hasOwn(base, k)) out[k] = base[k];
@@ -973,27 +987,23 @@
             return callFs("readdir", { path });
         },
         glob(pattern, opts) {
+            let args;
             if (pattern === undefined) {
-                return callFs("glob", {});
-            }
-            if (typeof pattern === "string") {
-                return callFs("glob", buildFsArgs({ pattern }, opts, "glob"));
-            }
-            if (isArray(pattern)) {
-                checkStringArray(pattern, "fs.glob pattern array elements must be strings.");
-                return callFs("glob", buildFsArgs({ pattern }, opts, "glob"));
-            }
-            if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
-                if (pattern.pattern !== undefined && typeof pattern.pattern !== "string") {
-                    if (isArray(pattern.pattern)) {
-                        checkStringArray(pattern.pattern, "fs.glob pattern array elements must be strings.");
-                    } else {
-                        throw new TypeErrorCtor("fs.glob pattern must be a string or array of strings.");
-                    }
+                args = buildFsArgs({}, opts, "glob");
+            } else if (typeof pattern === "string" || isArray(pattern)) {
+                checkGlobPattern(pattern);
+                args = buildFsArgs({ pattern }, opts, "glob");
+            } else if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
+                if (opts !== undefined) {
+                    throw new TypeErrorCtor("fs.glob options must be passed in a single object or after pattern.");
                 }
-                return callFs("glob", pattern);
+                args = buildFsArgs({}, pattern, "glob");
+            } else {
+                throw new TypeErrorCtor("fs.glob pattern must be a string, array of strings, or options object.");
             }
-            throw new TypeErrorCtor("fs.glob pattern must be a string, array of strings, or options object.");
+            checkGlobPattern(args.pattern);
+            checkGlobPath(args.path);
+            return callFs("glob", args);
         },
         grep(pattern, opts) {
             if (typeof pattern === "string") {
@@ -1002,8 +1012,15 @@
                 return callFs("grep", args);
             }
             if (pattern !== null && typeof pattern === "object" && !isArray(pattern)) {
-                checkGrepPath(pattern.path);
-                return callFs("grep", pattern);
+                if (opts !== undefined) {
+                    throw new TypeErrorCtor("fs.grep options must be passed in a single object or after pattern.");
+                }
+                const args = buildFsArgs({}, pattern, "grep");
+                if (args.pattern !== undefined && typeof args.pattern !== "string") {
+                    throw new TypeErrorCtor("fs.grep pattern must be a string.");
+                }
+                checkGrepPath(args.path);
+                return callFs("grep", args);
             }
             throw new TypeErrorCtor("fs.grep pattern must be a string or options object.");
         },

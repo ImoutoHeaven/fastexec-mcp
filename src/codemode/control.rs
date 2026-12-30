@@ -40,7 +40,7 @@ pub struct Request {
     /// Opaque 12-character Python REPL session ID from a prior turn. Omit to start a new session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Working directory for nested exec (when it omits cwd) and relative paths in read, write, and edit. Omit for the session's default working directory.
+    /// Working directory for nested exec (when it omits cwd) and relative paths in fs, read, write, and edit. Omit for the session's default working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// Wait up to this many milliseconds for the script (0-240000, default 30000). Use exec poll to continue waiting.

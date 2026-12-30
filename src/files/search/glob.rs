@@ -6,7 +6,8 @@ use super::types::{
 };
 use super::walk::{
     ERROR_SAMPLE_BYTES, WalkTelemetry, WorkerGrant, build_parallel_walker, build_positive_matcher,
-    check_cancelled, rel_forward_slash, validate_walk_options,
+    check_cancelled, format_search_entry_path, rel_forward_slash, trim_shown_dir,
+    validate_walk_options,
 };
 use crate::env::LaunchContext;
 use crate::files::fs_ops::{FsError, FsErrorKind, map_io_error, resolve_fs_path};
@@ -19,27 +20,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
 
-fn merge_positive_globs(
-    pattern: Option<&[String]>,
-    include: &[String],
-) -> Result<Vec<String>, FsError> {
-    let mut out = Vec::new();
-    if let Some(pats) = pattern {
-        for pat in pats {
-            if pat.starts_with('!') {
-                return Err(FsError::validation(format!(
-                    "glob pattern {pat:?} must not start with '!'; use exclude for negations."
-                )));
-            }
-            if !pat.is_empty() {
-                out.push(pat.clone());
-            }
-        }
-    }
-    out.extend(include.iter().cloned());
-    Ok(out)
-}
-
 struct GlobShared {
     paths: Vec<String>,
     lease: Lease,
@@ -48,7 +28,8 @@ struct GlobShared {
 }
 
 struct GlobContext<'a> {
-    root: &'a Path,
+    walk_root: &'a Path,
+    cwd: &'a Path,
     kind: GlobKind,
     follow_symlinks: bool,
     pos_matcher: Option<&'a Override>,
@@ -137,7 +118,7 @@ impl ParallelVisitor for GlobWorker<'_> {
         if entry.depth() == 0 {
             return WalkState::Continue;
         }
-        let rel = rel_forward_slash(self.ctx.root, entry.path());
+        let rel = rel_forward_slash(self.ctx.walk_root, entry.path());
         if rel.is_none() {
             self.telemetry.skipped_non_utf8 += 1;
         }
@@ -174,10 +155,11 @@ impl ParallelVisitor for GlobWorker<'_> {
         {
             return WalkState::Continue;
         }
+        let emitted = format_search_entry_path(self.ctx.cwd, entry.path());
         let old = self.paths.capacity();
         let grow = self.paths.len() == old;
         let next = if grow { (old * 2).max(4) } else { 0 };
-        if !self.charge(rel.capacity() + next * size_of::<String>()) {
+        if !self.charge(emitted.capacity() + next * size_of::<String>()) {
             self.ctx.overloaded.store(true, Ordering::Release);
             return WalkState::Quit;
         }
@@ -185,7 +167,7 @@ impl ParallelVisitor for GlobWorker<'_> {
             self.paths.reserve_exact(next - old);
             self.local_credit += old * size_of::<String>();
         }
-        self.paths.push(rel);
+        self.paths.push(emitted);
         WalkState::Continue
     }
 }
@@ -239,14 +221,18 @@ pub(crate) fn glob(
         ));
     }
 
-    let root_raw = req.root.as_deref().unwrap_or(".");
+    let root_raw = req.path.as_deref().unwrap_or(".");
     let prepared = with_path_workspace(root_raw, launch, 0, |_| {
         let resolved = resolve_fs_path(root_raw, launch)?;
-        let shown = display_path(&resolved);
+        let shown = trim_shown_dir(display_path(&resolved));
         Ok::<_, FsError>((resolved, shown))
     })
     .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))?;
-    let (root, shown_root) = prepared.value?;
+    let crate::lease::Owned {
+        value,
+        owner: workspace_owner,
+    } = prepared;
+    let (root, shown_root) = value?;
 
     let meta = std::fs::metadata(&root).map_err(|err| map_io_error("list", &shown_root, err))?;
     if !meta.is_dir() {
@@ -256,7 +242,19 @@ pub(crate) fn glob(
         ));
     }
 
-    let pos_globs = merge_positive_globs(req.pattern.as_deref(), &req.walk.include)?;
+    let mut pos_globs = Vec::new();
+    if let Some(pats) = req.pattern.as_deref() {
+        for pat in pats {
+            if pat.starts_with('!') {
+                return Err(FsError::validation(format!(
+                    "glob pattern {pat:?} must not start with '!'; use exclude for negations."
+                )));
+            }
+            if !pat.is_empty() {
+                pos_globs.push(pat.clone());
+            }
+        }
+    }
     // Apply positive globs via pos_matcher rather than WalkBuilder::overrides because
     // ignore crate overrides take precedence over .gitignore and hidden filters.
     let pos_matcher = build_positive_matcher(&root, &pos_globs)?;
@@ -269,6 +267,7 @@ pub(crate) fn glob(
     if !initial_lease.try_resize(initial_retained) {
         return Err(FsError::overload(pool_limit, "while listing files"));
     }
+    drop(workspace_owner);
 
     let walker = build_parallel_walker(
         &root,
@@ -279,7 +278,8 @@ pub(crate) fn glob(
     )?;
 
     let ctx = GlobContext {
-        root: &root,
+        walk_root: &root,
+        cwd: &launch.cwd,
         kind: req.kind,
         follow_symlinks: req.walk.follow_symlinks,
         pos_matcher: pos_matcher.as_ref(),

@@ -11,7 +11,7 @@ use super::types::{
 };
 use super::walk::{
     WalkTelemetry, WorkerGrant, build_parallel_walker, build_types, check_cancelled,
-    rel_forward_slash, truncate_prefix_utf8, validate_walk_options,
+    format_search_entry_path, rel_forward_slash, truncate_prefix_utf8, validate_walk_options,
 };
 use crate::env::LaunchContext;
 use crate::files::encoding;
@@ -677,7 +677,7 @@ impl GrepContext<'_> {
 struct GrepWorker<'a> {
     ctx: &'a GrepContext<'a>,
     root: &'a Path,
-    format_cwd: Option<&'a Path>,
+    cwd: &'a Path,
     pos_matcher: Option<&'a Override>,
     scratch: Option<WorkerScratch>,
     files_matched: usize,
@@ -855,12 +855,7 @@ impl ParallelVisitor for GrepWorker<'_> {
         {
             return WalkState::Continue;
         }
-        let disp = match self.format_cwd {
-            Some(cwd) => {
-                rel_forward_slash(cwd, entry.path()).unwrap_or_else(|| display_path(entry.path()))
-            }
-            None => rel,
-        };
+        let disp = format_search_entry_path(self.cwd, entry.path());
         if let Ok(meta) = entry.metadata()
             && meta.len() > self.ctx.req.max_file_bytes as u64
         {
@@ -903,7 +898,7 @@ impl ParallelVisitor for GrepWorker<'_> {
 struct GrepBuilder<'a> {
     ctx: &'a GrepContext<'a>,
     root: &'a Path,
-    format_cwd: Option<&'a Path>,
+    cwd: &'a Path,
     pos_matcher: Option<&'a Override>,
 }
 
@@ -922,7 +917,7 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
         Box::new(GrepWorker {
             ctx: self.ctx,
             root: self.root,
-            format_cwd: self.format_cwd,
+            cwd: self.cwd,
             pos_matcher: self.pos_matcher,
             scratch,
             files_matched: 0,
@@ -937,6 +932,13 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
 
 fn validate_grep_request(req: &GrepRequest) -> Result<(), FsError> {
     validate_walk_options(&req.walk)?;
+    for pat in &req.include {
+        if pat.starts_with('!') {
+            return Err(FsError::validation(format!(
+                "include pattern {pat:?} must not start with '!'; use exclude for negations."
+            )));
+        }
+    }
     if req.paths.is_empty() {
         return Err(FsError::validation("path must not be empty."));
     }
@@ -1016,7 +1018,6 @@ pub(crate) fn grep(
     if targets.iter().any(|(_, _, is_dir)| !is_dir) {
         build_types(&req.walk.types, &req.walk.types_not)?;
     }
-    let multi_root = targets.len() > 1;
     let has_dir = targets.iter().any(|(_, _, is_dir)| *is_dir);
     let grant = if has_dir {
         Some(WorkerGrant::acquire())
@@ -1084,7 +1085,7 @@ pub(crate) fn grep(
         }),
     };
 
-    for (target, shown_target, is_dir) in &targets {
+    for (target, _, is_dir) in &targets {
         check_cancelled(cancel, "while searching files")?;
         if ctx.cancelled.load(Ordering::Acquire) {
             return Err(FsError::cancelled("while searching files"));
@@ -1101,11 +1102,7 @@ pub(crate) fn grep(
             break;
         }
         if !*is_dir {
-            let disp = if multi_root {
-                rel_forward_slash(&launch.cwd, target).unwrap_or_else(|| shown_target.clone())
-            } else {
-                shown_target.clone()
-            };
+            let disp = format_search_entry_path(&launch.cwd, target);
             let mut scratch = ctx.scratches[0]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1118,7 +1115,7 @@ pub(crate) fn grep(
             let mut worker = GrepWorker {
                 ctx: &ctx,
                 root: target,
-                format_cwd: None,
+                cwd: &launch.cwd,
                 pos_matcher: None,
                 scratch: None,
                 files_matched: 0,
@@ -1135,13 +1132,13 @@ pub(crate) fn grep(
             worker.commit_outcome(&disp, outcome);
         } else {
             // Apply positive globs via pos_matcher after .gitignore/hidden filtering, matching glob.rs.
-            let pos_matcher = super::walk::build_positive_matcher(target, &req.walk.include)?;
+            let pos_matcher = super::walk::build_positive_matcher(target, &req.include)?;
             let walker =
-                build_parallel_walker(target, &req.walk, worker_count, &req.walk.include, true)?;
+                build_parallel_walker(target, &req.walk, worker_count, &req.include, true)?;
             let mut builder = GrepBuilder {
                 ctx: &ctx,
                 root: target,
-                format_cwd: multi_root.then_some(launch.cwd.as_path()),
+                cwd: &launch.cwd,
                 pos_matcher: pos_matcher.as_ref(),
             };
             walker.visit(&mut builder);

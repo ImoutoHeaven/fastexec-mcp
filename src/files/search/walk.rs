@@ -2,6 +2,7 @@
 
 use super::types::{MAX_DEPTH_LIMIT, MAX_ERROR_BYTES, MAX_ERROR_SAMPLES, WalkOptions};
 use crate::files::fs_ops::FsError;
+use crate::files::path::display_path;
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::types::{Types, TypesBuilder};
 use ignore::{WalkBuilder, WalkParallel};
@@ -168,6 +169,31 @@ pub(super) fn rel_forward_slash(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
+pub(super) fn format_search_entry_path(cwd: &Path, entry_path: &Path) -> String {
+    rel_forward_slash(cwd, entry_path).unwrap_or_else(|| display_path(entry_path))
+}
+
+pub(super) fn trim_shown_dir(mut shown: String) -> String {
+    while shown.ends_with('/') {
+        if shown.len() == 1 {
+            break;
+        }
+        let bytes = shown.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        if shown
+            .strip_prefix("//?/Volume{")
+            .and_then(|rest| rest.strip_suffix("}/"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            break;
+        }
+        shown.pop();
+    }
+    shown
+}
+
 pub(super) fn validate_walk_options(opts: &WalkOptions) -> Result<(), FsError> {
     if let Some(depth) = opts.max_depth
         && (depth == 0 || depth > MAX_DEPTH_LIMIT)
@@ -175,13 +201,6 @@ pub(super) fn validate_walk_options(opts: &WalkOptions) -> Result<(), FsError> {
         return Err(FsError::validation(format!(
             "maxDepth must be between 1 and {MAX_DEPTH_LIMIT}."
         )));
-    }
-    for pat in &opts.include {
-        if pat.starts_with('!') {
-            return Err(FsError::validation(format!(
-                "include pattern {pat:?} must not start with '!'; use exclude for negations."
-            )));
-        }
     }
     for pat in &opts.exclude {
         if pat.starts_with('!') {

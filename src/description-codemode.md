@@ -17,22 +17,26 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   RuntimeError("ToolError[<code>] <tool>: <message>") with partial JSON when available. Use tools.exec
   with python3 for CPython or third-party packages.
 - Read-only `fs` and YAML built-ins inspect files without shell calls (use `tools.write`/`tools.edit`
-  to mutate). JS: `await fs.readText(path, {encoding?})`, `fs.readBytes(path)` (`Uint8Array`),
-  `fs.stat(path, {followSymlinks?})`, `fs.exists(path)`, `fs.readdir(path)`, `fs.glob(pattern?, opts?)`,
-  `fs.grep(pattern, opts?)`, sync `YAML.parse(text)`/`YAML.parseAll(text)`. Python: read-only `open()`,
-  `pathlib.Path`, `os.walk`, `os.scandir` (`Path.glob`/`rglob`), `await fs.glob(...)`,
+  to mutate). JS: `await fs.readText(path, {encoding?})` (whole file, `<= 4 MiB`; use `tools.read`
+  for slices/media), `fs.readBytes(path)` (`Uint8Array`), `fs.stat(path, {followSymlinks?})`,
+  `fs.exists(path)`, `fs.readdir(path)` (`[{name, kind}]`), `fs.glob(pattern?, opts?)`
+  (`{root, paths, truncated}`), `fs.grep(pattern, opts?)` (`{matches, files?, counts?, truncated}`;
+  match: `{path, line, column, text, before, after}`), sync `YAML.parse(text)`/`YAML.parseAll(text)`.
+  Python: read-only `open()`, `pathlib.Path`, `os.walk`, `os.scandir`, `await fs.glob(...)`,
   `await fs.grep(...)` (snake_case), `await fs.read_text(path, encoding=...)`, sync
-  `yaml.safe_load`/`yaml.safe_load_all`. `fs.glob` and `fs.grep` honor `.gitignore` by default. `glob`
-  accepts array `pattern`, `include`, `types`/`typesNot`; `grep` accepts array `path`,
-  `smartCase`/`smart_case`, `word`, `types`/`typesNot`, `mode` (`content`, `files_with_matches`,
-  `files_without_match`, `count`), `maxCount`, `multiline` (`endLine`). `grep` reports `bytesRead`.
-  Both report `walkErrors`/`truncatedReason` when applicable.
+  `yaml.safe_load`/`yaml.safe_load_all`; `await fs.*` follows within-turn `os.chdir`. `glob` and `grep`
+  return `cwd`-relative paths (absolute outside `cwd`), defaulting to `gitignore: true`,
+  `hidden: false`, with `path`, `exclude`, `followSymlinks`, `maxDepth`, `types`/`typesNot`. `glob`
+  accepts string or array `pattern`, `kind` (`file`|`dir`|`any`), `maxResults`. `grep` accepts string
+  or array `path`, `include`, `fixedStrings`, `caseInsensitive`, `smartCase`, `word`, `multiline`,
+  `context` (`0-10`), `mode` (`content`, `files_with_matches`, `files_without_match`, `count`),
+  `maxMatches`, `maxCount`, `maxFileBytes`, `encoding`.
 - Await tools.exec/read/write/edit with tool args (Python: dict or keywords). Results keep raw
   output/text separate from diagnostics. exec returns action, taskId, state, exitCode, output, logPath,
   truncation fields (nonzero exitCode is a result). write returns path, bytes. edit returns path,
   replacements, edits. JS ToolError has tool, code, message, and partial result (exec report on IO,
   {path, failures} on EDIT_FAILED, {taskId, logPath} on overload). Codes: VALIDATION, NOT_FOUND,
-  OVERLOAD, LIMIT, CANCELLED, EDIT_FAILED, IO. Bad arg shapes may throw TypeError.
+  IS_DIR, NOT_DIR, PERMISSION, ENCODING, OVERLOAD, LIMIT, CANCELLED, EDIT_FAILED, IO. Bad arg shapes may throw TypeError.
 - Nested exec defaults: head (transcript: tail), maxBytes 4194304. Rejects head_tail and list
   maxBytes/truncate. Clean output, outputContains, outputMatches keep NUL; raw keeps ANSI and line
   endings; encoding overrides auto-detect. Window fields: detectedEncoding, encodingErrors,

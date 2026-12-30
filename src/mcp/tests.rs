@@ -2444,5 +2444,67 @@ mod patch_tool_tests {
             words_max <= 4000,
             "patch-on/all-on words {words_max} > 4000"
         );
+        if !cfg!(windows) && !cfg!(target_os = "macos") {
+            assert!(
+                words_max <= 3750,
+                "patch-on/all-on non-Windows/non-macOS words {words_max} > 3750"
+            );
+        }
+    }
+
+    #[test]
+    fn codemode_fs_contract_and_cwd_schema() {
+        let launch = LaunchContext::current().unwrap();
+        for patch in [false, true] {
+            let listed = Server::build_router(
+                &launch,
+                Tools {
+                    codemode: true,
+                    transfer: false,
+                    yolo: false,
+                    patch,
+                },
+                None,
+            )
+            .list_all();
+            let cm = listed.iter().find(|t| t.name == "codemode").unwrap();
+            let desc = cm.description.as_deref().unwrap();
+            for needle in [
+                "{root, paths, truncated}",
+                "{matches, files?, counts?, truncated}",
+                "`cwd`-relative paths",
+                "IS_DIR, NOT_DIR, PERMISSION, ENCODING",
+            ] {
+                assert!(desc.contains(needle), "patch={patch} missing {needle}");
+            }
+            for forbidden in [
+                "array `pattern`, `include`",
+                "bytesRead",
+                "walkErrors",
+                "truncatedReason",
+                "endLine",
+            ] {
+                assert!(
+                    !desc.contains(forbidden),
+                    "patch={patch} contains {forbidden}"
+                );
+            }
+            let glob_section = desc
+                .split_once("`glob`\n  accepts")
+                .or_else(|| desc.split_once("`glob` accepts"))
+                .and_then(|(_, rest)| rest.split_once("`grep` accepts"))
+                .expect("glob option clause present")
+                .0;
+            assert!(
+                !glob_section.contains("include"),
+                "patch={patch} glob section advertises include: {glob_section}"
+            );
+            let schema = serde_json::to_value(cm.input_schema.as_ref()).unwrap();
+            let cwd_desc = schema["properties"]["cwd"]["description"].as_str().unwrap();
+            assert!(
+                cwd_desc.contains("fs, read, write, and edit"),
+                "patch={patch} cwd description: {cwd_desc}"
+            );
+        }
     }
 }

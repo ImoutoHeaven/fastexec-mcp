@@ -145,7 +145,7 @@ pub(super) struct GlobWireArgs {
     #[serde(default)]
     pattern: Option<StringOrVec>,
     #[serde(default)]
-    root: Option<String>,
+    path: Option<String>,
     #[serde(default = "default_true")]
     gitignore: bool,
     #[serde(default)]
@@ -154,8 +154,6 @@ pub(super) struct GlobWireArgs {
     follow_symlinks: bool,
     #[serde(default)]
     max_depth: Option<usize>,
-    #[serde(default)]
-    include: Vec<String>,
     #[serde(default)]
     exclude: Vec<String>,
     #[serde(default)]
@@ -635,10 +633,39 @@ pub(super) fn execute_and_encode(
     pending_id: u64,
     cancel: &CancellationToken,
 ) -> ProgramOutcome {
+    execute_and_encode_with_cwd(call, None, launch, script, pending_id, cancel)
+}
+
+pub(super) fn execute_and_encode_with_cwd(
+    call: FsCall,
+    cwd_override: Option<&str>,
+    launch: &LaunchContext,
+    script: &BridgeHandle,
+    pending_id: u64,
+    cancel: &CancellationToken,
+) -> ProgramOutcome {
     let delivery = ProgramDelivery {
         script,
         pending_id,
         is_control: false,
+    };
+    let effective_launch;
+    let launch = match cwd_override {
+        Some(raw_cwd) => {
+            let resolved = with_path_workspace(raw_cwd, launch, 0, |_| {
+                fs_ops::resolve_fs_path(raw_cwd, launch)
+            })
+            .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))
+            .and_then(|prepared| prepared.value);
+            match resolved {
+                Ok(dir) => {
+                    effective_launch = launch.with_cwd(dir);
+                    &effective_launch
+                }
+                Err(err) => return admit_fs_err(err, launch, &delivery),
+            }
+        }
+        None => launch,
     };
     match call {
         FsCall::ReadText(args) => {
@@ -716,7 +743,7 @@ pub(super) fn execute_and_encode(
             };
             let req = GlobRequest {
                 pattern: args.pattern.map(StringOrVec::into_vec),
-                root: args.root,
+                path: args.path,
                 kind,
                 max_results: args.max_results.unwrap_or(DEFAULT_GLOB_MAX_RESULTS),
                 walk: WalkOptions {
@@ -724,7 +751,6 @@ pub(super) fn execute_and_encode(
                     hidden: args.hidden,
                     follow_symlinks: args.follow_symlinks,
                     max_depth: args.max_depth,
-                    include: args.include,
                     exclude: args.exclude,
                     types: args.types,
                     types_not: args.types_not,
@@ -760,12 +786,12 @@ pub(super) fn execute_and_encode(
             if let Some(p) = args.path {
                 req.paths = p.into_vec();
             }
+            req.include = args.include;
             req.walk = WalkOptions {
                 gitignore: args.gitignore,
                 hidden: args.hidden,
                 follow_symlinks: args.follow_symlinks,
                 max_depth: args.max_depth,
-                include: args.include,
                 exclude: args.exclude,
                 types: args.types,
                 types_not: args.types_not,
@@ -1204,6 +1230,70 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind, FsErrorKind::Limit);
         assert_eq!(err.kind.code(), "LIMIT");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_wire_args_reject_root_cwd_and_include() {
+        for field in ["root", "cwd", "include"] {
+            let payload = match field {
+                "include" => serde_json::json!({ "include": ["*.rs"] }),
+                _ => serde_json::json!({ field: "src" }),
+            };
+            let err = FsCall::parse("fs.glob", payload).err().unwrap();
+            assert!(
+                err.contains("unknown field"),
+                "expected unknown field error for {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_and_encode_with_cwd_overrides_effective_dir_and_rejects_bad_cwd() {
+        let dir = temp_dir("bridge-cwd-override");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.rs"), "fn a() {}\n").unwrap();
+        fs::write(dir.join("root.rs"), "fn r() {}\n").unwrap();
+
+        let pool = crate::lease::BytePool::new(512 * 1024);
+        let launch =
+            Arc::new(LaunchContext::new(dir.clone(), Vec::new()).with_memory(pool.clone()));
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let script = BridgeHandle::new(
+            Arc::new(crate::tasks::script::ScriptControl::new(
+                std::thread::current(),
+            )),
+            sender,
+        );
+        let cancel = CancellationToken::new();
+        for id in 1..=2 {
+            script.test_pending_result(id, 0, pool.limit());
+        }
+
+        let ok_call = FsCall::parse("fs.glob", serde_json::json!({ "pattern": "*.rs" })).unwrap();
+        let ok_out =
+            execute_and_encode_with_cwd(ok_call, Some("sub"), &launch, &script, 1, &cancel);
+        let crate::codemode::control::Outcome::Value(ok_json) = &ok_out.outcome else {
+            panic!("expected value outcome for valid cwd_override");
+        };
+        let ok_val: serde_json::Value = serde_json::from_str(ok_json.value.as_str()).unwrap();
+        assert_eq!(ok_val["ok"], true);
+        assert_eq!(ok_val["value"]["paths"], serde_json::json!(["a.rs"]));
+        drop(ok_out);
+        assert_eq!(pool.used(), 0);
+
+        let bad_call = FsCall::parse("fs.glob", serde_json::json!({ "pattern": "*.rs" })).unwrap();
+        let bad_out =
+            execute_and_encode_with_cwd(bad_call, Some("bad\0"), &launch, &script, 2, &cancel);
+        let crate::codemode::control::Outcome::Value(bad_json) = &bad_out.outcome else {
+            panic!("expected envelope error outcome for invalid cwd_override");
+        };
+        let bad_val: serde_json::Value = serde_json::from_str(bad_json.value.as_str()).unwrap();
+        assert_eq!(bad_val["ok"], false);
+        assert_eq!(bad_val["code"], "VALIDATION");
+        drop(bad_out);
+        assert_eq!(pool.used(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

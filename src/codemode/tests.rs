@@ -5753,17 +5753,18 @@ async fn js_fs_parallel_read_glob_grep() {
             r#"
 const [txt, files, hits] = await Promise.all([
     fs.readText("notes.txt"),
-    fs.glob("*.rs", { root: "src" }),
+    fs.glob("*.rs", { path: "src" }),
     fs.grep("TODO", { path: "src", context: 1 }),
 ]);
 if (txt !== "hello fs\n") throw new Error("unexpected text: " + txt);
-if (JSON.stringify(files.paths) !== JSON.stringify(["a.rs", "b.rs"])) {
+if (JSON.stringify(files.paths) !== JSON.stringify(["src/a.rs", "src/b.rs"])) {
     throw new Error("unexpected glob: " + JSON.stringify(files));
 }
+if (files.root.endsWith("/")) throw new Error("expected trimmed root: " + files.root);
 if (hits.filesMatched !== 1 || hits.matches.length !== 1) {
     throw new Error("unexpected grep: " + JSON.stringify(hits));
 }
-if (hits.matches[0].path !== "a.rs" || hits.matches[0].line !== 1 || hits.matches[0].after[0] !== "fn a() {}") {
+if (hits.matches[0].path !== "src/a.rs" || hits.matches[0].line !== 1 || hits.matches[0].after[0] !== "fn a() {}") {
     throw new Error("unexpected match: " + JSON.stringify(hits.matches[0]));
 }
 return "ok";
@@ -5906,16 +5907,25 @@ const all = await fs.glob();
 if (all.paths.includes("ignored.tmp")) throw new Error("gitignore not honored in glob()");
 const rs1 = await fs.glob("*.rs");
 if (rs1.paths.length !== 2) throw new Error("glob('*.rs') unexpected: " + JSON.stringify(rs1));
-const rs2 = await fs.glob("*.rs", { root: "sub" });
-if (JSON.stringify(rs2.paths) !== JSON.stringify(["other.rs"])) throw new Error("glob(pat, opts)");
+const rs2 = await fs.glob("*.rs", { path: "sub" });
+if (JSON.stringify(rs2.paths) !== JSON.stringify(["sub/other.rs"])) throw new Error("glob(pat, opts): " + JSON.stringify(rs2));
+if (rs2.root.endsWith("/")) throw new Error("expected trimmed root: " + rs2.root);
+const rsUndef = await fs.glob(undefined, { path: "sub" });
+if (JSON.stringify(rsUndef.paths) !== JSON.stringify(["sub/other.rs"])) throw new Error("glob(undefined, opts): " + JSON.stringify(rsUndef));
 const rs3 = await fs.glob({ pattern: "*.tmp", gitignore: false });
 if (JSON.stringify(rs3.paths) !== JSON.stringify(["ignored.tmp"])) throw new Error("glob(opts): " + JSON.stringify(rs3));
 const g1 = await fs.grep("NEEDLE");
 if (g1.filesMatched !== 2) throw new Error("grep(pat) unexpected: " + JSON.stringify(g1));
 const g2 = await fs.grep("NEEDLE", { path: "sub" });
-if (g2.filesMatched !== 1) throw new Error("grep(pat, opts) unexpected: " + JSON.stringify(g2));
+if (g2.filesMatched !== 1 || g2.matches[0].path !== "sub/other.rs") throw new Error("grep(pat, opts) unexpected: " + JSON.stringify(g2));
 const g3 = await fs.grep({ pattern: "NEEDLE", gitignore: false });
 if (g3.filesMatched !== 3) throw new Error("grep(opts) unexpected: " + JSON.stringify(g3));
+const gFile = await fs.grep("NEEDLE", { path: "sub/other.rs" });
+if (gFile.matches[0].path !== "sub/other.rs") throw new Error("grep single file path: " + JSON.stringify(gFile));
+for (const p of [...rs2.paths, g2.matches[0].path, gFile.matches[0].path]) {
+    const body = await fs.readText(p);
+    if (!body.includes("NEEDLE")) throw new Error("round-trip readText failed for " + p);
+}
 return "ok";
 "#,
         )
@@ -6003,6 +6013,10 @@ function expectTypeErr(fn, label) {{
 expectTypeErr(() => fs.glob([123]), "glob([123])");
 expectTypeErr(() => fs.glob({{ pattern: [123] }}), "glob({{ pattern: [123] }})");
 expectTypeErr(() => fs.glob({{ pattern: 42 }}), "glob({{ pattern: 42 }})");
+expectTypeErr(() => fs.glob("*.rs", {{ path: ["a"] }}), "glob path array");
+expectTypeErr(() => fs.glob("*.rs", {{ path: 123 }}), "glob path number");
+expectTypeErr(() => fs.glob({{ pattern: "*.rs" }}, {{}}), "glob two opts objects");
+expectTypeErr(() => fs.grep({{ pattern: "x" }}, {{}}), "grep two opts objects");
 expectTypeErr(() => fs.grep("a", {{ path: [123] }}), "grep path [123]");
 expectTypeErr(() => fs.grep({{ pattern: "a", path: 42 }}), "grep path 42");
 
@@ -6019,19 +6033,52 @@ if ({has_symlink}) {{
     throw new Error("unexpected glob keys: " + JSON.stringify(Object.keys(multi).sort()));
 }}
 
-const clean = await fs.glob(["**/*.rs"], {{ root: "src" }});
+const clean = await fs.glob(["**/*.rs"], {{ path: "src" }});
 if (JSON.stringify(Object.keys(clean).sort()) !== JSON.stringify(expectedKeys)) {{
     throw new Error("expected clean glob keys: " + JSON.stringify(Object.keys(clean).sort()));
 }}
 
 const filtered = await fs.glob({{
-    pattern: ["**/*.rs"],
-    include: ["**/*.md"],
+    pattern: ["**/*.rs", "**/*.md"],
     types: ["rust", "markdown"],
     typesNot: ["toml"],
 }});
 if (JSON.stringify(filtered.paths) !== JSON.stringify(["README.md", "src/a.rs"])) {{
     throw new Error("filtered glob unexpected: " + JSON.stringify(filtered));
+}}
+
+for (const [field, bad] of [
+    ["root", {{ pattern: "*.rs", root: "src" }}],
+    ["cwd", {{ pattern: "*.rs", cwd: "src" }}],
+    ["include", {{ pattern: "*.rs", include: ["*.toml"] }}],
+]) {{
+    let ok = false;
+    let detail = "";
+    try {{
+        await fs.glob(bad);
+    }} catch (e) {{
+        ok = e instanceof TypeError && e.message.includes("unknown field");
+        detail = `${{e.name}}: ${{e.message}}`;
+    }}
+    if (!ok) {{
+        throw new Error("expected TypeError(unknown field) for " + field + ", got " + detail);
+    }}
+}}
+
+const origCreate = Object.create;
+Object.create = () => ({{}});
+Object.prototype.path = 123;
+Object.prototype.pattern = 123;
+try {{
+    await fs.glob();
+    await fs.glob("*.rs");
+    await fs.glob({{ pattern: "*.rs" }});
+    await fs.grep("a");
+    await fs.grep({{ pattern: "a" }});
+}} finally {{
+    Object.create = origCreate;
+    delete Object.prototype.path;
+    delete Object.prototype.pattern;
 }}
 
 const capped = await fs.glob(["**/*.rs", "**/*.toml", "**/*.md"], {{ maxResults: 2 }});
