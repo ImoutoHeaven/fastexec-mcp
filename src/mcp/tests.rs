@@ -2469,42 +2469,51 @@ mod patch_tool_tests {
             .list_all();
             let cm = listed.iter().find(|t| t.name == "codemode").unwrap();
             let desc = cm.description.as_deref().unwrap();
-            for needle in [
-                "{root, paths, truncated}",
-                "{matches, files?, counts?, truncated}",
-                "`cwd`-relative paths",
-                "IS_DIR, NOT_DIR, PERMISSION, ENCODING",
-            ] {
-                assert!(desc.contains(needle), "patch={patch} missing {needle}");
-            }
-            for forbidden in [
-                "array `pattern`, `include`",
-                "bytesRead",
-                "walkErrors",
-                "truncatedReason",
-                "endLine",
-            ] {
-                assert!(
-                    !desc.contains(forbidden),
-                    "patch={patch} contains {forbidden}"
-                );
-            }
-            let glob_section = desc
-                .split_once("`glob`\n  accepts")
-                .or_else(|| desc.split_once("`glob` accepts"))
-                .and_then(|(_, rest)| rest.split_once("`grep` accepts"))
-                .expect("glob option clause present")
-                .0;
-            assert!(
-                !glob_section.contains("include"),
-                "patch={patch} glob section advertises include: {glob_section}"
-            );
             let schema = serde_json::to_value(cm.input_schema.as_ref()).unwrap();
             let cwd_desc = schema["properties"]["cwd"]["description"].as_str().unwrap();
             assert!(
                 cwd_desc.contains("fs, read, write, and edit"),
                 "patch={patch} cwd description: {cwd_desc}"
             );
+            for desc in [desc.to_string(), desc.replace('\n', "\r\n")] {
+                let normalized = desc
+                    .replace("\r\n", "\n")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for needle in [
+                    "{root, paths, truncated}",
+                    "{matches, files?, counts?, truncated}",
+                    "`cwd`-relative paths",
+                    "IS_DIR, NOT_DIR, PERMISSION, ENCODING",
+                ] {
+                    assert!(
+                        normalized.contains(needle),
+                        "patch={patch} missing {needle}"
+                    );
+                }
+                for forbidden in [
+                    "array `pattern`, `include`",
+                    "bytesRead",
+                    "walkErrors",
+                    "truncatedReason",
+                    "endLine",
+                ] {
+                    assert!(
+                        !normalized.contains(forbidden),
+                        "patch={patch} contains {forbidden}"
+                    );
+                }
+                let glob_section = normalized
+                    .split_once("`glob` accepts")
+                    .and_then(|(_, rest)| rest.split_once("`grep` accepts"))
+                    .expect("glob option clause present")
+                    .0;
+                assert!(
+                    !glob_section.contains("include"),
+                    "patch={patch} glob section advertises include: {glob_section}"
+                );
+            }
         }
     }
 }
