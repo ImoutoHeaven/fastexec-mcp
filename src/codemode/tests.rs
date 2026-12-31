@@ -5952,11 +5952,66 @@ for (const bad of [
     () => fs.readdir([]),
     () => fs.glob(42),
     () => fs.grep(null),
+    () => fs.grep(123),
+    () => fs.grep("a", null),
 ]) {
     let threw = false;
     try { bad(); } catch (e) { threw = e instanceof TypeError; }
     if (!threw) throw new Error("expected TypeError for invalid fs arg");
 }
+return "ok";
+"#,
+        )
+        .await;
+    assert_eq!(state.exit_code, Some(0), "{output}");
+    assert_eq!(output, "ok\n");
+}
+
+#[tokio::test]
+async fn js_fs_unknown_options_return_untruncated_validation_error() {
+    let fixture = Fixture::new();
+    let (state, output) = fixture
+        .result(
+            r#"
+async function expectValidation(invoke, tool, { contains = [], expectedFields = [], minLength = 0 } = {}) {
+    try {
+        await invoke();
+    } catch (e) {
+        if (!(e instanceof ToolError) || e.tool !== tool || e.code !== "VALIDATION") {
+            throw new Error(`expected ToolError[VALIDATION] for ${tool}, got: ${e}`);
+        }
+        for (const text of contains) {
+            if (!e.message.includes(text)) {
+                throw new Error(`expected ${text} message for ${tool}, got: ${e.message}`);
+            }
+        }
+        if (minLength > 0 && e.message.length <= minLength) {
+            throw new Error(`expected untruncated message (>${minLength} chars) for ${tool}, got len=${e.message.length}: ${e.message}`);
+        }
+        for (const field of expectedFields) {
+            if (!e.message.includes("`" + field + "`")) {
+                throw new Error(`missing field ${field} in ${tool} message: ${e.message}`);
+            }
+        }
+        return;
+    }
+    throw new Error(`${tool} accepted invalid option`);
+}
+
+const grepTailFields = ["maxFileBytes", "maxCount", "maxMatches", "context", "encoding"];
+await expectValidation(() => fs.grep("a", { bogus: true }), "fs.grep", { contains: ["unknown field"], expectedFields: grepTailFields, minLength: 255 });
+await expectValidation(() => fs.grep({ pattern: "a", bogus: true }), "fs.grep", { contains: ["unknown field"], expectedFields: grepTailFields, minLength: 255 });
+
+const globTailFields = ["typesNot", "kind", "maxResults"];
+await expectValidation(() => fs.glob("*.rs", { bogus: true }), "fs.glob", { contains: ["unknown field"], expectedFields: globTailFields });
+await expectValidation(() => fs.glob({ bogus: true }), "fs.glob", { contains: ["unknown field"], expectedFields: globTailFields });
+
+await expectValidation(() => fs.readText("a", { bogus: true }), "fs.readText", { contains: ["unknown field"], expectedFields: ["encoding"] });
+await expectValidation(() => fs.stat("a", { bogus: true }), "fs.stat", { contains: ["unknown field"], expectedFields: ["followSymlinks"] });
+
+await expectValidation(() => fs.grep("a", { maxMatches: "bad" }), "fs.grep");
+await expectValidation(() => fs.stat("a", { followSymlinks: 123 }), "fs.stat");
+await expectValidation(() => fs.grep("a", { context: -1 }), "fs.grep");
 return "ok";
 "#,
         )

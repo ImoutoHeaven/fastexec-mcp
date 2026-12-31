@@ -633,11 +633,7 @@ impl Host {
                 .and_then(|v| v.as_str())
                 .filter(|handle| crate::id::is_valid_task_handle(handle))
                 .map(str::to_owned);
-            let invalid = if tool == "fs.glob"
-                && ["root", "cwd", "include"]
-                    .iter()
-                    .any(|key| value.get(*key).is_some())
-            {
+            let invalid = if tool.starts_with("fs.") {
                 SyncCallError::Validation
             } else {
                 SyncCallError::Type
