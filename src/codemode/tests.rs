@@ -135,7 +135,10 @@ fn nested_precommit_small_quota_replacement_is_atomic() {
 
 fn sync_error_message(err: &SyncCallError) -> &str {
     match err {
-        SyncCallError::Type(msg) | SyncCallError::Limit(msg) | SyncCallError::Overload(msg) => msg,
+        SyncCallError::Type(msg)
+        | SyncCallError::Validation(msg)
+        | SyncCallError::Limit(msg)
+        | SyncCallError::Overload(msg) => msg,
     }
 }
 
@@ -6047,21 +6050,17 @@ if (JSON.stringify(filtered.paths) !== JSON.stringify(["README.md", "src/a.rs"])
     throw new Error("filtered glob unexpected: " + JSON.stringify(filtered));
 }}
 
-for (const [field, bad] of [
-    ["root", {{ pattern: "*.rs", root: "src" }}],
-    ["cwd", {{ pattern: "*.rs", cwd: "src" }}],
-    ["include", {{ pattern: "*.rs", include: ["*.toml"] }}],
-]) {{
-    let ok = false;
-    let detail = "";
-    try {{
-        await fs.glob(bad);
-    }} catch (e) {{
-        ok = e instanceof TypeError && e.message.includes("unknown field");
-        detail = `${{e.name}}: ${{e.message}}`;
-    }}
-    if (!ok) {{
-        throw new Error("expected TypeError(unknown field) for " + field + ", got " + detail);
+for (const [field, value] of [["root", "src"], ["cwd", "src"], ["include", ["*.toml"]]]) {{
+    const opts = {{ [field]: value }};
+    for (const invoke of [() => fs.glob({{ pattern: "*.rs", ...opts }}), () => fs.glob("*.rs", opts)]) {{
+        try {{
+            await invoke();
+        }} catch (e) {{
+            if (e instanceof ToolError && e.tool === "fs.glob" && e.code === "VALIDATION" &&
+                e.message.includes("unknown field") && e.message.includes(field) && e.message.includes("path")) continue;
+            throw e;
+        }}
+        throw new Error("fs.glob accepted " + field);
     }}
 }}
 

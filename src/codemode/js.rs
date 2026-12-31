@@ -204,6 +204,9 @@ pub(super) fn run_vm(
                             SyncCallError::Type(message) => {
                                 Err(Exception::throw_type(&ctx, message))
                             }
+                            SyncCallError::Validation(message) => {
+                                Ok(json!({ "code": "VALIDATION", "message": message }).to_string())
+                            }
                             SyncCallError::Limit(message) => {
                                 Ok(json!({ "code": "LIMIT", "message": message }).to_string())
                             }

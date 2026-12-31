@@ -31,6 +31,7 @@ pub(super) const STARTS_ERROR: &str = "A script may accept at most 4096 exec sta
 
 pub(super) enum SyncCallError {
     Type(String),
+    Validation(String),
     Limit(String),
     Overload(String),
 }
@@ -617,18 +618,32 @@ impl Host {
                     .parse::<f64>()
                     .ok()
                     .filter(|ms| ms.is_finite())
-                    .ok_or_else(|| "sleep requires a finite number of milliseconds.".to_owned())?;
+                    .ok_or_else(|| {
+                        SyncCallError::Type(
+                            "sleep requires a finite number of milliseconds.".into(),
+                        )
+                    })?;
                 return Ok(ToolCall::Sleep(ms.max(0.0)));
             }
-            let value: serde_json::Value =
-                serde_json::from_str(arguments).map_err(|error| error.to_string())?;
+            let value: serde_json::Value = serde_json::from_str(arguments)
+                .map_err(|error| SyncCallError::Type(error.to_string()))?;
             // Pending recovery details can outlive the input lease after settlement.
             let task_id = value
                 .get("taskId")
                 .and_then(|v| v.as_str())
                 .filter(|handle| crate::id::is_valid_task_handle(handle))
                 .map(str::to_owned);
-            let request = ToolCall::parse(tool, value, self.launch.patch_enabled())?;
+            let invalid = if tool == "fs.glob"
+                && ["root", "cwd", "include"]
+                    .iter()
+                    .any(|key| value.get(*key).is_some())
+            {
+                SyncCallError::Validation
+            } else {
+                SyncCallError::Type
+            };
+            let request =
+                ToolCall::parse(tool, value, self.launch.patch_enabled()).map_err(invalid)?;
             if let ToolCall::Exec(exec) = &request {
                 let mut report = lock(&self.script.0.report);
                 let info = &mut report
@@ -645,10 +660,7 @@ impl Host {
             Ok(request) => request,
             Err(error) => {
                 lock(&self.script.0.report).remove(id);
-                return Err(crate::lease::Owned::new(
-                    SyncCallError::Type(error),
-                    input_owner,
-                ));
+                return Err(crate::lease::Owned::new(error, input_owner));
             }
         };
         if cwd_override.is_some() && !matches!(&request, ToolCall::Fs(_)) {

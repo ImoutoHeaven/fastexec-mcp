@@ -217,7 +217,7 @@ fn outcome_to_buffered(worker_call_id: u64, host_id: u64, outcome: Outcome) -> B
 
 fn sync_call_error_to_buffered(worker_call_id: u64, err: Owned<SyncCallError>) -> BufferedResult {
     let (code, msg) = match err.value {
-        SyncCallError::Type(msg) => ("VALIDATION", msg),
+        SyncCallError::Type(msg) | SyncCallError::Validation(msg) => ("VALIDATION", msg),
         SyncCallError::Limit(msg) => ("LIMIT", msg),
         SyncCallError::Overload(msg) => ("OVERLOAD", msg),
     };
