@@ -119,9 +119,13 @@ pub(super) fn virtual_cwd(host_cwd: &str) -> String {
     }
 }
 
+fn is_windows_cwd(host_cwd: &str) -> bool {
+    is_windows_drive_path(host_cwd) || host_cwd.starts_with("//")
+}
+
 /// Reverses Monty's `posix_join(virtual_cwd, path)` for Windows drive and UNC paths.
 pub(super) fn translate_os_path(virtual_path: &str, host_cwd: &str) -> String {
-    if !is_windows_drive_path(host_cwd) && !host_cwd.starts_with("//") {
+    if !is_windows_cwd(host_cwd) {
         return virtual_path.to_owned();
     }
     // Monty strips the trailing slash when the working directory is a drive root.
@@ -402,6 +406,18 @@ fn expect_opt_path_or_list(
     )))
 }
 
+fn translate_fs_cwd(vcwd: &str, host_cwd: &str) -> String {
+    // Monty joins chdir("D:/") onto the virtual cwd and strips the final slash.
+    // Only restore it for the normalized cwd, leaving drive-relative arguments alone.
+    if is_windows_cwd(host_cwd)
+        && let [.., b'/', drive, b':'] = vcwd.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return format!("{}:/", char::from(*drive));
+    }
+    translate_os_path(vcwd, host_cwd)
+}
+
 /// Parses Python arguments for `fs.glob`, `fs.grep`, and `fs.read_text` into `(wire_tool, args_json, cwd_override)`.
 pub(super) fn build_fs_async_call(
     name: &str,
@@ -424,7 +440,7 @@ pub(super) fn build_fs_async_call(
         ),
         _ => return Err(type_error(format!("Unknown fs function: {name}"))),
     };
-    let cwd_override = (vcwd != initial_vcwd).then(|| translate_os_path(vcwd, host_cwd));
+    let cwd_override = (vcwd != initial_vcwd).then(|| translate_fs_cwd(vcwd, host_cwd));
     let json =
         serde_json::to_string(&Value::Object(map)).map_err(|err| value_error(err.to_string()))?;
     Ok((tool.to_owned(), json, cwd_override))
@@ -1361,7 +1377,7 @@ from pathlib import Path
 import fs
 
 g = await fs.glob("*.rs", path=Path("src"), max_depth=2, exclude=["**/tests/**"])
-assert g == {"root": "/work/src", "paths": ["main.rs"], "truncated": False}
+assert g == {"root": "/work/src", "paths": ["src/main.rs"], "truncated": False}
 
 m = await fs.grep("TODO", path=Path("src"), fixed_strings=True, context=1)
 assert m["files_matched"] == 1
@@ -1370,6 +1386,7 @@ assert m["truncated"] is False
 assert m["skipped_binary"] == 2
 assert m["skipped_large"] == 0
 assert m["skipped_encoding"] == 1
+assert m["matches"][0]["path"] == "src/main.rs"
 assert m["matches"][0]["line_truncated"] is True
 assert m["matches"][0]["before"] == ["// prev"]
 assert (await fs.grep("absent", mode="count"))["counts"] == []
@@ -1398,7 +1415,7 @@ saved_path = Path("src")
                             assert_eq!(args["exclude"], json!(["**/tests/**"]));
                             ok_envelope(
                                 call_id,
-                                json!({"root": "/work/src", "paths": ["main.rs"], "truncated": false}),
+                                json!({"root": "/work/src", "paths": ["src/main.rs"], "truncated": false}),
                             )
                         }
                         "fs.grep" if args["mode"] == "count" => {
@@ -1416,7 +1433,7 @@ saved_path = Path("src")
                                 call_id,
                                 json!({
                                     "matches": [{
-                                        "path": "main.rs",
+                                        "path": "src/main.rs",
                                         "line": 7,
                                         "column": 3,
                                         "text": "// TODO",
@@ -1783,6 +1800,26 @@ await read_text("root.txt")
         let (_, _, override_embedded) =
             build_fs_async_call("fs.glob", &embedded_call, "/C:", "C:/").unwrap();
         assert_eq!(override_embedded.as_deref(), Some("D:/other"));
+    }
+
+    #[test]
+    fn async_fs_restores_windows_drive_roots_only_for_the_virtual_cwd() {
+        for (cwd, dest, expected) in [
+            ("C:/repo", "D:/", "D:/"),
+            ("//server/share/repo", "D:/dir/..", "D:/"),
+            ("/repo", "D:/", "/repo/D:"),
+        ] {
+            let root = virtual_cwd(cwd);
+            let joined = format!("{root}/{dest}");
+            let vcwd = monty_types::normalize_virtual_path(&joined);
+            let mut call = CallArgs::new();
+            call.push_arg(MontyObject::string(vcwd.as_ref()));
+            call.push_kwarg("path", MontyObject::string("D:"));
+            let (_, args, override_cwd) =
+                build_fs_async_call("fs.glob", &call, &root, cwd).unwrap();
+            assert_eq!(override_cwd.as_deref(), Some(expected));
+            assert_eq!(serde_json::from_str::<Value>(&args).unwrap()["path"], "D:");
+        }
     }
 
     #[test]
