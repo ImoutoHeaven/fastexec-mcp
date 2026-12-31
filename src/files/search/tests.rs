@@ -268,6 +268,27 @@ fn grep_centers_long_line_window_and_enforces_limits() {
 }
 
 #[test]
+fn grep_keeps_only_native_targets_while_scanning_explicit_files() {
+    let dir = temp_dir("grep-path-budget");
+    let launch = LaunchContext::new(dir.clone(), Vec::new());
+    let mut req = GrepRequest::new("absent");
+    req.paths = (0..8).map(|n| format!("{n}.txt")).collect();
+    let mut budget = super::grep_io::SCRATCH_BASE_BYTES;
+    for path in &req.paths {
+        fs::write(dir.join(path), "text").unwrap();
+        let target = crate::files::fs_ops::resolve_fs_path(path, &launch).unwrap();
+        budget += size_of::<(PathBuf, bool)>() + target.capacity();
+    }
+    let pool = BytePool::new(budget);
+    let launch = launch.with_memory(pool.clone());
+    let (hits, lease) = grep(&req, &launch, None).unwrap();
+    assert_eq!(hits.files_scanned, req.paths.len());
+    drop((hits, lease));
+    assert_eq!(pool.used(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn grep_leases_raw_buffer_and_scales_under_tight_byte_pool() {
     let dir = temp_dir("grep-pool");
     let mut big = String::with_capacity(1024 * 1024);
@@ -1113,6 +1134,27 @@ fn trim_shown_dir_preserves_roots_and_trims_non_root_dirs() {
         "//?/Volume{1234}/dir"
     );
     assert_eq!(trim_shown_dir("//srv/share/".into()), "//srv/share");
+}
+
+#[test]
+fn search_paths_with_a_literal_tilde_round_trip_without_home_expansion() {
+    let dir = temp_dir("tilde");
+    let nested = dir.join("~");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("~"), "needle").unwrap();
+    for (cwd, expected) in [(&dir, "./~/~"), (&nested, "./~")] {
+        let launch = launch_in(cwd);
+        let (listing, _listing_lease) = glob(&GlobRequest::default(), &launch, None).unwrap();
+        assert_eq!(listing.paths, [expected]);
+        let mut req = GrepRequest::new("needle");
+        req.paths = listing.paths;
+        let (hits, _hits_lease) = grep(&req, &launch, None).unwrap();
+        assert_eq!(hits.matches[0].path, expected);
+        let (text, _text_lease) =
+            crate::files::fs_ops::read_text(&hits.matches[0].path, None, &launch, None).unwrap();
+        assert_eq!(text, "needle");
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

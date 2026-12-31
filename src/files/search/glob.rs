@@ -222,17 +222,19 @@ pub(crate) fn glob(
     }
 
     let root_raw = req.path.as_deref().unwrap_or(".");
-    let prepared = with_path_workspace(root_raw, launch, 0, |_| {
+    let pool_limit = launch.memory().limit();
+    let prepared = with_path_workspace(root_raw, launch, 0, |workspace| {
         let resolved = resolve_fs_path(root_raw, launch)?;
         let shown = trim_shown_dir(display_path(&resolved));
-        Ok::<_, FsError>((resolved, shown))
+        if !workspace.try_resize(resolved.capacity() + shown.capacity()) {
+            return Err(FsError::overload(pool_limit, "while listing files"));
+        }
+        // The walk root stays with prepared.owner. Only its display string leaves with the result.
+        let lease = workspace.split_off(shown.capacity());
+        Ok((lease, resolved, shown))
     })
     .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))?;
-    let crate::lease::Owned {
-        value,
-        owner: workspace_owner,
-    } = prepared;
-    let (root, shown_root) = value?;
+    let (mut initial_lease, root, shown_root) = prepared.value?;
 
     let meta = std::fs::metadata(&root).map_err(|err| map_io_error("list", &shown_root, err))?;
     if !meta.is_dir() {
@@ -259,15 +261,10 @@ pub(crate) fn glob(
     // ignore crate overrides take precedence over .gitignore and hidden filters.
     let pos_matcher = build_positive_matcher(&root, &pos_globs)?;
 
-    let pool = launch.memory();
-    let pool_limit = pool.limit();
-    let mut initial_lease = Lease::empty(pool);
     let grant = WorkerGrant::acquire();
-    let initial_retained = shown_root.capacity() + (grant.count() + 1) * ERROR_SAMPLE_BYTES;
-    if !initial_lease.try_resize(initial_retained) {
+    if !initial_lease.try_grow((grant.count() + 1) * ERROR_SAMPLE_BYTES) {
         return Err(FsError::overload(pool_limit, "while listing files"));
     }
-    drop(workspace_owner);
 
     let walker = build_parallel_walker(
         &root,

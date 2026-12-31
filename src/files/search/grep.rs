@@ -980,7 +980,7 @@ pub(crate) fn grep(
     let pool = launch.memory();
     let pool_limit = pool.limit();
     let mut target_lease = Lease::empty(pool);
-    let mut targets: Vec<(PathBuf, String, bool)> = Vec::new();
+    let mut targets: Vec<(PathBuf, bool)> = Vec::new();
     if !reserve_items(&mut targets, req.paths.len(), &mut target_lease) {
         return Err(FsError::overload(
             pool_limit,
@@ -991,8 +991,18 @@ pub(crate) fn grep(
         check_cancelled(cancel, "while preparing search paths")?;
         let prepared = with_path_workspace(raw_target, launch, 0, |workspace| {
             let resolved = resolve_fs_path(raw_target, launch)?;
-            let shown = display_path(&resolved);
-            let retained = resolved.capacity() + shown.capacity();
+            let meta = std::fs::metadata(&resolved)
+                .map_err(|err| map_io_error("search", &display_path(&resolved), err))?;
+            if !meta.is_dir() && !meta.is_file() {
+                return Err(FsError::new(
+                    FsErrorKind::Io,
+                    format!(
+                        "Cannot search {}: it is not a regular file.",
+                        display_path(&resolved)
+                    ),
+                ));
+            }
+            let retained = resolved.capacity();
             if !workspace.try_resize(retained) {
                 return Err(FsError::overload(
                     pool_limit,
@@ -1000,25 +1010,16 @@ pub(crate) fn grep(
                 ));
             }
             target_lease.absorb(workspace.split_off(retained));
-            Ok::<_, FsError>((resolved, shown))
+            Ok((resolved, meta.is_dir()))
         })
         .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))?;
-        let (target, shown_target) = prepared.value?;
-        let meta =
-            std::fs::metadata(&target).map_err(|err| map_io_error("search", &shown_target, err))?;
-        if !meta.is_dir() && !meta.is_file() {
-            return Err(FsError::new(
-                FsErrorKind::Io,
-                format!("Cannot search {shown_target}: it is not a regular file."),
-            ));
-        }
-        targets.push((target, shown_target, meta.is_dir()));
+        targets.push(prepared.value?);
     }
 
-    if targets.iter().any(|(_, _, is_dir)| !is_dir) {
+    if targets.iter().any(|(_, is_dir)| !is_dir) {
         build_types(&req.walk.types, &req.walk.types_not)?;
     }
-    let has_dir = targets.iter().any(|(_, _, is_dir)| *is_dir);
+    let has_dir = targets.iter().any(|(_, is_dir)| *is_dir);
     let grant = if has_dir {
         Some(WorkerGrant::acquire())
     } else {
@@ -1085,7 +1086,7 @@ pub(crate) fn grep(
         }),
     };
 
-    for (target, _, is_dir) in &targets {
+    for (target, is_dir) in &targets {
         check_cancelled(cancel, "while searching files")?;
         if ctx.cancelled.load(Ordering::Acquire) {
             return Err(FsError::cancelled("while searching files"));

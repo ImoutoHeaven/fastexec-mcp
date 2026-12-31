@@ -170,7 +170,12 @@ pub(super) fn rel_forward_slash(root: &Path, path: &Path) -> Option<String> {
 }
 
 pub(super) fn format_search_entry_path(cwd: &Path, entry_path: &Path) -> String {
-    rel_forward_slash(cwd, entry_path).unwrap_or_else(|| display_path(entry_path))
+    match rel_forward_slash(cwd, entry_path) {
+        // Keep a literal first component from expanding to the session home on reuse.
+        Some(rel) if rel == "~" || rel.starts_with("~/") => format!("./{rel}"),
+        Some(rel) => rel,
+        None => display_path(entry_path),
+    }
 }
 
 pub(super) fn trim_shown_dir(mut shown: String) -> String {
