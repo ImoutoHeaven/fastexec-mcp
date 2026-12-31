@@ -2484,6 +2484,7 @@ mod patch_tool_tests {
                 for needle in [
                     "{root, paths, truncated}",
                     "{matches, files?, counts?, truncated}",
+                    "{path, line, column, text, before?, after?}",
                     "`cwd`-relative paths",
                     "IS_DIR, NOT_DIR, PERMISSION, ENCODING",
                 ] {

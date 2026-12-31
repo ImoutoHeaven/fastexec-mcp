@@ -13,7 +13,7 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   no ID). Snapshots share local (64 cap) or daemon (256 cap, 24h idle TTL) namespace; eviction or
   shutdown invalidates IDs. Helpers: print, text(value), top-level await, await tools.read(path="file"),
   await sleep(ms), asyncio.gather(*calls) (positional), sh("cmd {} {}", a, xs), sh.quote/join,
-  shlex.quote/join. Final expression displays its value. Tool errors raise
+  shlex.quote/join. Final expression displays its value. `tools.*` errors raise
   RuntimeError("ToolError[<code>] <tool>: <message>") with partial JSON when available. Use tools.exec
   with python3 for CPython or third-party packages.
 - Read-only `fs` and YAML built-ins inspect files without shell calls (use `tools.write`/`tools.edit`
@@ -21,7 +21,7 @@ to combine files, branch on tool results, or filter output. cwd applies to neste
   for slices/media), `fs.readBytes(path)` (`Uint8Array`), `fs.stat(path, {followSymlinks?})`,
   `fs.exists(path)`, `fs.readdir(path)` (`[{name, kind}]`), `fs.glob(pattern?, opts?)`
   (`{root, paths, truncated}`), `fs.grep(pattern, opts?)` (`{matches, files?, counts?, truncated}`;
-  match: `{path, line, column, text, before, after}`), sync `YAML.parse(text)`/`YAML.parseAll(text)`.
+  match: `{path, line, column, text, before?, after?}`), sync `YAML.parse(text)`/`YAML.parseAll(text)`.
   Python: read-only `open()`, `pathlib.Path`, `os.walk`, `os.scandir`, `await fs.glob(...)`,
   `await fs.grep(...)` (snake_case), `await fs.read_text(path, encoding=...)`, sync
   `yaml.safe_load`/`yaml.safe_load_all`; `await fs.*` follows within-turn `os.chdir`. `glob` and `grep`
