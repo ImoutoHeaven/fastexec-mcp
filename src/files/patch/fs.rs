@@ -11,8 +11,8 @@ use super::super::write::{
 use super::plan::{
     CommitPlan, DestAnchor, LiveFile, PatchData, PatchError, PatchOutcome, PatchReceipt,
     PlannedStep, SectionPos, acquire_extra_path_lease, build_plan, empty_receipt,
-    is_windows_reparse_point, map_commit_io_error, open_no_follow, path_hint, prepare,
-    split_parent_and_leaf, tail_matches_policy, with_path_lease,
+    has_later_consumer, is_windows_reparse_point, map_commit_io_error, open_no_follow, path_hint,
+    prepare, split_parent_and_leaf, tail_matches_policy, with_path_lease,
 };
 use crate::env::LaunchContext;
 use crate::lease::{BytePool, Owned, Owner};
@@ -264,14 +264,6 @@ fn step_pos(step: &PlannedStep) -> SectionPos {
         | PlannedStep::Delete { pos, .. }
         | PlannedStep::Move { pos, .. } => *pos,
     }
-}
-
-fn has_later_consumer(rest: &[PlannedStep], key: &super::plan::VirtualKey) -> bool {
-    rest.iter().any(|step| match step {
-        PlannedStep::Update { key: k, .. } | PlannedStep::Delete { key: k, .. } => k == key,
-        PlannedStep::Move { src_key, .. } => src_key == key,
-        PlannedStep::Add { .. } => false,
-    })
 }
 
 struct CommitCtx<'a> {

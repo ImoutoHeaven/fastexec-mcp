@@ -356,7 +356,7 @@ fn path_parent_len(path: &Path) -> usize {
         .len()
 }
 
-fn has_later_consumer(rest: &[PlannedStep], key: &VirtualKey) -> bool {
+pub(super) fn has_later_consumer(rest: &[PlannedStep], key: &VirtualKey) -> bool {
     rest.iter().any(|step| match step {
         PlannedStep::Update { key: k, .. } | PlannedStep::Delete { key: k, .. } => k == key,
         PlannedStep::Move { src_key, .. } => src_key == key,
