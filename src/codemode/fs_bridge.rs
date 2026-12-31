@@ -22,7 +22,7 @@ use crate::files::search::{
     self, DEFAULT_GLOB_MAX_RESULTS, DEFAULT_GREP_MAX_FILE_BYTES, DEFAULT_GREP_MAX_MATCHES,
     GlobKind, GlobRequest, GrepMode, GrepRequest, WalkOptions,
 };
-use crate::lease::Lease;
+use crate::lease::{Lease, Owned};
 use base64::Engine;
 use monty_types::MontyPath;
 use monty_types::scan::{EntryInfo, Listing, ScanArgs, ScanReply, ScanSource, collect_scan};
@@ -626,6 +626,21 @@ fn admit_fs_err(
     }
 }
 
+fn prepare_fs_cwd(raw: &str, launch: &LaunchContext) -> Result<Owned<LaunchContext>, FsError> {
+    let prepared = with_path_workspace(raw, launch, 0, |workspace| {
+        let dir = fs_ops::resolve_fs_path(raw, launch)?;
+        if !workspace.try_resize(dir.capacity()) {
+            return Err(FsError::overload(
+                launch.memory().limit(),
+                "while preparing cwd",
+            ));
+        }
+        Ok(launch.with_cwd(dir))
+    })
+    .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))?;
+    Ok(Owned::new(prepared.value?, prepared.owner))
+}
+
 pub(super) fn execute_and_encode(
     call: FsCall,
     cwd_override: Option<&str>,
@@ -640,22 +655,14 @@ pub(super) fn execute_and_encode(
         is_control: false,
     };
     let effective_launch;
-    let launch = match cwd_override {
-        Some(raw_cwd) => {
-            let resolved = with_path_workspace(raw_cwd, launch, 0, |_| {
-                fs_ops::resolve_fs_path(raw_cwd, launch)
-            })
-            .map_err(|msg| FsError::new(FsErrorKind::Overload, msg))
-            .and_then(|prepared| prepared.value);
-            match resolved {
-                Ok(dir) => {
-                    effective_launch = launch.with_cwd(dir);
-                    &effective_launch
-                }
-                Err(err) => return admit_fs_err(err, launch, &delivery),
-            }
-        }
-        None => launch,
+    let launch = if let Some(raw) = cwd_override {
+        effective_launch = match prepare_fs_cwd(raw, launch) {
+            Ok(prepared) => prepared,
+            Err(err) => return admit_fs_err(err, launch, &delivery),
+        };
+        &effective_launch.value
+    } else {
+        launch
     };
     match call {
         FsCall::ReadText(args) => {
@@ -1240,6 +1247,25 @@ mod tests {
                 "expected unknown field error for {field}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn fs_cwd_retains_only_the_path_and_shares_session_environment() {
+        let pool = crate::lease::BytePool::new(64 * 1024);
+        let launch = LaunchContext::new(
+            std::env::temp_dir(),
+            vec![("EXAMPLE".into(), "value".into())],
+        )
+        .with_memory(pool.clone());
+        let child = prepare_fs_cwd("sub", &launch).unwrap();
+        assert_eq!(pool.used(), child.value.cwd.capacity());
+        assert!(Arc::ptr_eq(&child.value.env, &launch.env));
+        let filtered = child.value.without("EXAMPLE");
+        assert!(filtered.var("EXAMPLE").is_none());
+        assert!(launch.var("EXAMPLE").is_some());
+        drop(filtered);
+        drop(child.owner);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]

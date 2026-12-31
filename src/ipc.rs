@@ -1184,7 +1184,7 @@ mod tests {
         let installed = launch_from_wire(cwd, env).unwrap();
         assert_eq!(installed.cwd, std::path::PathBuf::from("/w"));
         assert_eq!(
-            installed.env,
+            installed.env.as_slice(),
             vec![(std::ffi::OsString::from("A"), std::ffi::OsString::from("B"))]
         );
         assert_eq!(pool.used(), 4 * length);
@@ -1557,7 +1557,10 @@ mod tests {
             OsText::Units { units: Vec::new() },
         )];
         let back = launch_from_wire(&cwd, &empty).unwrap();
-        assert_eq!(back.env, [(OsString::from("TERM"), OsString::new())]);
+        assert_eq!(
+            back.env.as_slice(),
+            [(OsString::from("TERM"), OsString::new())]
+        );
     }
 
     #[tokio::test(start_paused = true)]

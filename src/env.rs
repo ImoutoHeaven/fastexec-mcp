@@ -127,12 +127,12 @@ pub(crate) type Unit = u8;
 pub struct LaunchContext {
     /// The directory a task starts in when its request names none.
     pub cwd: PathBuf,
-    pub env: Vec<(OsString, OsString)>,
+    pub env: Arc<Vec<(OsString, OsString)>>,
     /// The directory that anchors a relative home even after a codemode call changes its cwd.
-    session_cwd: PathBuf,
+    session_cwd: Arc<Path>,
     /// Variable names stripped from this session (e.g. `FASTEXEC_HTTP_TOKEN`), removed from
     /// login-profile snapshots as well.
-    removed: Vec<String>,
+    removed: Arc<Vec<String>>,
     cache: Arc<LaunchCache>,
     memory: Arc<BytePool>,
     control_memory: Arc<BytePool>,
@@ -152,10 +152,10 @@ fn default_outbound_limit() -> usize {
 impl LaunchContext {
     pub fn new(cwd: PathBuf, env: Vec<(OsString, OsString)>) -> Self {
         Self {
-            session_cwd: cwd.clone(),
+            session_cwd: Arc::from(cwd.as_path()),
             cwd,
-            env,
-            removed: Vec::new(),
+            env: Arc::new(env),
+            removed: Arc::default(),
             cache: Arc::new(LaunchCache::default()),
             memory: Arc::clone(lease::process_pool()),
             control_memory: Arc::clone(lease::control_pool()),
@@ -243,8 +243,8 @@ impl LaunchContext {
     /// This context with `name` removed from its environment and future login snapshots, so the
     /// tasks it starts cannot carry a secret the caller used to reach the server.
     pub fn without(mut self, name: &str) -> Self {
-        self.env.retain(|(key, _)| !name_matches(key, name));
-        self.removed.push(name.to_owned());
+        Arc::make_mut(&mut self.env).retain(|(key, _)| !name_matches(key, name));
+        Arc::make_mut(&mut self.removed).push(name.to_owned());
         self.cache = Arc::new(LaunchCache::default());
         self
     }
